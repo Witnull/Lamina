@@ -779,6 +779,7 @@ private:
     // Inkling 2's: its K/V cache, a token's bytes of it, the drafter, each card's reserve= by its name in the config,
     // the image encoder where it stays on a card, the room for K and V on the first card and on the others
     bool q8 = false;
+    double qwen_in_ram = 0;   // qwen_room's: the experts' bytes the first GPU has no room for
     double per = 0;
     /// a layer's cells' bytes a cell and every layer's, in the format the config's --kv sets (q8 where the path has
     /// q8_0 rows: the facts' layer_cell_bytes_q8)
@@ -1068,8 +1069,9 @@ void ModelReport::layered() {
             gib((double) m.bytes) + ", its GPUs " + gib(vram) + " in all)");
     else fits = qwen_room();
     if (m.expert_bytes > 0 && !fits) {
-        const platform::RamFit ram = platform::ram_fit(m.expert_bytes);
-        say("  RAM: up to " + gib((double) m.expert_bytes) + " of experts, those the GPUs do not hold");
+        const double in_ram = hy4 ? (double) m.expert_bytes : qwen_in_ram;
+        const platform::RamFit ram = platform::ram_fit((uint64_t) in_ram);
+        say("  RAM: up to " + gib(in_ram) + " of experts, those the GPUs do not hold");
         if (ram.too_much()) stops.push_back(ram.say("the model's experts", "a smaller quant of the model takes less"));
     }
     if (hy4) hy4_drafts();
@@ -1080,7 +1082,8 @@ bool ModelReport::qwen_room() {
     // Qwen3.6, Qwen3.8-27B: the model and its context's K and V against the GPUs' room, each GPU's VRAM less what the
     // engine keeps beside its layers (kQwenBesideGiB) and the reserve past its own 768 MiB (the card's reserve=, else
     // the desktop's share); --max-context auto: the longest context that fits, in 4,096-cell steps (none: a model
-    // with experts in the CPU's mode at 32,768 cells); true: every weight in VRAM
+    // with experts in RAM at 32,768 cells); true: every weight in VRAM, else qwen_in_ram: the experts the first GPU,
+    // which then runs the model alone, has no room for
     const EngineArgs ea(engine_args(c));
     q8 = ea.value("--kv").value_or("") == "q8_0";
     whole = (double) (m.context > 0 ? m.context : kQwenDefaultCtx);
@@ -1088,7 +1091,7 @@ bool ModelReport::qwen_room() {
     const bool fit_auto = set == "auto";
     double ctx = fit_auto ? whole : set.empty() ? kQwenDefaultCtx : (double) std::atoll(set.c_str());
     read_kept();
-    double gpu_room = 0, vram = 0;
+    double gpu_room = 0, first_room = 0, vram = 0;
     for (const int i : on)
         if (const GpuInfo* g = gpu_by_index(gpus, i)) {
             vram += (double) g->memory_mib * kMiB;
@@ -1096,7 +1099,9 @@ bool ModelReport::qwen_room() {
                 g->display || !g->display_known ? (double) (core::kReserveDesktop - core::kReserveHeadless) : 0.0;
             for (const auto& [name, bytes] : kept)
                 if (name != "auto" && find_gpu(name, gpus) == g->index) past = std::max(0.0, bytes - kQwenReserve);
-            gpu_room += std::max(0.0, (double) g->memory_mib * kMiB - kQwenBesideGiB * kGiB - past);
+            const double holds = std::max(0.0, (double) g->memory_mib * kMiB - kQwenBesideGiB * kGiB - past);
+            gpu_room += holds;
+            if (i == on.front()) first_room = holds;
         }
     const double cell = (double) m.cell_bytes_fp16 * (q8 ? kKvKibQ8 / kKvKibFp16 : 1.0);
     const double longest = cell > 0 ? std::floor((gpu_room - (double) m.bytes) / cell / 4096.0) * 4096.0 : whole;
@@ -1107,6 +1112,7 @@ bool ModelReport::qwen_room() {
     } else if (!fits && fit_auto && m.expert_bytes > 0) {
         ctx = std::min(whole, kQwenDefaultCtx);
     }
+    qwen_in_ram = std::clamp((double) m.bytes + ctx * cell - first_room, 0.0, (double) m.expert_bytes);
     const bool counted = on.size() > 1 && !ea.value("--layer-split").value_or("").empty();
     say("  VRAM: the model (" + gib((double) m.bytes) + ") and K and V at " + with_commas((int64_t) ctx) + " cells (" +
         gib(ctx * cell) + (fits ? ") fit its GPUs' room (" : ") are more than its GPUs' room (") + gib(gpu_room) +

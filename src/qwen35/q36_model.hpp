@@ -7,6 +7,8 @@
 
 #include "lamina/artifact/chat_tokens.hpp"
 #include "lamina/artifact/gguf_reader.hpp"
+#include "lamina/core/cuda_owners.hpp"
+#include "lamina/core/expert_store.hpp"
 #include "lamina/core/geometry.hpp"
 #include "lamina/core/gguf_loader.hpp"
 #include "lamina/kernels/iq_kernels.hpp"
@@ -26,12 +28,11 @@ namespace K = lamina::kernels;
 
 // The VRAM a card keeps free once its experts are placed, and a loan.  The server's image encoder, which runs in this
 // process, may hold no VRAM of its own between pictures and borrow for each new one (the serve protocol's LEND); it
-// says so before the engine loads (lamina::core::gpu_loan_ask).  This engine has no cache to lend from.  In the
-// hybrid mode the loan is the prompt path's two staging buffers, idle between prompts (place_experts).  Else it is of
-// the VRAM left free, and where the placement has a choice (a layer split's layers, the prompt chunk's size) the
-// card keeps the loan and kLoanFree (what the encoder takes beside it: its kernels' images, MMQ's buffers) free
-// past the reserve: the reserve itself is not the loan's, as the engine's later allocations come out of it (the
-// 27B's split: 100 MiB in its first request).
+// says so before the engine loads (lamina::core::gpu_loan_ask).  This engine has no cache to lend from:
+// the loan is of the VRAM left free, and where the placement has a choice (a layer split's layers, the prompt chunk's
+// size, how many experts lie in RAM) the card keeps the loan and kLoanFree (what the encoder takes beside it: its
+// kernels' images, MMQ's buffers) free past the reserve: the reserve itself is not the loan's, as the engine's later
+// allocations come out of it (the 27B's split: 100 MiB in its first request).
 constexpr size_t kVramReserve = (size_t) 768 << 20;
 constexpr size_t kLoanFree = (size_t) 64 << 20;
 /// The context without a --max-context, and --max-context auto's steps (plan_stages)
@@ -97,14 +98,11 @@ struct Layer {
     const float* sh_gate_inp = nullptr;   // [N]
     Mat ffn_gate, ffn_up, ffn_down;       // the dense FFN of a qwen35 layer (no router, no experts)
     K::NativeExpertLayout L;
-    uint8_t* blobs = nullptr;   // n_expert blobs, `stride` bytes apart (L.bytes rounded up to whole blocks of every
-    size_t stride = 0;          // part's type, so MMQ can step over them by blocks), then kWeightPad zero bytes
-                                // (hybrid mode: n_slots slots, see place_experts)
+    // the routed experts' blobs: all in VRAM, or some in Model::ram_experts (place_experts)
+    lamina::core::ExpertStore ex;
     // the GGUF's expert tensors in the mapped file, until place_experts has built the blobs from them
     const uint8_t *src_g = nullptr, *src_u = nullptr, *src_d = nullptr;
     size_t src_gsz = 0, src_dsz = 0;
-    uint8_t* hblobs = nullptr;   // hybrid mode: every expert's blob in host memory, `stride` apart
-    int n_slots = 0;             // hybrid mode: the experts resident in VRAM
 };
 
 struct Model {
@@ -114,8 +112,8 @@ struct Model {
     lamina::core::ModelGeometry g;
     bool moe = true;                           // qwen35moe: the routed and shared experts; qwen35: a dense FFN
     std::shared_ptr<lamina::GgufModel> file;   // mapped until the experts are placed (after the engine's buffers)
-    bool hybrid = false;                       // not every expert fits in VRAM: slots + the CPU pool
-    bool kv_q8 = false;                        // --kv q8_0: K and V in q8_0 rows (kKvQ8Row), else FP16
+    std::deque<lamina::core::Mapped<uint8_t>> ram_experts;   // the layers' experts in RAM (Layer::ex)
+    bool kv_q8 = false;                                      // --kv q8_0: K and V in q8_0 rows (kKvQ8Row), else FP16
     /// A KV head's cell of K or V, in bytes
     size_t kv_row() const { return kv_q8 ? (size_t) kKvQ8Row : (size_t) g.head_dim * sizeof(__half); }
     // the GGUF-native MTP block (blk.<n_layers>, drafting with --drafts-per-step): eh_proj over [enorm(e) | hnorm(h)],

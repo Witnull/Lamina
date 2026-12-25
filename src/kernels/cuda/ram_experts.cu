@@ -74,7 +74,7 @@ __global__ void __launch_bounds__(kDoorThreads) ram_publish_rows_kernel(const fl
                                                                         const int32_t* __restrict__ tok, int n4,
                                                                         float4* __restrict__ rows) {
     const int i = blockIdx.x;
-    const float4* const in = x + (size_t) (tok != nullptr ? tok[i] : i) * n4;
+    const float4* const in = x + (size_t) tok[i] * n4;
     for (int c = threadIdx.x; c < n4; c += blockDim.x) rows[(size_t) i * n4 + c] = in[c];
 }
 __global__ void ram_ring_kernel(RamDoor door) { ring(door); }
@@ -82,7 +82,6 @@ __global__ void ram_ring_kernel(RamDoor door) { ring(door); }
 // A copy by a few blocks, each thread's next loads issued before its stores (an RTX 5070 Ti's x16 link read 41-42 GB/s
 // from 2-4 blocks, 30 from the whole card's; a window's scattered blobs ~31 at any grid)
 constexpr int kStageBlocks = 2, kStageThreads = 1024;
-constexpr int kGatherThreads = 1024;
 constexpr int kStageLoads = 4;   // a thread's 16-byte loads in flight
 
 /// Group g's `per` 16-byte pieces at stage + g per; each block a contiguous share of the staged groups' pieces
@@ -116,17 +115,6 @@ __global__ void __launch_bounds__(kStageThreads) ram_stage_kernel(const unsigned
             v[k] = w[k];
         }
     }
-}
-
-/// Block e: expert e's `per` 16-byte pieces
-__global__ void __launch_bounds__(kGatherThreads) ram_gather_held_kernel(const int4* __restrict__ slots,
-                                                                         const int32_t* __restrict__ slot_of,
-                                                                         size_t per, int4* __restrict__ stage) {
-    const int slot = slot_of[blockIdx.x];
-    if (slot < 0) return;
-    const int4* const from = slots + (size_t) slot * per;
-    int4* const to = stage + (size_t) blockIdx.x * per;
-    for (size_t i = threadIdx.x; i < per; i += blockDim.x) to[i] = from[i];
 }
 
 __global__ void ram_count_kernel(const int32_t* __restrict__ ids, int64_t n, int32_t* __restrict__ uses) {
@@ -177,14 +165,6 @@ void ram_stage(const unsigned long long* grp_ptr, const int32_t* n_groups, size_
     ram_stage_kernel<<<kStageBlocks, kStageThreads, 0, (cudaStream_t) stream>>>(
         grp_ptr, n_groups, (uint32_t) (blob / sizeof(int4)), reinterpret_cast<int4*>(stage), cap, staged);
     check_launch("ram_stage");
-}
-
-void ram_gather_held(const uint8_t* slots, const int32_t* slot_of, int n, size_t blob, uint8_t* stage, void* stream) {
-    if (n < 1) return;
-    if (blob % sizeof(int4) != 0) refuse("ram_gather_held: blobs of %lld bytes", (long long) blob);
-    ram_gather_held_kernel<<<(unsigned) n, kGatherThreads, 0, (cudaStream_t) stream>>>(
-        reinterpret_cast<const int4*>(slots), slot_of, blob / sizeof(int4), reinterpret_cast<int4*>(stage));
-    check_launch("ram_gather_held");
 }
 
 void ram_count(const int32_t* ids, int64_t n, int32_t* uses, void* stream) {

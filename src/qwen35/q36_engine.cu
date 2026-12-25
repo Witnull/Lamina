@@ -121,17 +121,6 @@ void Engine::add_rms_post(const Layer& L, int T) {
     k_add_rms<<<T, kThreads, 0, st>>>(x, y, L.post_norm, h, N, m->eps);
 }
 
-void Engine::group_old(const Layer& L, const int32_t* slot_of, int T, unsigned long long* o_ptr, int32_t* o_start,
-                       int32_t* o_ng, int32_t* o_dst, int32_t* o_tok) {
-    const int Kp = (int) m->top_k, n_ent = T * Kp;
-    if (slot_of)
-        K::group_serial<512, true><<<1, kThreads, 0, st>>>(ids, n_ent, Kp, (int) m->g.n_expert, slot_of, L.blobs,
-                                                           L.stride, o_ptr, o_start, o_ng, o_dst, o_tok);
-    else
-        K::group_serial<512, false><<<1, kThreads, 0, st>>>(ids, n_ent, Kp, (int) m->g.n_expert, nullptr, L.blobs,
-                                                            L.stride, o_ptr, o_start, o_ng, o_dst, o_tok);
-}
-
 bool Engine::route_group(const Layer& L, const int32_t* slot_of, int T, int ld) {
     const int Kp = (int) m->top_k;
     grouped_by_route = false;
@@ -139,30 +128,97 @@ bool Engine::route_group(const Layer& L, const int32_t* slot_of, int T, int ld) 
         return false;
     if (slot_of)
         q36k::k_route_group<true><<<1, dim3(32, q36k::kRouteGroupTokens), 0, st>>>(
-            logits_r, ids, ewts, T, ld, slot_of, L.blobs, L.stride, grp_ptr, grp_start, n_groups, ent_dst, ent_tok);
+            logits_r, ids, ewts, T, ld, slot_of, L.ex.card, L.ex.stride, grp_ptr, grp_start, n_groups, ent_dst,
+            ent_tok);
     else
         q36k::k_route_group<false><<<1, dim3(32, q36k::kRouteGroupTokens), 0, st>>>(
-            logits_r, ids, ewts, T, ld, nullptr, L.blobs, L.stride, grp_ptr, grp_start, n_groups, ent_dst, ent_tok);
+            logits_r, ids, ewts, T, ld, nullptr, L.ex.card, L.ex.stride, grp_ptr, grp_start, n_groups, ent_dst,
+            ent_tok);
     grouped_by_route = true;
     return true;
 }
 
-void Engine::group_entries(const Layer& L, const int32_t* slot_of, int T) {
+void Engine::group_entries(const Layer& L, const uint8_t* blobs, const int32_t* cell, const int32_t* picks, int T) {
     if (grouped_by_route) {   // route_group did it
         grouped_by_route = false;
         return;
     }
-    const int Kp = (int) m->top_k, n_ent = T * Kp;
-    if (fast_k && n_ent <= 64) {
-        if (slot_of)
-            K::group_rank<true><<<1, 64, 0, st>>>(ids, n_ent, Kp, slot_of, L.blobs, L.stride, grp_ptr, grp_start,
-                                                  n_groups, ent_dst, ent_tok);
+    const int Kp = (int) m->top_k, n_ent = T * Kp, E = (int) m->g.n_expert;
+    const auto launch = [&](auto some) {
+        constexpr bool kSome = decltype(some)::value;
+        if (fast_k && n_ent <= K::kGroupRankEntries)
+            K::group_rank<kSome><<<1, K::kGroupRankEntries, 0, st>>>(picks, n_ent, Kp, cell, blobs, L.ex.stride,
+                                                                     grp_ptr, grp_start, n_groups, ent_dst, ent_tok);
         else
-            K::group_rank<false><<<1, 64, 0, st>>>(ids, n_ent, Kp, nullptr, L.blobs, L.stride, grp_ptr, grp_start,
-                                                   n_groups, ent_dst, ent_tok);
-        return;
+            K::group_serial<512, kSome><<<1, kThreads, 0, st>>>(picks, n_ent, Kp, E, cell, blobs, L.ex.stride, grp_ptr,
+                                                                grp_start, n_groups, ent_dst, ent_tok);
+    };
+    if (cell != nullptr) launch(std::true_type{});
+    else launch(std::false_type{});
+}
+
+void Engine::expert_rows(const Layer& L, int li, int r0, int T) {
+    const int N = (int) m->g.n_embd, Kp = (int) m->top_k, n_ent = T * Kp;
+    const int32_t* const picks = ids + (size_t) r0 * Kp;
+    const int64_t row = (int64_t) (N / 32) * kQ8_1Bytes;
+    const auto run = [&](const unsigned long long* blobs) {
+        K::native_expert_grouped(
+            L.L, blobs, grp_start, n_groups, ent_dst, ent_tok, std::min<int64_t>(n_ent, m->g.n_expert), n_ent,
+            static_cast<const uint8_t*>(xq) + (size_t) r0 * row, row, escr, eparts + (size_t) r0 * Kp * N, st);
+    };
+    const bool divided = ram.split(li);
+    group_entries(L, L.ex.card, divided ? ram.slots(li) : nullptr, picks, T);
+    run(grp_ptr);
+    if (!divided || ram.cpu()) return;
+    group_entries(L, L.ex.ram, ram.ram_cells(li), picks, T);   // those in RAM on the card too, their blobs into VRAM
+                                                               // first
+    run(ram.stage(li, grp_ptr, n_groups));
+}
+
+void Engine::experts_mmq(const Layer& L, int li, int T) {
+    const int N = (int) m->g.n_embd, Kp = (int) m->top_k, FF = (int) m->g.n_ff, E = (int) m->g.n_expert, n_ent = T * Kp;
+    const bool divided = ram.split(li);
+    const lamina::core::ChunkOrder* const c = divided ? ram.plan_chunk(li, ids, n_ent) : nullptr;
+    // the entries sorted by expert on the device, gate+up as one [2 FF] product per expert, SwiGLU, down into rows the
+    // combine reads through entry -> sorted row
+    CK(K::sort_entries(ids, n_ent, Kp, E, rcnt, rcur, rbounds, rmax, ent_dst, ent_tok, rinv, st));
+    MMQ::Product gu;
+    gu.max_rows = T;   // (a token picks an expert once)
+    if (c != nullptr) {
+        gu.max_rows = c->max_rows;
+        gu.bounds_h = c->bounds.data();
+    } else if (divided) {   // (streamed: the host waits for no layer)
+        gu.opt_rows = (n_ent + E - 1) / E;
+    } else {
+        CK(cudaMemcpyAsync(hpin + 10, rmax, 4, cudaMemcpyDeviceToHost, st));
+        CK(lamina::core::wait_stream(st));
+        gu.max_rows = hpin[10];
     }
-    group_old(L, slot_of, T, grp_ptr, grp_start, n_groups, ent_dst, ent_tok);
+    MMQ::quantize(h, ent_tok, mq_x, L.L.gu_type, N, N, n_ent, st);
+    gu.w = L.ex.card;
+    gu.type = L.L.gu_type;
+    gu.w_rows = 2 * FF;
+    gu.w_cols = N;
+    gu.expert_bytes = L.ex.stride;
+    gu.n = E;
+    gu.xq = mq_x;
+    gu.bounds = rbounds;
+    gu.ids = ident;
+    gu.ids_rows = ident_rows;
+    gu.total_rows = n_ent;
+    gu.dst = mq_gu;
+    gu.ld_dst = 2 * FF;
+    const auto act = [&](int64_t row, int64_t rows) {
+        MMQ::swiglu(mq_gu + row * 2 * FF, mq_h + row * FF, rows, FF, false, st);
+    };
+    const MMQ::Context::Down down{L.L.down_off, L.L.d_type, mq_h, mq_hq, eparts};
+    if (!divided) mctx->run_all(gu, E, nullptr, down, act, st);
+    else if (c == nullptr)
+        ram.run_streamed(li, [&](const uint8_t* rest) { mctx->run_all(gu, L.ex.on_card, rest, down, act, st); });
+    else
+        ram.run_chunk(li, h, ent_tok, eparts, [&](const uint8_t* w, int first, int n) {
+            mctx->run_part(gu, w, first, n, down, rrel, act, st);
+        });
 }
 
 void Engine::moe_end(int T, const int32_t* prow, const float* shared, const float* sgate_in, const float* wn,
@@ -490,90 +546,53 @@ void Engine::mixer_attention(const Layer& L, size_t li, int T, int64_t p0, const
     lora_site(att, nullptr, L.wo.n_in, L.wo.n_in, T, {{L.wo.lora, y, N, N}});
 }
 
-void Engine::ffn_moe(const Layer& L, size_t li, int T, const float* wn, float* hout) {
+void Engine::ffn_moe(const Layer& L, size_t l, int T, const float* wn, float* hout) {
     const auto& g = m->g;
-    const int N = (int) g.n_embd, Kp = (int) m->top_k, FF = (int) g.n_ff;
+    const int N = (int) g.n_embd, Kp = (int) m->top_k, li = (int) l;
+    constexpr int kNone = lamina::core::GraphBranches::kNone;
+    const bool divided = ram.split(li), window = T <= kGemmT;
     auto shared_expert = [&] { glu(L.sh_gate, L.sh_up, L.sh_down, (int) g.n_ff_shexp, T); };
     // in a captured window beside the router and the routed experts; behind the picks that the CPU waits for
-    const auto fork_shared = [&] {
-        return xq_post ? branches.launch(st, shared_expert) : lamina::core::GraphBranches::kNone;
-    };
-    int beside = lhy(li) ? lamina::core::GraphBranches::kNone : fork_shared();
+    const auto fork_shared = [&] { return xq_post ? branches.launch(st, shared_expert) : kNone; };
+    int beside = divided ? kNone : fork_shared();
     // routed experts (one token: the router and the shared expert's gate in one product, the gate its last row)
     const bool one = T == 1;
     // a decode batch of up to kGemmT rows takes the router and the shared expert's gate in one product too (rows of
     // 257) when the fused router follows; the prompt chunks keep the separate products
     static_assert(kGemmT <= q36k::kRouteGroupTokens, "route_group alone reads the rows of 257");
     const bool ext =
-        one || (fast_k && std::getenv("LAMINA_Q36_NO_EXT") == nullptr && T <= kGemmT && g.n_expert == 256 && Kp == 8);
+        one || (fast_k && std::getenv("LAMINA_Q36_NO_EXT") == nullptr && window && g.n_expert == 256 && Kp == 8);
     if (ext) f32mm(L.router_ext, h, logits_r, N, (int) g.n_expert + 1, T);
     else f32mm(L.router, h, logits_r, N, (int) g.n_expert, T);
-    // the hybrid rows path: every batch of a hybrid layer but a prompt chunk past hybrid_t that MMQ streams (main
-    // layers: when only the MTP block is hybrid it has no staging buffers); the all-resident path below would read
-    // its slot-indexed blobs by expert id (--hybrid-rows under 8)
-    const bool hy_rows = lhy(li) && !streamed(T);
-    const bool mmq_rows = !hy_rows && T > kGemmT && use_mmq;
-    if (!(!mmq_rows &&
-          route_group(L, hy_rows ? hy[li].slot_of_d : nullptr, T, ext ? (int) g.n_expert + 1 : (int) g.n_expert)))
+    const bool mmq_rows = !window && use_mmq;
+    if (mmq_rows ||
+        !route_group(L, divided ? ram.slots(li) : nullptr, T, ext ? (int) g.n_expert + 1 : (int) g.n_expert))
         K::native_router_topk(logits_r, ids, ewts, (int) g.n_expert, Kp, T, st);
-    const int64_t n_ent = (int64_t) T * Kp;
-    const int32_t* prow = nullptr;
-    if (hy_rows) {
-        publish_picks(li, T);
+    if (divided && window) {
+        ram.publish(li, ids, h, T);
         beside = fork_shared();
     }
-    if (mmq_rows) {
-        // a prompt chunk: the experts on llama.cpp's MMQ (int8, the weights read once per expert): the entries
-        // sorted by expert on the device, gate+up as one [2 FF] product per expert, SwiGLU, down into rows the
-        // combine reads through entry -> sorted row
-        const int ne = (int) g.n_expert;
-        CK(lamina::kernels::sort_entries(ids, (int) n_ent, Kp, ne, rcnt, rcur, rbounds, rmax, ent_dst, ent_tok, rinv,
-                                         st));
-        CK(cudaMemcpyAsync(hpin + 10, rmax, 4, cudaMemcpyDeviceToHost, st));
-        if (lhy(li)) CK(cudaMemcpyAsync(h_cnt + li * g.n_expert, rcnt, (size_t) ne * 4, cudaMemcpyDeviceToHost, st));
-        CK(lamina::core::wait_stream(st));
-        if (lhy(li))
-            for (int e = 0; e < ne; ++e) hy[li].score[(size_t) e] += h_cnt[li * g.n_expert + e];
-        const int64_t maxr = hpin[10];
-        const uint8_t* wbase = lhy(li) ? stream_take((int) li) : L.blobs;
-        MMQ::quantize(h, ent_tok, mq_x, L.L.gu_type, N, N, n_ent, st);
-        MMQ::Product gu;
-        gu.w = wbase;
-        gu.type = L.L.gu_type;
-        gu.w_rows = 2 * FF;
-        gu.w_cols = N;
-        gu.expert_bytes = L.stride;
-        gu.n = ne;
-        gu.xq = mq_x;
-        gu.bounds = rbounds;
-        gu.ids = ident;
-        gu.ids_rows = ident_rows;
-        gu.total_rows = n_ent;
-        gu.max_rows = maxr;
-        gu.dst = mq_gu;
-        gu.ld_dst = 2 * FF;
-        mctx->run(gu, st);
-        MMQ::swiglu(mq_gu, mq_h, n_ent, FF, false, st);
-        mctx->run_down(gu, {L.L.down_off, L.L.d_type, mq_h, mq_hq, eparts}, st);
-        if (lhy(li)) stream_done();
-        prow = rinv;
-    } else {
-        group_entries(L, hy_rows ? hy[li].slot_of_d : nullptr, T);
+    if (mmq_rows) experts_mmq(L, li, T);
+    else {
         prep_post(T);
-        K::native_expert_grouped(L.L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok,
-                                 std::min<int64_t>(n_ent, g.n_expert), n_ent, xq, (int64_t) (N / 32) * kQ8_1Bytes, escr,
-                                 eparts, st);
+        if (window || !divided) expert_rows(L, li, 0, T);
+        else
+            for (int r0 = 0; r0 < T; r0 += kGemmT) {   // (a chunk without MMQ: a window's rows at a time)
+                const int n = std::min(kGemmT, T - r0);
+                const int32_t* const picks = ids + (size_t) r0 * Kp;
+                ram.publish(li, picks, h + (size_t) r0 * N, n);
+                expert_rows(L, li, r0, n);
+                if (ram.cpu()) ram.merge(li, picks, eparts + (size_t) r0 * Kp * N, n);
+            }
     }
     // the shared expert, scaled by sigmoid(w . h)
-    if (beside == lamina::core::GraphBranches::kNone) shared_expert();
+    if (beside == kNone) shared_expert();
     else branches.join(beside, st);
     if (!ext) f32mm(L.sh_gate_inp, h, sgate, N, 1, T);
-    if (hy_rows) {   // the CPU pool's experts (while the GPU runs the rest), merged
-        if (!lamina::core::capturing(st)) host_experts(li, T);
-        K::ram_merge(eparts, ids, (int) n_ent, hy[li].slot_of_d, N, door.card(), st);
-    }
+    if (divided && window && ram.cpu()) ram.merge(li, ids, eparts, T);
     // the combine, the shared expert's gate, the residual add and the next norm in one launch
-    moe_end(T, prow, sy, ext ? logits_r + g.n_expert : sgate, wn, hout, ext ? (int) g.n_expert + 1 : 1);
+    moe_end(T, mmq_rows ? rinv : nullptr, sy, ext ? logits_r + g.n_expert : sgate, wn, hout,
+            ext ? (int) g.n_expert + 1 : 1);
 }
 
 void Engine::glu(const Mat& wg, const Mat& wu, const Mat& wd, int width, int T) {
@@ -604,12 +623,6 @@ void Engine::dense_ffn(const Layer& L, int T, const float* wn, float* hout) {
 void Engine::forward(int T, int64_t p0, int heads, bool graph_mode, bool verify) {
     const auto& g = m->g;
     const int N = (int) g.n_embd;
-    if (streamed(T)) {   // (not a window of more rows than a small --hybrid-rows: its layers take no stream)
-        std::vector<int> seq;
-        for (size_t l = l0; l < l1; ++l)
-            if (lhy(l)) seq.push_back((int) l);
-        stream_begin(seq);
-    }
     if (l0 == 0) {
         K::iq_embed_rows(m->embd_type, m->embd, m->embd_row, m->embd_rows, tok, T, N, x, st);
         if (map_on) K::put_rows<<<T, kThreads, 0, st>>>(x, d_img, d_map, N);   // a picture's cells take its rows
@@ -666,7 +679,6 @@ void Engine::head_draft(const float* hn) {
 void Engine::forward_mtp(int T, int64_t p0, const float* seeds, bool draft, bool graph_mode) {
     const auto& g = m->g;
     const int N = (int) g.n_embd;
-    if (streamed(T) && lhy(m->layers.size())) stream_begin({(int) m->layers.size()});
     K::iq_embed_rows(m->embd_type, m->embd_mtp, m->embd_row, m->embd_rows, tok_m, T, N, y, st);
     if (map_on) K::put_rows<<<T, kThreads, 0, st>>>(y, d_img, d_map, N);
     k_rms_ld<<<T, kThreads, 0, st>>>(y, N, m->mtp_enorm, mtp_cat, 2 * N, N, m->eps);           // [e | ...]
@@ -713,19 +725,17 @@ int64_t Engine::process_tokens(const int32_t* toks, int64_t n, const std::functi
         CK(cudaMemcpyAsync(tok, hpin, 4, cudaMemcpyHostToDevice, st));
         put_pos(pos());
         pictures(pos(), 1);
-        rows_deferred = true;
         // a prompt cell of a picture request (its rotary position
         // is in the table, its row a picture's) runs eagerly
         bool eager = false;
         for (Engine* e = this; e != nullptr; e = e->nxt) eager = eager || e->mtab_now || e->map_on;
         pass(g1, !eager, 1, pos(), 1, false);
         pictures_off();
-        rows_deferred = false;
         L.on();
         CK(cudaMemcpyAsync(L.hlast, L.hmain, (size_t) N * 4, cudaMemcpyDeviceToDevice, L.st));
         on();
         advance(1);
-        after_rows(1);
+        ram.kept(1);
         on_chunk(1);
         return 1;
     }
@@ -770,7 +780,9 @@ int64_t Engine::process_tokens(const int32_t* toks, int64_t n, const std::functi
         sync_all();
         return i;
     }
-    for (int64_t i = 0; i < n;) {
+    ram.begin_feed((n + tmax - 1) / tmax);
+    int64_t i = 0;
+    while (i < n) {
         const Chunk ck = i == 0 ? first : chunk_at(i, tmax);
         const int T = ck.T;
         sync_all();
@@ -799,13 +811,10 @@ int64_t Engine::process_tokens(const int32_t* toks, int64_t n, const std::functi
         sync_all();
         pictures_off();
         i += T;
-        if (!on_chunk(i)) {
-            if (m->hybrid) rebalance(hybrid_swaps_after_prompt);
-            return i;
-        }
+        if (!on_chunk(i)) break;
     }
-    if (m->hybrid) rebalance(hybrid_swaps_after_prompt);
-    return n;
+    ram.end_feed();
+    return i;
 }
 
 void Engine::commit_rows(const Group* gr, const int* keep, int G) {
@@ -815,7 +824,7 @@ void Engine::commit_rows(const Group* gr, const int* keep, int G) {
     CK(cudaMemcpyAsync(d_gcnt, hrow + 56, (size_t) G * 4, cudaMemcpyHostToDevice, st));
     rows_mode = true;
     rows_G = G;
-    run_graph_key(2000 + G, [&] {
+    run_graph_key(2000 + G, {}, [&] {
         for (size_t l = 0; l < m->layers.size(); ++l) {
             const Layer& L = m->layers[l];
             if (L.attn) continue;
@@ -860,7 +869,6 @@ void Engine::mtp_rows(const MtpRow* rows, int T) {
     map_on = false;
     rows_mode = true;
     rows_G = T;
-    rows_deferred = true;
     auto body = [&] {
         K::iq_embed_rows(m->embd_type, m->embd, m->embd_row, m->embd_rows, tok_m, T, N, y, st);
         k_rms_ld<<<T, kThreads, 0, st>>>(y, N, m->mtp_enorm, mtp_cat, 2 * N, N, m->eps);                // [e | ...]
@@ -874,8 +882,7 @@ void Engine::mtp_rows(const MtpRow* rows, int T) {
         k_argmax<<<dim3(kArgBlocks, T), kThreads, 0, st>>>(logits_mr, (int) g.n_vocab, pick_mr, amv, ami, false);
         k_argmax<<<dim3(1, T), kThreads, 0, st>>>(logits_mr, kArgBlocks, pick_mr, amv, ami, true);
     };
-    run_graph_key(3000 + T, body);
-    rows_deferred = false;
+    run_graph_key(3000 + T, mtp_layer(T), body);
     rows_mode = false;
     CK(cudaMemcpyAsync(hrow + 32, pick_mr, (size_t) T * 4, cudaMemcpyDeviceToHost, st));
     CK(cudaStreamSynchronize(st));

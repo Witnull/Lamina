@@ -252,9 +252,8 @@ void settle_vision(json& cfg) {
 
 /// Why the image encoder cannot borrow the engine's VRAM for its pictures (the vision section's "lend"), "" when it
 /// can: the loan is memory of an engine in this process, on a card the engine works on (Flash-Next lends a card's
-/// expert cache, the main GPU's or a tier's; Hy4-flash its main GPU's slots; the qwen35 path its prompt path's
-/// staging buffers, or VRAM it leaves free - with batch slots too, beside the requests that decode).  `arch`: the
-/// model's ("": not read).
+/// expert cache, the main GPU's or a tier's; Hy4-flash its main GPU's slots; the qwen35 path VRAM it leaves
+/// free - with batch slots too, beside the requests that decode).  `arch`: the model's ("": not read).
 std::string no_lending(const json& cfg, const std::string& arch, std::vector<GpuInfo>& gpus) {
     const json& v = jget(cfg, "vision");
     if (!truthy(jget(v, "gpu"))) return "the encoder runs on the CPU";

@@ -85,10 +85,10 @@ const std::vector<OptionHelp>& engine_options() {
          "the fastest or by --layer-split's counts, or whole layers a card (0); auto (the default): the experts where "
          "the cards hold every one at the layers' context"},
         {"--ram-experts", "auto|cpu|gpu", S,
-         "Gemma 4 and Mistral 5 Nano: what computes the experts the cards do not hold while generating: the CPU, or "
-         "their card, copying them over its link (auto, the default: the CPU unless the link is much faster)"},
+         "Gemma 4, Mistral 5 Nano and Qwen3.6: what computes the experts the cards do not hold while generating: the "
+         "CPU, or their card, copying them over its link (auto, the default: the CPU unless the link is much faster)"},
         {"--ram-moves", "0|1", S,
-         "Gemma 4 and Mistral 5 Nano: the cards' experts follow the text, its most used ones trading places with the "
+         "Gemma 4, Mistral 5 Nano and Qwen3.6: the cards' experts follow the text, its most used ones trading places with the "
          "least used (1, the default); 0: those the load placed stay"},
         {"--ram-stream", "0|1", S,
          "Gemma 4 and Mistral 5 Nano on several cards: a long prompt reads all of a layer's experts in RAM over the "
@@ -225,8 +225,8 @@ const std::vector<OptionHelp>& engine_options() {
         {"--expert-vram", "G", S,
          "GiB of VRAM for routed experts; experts that do not fit run from RAM or on the CPU, depending on the engine"},
         {"--hybrid-rows", "N", S,
-         "Qwen3.6 with experts in RAM: a prompt chunk of more rows streams its experts to the GPU, a smaller batch "
-         "runs them from the VRAM slots and the CPU (default 128, at least 8)"},
+         "Qwen3.6: ignored, so that older configs start: every prompt chunk divides its experts in RAM between the CPU "
+         "and the GPU by their speeds"},
 
         {"", "", 0, "Control vectors (Qwen3.8-Flash-Next)"},
         {"--control-vector", "F[,F]", S,

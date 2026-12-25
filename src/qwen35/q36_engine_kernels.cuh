@@ -362,7 +362,7 @@ __global__ void k_attn_merge(const float* pacc, const float* pm, const float* pl
     out[gi] = gated(num / den, gate[gi]);
 }
 
-// (the routed entries' grouping per expert, the CPU pool's rows and picture rows: lamina/kernels/expert_groups.cuh)
+// (the routed entries' grouping per expert and picture rows: lamina/kernels/expert_groups.cuh)
 
 /// *p = v (a position for the stream's next kernels, without the pinned staging a later chunk would reuse)
 __global__ void k_set_i32(int32_t* p, int32_t v) { *p = v; }

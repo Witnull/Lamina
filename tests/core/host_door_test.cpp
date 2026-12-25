@@ -45,7 +45,7 @@ struct Window {
         std::vector<float> rows(kRows * kIn);
         for (size_t i = 0; i < rows.size(); ++i) rows[i] = (float) i;
         x = on_card(rows);
-        check(seen.alloc(kEntries * sizeof(int32_t)) && door.make(kRows, kEntries, kIn, st), "the door made");
+        check(seen.alloc(kEntries * sizeof(int32_t)) && door.make(kEntries, kIn, st), "the door made");
     }
     bool misses(int e) const { return slot_of[(size_t) picks[(size_t) e]] < 0; }
     void launch() {

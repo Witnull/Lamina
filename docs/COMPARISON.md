@@ -316,14 +316,14 @@ server's API, greedy, the prompt cache off.
 
 | | llama.cpp, 3090 | llama.cpp, both GPUs | Lamina, 3090 | Lamina, both GPUs |
 |---|---|---|---|---|
-| Generation: code, 28-token prompt (t/s) | 179.3 | 214.4 | 262.3 | 367.0 |
-| Generation: thinking (3,000 tokens) | 181.5 | 196.8 | 250.3 | 316.5 |
-| Edit: prompt / generation (t/s) | 3,268 / 227.8 | 3,700 / 238.6 | 1,847 / 446.3* | 6,827 / 623.4* |
-| 16K-token prompt / generation after it (t/s) | 3,847 / 165.4 | 4,431 / 183.8 | 3,723 / 205.2 | 6,959 / 266.4 |
-| 32K-token prompt / generation after it (t/s) | 3,520 / 146.5 | 4,055 / 154.3 | 3,626 / 160.0 | 6,054 / 214.3 |
+| Generation: code, 28-token prompt (t/s) | 179.3 | 214.4 | 253.9 | 367.0 |
+| Generation: thinking (3,000 tokens) | 181.5 | 196.8 | 274.8 | 316.5 |
+| Edit: prompt / generation (t/s) | 3,268 / 227.8 | 3,700 / 238.6 | 4,625 / 453.3* | 6,827 / 623.4* |
+| 16K-token prompt / generation after it (t/s) | 3,847 / 165.4 | 4,431 / 183.8 | 5,388 / 212.2 | 6,959 / 266.4 |
+| 32K-token prompt / generation after it (t/s) | 3,520 / 146.5 | 4,055 / 154.3 | 4,805 / 174.2 | 6,054 / 214.3 |
 
-The path keeps K and V in fp16 (~22 KB a cell). On the 3090 alone, at 65,536 cells, 217 of the 256 experts a layer fit
-and the CPU computes the routed entries of the rest, within the window's graph. Split, every expert is in VRAM, and after a 32K-token prompt
+The path keeps K and V in fp16 (~22 KB a cell). On the 3090 alone, at 65,536 cells, 231 of the 256 experts a layer
+fit, those the text uses most, and the CPU computes the rest from RAM, within the window's graph. Split, every expert is in VRAM, and after a 32K-token prompt
 Lamina generates at 58% of its speed after a short one, llama.cpp at 72%. A follow-up turn continues from the
 conversation's last checkpoint where its history differs from what the engine holds (0.1-0.3 s at 16-18K tokens), and
 a conversation another request replaced comes back from RAM.
@@ -334,7 +334,7 @@ writes code at 325.8 (349.1) and edits at 588.4 (592.7): a sampled request draft
 passing only as the token drawn.
 
 \* With prompt lookup: where the answer's last 16 tokens occurred before, a window verifies up to 7 of the tokens that
-followed there in place of the MTP block's 2 drafts, 7.35 tokens a pass with both GPUs (7.16 on the 3090 alone)
+followed there in place of the MTP block's 2 drafts, 7.35 tokens a pass with both GPUs (7.22 on the 3090 alone)
 against 3.00. The other rows draft as before.
 
 Agreement with llama.cpp (every expert in VRAM, 8,192 cells): along llama.cpp's own greedy

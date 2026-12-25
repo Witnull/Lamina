@@ -1,7 +1,7 @@
-// include/lamina/kernels/cpu/miss_jobs.hpp - the CPU pool's jobs for the routed entries no GPU holds (the qwen35 path's
-// hybrid mode, Hy4-flash's RAM experts): in entry order, one job per expert and a new one past MAXT tokens (the rows a
-// job holds pick the kernel: the outputs depend on that order), each token's activation quantized once, at its first
-// such entry.  Its arrays are kept between calls (no map a layer).
+// include/lamina/kernels/cpu/miss_jobs.hpp - the CPU pool's jobs for the routed entries no GPU holds
+// (core/ram_experts.hpp's, Hy4-flash's RAM experts): in entry order, one job per expert and a new one past MAXT tokens
+// (the rows a job holds pick the kernel: the outputs depend on that order), each token's activation quantized once, at
+// its first such entry.  Its arrays are kept between calls (no map a layer).
 #pragma once
 
 #include "lamina/kernels/cpu/native_expert.hpp"

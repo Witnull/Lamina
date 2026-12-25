@@ -132,7 +132,7 @@ void RamExperts::card_memory(Side& c, size_t widest) {
         y.copied = event_new();
         y.counted.assign((size_t) y.store->n, 0);
     }
-    need(c.door.make(kCpuRows, kCpuRows, n_in_, c.st), 2 * (size_t) kCpuRows * n_in_ * sizeof(float));
+    need(c.door.make(kCpuRows, n_in_, c.st), 2 * (size_t) kCpuRows * n_in_ * sizeof(float));
 }
 
 /// The cards' links: brought up to speed all at once, then each timed alone

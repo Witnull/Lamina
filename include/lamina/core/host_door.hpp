@@ -14,9 +14,9 @@ namespace lamina::core {
 
 class HostDoor {
 public:
-    /// The door of stream `st` on the current card: `rows` rows of n_in floats for the host, `outs` from it.  False:
-    /// the pinned RAM was refused
-    bool make(size_t rows, size_t outs, int n_in, cudaStream_t st);
+    /// The door of stream `st` on the current card, `rows` rows of n_in floats each way.  False: the pinned RAM was
+    /// refused
+    bool make(size_t rows, int n_in, cudaStream_t st);
     /// What the card's kernels take
     const kernels::RamDoor& card() const { return door_; }
     const float* rows() const { return rows_.h; }

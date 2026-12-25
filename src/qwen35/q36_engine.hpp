@@ -37,15 +37,13 @@
 #include "lamina/core/gguf_loader.hpp"
 #include "lamina/core/gpu_select.hpp"
 #include "lamina/core/graph_branches.hpp"
-#include "lamina/core/host_door.hpp"
 #include "lamina/core/kv_spans.hpp"
 #include "lamina/core/model_check.hpp"
 #include "lamina/core/prompt_marks.hpp"
+#include "lamina/core/ram_experts.hpp"
 #include "lamina/core/run_owned.hpp"
 #include "lamina/kernels/bf16_bits.hpp"
-#include "lamina/kernels/cpu/miss_jobs.hpp"
 #include "lamina/kernels/cpu/native_expert.hpp"
-#include "lamina/kernels/cpu/pool.hpp"
 #include "lamina/kernels/f16_bits.hpp"
 #include "lamina/kernels/fused_gdn.hpp"
 #include "lamina/kernels/gemm.hpp"
@@ -196,7 +194,8 @@ struct Engine {
     bool use_mmq = false;
     std::unique_ptr<MMQ::Context> mctx;
     int32_t *rcnt = nullptr, *rcur = nullptr, *rbounds = nullptr, *rmax = nullptr, *ident = nullptr, *rinv = nullptr;
-    int64_t ident_rows = 0;   // ident's entries: a chunk's rows and what a launch reads past them
+    int32_t* rrel = nullptr;   // a part's bounds (MMQ::Context::run_part)
+    int64_t ident_rows = 0;    // ident's entries: a chunk's rows and what a launch reads past them
     void *mq_x = nullptr, *mq_hq = nullptr;
     // a prompt chunk's projection input (prep), converted on first use (apply): to q8_1 for MMQ (mq_dx, for the weight
     // type pq; -1: not yet) or to FP16 for the GEMMs (x16, p16)
@@ -347,57 +346,11 @@ struct Engine {
     std::vector<int32_t> img_map;        // the request's cell -> picture row (-1: text)
     int64_t img_prompt_cells = 0;        // the request's prompt length: cells below it use the table
 
-    // ---- the hybrid mode (Model::hybrid): per state index (the layers, then the MTP block) the slot tables; a
-    // batch of up to hybrid_t rows runs its VRAM-resident experts on the GPU and the others on the CPU pool, side by
-    // side (a decode window as one graph, the host answering its layers in turn: serve_graph); a bigger prompt chunk
-    // streams each layer's experts into a staging buffer for MMQ (two, double-buffered)
-    struct Hy {
-        std::vector<int> slot_of, exp_in_slot;
-        std::vector<double> score;   // routing counts, halved at each rebalance
-        int32_t* slot_of_d = nullptr;
-        lamina::kernels::cpu::NativeFmt fmt;
-    };
-    std::vector<Hy> hy;
-    int hybrid_t = 32;
-    bool main_hybrid = false;   // some main layer is hybrid (else only the MTP block is)
-    /// state index li's layer runs hybrid (its experts not all in VRAM)
-    bool lhy(size_t li) const;
-    std::unique_ptr<lamina::kernels::cpu::ExpertPool> pool;
-    std::unique_ptr<lamina::kernels::cpu::HostPin> host_pin;   // the host loop on the core the pool's workers leave
-    lamina::kernels::cpu::MissJobs miss;                       // the CPU pool's jobs a layer
-    lamina::core::HostDoor door;             // a batch's rows to the CPU pool and back, inside a captured graph too
-    lamina::core::Mapped<int32_t> h_picks;   // [state index][tmax * top_k]: the last batch's picks
-    int32_t* h_cnt = nullptr;
-    uint8_t* acts = nullptr;   // per token: its quantized activation (kNativeActBytes)
-    /// The CPU's part of a captured graph: a hybrid layer it publishes, the batch's rows
-    struct HostPart {
-        size_t li;
-        int T;
-    };
-    std::vector<HostPart> published;   // the capture's under way
-    std::map<cudaGraphExec_t, std::vector<HostPart>> host_parts;
-    uint8_t* stage[2] = {};   // a streamed prompt's staging buffers: one block (stage_bytes), the second half way in
-    size_t stage_bytes = 0;
-    bool hblobs_pinned = false;   // the experts' RAM (Layer::hblobs)
-    /// A batch of T rows streams its hybrid layers' experts through the staging buffers for MMQ: a prompt chunk past
-    /// hybrid_t rows.  Every other batch - a decode step, a verify window, the batch slots' window (kVerify rows at
-    /// most) - runs them from the VRAM slots and the CPU pool and leaves the staging buffers alone, which is what
-    /// lets them be lent while requests decode (Serve::lend).
-    bool streamed(int T) const;
-    cudaStream_t cst = nullptr;
-    cudaEvent_t ev_copy[2] = {}, ev_used[2] = {};
-    std::vector<int> stream_seq;   // the state indices a streamed forward visits, in order
-    int stream_pos = 0;
-    long long hy_cpu = 0, hy_gpu = 0, hy_swaps = 0;   // entries computed on the CPU / GPU, slot replacements
-    double hy_cpu_ms = 0;
-    // decode / verify rows: their routing is counted once the rows are kept (commit), so a verify window's rejected
-    // drafts never move the slots; the slots follow the counts at every kRebalanceEvery-th position exactly (a
-    // window never steps over one), so plain and speculative decoding see the same slot tables at every position
-    static constexpr int kRebalanceEvery = 32;
-    bool rows_deferred = false;                  // set while a decode step or a verify window runs
-    std::vector<std::vector<int32_t>> row_ids;   // [main layer][row * top_k + k] of the last such call
-    void count_rows(int n);
-    void after_rows(int n);
+    // ---- the layers whose experts do not all fit in VRAM: the others in RAM, computed by the CPU or brought over the
+    // link (by layer index, the MTP block's at n_layers)
+    lamina::core::RamExperts ram;
+    /// Every main layer's experts are in VRAM (the MTP block's may not be)
+    bool main_in_vram = true;
 
     void alloc_session(Sess& ss) const;
 
@@ -481,16 +434,18 @@ struct Engine {
     /// The FFN's input h quantized in xq, unless the norm wrote it
     void prep_post(int T);
     void add_rms_post(const Layer& L, int T);
-    void group_old(const Layer& L, const int32_t* slot_of, int T, unsigned long long* o_ptr, int32_t* o_start,
-                   int32_t* o_ng, int32_t* o_dst, int32_t* o_tok);
     bool grouped_by_route = false;   // route_group already filled the group arrays of this layer
     /// The router's top-k and the grouping of the picks in one launch (T <= 8, 256 experts, 8 picks); the logits are in
-    /// logits_r. `slot_of`: the hybrid mode's slot table (null: every
-    /// expert resident).  Returns false when the old kernels must run.
+    /// logits_r. `slot_of`: the experts' cells on the card (null: every expert in its own).  Returns false when the old
+    /// kernels must run.
     bool route_group(const Layer& L, const int32_t* slot_of, int T, int ld);
-    /// The routed entries of T rows grouped per expert (expert_groups.cuh: the rank or the serial form; with slot_of
-    /// the hybrid mode's entries alone).
-    void group_entries(const Layer& L, const int32_t* slot_of, int T);
+    /// The entries `picks` of T rows grouped per expert (expert_groups.cuh: the rank or the serial form), the blobs at
+    /// `blobs`; with `cell` those alone of the experts that have one there.
+    void group_entries(const Layer& L, const uint8_t* blobs, const int32_t* cell, const int32_t* picks, int T);
+    /// The routed experts of the rows [r0, r0 + T) grouped on the card, into eparts: but those the CPU computes
+    void expert_rows(const Layer& L, int li, int r0, int T);
+    /// ... of a prompt chunk's T rows on MMQ, into eparts by sorted entry (rinv: entry -> its row)
+    void experts_mmq(const Layer& L, int li, int T);
     /// The MoE block's end (k_moe_out) for T rows.
     void moe_end(int T, const int32_t* prow, const float* shared, const float* sgate_in, const float* wn, float* hout,
                  int sgs = 1);
@@ -544,7 +499,7 @@ struct Engine {
     /// scores over the cells (a prompt chunk's FP16 GEMMs, a decode window's flash-decoding), the output product
     void mixer_attention(const Layer& L, size_t li, int T, int64_t p0, const int32_t* dpos, bool graph_mode);
     /// The routed experts and the shared expert after the mixer: the router (the shared expert's gate in its product
-    /// where one takes both), the experts on the hybrid rows path, on MMQ for a prompt chunk or grouped on the device,
+    /// where one takes both), the experts on MMQ for a prompt chunk or grouped on the device,
     /// the shared expert, then the combine with the residual add and the next norm (`wn`, `hout`)
     void ffn_moe(const Layer& L, size_t li, int T, const float* wn, float* hout);
 
@@ -564,7 +519,7 @@ struct Engine {
         for (Engine* e = this; e != nullptr; e = e->nxt) {
             e->on();
             auto body = [&] { e->forward(T, p0, heads, graph && e->use_graph, verify); };
-            if (graph) e->graph_run(gx(*e), body);
+            if (graph) e->graph_run(gx(*e), e->main_layers(T), body);
             else body();
             if (e->nxt != nullptr) {
                 CK(cudaEventRecord(e->ev_hand, e->st));
@@ -609,40 +564,23 @@ struct Engine {
     void commit(int n_keep);
     void commit_own(int n_keep);
 
-    // ---- the hybrid mode
-    const Layer& layer_at(int li) const { return li < (int) m->layers.size() ? m->layers[(size_t) li] : m->mtp; }
-
-    /// A streamed forward over the state indices `seq`: the first two layers' experts start copying now.
-    void stream_begin(const std::vector<int>& seq);
-    void stream_kick(int i);
-    const uint8_t* stream_take(int li);
-    void stream_done();
-
-    /// A hybrid MoE's picks, and the rows of h that read experts without a slot, to the host
-    void publish_picks(size_t li, int T);
-    /// The CPU half: the entries without a slot on the pool (ggml-cpu's arithmetic for the layer's formats)
-    void host_experts(size_t li, int T);
-
-    /// The slots to the experts the routing used most: at most max_swaps replacements over all layers, the ones that
-    /// gain the most first (a replacement's gain: its expert's count less the count of the one it replaces), then
-    /// every layer's counts halved; between forwards (the copies are on the engine's stream).
-    void rebalance(int max_swaps);
-
+    /// The layers [first, end) that a graph runs over T rows: the host computes their experts in RAM (none: T 0)
+    struct Served {
+        int T = 0, first = 0, end = 0;
+    };
+    Served main_layers(int T) const { return {T, (int) l0, (int) l1}; }
+    Served mtp_layer(int T) const {
+        const int l = (int) m->layers.size();
+        return {T, l, l + 1};
+    }
     /// `body`'s work launched, as graph `gx` (captured at the first call), and the CPU's part of it
-    template <class F> void graph_run(cudaGraphExec_t& gx, F body) {
+    template <class F> void graph_run(cudaGraphExec_t& gx, const Served& by_host, F body) {
         if (!use_graph) {
             body();
             return;
         }
-        if (!gx) {
-            published.clear();
-            gx = lamina::core::graph_capture(st, body);
-            if (!published.empty()) host_parts[gx] = std::move(published);
-        }
-        CK(cudaGraphLaunch(gx, st));
-        serve_graph(gx);
+        ram.window(0, by_host.T, [&] { lamina::core::graph_launch(st, gx, body); }, by_host.first, by_host.end);
     }
-    void serve_graph(cudaGraphExec_t gx);
 
     // ---- pictures (--vision).  A request with pictures hands the engine its rows (the encoder's, in prompt order),
     // the cell -> row map of its <|image_pad|> cells and the M-RoPE table of its prompt cells; the cells below the
@@ -699,7 +637,6 @@ struct Engine {
         int slot;
         int32_t tok;
     };
-    long long win_count = 0;
     std::map<int, cudaGraphExec_t> row_graphs;   // by (rows, groups, kind): graphs of the batch windows
     /// A slot's rows of one window: `n` consecutive cells from the session's position (1: the next token; 2: also an
     /// MTP proposal the window verifies).
@@ -711,7 +648,7 @@ struct Engine {
     int32_t rows_pick[kVerify] = {};
     int rows_G_last = 0;   // groups of the window run last (commit_rows takes their keep counts)
 
-    void run_graph_key(int key, const std::function<void()>& body);
+    void run_graph_key(int key, const Served& by_host, const std::function<void()>& body);
 
     /// One window over the groups' rows.  `verify`: a verify window - the GDN state is read, not written (commit_rows
     /// writes it for the kept rows) and the sessions' positions stay.  The greedy picks end up in rows_pick (one per
@@ -802,7 +739,6 @@ struct Engine {
     /// conversation lends another one in a session of its own (the cells below a position do not change while the
     /// lender decodes on).
     bool kv_from(int src, int64_t cells);
-    int hybrid_swaps_after_prompt = 2048;
     /// the MTP seed rows of a prompt chunk: a buffer the block's own forward does not use (`moe_out`, [tmax][N])
     float* mtp_seed() { return moe_out; }
 
@@ -828,8 +764,7 @@ struct Engine {
     /// The first prompt after load ran at about half speed (pp4096 rep 0: ~1770 tok/s against ~3290): the GPU's code
     /// objects and the decode graph are made on first use.  A throw-away prompt of one
     /// chunk, a decode step and (with drafts) a speculative step at load do that before the first request; then the
-    /// state, the cache position and the hybrid counters are as after load.
-    bool warming = false;
+    /// state, the cache position and the experts' places are as after load.
     void warmup();
 
     int greedy();
@@ -841,11 +776,17 @@ struct Engine {
     void host_logits(std::vector<float>& out);
 };
 
-/// The routed experts after the engine's buffers: all in VRAM when they fit in `vram_gib` (< 0: the free VRAM less a
-/// reserve), else the hybrid mode - every expert in host memory, the same number of VRAM slots per layer, a decode
-/// batch's other experts on the CPU pool and a prompt chunk's streamed through two staging buffers.  `serve`: --serve
-/// (a warning that RAM is tight goes to the server's window too).
-bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid_t, int slots, bool serve,
-                   std::string& err);
+/// Where the routed experts go: --expert-vram (GiB; < 0: the free VRAM less a reserve), --expert-slots (that many a
+/// layer in VRAM; 0: as many as fit), --serve (a warning that RAM is tight goes to the server's window too), and who
+/// runs those in RAM
+struct ExpertOptions {
+    double vram_gib = -1.0;
+    int slots = 0;
+    bool serve = false;
+    lamina::core::RamOptions ram;
+};
+/// The routed experts after the engine's buffers: all in VRAM when they fit, else the same number of each layer's there
+/// and the others in pinned RAM (Engine::ram)
+bool place_experts(Model& m, Engine& E, const ExpertOptions& o, std::string& err);
 
 }   // namespace lamina::qwen35

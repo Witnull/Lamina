@@ -6,6 +6,7 @@
 #include "lamina/core/prompt_cache.hpp"
 #include "lamina/core/warm_up.hpp"
 #include "lamina/program/gpu_cards.hpp"
+#include "lamina/program/ram_flags.hpp"
 #include "lamina/program/read_share.hpp"
 #include "q36_engine.hpp"
 
@@ -203,7 +204,7 @@ struct Serve {
     lamina::core::WarmUp warm;
 
     Serve(Engine& e, const CacheOpts& co, int warm_ms)
-        : E(e), slots((size_t) e.n_sess), share(e.m->g.n_expert > 0, e.m->hybrid), copt(co) {
+        : E(e), slots((size_t) e.n_sess), share(e.m->g.n_expert > 0, e.ram.on()), copt(co) {
         if (E.split) {
             std::vector<int> devs;
             for (const Engine* s = &E; s != nullptr; s = s->nxt) devs.push_back(s->dev);
@@ -616,17 +617,14 @@ struct Serve {
     // The server's image encoder, which runs in this process, holds no VRAM of its own between pictures where the
     // server has it borrow (its "vision" section's "lend"): for a new picture it asks for memory on its card, loads
     // its weights there, encodes and gives it back, all between two requests.  This engine has no expert cache to
-    // lend from.  In the hybrid mode it lends the streamed prompt path's staging buffers, which hold nothing
-    // between prompts (place_experts makes them one block, as large as the loan the server announced); else VRAM
-    // allocated of what the card has free, which the planner left that large where the model let it (kVramReserve).
+    // lend from: it lends VRAM allocated of what the card has free, which the planner left that large where the model
+    // let it (kVramReserve).
     // LEND <device> <bytes> -> LENT <address> <bytes> 0 0 <what it is> or ERR; UNLEND -> UNLENT.
-    // Only a prompt's chunks use the staging buffers (Engine::streamed), so a loan is made wherever none is read:
-    // between requests, between the batch slots' decode windows (run), and between the decode steps of the request
-    // on the control lines (poll_loan) - the encoder works beside the requests that decode.  A request that comes
-    // while a loan is out waits for it (await_unlend): its prompt is read once the buffers are back.
+    // A loan is made between requests, between the batch slots' decode windows (run), and between the decode steps of
+    // the request on the control lines (poll_loan) - the encoder works beside the requests that decode.  A request that
+    // comes while a loan is out waits for it (await_unlend).
     void* enc_at = nullptr;                           // the loan that is out
     Engine* enc_on = nullptr;                         // the stage whose GPU it is on
-    bool enc_staging = false;                         // that stage's staging buffers; else an allocation of its own
     bool in_process = false;                          // the server and the engine in one
                                                       // process (run): the only loan there is
     static constexpr double kLoanWaitMs = 300000.0;   // how long a request waits for a loan to come back
@@ -636,17 +634,9 @@ struct Serve {
         enc_on->on();
         const lamina::core::WarmUp::Pause wp(&warm);   // (the device's syncs and cudaFree would wait for its rest)
         CK(cudaDeviceSynchronize());                   // the encoder's last kernels
-        if (enc_staging) {
-            // as the start left them: a stream writes a layer's experts and no more, and MMQ reads a little past
-            // them, where the bytes must be quants' (a float's bytes read as a block's scale can be a NaN)
-            CK(cudaMemset(enc_on->stage[0], 0, enc_on->stage_bytes));
-            CK(cudaDeviceSynchronize());
-        } else {
-            CK(dfree(enc_at));
-        }
+        CK(dfree(enc_at));
         enc_at = nullptr;
         enc_on = nullptr;
-        enc_staging = false;
         E.on();
     }
     void lend(const std::string& line) {
@@ -662,30 +652,20 @@ struct Serve {
                 why = "the engine has no layers on GPU " + std::to_string(dev);
             } else {
                 S->on();
-                if (S->stage[0] != nullptr && S->stage_bytes >= bytes) {
-                    CK(cudaStreamSynchronize(S->cst));   // nothing of a prompt still copies into them, or reads them
-                    CK(cudaStreamSynchronize(S->st));
-                    enc_at = S->stage[0];
-                    enc_staging = true;
-                    what = "the engine's staging buffers for a prompt's experts";
+                // asked of the driver first: an allocation past the free memory does not fail under WDDM, it pages
+                size_t fr = 0, tot = 0;
+                CK(lamina::core::device_mem_info(&fr, &tot));
+                void* at = nullptr;
+                if (fr < bytes + kLoanFree) {
+                    why = "GPU " + std::to_string(dev) + " has " + std::to_string(fr >> 20) +
+                          " MiB of VRAM free beside the model, " + std::to_string((bytes + kLoanFree) >> 20) +
+                          " needed";
+                } else if (dmalloc(&at, (size_t) bytes) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    why = "GPU " + std::to_string(dev) + " gave no " + std::to_string(bytes >> 20) + " MiB";
                 } else {
-                    // asked of the driver first: an allocation past the free memory does not fail under WDDM, it pages
-                    size_t fr = 0, tot = 0;
-                    CK(lamina::core::device_mem_info(&fr, &tot));
-                    void* at = nullptr;
-                    if (fr < bytes + kLoanFree) {
-                        why = "GPU " + std::to_string(dev) + " has " + std::to_string(fr >> 20) +
-                              " MiB of VRAM free beside "
-                              "the model, " +
-                              std::to_string((bytes + kLoanFree) >> 20) + " needed";
-                    } else if (dmalloc(&at, (size_t) bytes) != cudaSuccess) {
-                        (void) cudaGetLastError();
-                        why = "GPU " + std::to_string(dev) + " gave no " + std::to_string(bytes >> 20) + " MiB";
-                    } else {
-                        enc_at = at;
-                        enc_staging = false;
-                        what = "VRAM the engine leaves free (" + std::to_string(fr >> 20) + " MiB now)";
-                    }
+                    enc_at = at;
+                    what = "VRAM the engine leaves free (" + std::to_string(fr >> 20) + " MiB now)";
                 }
                 if (enc_at != nullptr) enc_on = S;
                 E.on();
@@ -802,7 +782,7 @@ struct Serve {
     /// request does not run
     bool parse(const std::string& line, Request& r) {
         in->start_request();   // a STOP that came between requests is stale; one after the line is this request's
-        await_unlend();        // (a loan that is out: the prompt is read once the staging buffers are back)
+        await_unlend();        // (a loan that is out)
         const lamina::program::GenHead head = *lamina::program::gen_head(line);   // (serve_lines sends no other line)
         r.adm = head.batch;
         r.geni = head.geni;
@@ -1299,12 +1279,12 @@ struct Args {
     std::string model, kv = "fp16";
     lamina::program::GenModeArgs gen;
     std::string follow;   // --spec-follow: generate mode's drafts judged against these ids (a file's text)
-    int ctx = kCtxDefault, chunk = 0, bench_pp = 0, bench_tg = 0, mtp_d = 0, cpu_threads = 0, hybrid_rows = 128;
+    int ctx = kCtxDefault, chunk = 0, bench_pp = 0, bench_tg = 0, mtp_d = 0;
     bool ctx_auto = false;   // --max-context auto: the trained context, or the longest the GPUs hold (plan_stages)
-    double expert_vram = -1.0;
+    ExpertOptions experts;
     bool warm = true;
     int warm_ms = lamina::core::WarmUp::kDefaultMs;   // --warm-ms: a layer split's cards after a pause (0: none)
-    int expert_slots = 0, batch = 0, draft_vocab = 0;
+    int batch = 0, draft_vocab = 0;
     float spec_min_p = 0.f;
     int spec_lookup = 16;                                 // --spec-lookup: prompt lookup's match (0: none)
     std::vector<int> stage_gpus, layer_split;             // the layer split: the GPUs (the first
@@ -1325,8 +1305,9 @@ int parse_args(int argc, char** argv, Args& o) {
         if (a == "--model" || a == "--native") o.model = next();
         else if (a == "--max-new") o.gen.n_gen = std::atoi(next().c_str());
         else if (a == "--no-token-graph") o.graph = false;
-        else if (a == "--pool-workers") o.cpu_threads = std::atoi(next().c_str());
-        else if (a == "--gpu") (void) next();   // applied by lamina-engine before the switch (CUDA/HIP_VISIBLE_DEVICES)
+        else if (lamina::program::parse_ram_flag(o.experts.ram, a, next)) {
+        } else if (a == "--gpu")
+            (void) next();   // applied by lamina-engine before the switch (CUDA/HIP_VISIBLE_DEVICES)
         else if (a == "--greedy") {
         }   // --tokens decodes greedily here anyway
         else if (a == "--serve")
@@ -1378,17 +1359,20 @@ int parse_args(int argc, char** argv, Args& o) {
                                                                                           // encoder is lamina-vision's
         else if (a == "--batch" || a == "--slots") o.batch = std::atoi(next().c_str());   // sessions decoding together
         else if (a == "--batch-mtp") o.batch_mtp = true;   // ... each verifying an MTP proposal
-        else if (a == "--expert-vram") o.expert_vram = std::atof(next().c_str());   // GiB for the routed experts
-        else if (a == "--cpu-threads") o.cpu_threads = std::atoi(next().c_str());
-        else if (a == "--expert-slots") o.expert_slots = std::atoi(next().c_str());
+        else if (a == "--expert-vram") o.experts.vram_gib = std::atof(next().c_str());   // GiB for the routed experts
+        else if (a == "--cpu-threads") o.experts.ram.workers = std::max(0, std::atoi(next().c_str()));
+        else if (a == "--expert-slots") o.experts.slots = std::atoi(next().c_str());
         else if (a == "--stage-gpus")   // CUDA ordinals: the family switch's --second-gpu
             o.stage_gpus = lamina::program::number_list_flag(a, next());
         else if (a == "--layer-split")   // a layer count per GPU (default: fill the first)
             o.layer_split = lamina::program::number_list_flag(a, next());
         else if (a == "--stage-reserve-mib")   // the cards' reserve=, in --stage-gpus' order
             o.stage_reserve = lamina::program::mib_list_flag(a, next());
-        else if (a == "--hybrid-rows") o.hybrid_rows = std::atoi(next().c_str());
-        else if (a == "--lora" || a == "--lora-scaled") {
+        else if (a == "--hybrid-rows") {   // (an earlier config's)
+            (void) next();
+            std::fprintf(stderr, "lamina: --hybrid-rows is ignored: every prompt chunk divides its experts in RAM "
+                                 "between the CPU and the GPU by their speeds\n");
+        } else if (a == "--lora" || a == "--lora-scaled") {
             // llama.cpp's: --lora F[,F] at scale 1, --lora-scaled F:S[,F:S] (the scale after the last ':', so that a
             // drive's colon stays the path's)
             const std::string v = next();
@@ -1515,11 +1499,11 @@ int setup(Args& o, Model& m, std::vector<std::unique_ptr<Engine>>& stages) {
     }
     if (o.chunk == 0) {
         // auto: the largest chunk (4096 .. 1024) that fits beside every expert in VRAM; 2048 when they will not all fit
-        // (a prompt chunk streams every layer's experts over PCIe
-        // once, so a bigger chunk pays that once for more tokens)
+        // (a prompt chunk brings a layer's experts in RAM over PCIe once, so a bigger chunk pays that once for more
+        // tokens)
         size_t fr = 0, tot = 0, experts = 0;
         CK(lamina::core::device_mem_info(&fr, &tot));
-        for (const Layer& L : m.layers) experts += L.stride * (size_t) m.g.n_expert;
+        for (const Layer& L : m.layers) experts += L.ex.stride * (size_t) L.ex.n;
         // the engine's buffers at 512 (~1.1 GiB on gfx1201 at 8K, less the scores buffer's shrink) + the small reserve,
         // and what the sessions' K / V take past 8K cells: per cell
         // a session's K / V and the decode attention's partials
@@ -1534,17 +1518,18 @@ int setup(Args& o, Model& m, std::vector<std::unique_ptr<Engine>>& stages) {
         // (the main card's reserve past kVramReserve: the desktop's share, or its reserve=)
         const double past = (double) reserve_past(E.dev);
         const double want = std::max(0.0, (double) experts + 1.1 * GiB + sess_extra + past);
-        const bool fits =
-            o.expert_slots <= 0 && (o.expert_vram < 0 ? want <= (double) fr : (double) experts <= o.expert_vram * GiB);
+        const bool fits = o.experts.slots <= 0 &&
+                          (o.experts.vram_gib < 0 ? want <= (double) fr : (double) experts <= o.experts.vram_gib * GiB);
         o.chunk = fits ? 512 : 2048;
-        if (fits && o.expert_vram < 0) {
+        if (fits && o.experts.vram_gib < 0) {
             // a bigger prompt chunk feeds the MMQ expert kernels more rows per expert (R9700, UD-Q4_K_XL, pp4096: 512
             // 3390, 1024 4495, 2048 5353, 4096 5750 tok/s): the largest that fits beside the experts.  Its buffers grow
             // by about 0.5 MiB per token (measured 0.47: 1.66 GiB more at 4096 than at 512), the sessions' K / V caches
             // by 50 KB per cell and session.  With several slots a long prompt would hold the other slots' windows for
             // a whole chunk: 1024 at most there. (measured on a 32 GB R9700 at 8192 cells, 512 chunk: 1.77 GiB of
             // buffers + K / V; the free room after init must still hold every expert and the 0.77 GiB reserve, or
-            // place_experts goes hybrid) (a loan asked of the card, kVramReserve: the chunk leaves it free as well)
+            // place_experts leaves some in RAM) (a loan asked of the card, kVramReserve: the chunk leaves it free as
+            // well)
             const int cap = ns > 1 ? 1024 : 4096;
             const double loan_room = (double) loan_keep(E.dev);
             for (int c : {4096, 2048, 1024})
@@ -1555,8 +1540,8 @@ int setup(Args& o, Model& m, std::vector<std::unique_ptr<Engine>>& stages) {
                     break;
                 }
         } else if (!fits) {
-            // the hybrid mode: 2048 (a chunk streams every layer's experts over PCIe once); a small card, where the
-            // chunk's buffers would take the slots' room, falls back to less
+            // experts in RAM: 2048; a small card, where the chunk's buffers would take the experts' room, falls back to
+            // less
             const double fr_gib = (double) fr / GiB;
             o.chunk = fr_gib >= 7.5 ? 2048 : fr_gib >= 5.5 ? 1024 : 512;
         }
@@ -1566,11 +1551,12 @@ int setup(Args& o, Model& m, std::vector<std::unique_ptr<Engine>>& stages) {
     }
     for (auto& S : stages) {
         S->init(m, o.ctx, o.chunk, o.batch, o.vision, o.serve_mode && o.cache_opts.chain > 0);
-        if (!place_experts(m, *S, o.expert_vram, o.cpu_threads, o.hybrid_rows, o.expert_slots, o.serve_mode, err)) {
+        o.experts.serve = o.serve_mode;
+        if (!place_experts(m, *S, o.experts, err)) {
             std::fprintf(stderr, "lamina: %s\n", err.c_str());
             return 1;
         }
-        if (E.split && m.hybrid) {
+        if (E.split && S->ram.on()) {
             std::fprintf(stderr,
                          "lamina: the layers of GPU %d do not fit its VRAM beside their K / V: --layer-split moves "
                          "layers, a shorter --max-context frees VRAM\n",
@@ -1584,19 +1570,13 @@ int setup(Args& o, Model& m, std::vector<std::unique_ptr<Engine>>& stages) {
             size_t fr = 0, tot = 0;
             S->on();
             CK(lamina::core::device_mem_info(&fr, &tot));
-            if (S->stage_bytes >= loan)
-                std::fprintf(stderr,
-                             "lamina: the image encoder borrows GPU %d's staging buffers for a picture (%.2f GiB; "
-                             "its %zu MiB fit)\n",
-                             S->dev, (double) S->stage_bytes / (1 << 30), loan >> 20);
-            else
-                std::fprintf(stderr,
-                             "lamina: the image encoder borrows %zu MiB of GPU %d's free VRAM for a picture: %zu "
-                             "MiB are free now%s\n",
-                             (loan + kLoanFree) >> 20, S->dev, fr >> 20,
-                             fr >= loan + kLoanFree ? ""
-                                                    : ", too little (the model's placement comes first): the server "
-                                                      "encodes elsewhere");
+            std::fprintf(stderr,
+                         "lamina: the image encoder borrows %zu MiB of GPU %d's free VRAM for a picture: %zu "
+                         "MiB are free now%s\n",
+                         (loan + kLoanFree) >> 20, S->dev, fr >> 20,
+                         fr >= loan + kLoanFree ? ""
+                                                : ", too little (the model's placement comes first): the server "
+                                                  "encodes elsewhere");
         }
     // each stage's hand-off to the next (its x, by cudaMemcpyPeerAsync): the pair's peer access (core::PeerLinks)
     std::vector<std::pair<int, int>> crossings;
@@ -1783,17 +1763,6 @@ static int run_engine(int argc, char** argv, bool check_only) {
     std::vector<std::unique_ptr<Engine>> stages;
     if (const int rc = setup(o, m, stages); rc != 0) return rc;
     Engine& E = *stages[0];
-    struct Report {
-        Engine& E;
-        ~Report() {
-            if (!E.m->hybrid) return;
-            const long long n = E.hy_cpu + E.hy_gpu;
-            std::fprintf(stderr,
-                         "lamina: hybrid experts: %lld of %lld batch entries on the GPU (%.1f%%), %lld on the "
-                         "CPU pool in %.0f ms, %lld slot replacements\n",
-                         E.hy_gpu, n, n ? 100.0 * E.hy_gpu / n : 0.0, E.hy_cpu, E.hy_cpu_ms, E.hy_swaps);
-        }
-    } report{E};
     start(o, m, stages);
     if (o.serve_mode) return serve(E, o.cache_opts, o.warm_ms);
     return generate(E, m, o);

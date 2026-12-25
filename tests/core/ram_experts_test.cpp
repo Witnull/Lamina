@@ -400,24 +400,6 @@ void stages() {
     check(ok, "card: a window's blobs in the stage");
 }
 
-/// The experts with slots, each from its slot to its id's place in a stage
-void gathered() {
-    constexpr size_t kBlob = 70000;   // (its pieces no multiple of the kernel's threads)
-    const std::vector<int32_t> slot_of{2, -1, 0, 3, -1, 1};
-    std::vector<uint8_t> slots(4 * kBlob), want(slot_of.size() * kBlob, 0xEE);
-    std::mt19937 rng{11};
-    for (uint8_t& v : slots) v = (uint8_t) rng();
-    Dev<uint8_t> from(slots.size()), stage(want.size());
-    Dev<int32_t> table(slot_of.size());
-    from.put(slots);
-    stage.put(want);   // (what an expert without a slot leaves)
-    table.put(slot_of);
-    for (size_t e = 0; e < slot_of.size(); ++e)
-        if (slot_of[e] >= 0) std::memcpy(&want[e * kBlob], &slots[(size_t) slot_of[e] * kBlob], kBlob);
-    K::ram_gather_held(from.d, table.d, (int) slot_of.size(), kBlob, stage.d, nullptr);
-    check(stage.get() == want, "the experts with slots gathered by id, the others' places left");
-}
-
 }   // namespace
 
 int main() {
@@ -437,7 +419,6 @@ int main() {
     no_stream();
     one_chunk();
     stages();
-    gathered();
     std::printf(g_fail ? "%d FAILED\n" : "all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

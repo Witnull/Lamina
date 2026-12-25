@@ -1,9 +1,8 @@
 // src/qwen35/q36_engine.cpp - the qwen35 engine's host methods (q36_engine.hpp): its buffers and sessions, the
-// stages' hand-overs, the prompt's and the decode's host parts, the hybrid mode's slots and the CPU pool's experts,
-// the drafts' host part, the conversation cache's state; the experts' placement (place_experts).
+// stages' hand-overs, the prompt's and the decode's host parts, the drafts' host part, the conversation cache's state;
+// the experts' placement (place_experts).
 #include "q36_engine.hpp"
 #include "lamina/core/device_memory.hpp"
-#include "lamina/core/expert_cache.hpp"
 #include "lamina/core/state_copy.hpp"
 
 namespace lamina::qwen35 {
@@ -51,33 +50,6 @@ std::vector<int32_t> Engine::look_up(const std::vector<int32_t>& text, size_t n,
     const int k = sfx->propose_after(text.data(), n, sfx_ok, x_tok, kVerify - 1, out.data());
     out.resize(k > 0 && k >= D ? (size_t) k : 0);
     return out;
-}
-
-bool Engine::lhy(size_t li) const {
-    if (!m->hybrid) return false;
-    const Layer& L = li < m->layers.size() ? m->layers[li] : m->mtp;
-    return L.n_slots < (int) m->g.n_expert;
-}
-
-bool Engine::streamed(int T) const {
-    static_assert(kVerify <= kGemmT, "a decode window's rows never stream");
-    return main_hybrid && use_mmq && T > hybrid_t && T > kGemmT;
-}
-
-void Engine::count_rows(int n) {
-    const int Kp = (int) m->top_k;
-    for (size_t li = 0; li < row_ids.size() && li < hy.size(); ++li)
-        if (!row_ids[li].empty())
-            for (int e = 0; e < n * Kp; ++e) hy[li].score[(size_t) row_ids[li][(size_t) e]] += 1.0;
-}
-
-void Engine::after_rows(int n) {   // a decode step / verify window kept n rows: count them, rebalance at the boundary
-    if (!m->hybrid) return;
-    count_rows(n);
-    if (pos() % kRebalanceEvery == 0) {
-        CK(cudaStreamSynchronize(st));
-        rebalance(8);
-    }
 }
 
 void Engine::alloc_session(Sess& ss) const {
@@ -258,6 +230,7 @@ void Engine::setup_mmq() {
         rcnt = dzero<int32_t>((size_t) g.n_expert);
         rcur = dzero<int32_t>((size_t) g.n_expert);
         rbounds = dzero<int32_t>((size_t) g.n_expert + 1);
+        rrel = dzero<int32_t>((size_t) g.n_expert + 1);
         rmax = dzero<int32_t>(1);
         ident_rows = MMQ::ids_table_rows(ne);
         ident = dzero<int32_t>((size_t) ident_rows);
@@ -611,171 +584,6 @@ void Engine::commit(int n_keep) {
     for_each([&](Engine& e) { e.commit_own(n_keep); });
 }
 
-void Engine::stream_begin(const std::vector<int>& seq) {
-    stream_seq = seq;
-    stream_pos = 0;
-    for (int i = 0; i < 2 && i < (int) seq.size(); ++i) stream_kick(i);
-}
-
-void Engine::stream_kick(int i) {   // the i-th layer of the sequence into staging buffer i % 2, after its last reader
-    const int b = i % 2, ne = (int) m->g.n_expert;
-    const size_t li = (size_t) stream_seq[(size_t) i];
-    const Layer& L = layer_at((int) li);
-    const Hy& H = hy[li];
-    CK(cudaStreamWaitEvent(cst, ev_used[b], 0));
-    // the experts with a slot in one launch, however the answers before have scattered them over the slots; the others
-    // over PCIe, a run of consecutive ones a copy
-    K::ram_gather_held(L.blobs, H.slot_of_d, ne, L.stride, stage[b], cst);
-    std::vector<void*> to;
-    std::vector<const void*> from;
-    std::vector<size_t> bytes;
-    for (int e = 0; e < ne; ++e) {
-        if (H.slot_of[(size_t) e] >= 0) continue;
-        const size_t at = (size_t) e * L.stride;
-        if (e > 0 && H.slot_of[(size_t) e - 1] < 0) {
-            bytes.back() += L.stride;
-            continue;
-        }
-        to.push_back(stage[b] + at);
-        from.push_back(L.hblobs + at);
-        bytes.push_back(L.stride);
-    }
-    if (!lamina::core::copy_runs(to.data(), from.data(), bytes.data(), to.size(), hblobs_pinned, cst))
-        CK(cudaGetLastError());
-    CK(cudaEventRecord(ev_copy[b], cst));
-}
-
-const uint8_t* Engine::stream_take(int li) {
-    if (stream_pos >= (int) stream_seq.size() || stream_seq[(size_t) stream_pos] != li) {
-        std::fprintf(stderr, "lamina: the expert stream is out of step (layer %d)\n", li);
-        throw Fatal{1};
-    }
-    const int b = stream_pos % 2;
-    CK(cudaStreamWaitEvent(st, ev_copy[b], 0));
-    return stage[b];
-}
-
-void Engine::stream_done() {
-    const int b = stream_pos % 2;
-    CK(cudaEventRecord(ev_used[b], st));
-    if (stream_pos + 2 < (int) stream_seq.size()) stream_kick(stream_pos + 2);
-    ++stream_pos;
-}
-
-void Engine::publish_picks(size_t li, int T) {
-    const int N = (int) m->g.n_embd, Kp = (int) m->top_k, n_ent = T * Kp;
-    const size_t at = li * (size_t) tmax * (size_t) Kp;
-    if (T <= K::kDoorRows) {
-        K::ram_publish(ids, n_ent, Kp, hy[li].slot_of_d, h, N, h_picks.d + at, door.card(), st);
-    } else {
-        CK(cudaMemcpyAsync(h_picks.h + at, ids, (size_t) n_ent * 4, cudaMemcpyDeviceToHost, st));
-        K::ram_publish_rows(h, nullptr, T, N, door.card(), st);
-    }
-    if (lamina::core::capturing(st)) published.push_back({li, T});
-}
-
-void Engine::host_experts(size_t li, int T) {
-    const int N = (int) m->g.n_embd, Kp = (int) m->top_k, n_ent = T * Kp;
-    Hy& H = hy[li];
-    const Layer& L = layer_at((int) li);
-    door.await_ring();
-    const auto t0 = Clock::now();
-    const int32_t* const picks = h_picks.h + li * (size_t) tmax * (size_t) Kp;
-    // the missed entries per expert (up to MAXT tokens per job)
-    miss.begin(T, (int) m->g.n_expert, H.fmt, door.rows(), N, acts);
-    const bool defer = rows_deferred && li < m->layers.size();
-    if (defer) {
-        if (row_ids.size() < m->layers.size()) row_ids.resize(m->layers.size());
-        row_ids[li].assign(picks, picks + n_ent);
-    }
-    int n_miss = 0;
-    for (int e = 0; e < n_ent; ++e) {
-        const int ex = picks[e];
-        if (!defer) H.score[(size_t) ex] += 1.0;
-        if (H.slot_of[(size_t) ex] >= 0) continue;
-        ++n_miss;
-        miss.add(e / Kp, ex, L.hblobs + (size_t) ex * L.stride, door.out() + (size_t) e * N);
-    }
-    hy_cpu += n_miss;
-    hy_gpu += n_ent - n_miss;
-    if (n_miss == 0) return;   // (the card waits for nothing)
-    pool->run_native(H.fmt, miss.jobs.data(), (int) miss.jobs.size());
-    door.answer();
-    hy_cpu_ms += ms_since(t0);
-}
-
-void Engine::serve_graph(cudaGraphExec_t gx) {
-    const auto parts = host_parts.find(gx);
-    if (parts == host_parts.end()) return;
-    try {
-        for (const HostPart& p : parts->second) host_experts(p.li, p.T);
-    } catch (...) {
-        door.open();
-        throw;
-    }
-}
-
-void Engine::rebalance(int max_swaps) {
-    static const bool off = std::getenv("LAMINA_Q36_FIXED_SLOTS") != nullptr;   // the slots as placed (tests)
-    if (!m->hybrid || off || warming) return;
-    const int64_t ne = m->g.n_expert;
-    struct Swap {
-        double gain;
-        int li, ex, slot;
-    };
-    std::vector<Swap> swaps;
-    for (size_t li = 0; li < hy.size(); ++li) {
-        const Hy& H = hy[li];
-        const int n_slots = layer_at((int) li).n_slots;
-        if (n_slots <= 0 || n_slots >= ne) continue;
-        std::vector<int> order((size_t) ne);
-        for (int ex = 0; ex < ne; ++ex) order[(size_t) ex] = ex;
-        std::sort(order.begin(), order.end(), [&](int a, int b) { return H.score[(size_t) a] > H.score[(size_t) b]; });
-        // the residents lowest score first: the slots to give away
-        std::vector<int> victims;
-        for (int s = 0; s < n_slots; ++s) victims.push_back(s);
-        std::sort(victims.begin(), victims.end(), [&](int a, int b) {
-            return H.score[(size_t) H.exp_in_slot[(size_t) a]] < H.score[(size_t) H.exp_in_slot[(size_t) b]];
-        });
-        // the top n_slots' experts outside the slots, highest first, each for the next victim while it scores
-        // more (the victims are then outside the top n_slots themselves)
-        size_t vi = 0;
-        for (int i = 0; i < n_slots && vi < victims.size() && (int) vi < max_swaps; ++i) {
-            const int ex = order[(size_t) i];
-            if (H.slot_of[(size_t) ex] >= 0) continue;
-            const int s = victims[vi];
-            const double gain = H.score[(size_t) ex] - H.score[(size_t) H.exp_in_slot[(size_t) s]];
-            if (gain <= 0) break;
-            swaps.push_back({gain, (int) li, ex, s});
-            ++vi;
-        }
-    }
-    if ((int) swaps.size() > max_swaps) {
-        std::partial_sort(swaps.begin(), swaps.begin() + max_swaps, swaps.end(),
-                          [](const Swap& a, const Swap& b) { return a.gain > b.gain; });
-        swaps.resize((size_t) max_swaps);
-    }
-    std::vector<char> changed(hy.size(), 0);
-    for (const Swap& w : swaps) {
-        Hy& H = hy[(size_t) w.li];
-        const Layer& L = layer_at(w.li);
-        H.slot_of[(size_t) H.exp_in_slot[(size_t) w.slot]] = -1;
-        H.slot_of[(size_t) w.ex] = w.slot;
-        H.exp_in_slot[(size_t) w.slot] = w.ex;
-        CK(cudaMemcpyAsync(L.blobs + (size_t) w.slot * L.stride, L.hblobs + (size_t) w.ex * L.stride, L.L.bytes,
-                           cudaMemcpyHostToDevice, st));
-        ++hy_swaps;
-        changed[(size_t) w.li] = 1;
-    }
-    for (size_t li = 0; li < hy.size(); ++li) {
-        Hy& H = hy[li];
-        if (changed[li])
-            CK(cudaMemcpyAsync(H.slot_of_d, H.slot_of.data(), (size_t) ne * 4, cudaMemcpyHostToDevice, st));
-        for (double& v : H.score) v *= 0.5;
-    }
-    CK(cudaStreamSynchronize(st));   // slot_of's host copy is pageable: the upload is done before it changes
-}
-
 void Engine::set_images(const std::vector<float>& rows, const std::vector<int32_t>& cell_row,
                         const std::vector<int32_t>& mrope, int64_t n_prompt, int32_t delta) {
     for_each([&](Engine& e) { e.set_images_own(rows, cell_row, mrope, n_prompt, delta); });
@@ -840,13 +648,9 @@ void Engine::chunk_pictures(int64_t c0, int T) {
     }
 }
 
-void Engine::run_graph_key(int key, const std::function<void()>& body) {
-    if (!use_graph) {
-        body();
-        return;
-    }
+void Engine::run_graph_key(int key, const Served& by_host, const std::function<void()>& body) {
     constexpr int kLoraKeys = 100000;   // the LoRA kernels' graphs: keys of their own, above every row count's
-    graph_run(row_graphs[key + (lora_live ? kLoraKeys : 0)], body);
+    graph_run(row_graphs[key + (lora_live ? kLoraKeys : 0)], by_host, body);
 }
 
 void Engine::run_rows(const Group* gr, int G, bool verify) {
@@ -881,9 +685,8 @@ void Engine::run_rows(const Group* gr, int G, bool verify) {
     map_on = false;
     rows_mode = true;
     rows_G = G;
-    rows_deferred = true;
-    run_graph_key((verify ? 1000 : 0) + G * 10 + (T - G), [&] { forward(T, pmax, T, use_graph, verify); });
-    rows_deferred = false;
+    run_graph_key((verify ? 1000 : 0) + G * 10 + (T - G), main_layers(T),
+                  [&] { forward(T, pmax, T, use_graph, verify); });
     rows_mode = false;
     CK(cudaMemcpyAsync(hrow + 32, pick, (size_t) T * 4, cudaMemcpyDeviceToHost, st));
     CK(cudaStreamSynchronize(st));
@@ -891,10 +694,7 @@ void Engine::run_rows(const Group* gr, int G, bool verify) {
     if (!verify)
         for (int g = 0; g < G; ++g) sess[(size_t) gr[g].slot].pos += gr[g].n;
     rows_G_last = G;
-    if (m->hybrid) {
-        count_rows(T);
-        if (++win_count % kRebalanceEvery == 0) rebalance(8);
-    }
+    ram.kept(T);
 }
 
 void Engine::step_rows(const Row* rows, int nb) {
@@ -1169,7 +969,7 @@ int Engine::spec_step(int x_tok, const std::vector<int32_t>& fix, int D, std::ve
     const bool lk = look != nullptr && !look->empty();
     const bool mtp = m->has_mtp && mtp_d > 0;
     if (lk) D = (int) look->size();
-    if (main_hybrid) D = std::min<int>(D, (int) (kRebalanceEvery - pos() % kRebalanceEvery) - 1);
+    if (!main_in_vram) D = std::min(D, ram.until_move() - 1);
     const int T0 = (int) fix.size() + 1;   // the redo rows and the row of x
     sync_all();
     L.on();
@@ -1218,7 +1018,7 @@ int Engine::spec_step(int x_tok, const std::vector<int32_t>& fix, int D, std::ve
         CK(cudaMemcpyAsync(L.pos0_m, L.hpin + 1, 4, cudaMemcpyHostToDevice, L.st));
         CK(cudaMemcpyAsync(seeds, L.hmtp + (size_t) last_row * N, (size_t) N * 4, cudaMemcpyDeviceToDevice, L.st));
         last_row = 0;
-        L.graph_run(L.draft_wide ? L.gs().gm1w : L.gs().gm1,
+        L.graph_run(L.draft_wide ? L.gs().gm1w : L.gs().gm1, L.mtp_layer(1),
                     [&] { L.forward_mtp(1, pos() + d, seeds, true, L.use_graph); });
         take(d);
     }
@@ -1230,9 +1030,7 @@ int Engine::spec_step(int x_tok, const std::vector<int32_t>& fix, int D, std::ve
     for (int d = 0; d < D; ++d) hpin[17 + d] = drafts[(size_t) d];
     CK(cudaMemcpyAsync(tok, hpin + 16, (size_t) T * 4, cudaMemcpyHostToDevice, st));
     put_pos(pos());
-    rows_deferred = true;
     pass([T](Engine& e) -> cudaGraphExec_t& { return e.gs().gv[T]; }, true, T, pos(), T, true);
-    rows_deferred = false;
     L.on();
     if (sp == nullptr) {
         CK(cudaMemcpyAsync(L.hpin + 2, L.pick, (size_t) T * 4, cudaMemcpyDeviceToHost, L.st));
@@ -1256,7 +1054,7 @@ int Engine::spec_step(int x_tok, const std::vector<int32_t>& fix, int D, std::ve
         on();
     }
     advance(a + 1);
-    after_rows(a + 1);
+    ram.kept(a + 1);
     return a;
 }
 
@@ -1278,7 +1076,7 @@ void Engine::plan_ramp(const std::vector<float>& ms) {
 
 void Engine::warmup() {
     const auto t0 = Clock::now();
-    warming = true;
+    ram.warm_up(true);
     const int32_t filler = 198;   // a newline: any token works
     // a split's stages timed on a chunk of tmax rows behind one of kRampFirst that loads their kernels, when the cache
     // holds both and the steps below: the ramp of a prompt's chunks; the ids spread over the vocabulary, so the
@@ -1327,10 +1125,7 @@ void Engine::warmup() {
     }
     sess[(size_t) cur].lora = keep;
     sync_all();
-    warming = false;
-    for (Hy& H : hy) std::fill(H.score.begin(), H.score.end(), 0.0);
-    hy_cpu = hy_gpu = hy_swaps = 0;
-    hy_cpu_ms = 0;
+    ram.warm_up(false);
     reset();
     std::fprintf(stderr, "lamina: warmed up in %.1f s (%s, a decode step%s%s)\n", ms_since(t0) / 1000.0,
                  timed ? "two prompt chunks" : "one prompt chunk", mtp_d > 0 ? ", a speculative step" : "",
@@ -1374,63 +1169,88 @@ void Engine::host_logits(std::vector<float>& out) {
 
 namespace {
 
-/// Every expert of `L` in VRAM: its blobs taken from the model's weight range and zeroed, each expert's three parts
-/// queued in `jobs` straight from the mapping to their places in its blob (expert_blob's layout) for upload_parallel
-void in_vram(Model& m, Layer& L, int64_t ne, std::vector<lamina::core::Upload>& jobs) {
-    L.blobs = m.weights.take(L.stride * (size_t) ne + kWeightPad);
-    CK(cudaMemset(L.blobs, 0, L.stride * (size_t) ne + kWeightPad));
-    for (int64_t e = 0; e < ne; ++e) {
-        uint8_t* b = L.blobs + (size_t) e * L.stride;
+constexpr size_t kLeftFree = (size_t) 256 << 20;    // the least of the card's VRAM the experts leave
+constexpr size_t kTightFree = (size_t) 512 << 20;   // ... and what they leave where their budget would take more
+constexpr size_t kMtpRoom = (size_t) 64 << 20;      // the stage of the MTP block's experts beside the main layers
+
+/// `held` of L's experts in VRAM: their blobs taken from the model's weight range and zeroed, each expert's three parts
+/// queued in `jobs` straight from the mapping to their places in its blob (expert_blob's layout) for upload_parallel;
+/// the others filled into pinned RAM, mapped for the card
+bool lay_out(Model& m, Layer& L, int held, std::vector<lamina::core::Upload>& jobs, std::string& err) {
+    lamina::core::ExpertStore& x = L.ex;
+    x.on_card = held;
+    if (held > 0) {
+        const size_t bytes = (size_t) held * x.stride + kWeightPad;
+        x.card = m.weights.take(bytes);
+        CK(cudaMemset(x.card, 0, bytes));
+    }
+    for (int e = 0; e < held; ++e) {
+        uint8_t* const b = x.card + (size_t) e * x.stride;
         jobs.push_back({b, L.src_g + (size_t) e * L.src_gsz, L.src_gsz});
         jobs.push_back({b + L.L.up_off, L.src_u + (size_t) e * L.src_gsz, L.src_gsz});
         jobs.push_back({b + L.L.down_off, L.src_d + (size_t) e * L.src_dsz, L.src_dsz});
     }
-    L.n_slots = (int) ne;
+    if (!x.split()) return true;
+    lamina::core::Mapped<uint8_t>& ram = m.ram_experts.emplace_back();
+    const size_t rest = (size_t) (x.n - held) * x.stride + kWeightPad;
+    if (!ram.alloc(rest, cudaHostAllocMapped | cudaHostAllocPortable)) {
+        err = "the pinned RAM for a layer's experts (" + std::to_string(rest >> 20) + " MiB) was refused";
+        return false;
+    }
+    x.ram = ram.d;
+    x.ram_h = ram.h;
+    for (int e = held; e < x.n; ++e) expert_blob(L, e, ram.h + (size_t) (e - held) * x.stride);
+    return true;
+}
+
+/// Whether this PC's RAM takes `bytes` of `what`, said on the console
+bool ram_takes(size_t bytes, const std::string& what, bool serve, std::string& err) {
+    const lamina::platform::RamFit ram = lamina::platform::ram_fit(bytes);
+    if (ram.total > 0)
+        std::fprintf(stderr, "lamina: RAM: %s take %.1f GiB, %.1f of this PC's %.1f GiB available\n", what.c_str(),
+                     (double) bytes / kGiB, (double) ram.available / kGiB, (double) ram.total / kGiB);
+    if (ram.too_much()) {
+        err = ram.say(what, "with the layers over more GPUs (--second-gpu) or a shorter --max-context, every expert "
+                            "fits in VRAM and none takes RAM");
+        return false;
+    }
+    if (ram.tight())
+        lamina::program::serve_warn(serve, ram.say(what, "close other programs, or fit every expert in VRAM (more "
+                                                         "GPUs through --second-gpu, a shorter --max-context)"));
+    return true;
 }
 
 }   // namespace
 
-bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid_t, int slots, bool serve,
-                   std::string& err) {
+bool place_experts(Model& m, Engine& E, const ExpertOptions& o, std::string& err) {
     if (!m.moe) return true;   // a dense FFN: no experts to place
     const auto t0 = Clock::now();
-    const auto& g = m.g;
-    const int64_t ne = g.n_expert;
+    const int ne = (int) m.g.n_expert;
     std::vector<Layer*> all;   // the stage's layers (and the MTP block on the last)
     for (size_t l = E.l0; l < E.l1; ++l) all.push_back(&m.layers[l]);
     if (m.has_mtp && E.lst == &E) all.push_back(&m.mtp);
-    size_t total = 0, per_slot = 0, max_layer = 0;
-    for (Layer* L : all) {
-        total += L->stride * (size_t) ne + kWeightPad;
-        per_slot += L->stride;
-        max_layer = std::max(max_layer, L->stride * (size_t) ne);
-    }
+    const auto whole = [&](const Layer& L) { return L.ex.stride * (size_t) ne + kWeightPad; };
+    size_t total = 0;
+    for (const Layer* L : all) total += whole(*L);
     size_t fr = 0, tot = 0;
     CK(lamina::core::device_mem_info(&fr, &tot));
     const size_t reserve = vram_reserve(E.dev);
-    // A loan asked of this card (kVramReserve, above) never changes where the experts go: an engine pushed into the
-    // hybrid mode by the encoder's memory would write all its text slower for the pictures' sake.  With every
-    // expert in VRAM the loan is of the VRAM left free, as much as that is.  In the hybrid mode it is the streamed
-    // prompt path's staging buffers, or, without that path, VRAM the slots leave free past the reserve (loan_room).
-    const size_t loan = (size_t) lamina::core::gpu_loan_asked(E.dev);
-    const size_t loan_room = vram_gib >= 0 ? 0 : loan_keep(E.dev);
-    const size_t budget =
-        vram_gib >= 0 ? (size_t) (vram_gib * (double) (1ull << 30)) : (fr > reserve ? fr - reserve : 0);
-    size_t budget2 = vram_gib >= 0 ? budget : (fr > reserve ? fr - reserve : 0);
+    size_t budget = o.vram_gib >= 0 ? (size_t) (o.vram_gib * kGiB) : (fr > reserve ? fr - reserve : 0);
     // the MAIN layers' experts fit, the MTP block's not all (UD-Q6_K_XL on 32 GB): the main layers all in VRAM - the
-    // text is the all-in-VRAM text, the decode graph stays - and the MTP block's experts on slots + the CPU pool (its
-    // drafts only).  When that needs it: the reserve at 256 MiB instead of 768, the desktop's share kept (said in the
-    // log; --expert-vram sets the budget instead).  LAMINA_Q36_NO_MTP_CPU=1: the plain hybrid mode for every layer.
-    size_t total_main = 0;
-    for (size_t l = E.l0; l < E.l1; ++l) total_main += m.layers[l].stride * (size_t) ne + kWeightPad;
+    // text is the all-in-VRAM text - and the MTP block's experts divided (its drafts only).  When that needs it: the
+    // reserve at 256 MiB instead of 768, the desktop's share kept (said in the log; --expert-vram sets the budget
+    // instead).  LAMINA_Q36_NO_MTP_CPU=1: every layer divided.
+    size_t main_bytes = 0;
+    for (size_t l = E.l0; l < E.l1; ++l) main_bytes += whole(m.layers[l]);
     bool mtp_only = false;
-    if (slots <= 0 && vram_gib < 0 && m.has_mtp && total > budget2 && std::getenv("LAMINA_Q36_NO_MTP_CPU") == nullptr) {
+    if (o.slots <= 0 && o.vram_gib < 0 && m.has_mtp && total > budget &&
+        std::getenv("LAMINA_Q36_NO_MTP_CPU") == nullptr) {
         const size_t small_reserve = least_reserve(E.dev);
         const size_t room = fr > small_reserve ? fr - small_reserve : 0;
-        if (total_main + ((size_t) 64 << 20) <= budget2) {
+        if (main_bytes + kMtpRoom <= budget) {
             mtp_only = true;
-        } else if (total_main + ((size_t) 64 << 20) <= room) {
-            budget2 = room;
+        } else if (main_bytes + kMtpRoom <= room) {
+            budget = room;
             mtp_only = true;
             std::fprintf(stderr,
                          "lamina: the experts nearly fit: the VRAM reserve at %zu MiB (instead of %zu) so that "
@@ -1439,160 +1259,62 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
                          small_reserve >> 20, reserve >> 20);
         }
     }
-    if (slots <= 0 && total <= budget2 && total + ((size_t) 256 << 20) <= fr) {
-        std::vector<lamina::core::Upload> jobs;
-        for (Layer* L : all) in_vram(m, *L, ne, jobs);
-        if (!lamina::core::upload_parallel(jobs, "the routed experts' upload", err)) return false;
-        std::fprintf(stderr, "lamina: every routed expert in VRAM (%.2f GiB) in %.1f s\n", (double) total / (1 << 30),
-                     ms_since(t0) / 1000.0);
-        return true;
-    }
-    namespace C = lamina::kernels::cpu;
-    m.hybrid = true;
-    E.main_hybrid = !mtp_only;
-    // (MMQ takes a batch of more than kGemmT rows: a --hybrid-rows under that streams from there too)
-    E.hybrid_t = std::max(Engine::kGemmT, std::min(hybrid_t, E.tmax));
-    if (!E.use_mmq) E.hybrid_t = E.tmax;   // no streamed prompt path: every batch on slots + the pool
-    // the streamed prompt path's two staging buffers, a layer's experts each, in one block: idle between prompts, so
-    // the block is what the image encoder borrows, as large as its loan where two layers are less
-    const size_t stage_one = (max_layer + kWeightPad + 255) & ~(size_t) 255;
-    size_t staging = E.use_mmq && E.main_hybrid ? 2 * stage_one : 0;
-    if (loan > 0 && E.main_hybrid) {
-        if (staging > 0) staging = std::max(staging, (loan + 255) & ~(size_t) 255);
-        else if (budget2 > loan_room) budget2 -= loan_room;
-    }
-    size_t slot_bytes = budget2 > staging ? budget2 - staging : 0;
-    if (slot_bytes + staging + ((size_t) 256 << 20) > fr)
-        slot_bytes = fr > staging + ((size_t) 512 << 20) ? fr - staging - ((size_t) 512 << 20) : 0;
-    // --expert-slots: that many per layer (tests: the same split with and without the MTP block)
-    int S = slots > 0 ? (int) std::min<int64_t>(ne, slots) : (int) std::min<size_t>((size_t) ne, slot_bytes / per_slot);
-    if (mtp_only) {   // the main layers all, the MTP block what is left
-        const size_t left = budget2 > total_main ? budget2 - total_main : 0;
-        S = (int) std::min<size_t>((size_t) ne, left / m.mtp.stride);
-    }
-    {   // what the hybrid mode allocates next (the staging pair, the slots)
-        // against the VRAM the sessions and the context left: said with the
-        // numbers instead of a cudaMalloc failure (8 slots on a 12 GB card)
-        size_t need = staging;
-        for (Layer* L : all) {
-            if (mtp_only && L != &m.mtp) need += L->stride * (size_t) ne + kWeightPad;
-            else need += (S > 0 ? (size_t) S * L->stride + kWeightPad : 0);
+    const bool fits = o.slots <= 0 && total <= budget && total + kLeftFree <= fr;
+    E.main_in_vram = fits || mtp_only;
+    // the layers whose experts are divided, the same number of each in VRAM
+    std::vector<Layer*> divided;
+    if (mtp_only) divided = {&m.mtp};
+    else if (!fits) divided = all;
+    int held = ne;
+    if (!divided.empty()) {
+        // A loan asked of this card (kVramReserve) never changes that every expert fits: an engine pushed out of that
+        // by the encoder's memory would write all its text slower for the pictures' sake.  With experts in RAM it is
+        // of VRAM the experts leave free past the reserve.
+        const size_t loan = o.vram_gib >= 0 || mtp_only ? 0 : loan_keep(E.dev);
+        size_t room = budget > loan ? budget - loan : 0;
+        if (room + kLeftFree > fr) room = fr > kTightFree ? fr - kTightFree : 0;
+        size_t per = 0, widest = 0;
+        for (const Layer* L : divided) {
+            per += L->ex.stride;
+            widest = std::max(widest, L->ex.stride);
         }
-        if (need > fr) {
-            err = "not enough VRAM left for the hybrid experts' buffers and slots (" + std::to_string((need >> 20)) +
-                  " MiB needed, " + std::to_string(fr >> 20) +
+        const size_t fixed = (mtp_only ? main_bytes : 0) + divided.size() * kWeightPad;
+        const auto bytes = [&](int n) {   // ... with n of each divided layer's
+            return fixed + (size_t) n * per + (size_t) lamina::core::stage_bytes(n < ne ? widest : 0);
+        };
+        if (o.slots > 0) held = std::min(ne, o.slots);
+        else
+            while (held > 0 && bytes(held) > room) --held;
+        if (bytes(held) > fr) {
+            err = "not enough VRAM left for the experts (" + std::to_string(bytes(held) >> 20) + " MiB needed, " +
+                  std::to_string(fr >> 20) +
                   " MiB free after the weights, the context and the sessions): use "
                   "fewer slots (\"parallel\" / --batch), a shorter --max-context" +
-                  (slots > 0 ? ", or fewer --expert-slots" : "");
+                  (o.slots > 0 || o.vram_gib >= 0 ? " or a smaller --expert-slots / --expert-vram" : "");
             return false;
         }
-    }
-    // host memory: every expert, pinned where the driver allows it (the prompt's stream and the slot copies), first
-    // checked against the RAM
-    size_t host = 0;
-    for (Layer* L : all)
-        if (!mtp_only || L == &m.mtp) host += L->stride * (size_t) ne + kWeightPad;
-    {
-        const lamina::platform::RamFit ram = lamina::platform::ram_fit(host);
-        const std::string what = mtp_only ? "the MTP block's routed experts" : "the routed experts (in RAM, every one)";
-        if (ram.total > 0)
-            std::fprintf(stderr, "lamina: RAM: %s take %.1f GiB, %.1f of this PC's %.1f GiB available\n", what.c_str(),
-                         (double) host / kGiB, (double) ram.available / kGiB, (double) ram.total / kGiB);
-        if (ram.too_much()) {
-            err =
-                ram.say(what, "with the layers over more GPUs (--second-gpu) or a shorter --max-context, every expert "
-                              "fits in VRAM and none takes RAM");
+        if (!ram_takes((size_t) (ne - held) * per + divided.size() * kWeightPad,
+                       mtp_only ? "the MTP block's routed experts outside VRAM" : "the routed experts outside VRAM",
+                       o.serve, err))
             return false;
-        }
-        if (ram.tight())
-            lamina::program::serve_warn(serve, ram.say(what, "close other programs, or fit every expert in VRAM (more "
-                                                             "GPUs through --second-gpu, a shorter --max-context)"));
     }
-    uint8_t* arena = nullptr;
-    const bool pinned = hmalloc((void**) &arena, host, cudaHostAllocDefault) == cudaSuccess;
-    E.hblobs_pinned = pinned;
-    if (!pinned) {
-        (void) cudaGetLastError();
-        arena = (uint8_t*) heap_new(host);
-        if (!arena) {
-            err = "no host memory for the experts (" + std::to_string(host >> 20) + " MiB)";
-            return false;
-        }
+    std::vector<lamina::core::Upload> jobs;
+    for (Layer* L : all) {
+        const bool part = std::find(divided.begin(), divided.end(), L) != divided.end();
+        if (!lay_out(m, *L, part ? held : ne, jobs, err)) return false;
     }
-    size_t off = 0;
-    E.hy.resize(all.size());
-    std::vector<lamina::core::Upload> main_jobs;   // (the main layers' experts where they are all in VRAM)
-    for (size_t li = 0; li < all.size(); ++li) {
-        Layer& L = *all[li];
-        if (mtp_only && &L != &m.mtp) {   // a main layer: every expert in VRAM, as in the all-in-VRAM placement
-            in_vram(m, L, ne, main_jobs);
-            continue;
-        }
-        L.hblobs = arena + off;
-        off += L.stride * (size_t) ne + kWeightPad;
-        std::memset(L.hblobs, 0, L.stride * (size_t) ne + kWeightPad);
-        for (int64_t e = 0; e < ne; ++e) expert_blob(L, e, L.hblobs + (size_t) e * L.stride);
-        L.n_slots = S;
-        if (S > 0) {
-            L.blobs = m.weights.take(L.stride * (size_t) S + kWeightPad);
-            CK(cudaMemset(L.blobs, 0, L.stride * (size_t) S + kWeightPad));
-            CK(cudaMemcpy(L.blobs, L.hblobs, L.stride * (size_t) S, cudaMemcpyHostToDevice));
-        }
-        Engine::Hy& H = E.hy[li];
-        H.slot_of.assign((size_t) ne, -1);
-        H.exp_in_slot.assign((size_t) S, 0);
-        for (int s = 0; s < S; ++s) {
-            H.slot_of[(size_t) s] = s;
-            H.exp_in_slot[(size_t) s] = s;
-        }
-        H.score.assign((size_t) ne, 0.0);
-        CK(dmalloc(&H.slot_of_d, (size_t) ne * 4));
-        CK(cudaMemcpy(H.slot_of_d, H.slot_of.data(), (size_t) ne * 4, cudaMemcpyHostToDevice));
-        if (!C::native_fmt(L.L.gu_type, L.L.d_type, g.n_embd, g.n_ff, H.fmt, err)) return false;
-        if (H.fmt.up_off != L.L.up_off || H.fmt.down_off != L.L.down_off || H.fmt.bytes != L.L.bytes) {
-            err = "the CPU and GPU expert layouts differ";
-            return false;
-        }
-    }
-    if (!main_jobs.empty()) {
-        if (!lamina::core::upload_parallel(main_jobs, "the main layers' routed experts' upload", err)) return false;
-    }
-    const size_t T = (size_t) E.tmax, N = (size_t) g.n_embd, Kp = (size_t) m.top_k;
-    if (!E.door.make(T, T * Kp, (int) N, E.st) || !E.h_picks.alloc(all.size() * T * Kp * sizeof(int32_t))) {
-        err = "no pinned memory for the rows of the experts in RAM";
-        return false;
-    }
-    CK(hmalloc((void**) &E.h_cnt, all.size() * (size_t) ne * 4, cudaHostAllocDefault));
-    E.acts = (uint8_t*) heap_new(T * C::kNativeActBytes + 64);
-    if (staging) {
-        E.cst = stream_new();
-        CK(dmalloc(&E.stage[0], staging));
-        CK(cudaMemset(E.stage[0], 0, staging));
-        E.stage[1] = E.stage[0] + stage_one;
-        E.stage_bytes = staging;
-        for (int b = 0; b < 2; ++b) {
-            E.ev_copy[b] = event_new();
-            E.ev_used[b] = event_new();
-            CK(cudaEventRecord(E.ev_used[b], E.st));
-        }
-    }
-    E.pool = std::make_unique<C::ExpertPool>(threads);
-    E.host_pin = std::make_unique<C::HostPin>(C::CorePlacement(false).host());
-    CK(cudaDeviceSynchronize());
-    if (mtp_only)
-        std::fprintf(stderr,
-                     "lamina: every main layer's routed experts in VRAM (%.2f GiB); the MTP block's: %d of "
-                     "%lld in VRAM, the rest on the CPU pool (its drafts only); %.1f s\n",
-                     (double) total_main / (1 << 30), S, (long long) ne, ms_since(t0) / 1000.0);
-    else
-        std::fprintf(
-            stderr,
-            "lamina: hybrid experts: %d of %lld per layer in VRAM (%.2f GiB), all %.2f GiB in %s host "
-            "memory, the rest of a batch of <= %d rows on %d CPU threads, bigger prompt chunks streamed (%.2f GiB "
-            "staging); %.1f s\n",
-            S, (long long) ne, (double) S * per_slot / (1 << 30), (double) host / (1 << 30),
-            pinned ? "pinned" : "pageable", E.hybrid_t, E.pool->threads(), (double) staging / (1 << 30),
-            ms_since(t0) / 1000.0);
+    if (!lamina::core::upload_parallel(jobs, "the routed experts' upload", err)) return false;
+    size_t in_vram = 0;
+    for (const Layer* L : all) in_vram += (size_t) L->ex.on_card * L->ex.stride;
+    std::fprintf(stderr, "lamina: %s in VRAM (%.2f GiB) in %.1f s\n",
+                 fits       ? "every routed expert"
+                 : mtp_only ? "every main layer's routed experts"
+                            : "a part of each layer's routed experts",
+                 (double) in_vram / kGiB, ms_since(t0) / 1000.0);
+    for (size_t l = E.l0; l < E.l1; ++l)
+        if (m.layers[l].ex.split()) E.ram.add((int) l, 0, m.layers[l].ex, m.layers[l].L);
+    if (E.lst == &E && m.has_mtp && m.mtp.ex.split()) E.ram.add((int) m.layers.size(), 0, m.mtp.ex, m.mtp.L, true);
+    E.ram.start(o.ram, {E.dev}, {E.st}, (int) m.g.n_embd, (int) m.top_k, Engine::kVerify);
     return true;
 }
 

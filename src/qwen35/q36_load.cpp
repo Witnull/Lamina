@@ -91,10 +91,10 @@ uint64_t buffer_bytes_per_row(const Model& m) {
 /// share): a layer's tensors, the attention layers' K / V at `ctx` cells; the first stage's the embedding, the last's
 /// the head and the MTP block) but a layer for each later stage, and the last the rest.  On those GPUs the layers are
 /// then shared by the GPUs' speeds, as far as each holds them (lamina/core/layer_split.hpp's timed_stages). A model
-/// with experts that no split holds runs on the first GPU alone (hybrid). `ctx_auto` (--max-context auto): `ctx`
-/// becomes the file's trained context where the GPUs hold it, else the longest they do in steps of kCtxStep, one GPU's
-/// too (the hybrid mode: at most kCtxDefault; --layer-split: the trained one). `lora`: the adapters' bytes per block
-/// (the MTP block at n_layers), the head's at n_layers + 1.
+/// with experts that no split holds runs on the first GPU alone (some of them in RAM). `ctx_auto` (--max-context auto):
+/// `ctx` becomes the file's trained context where the GPUs hold it, else the longest they do in steps of kCtxStep, one
+/// GPU's too (with experts in RAM: at most kCtxDefault; --layer-split: the trained one). `lora`: the adapters' bytes
+/// per block (the MTP block at n_layers), the head's at n_layers + 1.
 bool plan_stages(Model& m, const lamina::GgufModel& gm, const std::vector<int>& devs, const std::vector<int>& split,
                  int& ctx, bool ctx_auto, int chunk, const std::vector<uint64_t>& lora, std::string& err) {
     const auto& g = m.g;
@@ -526,7 +526,7 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, co
     auto L = [](int64_t l, const char* s) { return "blk." + std::to_string(l) + "." + s; };
     m.layers.resize((size_t) g.n_layers);
     // the MTP block whenever the file has one, with or without drafts (--drafts-per-step): the VRAM it takes is then
-    // the same either way, so the hybrid mode's slot tables - and with them the greedy text - do not depend on drafts
+    // the same either way, so which experts lie in RAM - and with it the greedy text - does not depend on drafts
     (void) want_mtp;
     m.has_mtp = g.n_mtp_layers > 0;
     for (int64_t l = 0; l < g.n_layers + (m.has_mtp ? 1 : 0); ++l) {
@@ -579,7 +579,8 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, co
         y.L = K::native_expert_layout((int) tg->type, (int) td->type, g.n_embd, g.n_ff);
         const size_t gsz = (size_t) g.n_ff * y.L.gu_row, dsz = (size_t) g.n_embd * y.L.d_row;
         // a stride in whole blocks of both parts' types (MMQ steps over the experts by blocks), 16-byte aligned
-        y.stride = lamina::core::expert_stride(y.L.gu_type, y.L.d_type, y.L.bytes, lamina::core::kExpertAlign);
+        y.ex.stride = lamina::core::expert_stride(y.L.gu_type, y.L.d_type, y.L.bytes, lamina::core::kExpertAlign);
+        y.ex.n = (int) g.n_expert;
         y.src_g = gm.shard(sg).tensor_data(*tg);
         y.src_u = gm.shard(su).tensor_data(*tu);
         y.src_d = gm.shard(sd).tensor_data(*td);

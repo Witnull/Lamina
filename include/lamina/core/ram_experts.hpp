@@ -1,5 +1,5 @@
 // include/lamina/core/ram_experts.hpp - the MoE layers whose routed experts lie partly on their cards and partly in
-// pinned RAM (ExpertStore::split), for the paths that split their layers over GPUs (Gemma 4, NemoChonk).
+// pinned RAM (ExpertStore::split), on the paths of Gemma 4, NemoChonk and Qwen3.6.
 //
 // WHICH EXPERTS ARE ON THE CARD.  A text uses a layer's experts very unevenly: half of them take over nine tenths of
 // its picks.  So every layer of a card keeps the same number there and the picks of the text read so far decide which:

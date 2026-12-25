@@ -18,9 +18,9 @@ uint32_t load(const uint32_t* p) { return *(const volatile uint32_t*) p; }
 
 }   // namespace
 
-bool HostDoor::make(size_t rows, size_t outs, int n_in, cudaStream_t st) {
-    const size_t row = (size_t) n_in * sizeof(float);
-    if (!rows_.alloc(rows * row, kMapped) || !out_.alloc(outs * row, kMapped) ||
+bool HostDoor::make(size_t rows, int n_in, cudaStream_t st) {
+    const size_t bytes = rows * (size_t) n_in * sizeof(float);
+    if (!rows_.alloc(bytes, kMapped) || !out_.alloc(bytes, kMapped) ||
         !flags_.alloc(2 * kFlagWords * sizeof(uint32_t), kMapped))
         return false;
     st_ = st;

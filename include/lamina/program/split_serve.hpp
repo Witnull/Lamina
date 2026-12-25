@@ -24,6 +24,7 @@
 #include "lamina/core/warm_up.hpp"
 #include "lamina/program/gpu_cards.hpp"
 #include "lamina/program/head_sampler.hpp"
+#include "lamina/program/ram_flags.hpp"
 #include "lamina/program/read_share.hpp"
 #include "lamina/program/sampling.hpp"
 #include "lamina/program/serve_io.hpp"
@@ -82,20 +83,8 @@ struct SplitArgs {
         else if (a == "--batch" || a == "--slots")
             sessions = std::clamp(std::atoi(next()), 1, lamina::core::kMostSessions);
         else if (a == "--park-vram") park_vram = std::atoi(next()) != 0;
-        else if (a == "--ram-experts") ram.run = ram_run(next());
-        else if (a == "--ram-moves") ram.moves = std::atoi(next()) != 0;
-        else if (a == "--ram-stream") ram.stream = std::atoi(next()) != 0;
-        else if (a == "--pool-workers") ram.workers = std::max(0, std::atoi(next()));
-        else return false;
+        else return parse_ram_flag(ram, a, next);
         return true;
-    }
-    static lamina::core::RamRun ram_run(const std::string& v) {
-        using lamina::core::RamRun;
-        if (v == "auto") return RamRun::Auto;
-        if (v == "cpu") return RamRun::Cpu;
-        if (v == "gpu") return RamRun::Card;
-        std::fprintf(stderr, "lamina: --ram-experts takes auto, cpu or gpu, not '%s'\n", v.c_str());
-        throw lamina::core::Fatal{2};
     }
     /// The locks of the cards the plan took (`devs`, by stage) that --stage-clocks gives one, in `gc` (each tried
     /// once now: one the driver refuses leaves its card at the driver's clocks, said on the console).  A card that

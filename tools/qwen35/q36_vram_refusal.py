@@ -2,7 +2,7 @@
 
 Starts the engine (--serve) with demanding configurations (many slots, a long context, every expert asked for as a slot) and
 checks that each start either reaches READY or exits 1 with one of the engine's own refusals ("not enough VRAM for N slots ...",
-"not enough VRAM left for the hybrid experts' buffers and slots ...") - never a bare cudaMalloc failure.  On a card that holds
+"not enough VRAM left for the experts ...") - never a bare cudaMalloc failure.  On a card that holds
 every configuration the check only reports that they started.  The engine is stopped right after READY.
 
   python q36_vram_refusal.py --exe build/lamina-q36 --model Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf
@@ -16,7 +16,7 @@ CONFIGS = [
     ["--max-context", "32768", "--batch", "8"],
     ["--max-context", "131072", "--batch", "8"],
 ]
-CLEAR = ("not enough VRAM for", "not enough VRAM left for the hybrid experts")
+CLEAR = ("not enough VRAM for", "not enough VRAM left for the experts")
 RAW = ("cudaMalloc", "hipMalloc", "out of memory")
 
 

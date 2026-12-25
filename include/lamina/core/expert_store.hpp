@@ -1,5 +1,5 @@
-// include/lamina/core/expert_store.hpp - where a MoE layer's routed experts lie on the paths that split their layers
-// over GPUs (Gemma 4, NemoChonk): on the layer's card, or some of them in pinned RAM (core/ram_experts.hpp).
+// include/lamina/core/expert_store.hpp - where a MoE layer's routed experts lie on the paths of Gemma 4, NemoChonk and
+// Qwen3.6: on the layer's card, or some of them in pinned RAM (core/ram_experts.hpp).
 #pragma once
 
 #include "lamina/artifact/ggml_type.hpp"

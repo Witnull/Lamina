@@ -110,8 +110,7 @@ The server builds a config for the file and says in its window what it took:
   from the projector, the picture encoded: 0.3-0.6 s on an RTX 3090; Hy4-flash's pictures of up to ~4,100 rows 1-3 s)
   where the CPU takes 8-10 s. What the engine lends: Qwen3.8-Flash-Next the last slots of a card's expert cache, as a
   prompt's buffers take them (their experts are copied back after, ~0.1 s); Hy4-flash a part of its main GPU's expert
-  slots; Qwen3.6-35B-A3B and Qwen3.8-27B the buffers a prompt's experts are streamed through where the experts do not
-  all fit the GPUs, else VRAM they leave free (a layer split keeps the encoder's ~1 GB free on the main GPU); Inkling
+  slots; Qwen3.6-35B-A3B and Qwen3.8-27B VRAM they leave free (the encoder's ~1 GB on the main GPU); Inkling
   2 Mini VRAM its context leaves free for the loan from the start, or what its experts give up where they are in
   RAM; Gemma 4 and Mistral 5 Nano none (the encoder keeps VRAM of its own: [Gemma 4](#gemma-4),
   [Mistral 5 Nano](#mistral-5-nano)). A picture
@@ -121,8 +120,8 @@ The server builds a config for the file and says in its window what it took:
   projector's size and 0.1-0.3 GB of buffers: 0.7 GB with Lamina's Q8_0 projector, 1.0 GB with an F16 one, 1.2 GB
   with Hy4-flash's) and encodes such a picture in 0.2 s, on a card besides the main one: the one with the least VRAM
   that drives no display, else any, else the main one; `--vision-cuda-device <UUID>` names another (`nvidia-smi -L`
-  lists the UUIDs). On one RTX 3090 that kept VRAM costs Qwen3.6-35B-A3B 13 of the 212 experts a layer the card holds,
-  2-4% of its generation speed and 17% of its prompts'. `--no-vision-gpu`: the encoder on the CPU alone. `--mmproj
+  lists the UUIDs). On one RTX 3090 Qwen3.6-35B-A3B holds 216 of its 256 experts a layer either way, 231 without
+  pictures. `--no-vision-gpu`: the encoder on the CPU alone. `--mmproj
   FILE` names a projector, `--no-mmproj` leaves pictures out; without a projector or the encoder the window says why
   there are none. For Qwen3.8-Flash-Next, download Lamina's Q8_0 projector into the model's folder:
   `mmproj-Qwen3.8-Flash-Next-Q8_0.gguf` (0.6 GB, ISTA-DASLab's BF16 one in Q8_0), in
@@ -466,10 +465,11 @@ peer access](#the-gpus-peer-access)). A prompt of several chunks (`--prefill`: 2
 the development PC's RTX 5070 Ti and RTX 3090, 2.8% sooner there, the same over two RTX 3090s) runs on the GPUs at
 once: the first takes the next chunk while the second runs this one. Split, every Qwen3.6 expert is in VRAM and
 none takes RAM: on the
-development PC, over the RTX 3090 and the RTX 5070 Ti (~4.7 GiB on the second), it generates 1.3-1.4x as fast and
-reads prompts 1.7-3.7x as fast as on the 3090 alone ([COMPARISON.md](COMPARISON.md#qwen36-35b-a3b)). Where no split
-holds every expert, or on one GPU, the main GPU keeps the experts that fit in its VRAM and the CPU computes the rest:
-on a 24 GB GPU 212 of 256 a layer at the example's 65,536 cells, every one at 8,192 (`--context` sets another).
+development PC, over the RTX 3090 and the RTX 5070 Ti (~4.7 GiB on the second), it generates 1.2-1.4x as fast and
+reads prompts 1.3-1.5x as fast as on the 3090 alone ([COMPARISON.md](COMPARISON.md#qwen36-35b-a3b)). Where no split
+holds every expert, or on one GPU, the main GPU keeps the experts that fit in its VRAM and RAM holds the rest
+([Experts in RAM](#experts-in-ram)): on a 24 GB GPU 231 of 256 a layer stay in VRAM at the example's 65,536 cells
+(216 beside the image encoder), 1.8 GiB in RAM, and every one fits at 8,192 (`--context` sets another).
 Qwen3.8-27B's example takes the longest context its GPUs hold (`--max-context auto`), split over the fewest that
 hold the most: its full 262,144 cells with K and V in q8_0 take ~36 GB of VRAM (on the development PC the 5070 Ti first with 25 layers, then the 3090 with 39 and the head:
 [COMPARISON.md](COMPARISON.md#qwen38-27b)).
@@ -606,7 +606,7 @@ next chunk while the one after it runs this one): the 31B over two RTX 3090s rea
 737 a chunk at a time, and over an RTX 3090 and an RTX 5070 Ti, which takes half of the layers, at 1,420 (BF16 experts still wait for the host at each layer). A split gives one card's numbers, but for
 the rounding of the 26B-A4B's experts in prompts; spread so, the 31B's Q8_0 over three cards decoded 14% faster than
 with each card filled in turn. Where the cards do not hold the 26B-A4B at those
-cells, each of its layers keeps part of its experts in pinned RAM ([below](#experts-in-ram-on-gemma-4-and-mistral-5-nano)):
+cells, each of its layers keeps part of its experts in pinned RAM ([below](#experts-in-ram)):
 on a 12 GB card's stand-in 59-67 of 128, thinking at 275 tok/s on an RTX 5070 Ti and 249 on an RTX 3090 on a PCIe 4.0 x4
 link ([COMPARISON.md](COMPARISON.md#gemma-4)). E2B's and E4B's per-layer inputs' table (1.2 and
 1.5 GiB; Google's, in Q6_K, 1.8 and 2.2) stays in pinned RAM, a row a token read across the bus, as fast as from VRAM,
@@ -663,7 +663,7 @@ Each card reuses one workspace for the parts of a layer that run in sequence. A 
 that do not read each other's results at once, the shared expert beside the routed ones among them.
 
 Where the cards do not hold a file at 32,768 tokens of context (or at `--max-context`), each MoE layer keeps part of its
-experts in pinned RAM ([below](#experts-in-ram-on-gemma-4-and-mistral-5-nano)). The MXFP4_MOE then thinks at 105 tok/s on
+experts in pinned RAM ([below](#experts-in-ram)). The MXFP4_MOE then thinks at 105 tok/s on
 two 24 GB cards and at 64 on one card of 24 or 16 GB, all with drafts; the 59 GB Q4_K_M on the three cards above,
 without drafts, at 106. With experts in RAM the model drafts one token a step
 (`--drafts-per-step N` another number): a further draft's rows use further experts there.
@@ -702,9 +702,9 @@ equal cards it reads prompts 5% slower and answers 14-16% faster. `--layer-split
 dense parts' layers a card, such as `20,20`, or `28,12,0` where the third card computes experts alone; each card with
 layers takes buffers of its own. `lamina check` shows the split, the shares and the context.
 
-## Experts in RAM on Gemma 4 and Mistral 5 Nano
+## Experts in RAM
 
-Where the config's cards do not hold Gemma 4 26B-A4B or Mistral 5 Nano, every MoE layer keeps as many of its experts on
+Where the config's cards do not hold Gemma 4 26B-A4B or Mistral 5 Nano, or one card Qwen3.6-35B-A3B, every MoE layer keeps as many of its experts on
 its card as fit, the same number each, and the rest in pinned RAM. The cards' ones follow the text: the engine counts
 the experts each token uses, the counts fading over the last thousands of tokens, and an expert in RAM used often
 enough to pay for the copy takes the place of the least used one on the card, during a prompt and every 32 tokens of
@@ -717,7 +717,7 @@ the card copies the missing experts into a small part of its VRAM and computes t
 shared so that both finish together. Several cards that keep at least three quarters of the experts read a long
 prompt otherwise: each copies all of a layer's experts in RAM across its link ahead of the layer, and as none waits
 for the CPU the cards work on different chunks at once (`--ram-stream 0` leaves that VRAM to more experts). The chunks
-are 2,048 rows on Gemma 4 and 4,096 on Mistral 5 Nano (`--prefill N`:
+are 2,048 rows on Gemma 4 and Qwen3.6 and 4,096 on Mistral 5 Nano (`--prefill N`:
 larger chunks read long prompts faster and leave less VRAM for experts). An answer can differ from one computed with
 every expert on the card in the last digits, so at a near tie in its text; `--ram-moves 0` keeps the experts where the
 load placed them, for comparisons. `lamina check` says how many experts of which layers stay in RAM.
