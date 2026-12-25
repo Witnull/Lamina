@@ -92,7 +92,7 @@ public:
 
     /// The next line, waited for; false once the input has ended with no line queued
     bool next(std::string& line);
-    /// The same, `idle`'s steps run first while no line is queued (each returns whether work is left)
+    /// The same, `idle`'s steps (where set) run first while no line is queued (each returns whether work is left)
     bool next(std::string& line, const std::function<bool()>& idle);
     /// The next line where one is queued, else false at once
     bool poll(std::string& line);

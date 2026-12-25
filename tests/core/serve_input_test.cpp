@@ -1,15 +1,17 @@
 // tests/core/serve_input_test.cpp - the serve loop's input (program/serve_io.hpp, ServeInput): a STOP read while a
 // request's line waits in the queue is that request's at its start; one read before the line, between requests, is
 // stale; a line taken out of turn changes neither. The batch slots' lines: a request line's start, BSTOPs out of
-// turn, the slots' windows between the lines and after the input's end. CPU only.
+// turn, the slots' windows between the lines and after the input's end, a loop without idle steps. CPU only.
 #include "lamina/program/serve_io.hpp"
 
+#include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <deque>
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 using lamina::program::ServeInput;
@@ -139,6 +141,17 @@ int main() {
         };
         check(lamina::program::serve_lines(in, lines) == 0 && ran[0] == 5 && ran[1] == 1,
               "slot 0 decodes to its end past the input's, slot 1 until its BSTOP");
+    }
+    {   // a loop without idle steps, at an input that ends while it waits
+        Script script;
+        read_from(script);
+        ServeInput in(false);
+        std::thread late([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            script.end();
+        });
+        check(lamina::program::serve_lines(in, {}) == 0, "no idle steps: the loop waits for the input's end");
+        late.join();
     }
     std::printf("serve_input_test: %s\n", g_fail ? "FAIL" : "PASS");
     return g_fail ? 1 : 0;

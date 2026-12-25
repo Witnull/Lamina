@@ -99,7 +99,7 @@ bool ServeInput::next(std::string& line) {
 }
 
 bool ServeInput::next(std::string& line, const std::function<bool()>& idle) {
-    while (!ready() && idle()) {}
+    while (idle && !ready() && idle()) {}
     return next(line);
 }
 
