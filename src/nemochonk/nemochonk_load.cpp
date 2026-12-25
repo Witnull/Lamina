@@ -254,6 +254,7 @@ lamina::core::ExpertAsk expert_ask(const lamina::GgufModel& gm, const lamina::Gg
     ask.ctx = where.ctx;
     ask.grain = kCellGrain;
     ask.most = g.n_ctx;
+    ask.ample = kAmpleCells;
     ask.bytes = [&m, rows, b = split_bytes(gm, mtp_file, m, where, where.expert_chunk, devs, true)](
                     const lamina::core::DenseCards& on) {
         lamina::core::RamSplit placed = b;
@@ -347,7 +348,7 @@ bool plan_experts(const lamina::GgufModel& gm, const lamina::GgufModel* mtp_file
 /// --expert-split auto, once the layers' split is planned (`ends` its stages, none: it holds no split; `cells` its
 /// context, `in_ram`: with experts in RAM): the split by experts in its place over as many GPUs, over all of them
 /// where it kept experts in RAM or found no stages, if they hold that context (of a split with experts in RAM: up to
-/// kRamPlanCells)
+/// kRamPlanCells) or kAmpleCells
 bool experts_instead(const lamina::GgufModel& gm, const lamina::GgufModel* mtp_file, Model& m, const Placement& where,
                      const std::vector<int>& devs, size_t ends, int64_t cells, bool in_ram) {
     if (where.by != lamina::core::SplitBy::Auto || !where.split.empty() || devs.size() < 2) return false;

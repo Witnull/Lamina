@@ -684,7 +684,8 @@ of the MXFP4_MOE with the MTP block) and holds the context, and each layer's 512
 compute their shares at the same time and exchange only the experts' small rows. Cards about as fast as the fastest
 share the dense parts evenly, so that a long prompt keeps all of them busy: the first one takes the last layers, the
 head and the MTP block. A card's speed is its CUDA cores times its highest clock, as the driver gives them; where it
-does not, or where the split by experts would shorten the context, the layers are split.
+does not, or where the split by experts would leave a context shorter than whole layers do and than 262,144 tokens, the
+layers are split.
 
 | Cards, file | Split | 16K prompt (t/s) | next 47K | a step of the answer after it (ms) |
 |---|---|---:|---:|---:|

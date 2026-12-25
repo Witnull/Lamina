@@ -1430,6 +1430,7 @@ core::ExpertAsk ModelReport::expert_ask(SplitPlan p) const {
     ask.ctx = p.set.empty() ? 0 : std::atoll(p.set.c_str());
     ask.grain = p.grain;
     ask.most = (int64_t) whole;
+    ask.ample = nemochonk::kAmpleCells;
     ask.bytes = [b = p.split](const core::DenseCards& dense) {
         core::RamSplit placed = b;
         placed.room = core::in_order(b.room, dense.order);

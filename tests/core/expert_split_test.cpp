@@ -147,6 +147,13 @@ void plans() {
     check(p.on.dense.count() == 2 && p.cells == 80, "the longest context: shared where that is no shorter");
     p = ask({1, 1}, {200, 200}, 0, 20).fastest();
     check(p.on.dense.count() == 1 && p.cells == 70, "... else on one card, whose buffers are the only ones");
+    ExpertAsk ample = ask({1, 1}, {200, 200}, 0, 20);
+    ample.ample = 60;
+    p = ample.fastest();
+    check(p.on.dense.count() == 2 && p.cells == 60, "... shared too where that context is ample");
+    check(ample.in_place_of_layers(1000).cells == 60, "... and in place of a split by layers with a longer one");
+    ample.ample = 61;
+    check(ample.fastest().on.dense.count() == 1 && ample.in_place_of_layers(1000).held.empty(), "... not below it");
     p = ask({1, 1}, {140, 200}, 30, 80).fastest();
     check(p.held.empty(), "a context they do not hold: none");
     p = ask({1, 2}, {200, 160}, 10, 20).fastest();

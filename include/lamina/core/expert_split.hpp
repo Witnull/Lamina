@@ -171,12 +171,13 @@ struct ExpertPlan {
 };
 
 /// What an expert split is planned for: its GPUs' speeds, the model's layers, the split's bytes over some cards
-/// (`bytes`), the context asked for (0: the longest up to `most`, in steps of `grain`)
+/// (`bytes`), the context asked for (0: the longest up to `most`, in steps of `grain`; one of `ample` cells is not made
+/// longer at the cost of speed)
 struct ExpertAsk {
     std::vector<double> speed;
     int n_layers = 0;
     std::function<ExpertSplit(const DenseCards&)> bytes;
-    int64_t ctx = 0, grain = 1, most = 0;
+    int64_t ctx = 0, grain = 1, most = 0, ample = INT64_MAX;
 
     ExpertPlan plan(DenseCards on) const {
         ExpertPlan p;
@@ -191,17 +192,18 @@ struct ExpertAsk {
         return p;
     }
     /// --expert-split 1 without --layer-split: the dense parts shared by the fastest cards, or on one of them where
-    /// that holds a longer context
+    /// that holds a longer context and they hold no ample one
     ExpertPlan fastest() const {
         ExpertPlan one = plan(fastest_cards(speed, n_layers, false)), even = plan(fastest_cards(speed, n_layers, true));
-        return even.held.empty() || (!one.held.empty() && one.cells > even.cells) ? one : even;
+        const bool shorter = even.cells < std::min(one.cells, ample);
+        return even.held.empty() || (!one.held.empty() && shorter) ? one : even;
     }
     /// --expert-split auto: the dense parts shared by the fastest cards, where they hold `cells`, the context a split
-    /// by layers has; an ExpertPlan that holds nothing: the layers are split
+    /// by layers has, or an ample one; an ExpertPlan that holds nothing: the layers are split
     ExpertPlan in_place_of_layers(int64_t cells) const {
         if (speed.size() < 2 || speed.size() > kExpertSplitCards || !speeds_known(speed)) return {};
         ExpertPlan p = plan(fastest_cards(speed, n_layers, true));
-        return p.cells < cells ? ExpertPlan{} : p;
+        return p.cells < std::min(cells, ample) ? ExpertPlan{} : p;
     }
 };
 
