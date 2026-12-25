@@ -316,11 +316,11 @@ server's API, greedy, the prompt cache off.
 
 | | llama.cpp, 3090 | llama.cpp, both GPUs | Lamina, 3090 | Lamina, both GPUs |
 |---|---|---|---|---|
-| Generation: code, 28-token prompt (t/s) | 179.3 | 214.4 | 258.0 | 367.0 |
-| Generation: thinking (3,000 tokens) | 181.5 | 196.8 | 249.6 | 316.5 |
-| Edit: prompt / generation (t/s) | 3,268 / 227.8 | 3,700 / 238.6 | 1,511 / 447.8* | 6,827 / 623.4* |
-| 16K-token prompt / generation after it (t/s) | 3,847 / 165.4 | 4,431 / 183.8 | 2,529 / 204.4 | 6,959 / 266.4 |
-| 32K-token prompt / generation after it (t/s) | 3,520 / 146.5 | 4,055 / 154.3 | 2,445 / 159.2 | 6,054 / 214.3 |
+| Generation: code, 28-token prompt (t/s) | 179.3 | 214.4 | 262.3 | 367.0 |
+| Generation: thinking (3,000 tokens) | 181.5 | 196.8 | 250.3 | 316.5 |
+| Edit: prompt / generation (t/s) | 3,268 / 227.8 | 3,700 / 238.6 | 1,847 / 446.3* | 6,827 / 623.4* |
+| 16K-token prompt / generation after it (t/s) | 3,847 / 165.4 | 4,431 / 183.8 | 3,723 / 205.2 | 6,959 / 266.4 |
+| 32K-token prompt / generation after it (t/s) | 3,520 / 146.5 | 4,055 / 154.3 | 3,626 / 160.0 | 6,054 / 214.3 |
 
 The path keeps K and V in fp16 (~22 KB a cell). On the 3090 alone, at 65,536 cells, 217 of the 256 experts a layer fit
 and the CPU computes the routed entries of the rest, within the window's graph. Split, every expert is in VRAM, and after a 32K-token prompt

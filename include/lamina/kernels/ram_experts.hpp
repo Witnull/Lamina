@@ -44,6 +44,10 @@ void ram_publish_rows(const float* x, const int32_t* tok, int n, int n_in, const
 void ram_stage(const unsigned long long* grp_ptr, const int32_t* n_groups, size_t blob, uint8_t* stage, int cap,
                unsigned long long* staged, void* stream);
 
+/// The experts of a layer that have slots, each at its id's place in the card's `stage`: blob e (`blob` bytes, a
+/// multiple of 16, aligned to it) from slots + slot_of[e] blob to stage + e blob, e < n (slot_of[e] < 0: left as it is)
+void ram_gather_held(const uint8_t* slots, const int32_t* slot_of, int n, size_t blob, uint8_t* stage, void* stream);
+
 /// The n picks counted: uses[id] += 1 each
 void ram_count(const int32_t* ids, int64_t n, int32_t* uses, void* stream);
 /// out[i] = table[ids[i]] for n picks (`out` may be `ids`)

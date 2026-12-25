@@ -378,6 +378,7 @@ struct Engine {
     std::map<cudaGraphExec_t, std::vector<HostPart>> host_parts;
     uint8_t* stage[2] = {};   // a streamed prompt's staging buffers: one block (stage_bytes), the second half way in
     size_t stage_bytes = 0;
+    bool hblobs_pinned = false;   // the experts' RAM (Layer::hblobs)
     /// A batch of T rows streams its hybrid layers' experts through the staging buffers for MMQ: a prompt chunk past
     /// hybrid_t rows.  Every other batch - a decode step, a verify window, the batch slots' window (kVerify rows at
     /// most) - runs them from the VRAM slots and the CPU pool and leaves the staging buffers alone, which is what

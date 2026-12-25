@@ -3,6 +3,7 @@
 // the drafts' host part, the conversation cache's state; the experts' placement (place_experts).
 #include "q36_engine.hpp"
 #include "lamina/core/device_memory.hpp"
+#include "lamina/core/expert_cache.hpp"
 #include "lamina/core/state_copy.hpp"
 
 namespace lamina::qwen35 {
@@ -617,36 +618,30 @@ void Engine::stream_begin(const std::vector<int>& seq) {
 }
 
 void Engine::stream_kick(int i) {   // the i-th layer of the sequence into staging buffer i % 2, after its last reader
-    const int b = i % 2;
-    const Layer& L = layer_at(stream_seq[(size_t) i]);
+    const int b = i % 2, ne = (int) m->g.n_expert;
+    const size_t li = (size_t) stream_seq[(size_t) i];
+    const Layer& L = layer_at((int) li);
+    const Hy& H = hy[li];
     CK(cudaStreamWaitEvent(cst, ev_used[b], 0));
-    // the experts with a VRAM slot come from it (device to device, at VRAM speed), only the others over PCIe; runs
-    // of consecutive experts from the same source in one copy each
-    const int ne = (int) m->g.n_expert;
-    const Hy& H = hy[(size_t) stream_seq[(size_t) i]];
-    // fewer than half the experts resident (a 12 GB card): the one whole-layer copy is faster than many small ones
-    // (RTX 3060, UD-Q4_K_XL at 37 of 256: pp2048 1970 whole vs 1540 in runs)
-    if (2 * L.n_slots < ne) {
-        CK(cudaMemcpyAsync(stage[b], L.hblobs, L.stride * (size_t) ne, cudaMemcpyHostToDevice, cst));
-    } else {
-        for (int ea = 0; ea < ne;) {
-            const bool held = H.slot_of[(size_t) ea] >= 0;
-            int eb = ea + 1;
-            if (held)   // consecutive slots holding consecutive experts
-                while (eb < ne && H.slot_of[(size_t) eb] == H.slot_of[(size_t) eb - 1] + 1) ++eb;
-            else
-                while (eb < ne && H.slot_of[(size_t) eb] < 0) ++eb;
-            const size_t n = (size_t) (eb - ea) * L.stride;
-            if (held)
-                CK(cudaMemcpyAsync(stage[b] + (size_t) ea * L.stride,
-                                   L.blobs + (size_t) H.slot_of[(size_t) ea] * L.stride, n, cudaMemcpyDeviceToDevice,
-                                   cst));
-            else
-                CK(cudaMemcpyAsync(stage[b] + (size_t) ea * L.stride, L.hblobs + (size_t) ea * L.stride, n,
-                                   cudaMemcpyHostToDevice, cst));
-            ea = eb;
+    // the experts with a slot in one launch, however the answers before have scattered them over the slots; the others
+    // over PCIe, a run of consecutive ones a copy
+    K::ram_gather_held(L.blobs, H.slot_of_d, ne, L.stride, stage[b], cst);
+    std::vector<void*> to;
+    std::vector<const void*> from;
+    std::vector<size_t> bytes;
+    for (int e = 0; e < ne; ++e) {
+        if (H.slot_of[(size_t) e] >= 0) continue;
+        const size_t at = (size_t) e * L.stride;
+        if (e > 0 && H.slot_of[(size_t) e - 1] < 0) {
+            bytes.back() += L.stride;
+            continue;
         }
+        to.push_back(stage[b] + at);
+        from.push_back(L.hblobs + at);
+        bytes.push_back(L.stride);
     }
+    if (!lamina::core::copy_runs(to.data(), from.data(), bytes.data(), to.size(), hblobs_pinned, cst))
+        CK(cudaGetLastError());
     CK(cudaEventRecord(ev_copy[b], cst));
 }
 
@@ -1514,7 +1509,8 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
                                                              "GPUs through --second-gpu, a shorter --max-context)"));
     }
     uint8_t* arena = nullptr;
-    bool pinned = hmalloc((void**) &arena, host, cudaHostAllocDefault) == cudaSuccess;
+    const bool pinned = hmalloc((void**) &arena, host, cudaHostAllocDefault) == cudaSuccess;
+    E.hblobs_pinned = pinned;
     if (!pinned) {
         (void) cudaGetLastError();
         arena = (uint8_t*) heap_new(host);
