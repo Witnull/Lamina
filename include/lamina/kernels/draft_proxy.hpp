@@ -10,8 +10,8 @@
 
 namespace lamina::kernels {
 
-/// The rows a draft picks among, as the head's product reads them: Q6_K, Q5_K, Q8_0 or Q4_0 (native_mmvq's logits from
-/// the q8_1 column) or BF16 (bf16_gemv_fp32_mmvf_multi's from the FP32 one)
+/// The rows a draft picks among, as the head's product reads them: Q6_K, Q5_K, Q4_K, IQ4_XS, IQ3_S, Q8_0 or Q4_0
+/// (native_mmvq's logits from the q8_1 column) or BF16 (bf16_gemv_fp32_mmvf_multi's from the FP32 one)
 struct DraftRows {
     int type = -1;
     int n_in = 0;    ///< a row's values
@@ -25,7 +25,7 @@ struct DraftRows {
 /// Whether the copy has kernels for rows of `n_in` values of `ggml_type`
 bool draft_proxy_supported(int ggml_type, int n_in) noexcept;
 std::size_t draft_proxy_bytes(int64_t n_rows, int n_in);
-/// `rows` into the copy.
+/// `rows` into the copy, which is made when it returns.
 void draft_proxy_pack(const DraftRows& rows, void* proxy, void* stream);
 
 /// The argmax row of rows . x as its token, and its softmax probability over the rows.  `x`: the FP32 column, read by

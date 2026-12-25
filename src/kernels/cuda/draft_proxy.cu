@@ -2,10 +2,11 @@
 //
 // Built with --use_fast_math like native_mmvq.cu and native_bf16.cu, whose products the exact rescoring repeats (the
 // same thread-to-block mapping, sums in the same order: bitwise their logits).
+#include "iq_rows.cuh"
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/kernels/dp4a.hpp"
 #include "lamina/kernels/draft_proxy.hpp"
-#include "lamina/kernels/k_scales.hpp"
+#include "lamina/kernels/iq_kernels.hpp"
 #include "lamina/kernels/launch.hpp"
 #include "lamina/kernels/order_key.cuh"
 #include "lamina/kernels/q8_1_finite.hpp"
@@ -17,6 +18,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <type_traits>
@@ -24,8 +26,10 @@
 namespace lamina::kernels {
 namespace {
 
-constexpr int PER = 4;           // candidates a tile of 32 rows keeps
-constexpr float WINDOW = 8.0f;   // rescored: a copy score within this of the best one
+constexpr int PER = 4;                                 // candidates a tile of 32 rows keeps
+constexpr float WINDOW = 8.0f;                         // rescored: a copy score within this of the best one
+constexpr int64_t kPackBytes = 8 << 20;                // the floats of the rows packed at once
+constexpr int64_t kAnyRow = (int64_t) INT32_MAX + 1;   // (a head whose rows the caller names: every id is one)
 constexpr int RS_BLOCKS = 64, RS_T = 256, RS_W = RS_T / kWarpSize;   // the rescoring: a fixed 64-block grid
 static_assert(RS_BLOCKS == 2 * kWarpSize);   // the last block folds 2 * kWarpSize = RS_BLOCKS shares
 
@@ -56,6 +60,9 @@ template <class Fn> bool with_type(int type, Fn&& f) {
     switch (type) {
         case GgmlType::Q6_K: f(std::integral_constant<int, GgmlType::Q6_K>{}); return true;
         case GgmlType::Q5_K: f(std::integral_constant<int, GgmlType::Q5_K>{}); return true;
+        case GgmlType::Q4_K: f(std::integral_constant<int, GgmlType::Q4_K>{}); return true;
+        case GgmlType::IQ4_XS: f(std::integral_constant<int, GgmlType::IQ4_XS>{}); return true;
+        case GgmlType::IQ3_S: f(std::integral_constant<int, GgmlType::IQ3_S>{}); return true;
         case GgmlType::Q8_0: f(std::integral_constant<int, GgmlType::Q8_0>{}); return true;
         case GgmlType::Q4_0: f(std::integral_constant<int, GgmlType::Q4_0>{}); return true;
         case GgmlType::BF16: f(std::integral_constant<int, GgmlType::BF16>{}); return true;
@@ -65,12 +72,32 @@ template <class Fn> bool with_type(int type, Fn&& f) {
 
 int64_t tiles_of(int64_t n_rows) { return (n_rows + 31) / 32; }
 
+/// A row type's block
+template <int TYPE> struct RowBlock;
+template <> struct RowBlock<GgmlType::Q6_K> {
+    using type = block_q6_K;
+};
+template <> struct RowBlock<GgmlType::Q5_K> {
+    using type = block_q5_K;
+};
+template <> struct RowBlock<GgmlType::Q4_K> {
+    using type = block_q4_K;
+};
+template <> struct RowBlock<GgmlType::IQ4_XS> {
+    using type = block_iq4_xs;
+};
+template <> struct RowBlock<GgmlType::IQ3_S> {
+    using type = block_iq3_s;
+};
+template <> struct RowBlock<GgmlType::Q8_0> {
+    using type = block_q8_0;
+};
+template <> struct RowBlock<GgmlType::Q4_0> {
+    using type = block_q4_0;
+};
+template <int TYPE> constexpr bool kBlocksOf32 = TYPE == GgmlType::Q8_0 || TYPE == GgmlType::Q4_0;
 template <int K, int TYPE>
-constexpr size_t kRowBytes = TYPE == GgmlType::Q6_K   ? K / 256 * sizeof(block_q6_K)
-                             : TYPE == GgmlType::Q5_K ? K / 256 * sizeof(block_q5_K)
-                             : TYPE == GgmlType::Q8_0 ? K / 32 * sizeof(block_q8_0)
-                             : TYPE == GgmlType::Q4_0 ? K / 32 * sizeof(block_q4_0)
-                                                      : K * sizeof(uint16_t);
+constexpr size_t kRowBytes = (size_t) (K / (kBlocksOf32<TYPE> ? 32 : 256)) * sizeof(typename RowBlock<TYPE>::type);
 
 /// Where the copy's row r lies among the head's (`from`: DraftRows::at)
 __device__ __forceinline__ size_t head_row(const int32_t* from, int64_t r) {
@@ -80,68 +107,18 @@ __device__ __forceinline__ size_t head_row(const int32_t* from, int64_t r) {
 // ---- the copy: codes [tile][w4][lane] uint4 (two groups: 2 x 64 bits of 2-bit codes), then scales [tile][w4][lane]
 // uint32 (the two groups' halves).  A warp's 32 rows read 512 contiguous bytes.
 
-// group g's 32 weights of a Q6_K row, in ggml's dequantize_row_q6_K order
-__device__ void group_q6k(const uint8_t* row, int g, float* w) {
-    const block_q6_K* b = reinterpret_cast<const block_q6_K*>(row) + g / 8;
-    const int j = g % 8, h = j / 4, part = j % 4;
-    const uint8_t* ql = b->ql + 64 * h;
-    const uint8_t* qh = b->qh + 32 * h;
-    const int8_t* sc = b->scales + 8 * h;
-    const float d = __half2float(b->d);
-    for (int l = 0; l < 32; ++l) {
-        const int lo = (part & 1) ? ql[l + 32] : ql[l];
-        const int q = ((part & 2) ? (lo >> 4) : (lo & 0xF)) | (((qh[l] >> (2 * part)) & 3) << 4);
-        w[l] = d * (float) sc[l / 16 + 2 * part] * (float) (q - 32);
-    }
-}
-
-// ... and of a Q5_K row, in dequantize_row_q5_K's
-__device__ void group_q5k(const uint8_t* row, int g, float* w) {
-    const block_q5_K* b = reinterpret_cast<const block_q5_K*>(row) + g / 8;
-    const int j = g % 8;
-    float d, m;
-    scale_min_k4(j, b->scales, d, m);
-    const float2 dm = __half22float2(b->dm);
-    for (int l = 0; l < 32; ++l) {
-        const int lo = b->qs[32 * (j / 2) + l] >> (4 * (j & 1)) & 0xF;
-        w[l] = dm.x * d * (float) (lo | ((b->qh[l] >> j & 1) << 4)) - dm.y * m;
-    }
-}
-
-__device__ void group_q80(const uint8_t* row, int g, float* w) {
-    const block_q8_0* b = reinterpret_cast<const block_q8_0*>(row) + g;
-    const float d = __half2float(b->d);
-    for (int l = 0; l < 32; ++l) w[l] = d * (float) b->qs[l];
-}
-
-__device__ void group_q40(const uint8_t* row, int g, float* w) {
-    const block_q4_0* b = reinterpret_cast<const block_q4_0*>(row) + g;
-    const float d = __half2float(b->d);
-    for (int l = 0; l < 32; ++l) w[l] = d * (float) (((b->qs[l % 16] >> (l < 16 ? 0 : 4)) & 0xF) - 8);
-}
-
-__device__ void group_bf16(const uint8_t* row, int g, float* w) {
-    const uint16_t* b = reinterpret_cast<const uint16_t*>(row) + 32 * g;
-    for (int l = 0; l < 32; ++l) w[l] = f32_from_bf16(b[l]);
-}
-
-// One thread per (row, group): the group's weights at four levels (-1.5, -0.5, 0.5, 1.5) x a half scale, the scale
-// (of six) that leaves the least squared error
-template <int K, int TYPE>
-__global__ void pack_kernel(const uint8_t* __restrict__ rows, const int32_t* __restrict__ from, int64_t n,
-                            uint4* __restrict__ wq, uint16_t* __restrict__ sc) {
+// One thread per (row, group) of the copy's rows from row0 on, their weights in `rows`: the group's weights at four
+// levels (-1.5, -0.5, 0.5, 1.5) x a half scale, the scale (of six) that leaves the least squared error
+template <int K>
+__global__ void pack_kernel(const float* __restrict__ rows, int64_t row0, int64_t n, uint4* __restrict__ wq,
+                            uint16_t* __restrict__ sc) {
     constexpr int G = Row<K>::G, W4 = Row<K>::W4;
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n * G) return;
-    const int64_t row = i / G;
+    const int64_t row = row0 + i / G;
     const int g = (int) (i % G);
-    float w[32], amax = 1e-9f;
-    const uint8_t* at_row = rows + head_row(from, row) * kRowBytes<K, TYPE>;
-    if constexpr (TYPE == GgmlType::Q6_K) group_q6k(at_row, g, w);
-    else if constexpr (TYPE == GgmlType::Q5_K) group_q5k(at_row, g, w);
-    else if constexpr (TYPE == GgmlType::Q8_0) group_q80(at_row, g, w);
-    else if constexpr (TYPE == GgmlType::Q4_0) group_q40(at_row, g, w);
-    else group_bf16(at_row, g, w);
+    const float* w = rows + i * 32;
+    float amax = 1e-9f;
     for (int l = 0; l < 32; ++l) amax = fmaxf(amax, fabsf(w[l]));
     float best_s = amax / 1.5f, best_e = INFINITY;
     for (int t = 0; t < 6; ++t) {
@@ -288,21 +265,39 @@ template <int K> __device__ float q6k_row(const block_q6_K* __restrict__ w, cons
     return warp_sum(t);
 }
 
-// Q5_K (native_q5_k_mmvq_kernel: thread t's blocks t / 16 + 8k, ints 2 (t % 16))
-template <int K> __device__ float q5k_row(const block_q5_K* __restrict__ w, const BlockQ8_1* __restrict__ x, int lane) {
-    const int iqs = 2 * (lane % 16);
+// Q5_K, Q4_K and IQ4_XS (native_mmvq's kernels of VDR ints a call: with L = 32 / VDR threads a block, thread t's blocks
+// t / L + 128 / L k, ints VDR (t % L))
+template <int TYPE> constexpr int kVdr = TYPE == GgmlType::IQ4_XS ? 4 : 2;
+template <int K, int TYPE>
+__device__ float k_row(const typename RowBlock<TYPE>::type* __restrict__ w, const BlockQ8_1* __restrict__ x, int lane) {
+    constexpr int L = 32 / kVdr<TYPE>;
+    const int iqs = kVdr<TYPE> * (lane % L);
     float p[4];
 #pragma unroll
     for (int v = 0; v < 4; ++v) {
         float tmp = 0.0f;
-        for (int kbx = 2 * v + lane / 16; kbx < K / 256; kbx += 8)
-            tmp += vec_dot_q5_K_q8_1(w + kbx, x + kbx * 8, 0, iqs);
+        for (int kbx = kWarpSize / L * v + lane / L; kbx < K / 256; kbx += 4 * kWarpSize / L) {
+            if constexpr (TYPE == GgmlType::Q5_K) tmp += vec_dot_q5_K_q8_1(w + kbx, x + kbx * 8, 0, iqs);
+            else if constexpr (TYPE == GgmlType::Q4_K) tmp += vec_dot_q4_K_q8_1(w + kbx, x + kbx * 8, 0, iqs);
+            else tmp += vec_dot_iq4_xs_q8_1(w + kbx, x + kbx * 8, 0, iqs);
+        }
         p[v] = tmp;
     }
     float t = p[0];
 #pragma unroll
     for (int v = 1; v < 4; ++v) t += p[v];
     return warp_sum(t);
+}
+
+// IQ3_S (iq_mmvq's kernel, a warp a row), its codebook staged in shared memory
+template <int K>
+__device__ float grid_row(const uint8_t* __restrict__ w, const BlockQ8_1* __restrict__ x, int lane, const void* grid) {
+    using F = Fmt<GgmlType::IQ3_S>;
+    const uint8_t* const rows[1] = {w};
+    const block_q8_1* const cols[1] = {reinterpret_cast<const block_q8_1*>(x)};
+    float y[1][1];
+    rows_sub<Split<GgmlType::IQ3_S>, F, kWarpSize, 0, false>(rows, cols, lane, grid, y, K / F::qk * F::ipb);
+    return y[0][0];
 }
 
 // Q8_0 and Q4_0 (native_small_mmvq_kernel, Qi 8 and 4: with H = Qi / 2, thread t's blocks t / H + 128 / H k, ints
@@ -410,7 +405,11 @@ __global__ void __launch_bounds__(RS_T) rescore_kernel(const uint8_t* __restrict
     constexpr int G = Row<K>::G;
     __shared__ __align__(16) int2 xe[G * 8];
     __shared__ Best share[RS_W];
+    constexpr bool kGrid = TYPE == GgmlType::IQ3_S;
+    __shared__ uint32_t s_grid[kGrid ? kGridWords<Split<GgmlType::IQ3_S>> : 1];
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const void* grid = nullptr;
+    if constexpr (kGrid) grid = stage_grid<Split<TYPE>>(s_grid);
     if (TYPE == GgmlType::Q6_K)
         for (int i = tid; i < G * 8; i += RS_T) {
             const BlockQ8_1* b = x + i / 8;
@@ -429,10 +428,13 @@ __global__ void __launch_bounds__(RS_T) rescore_kernel(const uint8_t* __restrict
         const int row = __float_as_int(c.y);
         const uint8_t* w = rows + head_row(a.from, row) * kRowBytes<K, TYPE>;
         float y;
-        if (TYPE == GgmlType::Q6_K) y = q6k_row<K>(reinterpret_cast<const block_q6_K*>(w), xe, lane);
-        else if (TYPE == GgmlType::Q5_K) y = q5k_row<K>(reinterpret_cast<const block_q5_K*>(w), x, lane);
-        else if (TYPE == GgmlType::Q8_0) y = small_row<G>(reinterpret_cast<const block_q8_0*>(w), x, lane);
-        else y = small_row<G>(reinterpret_cast<const block_q4_0*>(w), x, lane);
+        if constexpr (kGrid) y = grid_row<K>(w, x, lane, grid);
+        else {
+            const auto* b = reinterpret_cast<const typename RowBlock<TYPE>::type*>(w);
+            if constexpr (TYPE == GgmlType::Q6_K) y = q6k_row<K>(b, xe, lane);
+            else if constexpr (kBlocksOf32<TYPE>) y = small_row<G>(b, x, lane);
+            else y = k_row<K, TYPE>(b, x, lane);
+        }
         if (lane == 0) mine.swap(y, c.x, row, m);
     }
     mine.sum = warp_sum(mine.sum);
@@ -533,13 +535,25 @@ void draft_proxy_pack(const DraftRows& rows, void* proxy, void* stream) {
     const auto s = (cudaStream_t) stream;
     cudaMemsetAsync(proxy, 0, draft_proxy_bytes(rows.n, rows.n_in), s);
     const Copy c = copy_at(proxy, rows.n, rows.n_in);
-    with_width(rows.n_in, [&](auto width) {
-        with_type(rows.type, [&](auto type) {
-            constexpr int K = decltype(width)::value, TYPE = decltype(type)::value;
-            pack_kernel<K, TYPE><<<(unsigned) ((rows.n * Row<K>::G + 127) / 128), 128, 0, s>>>(
-                (const uint8_t*) rows.data, rows.at, rows.n, c.codes, (uint16_t*) c.scales);
+    // the rows' weights in floats, some at a time
+    const int64_t at_once = std::max<int64_t>(1, kPackBytes / (rows.n_in * (int64_t) sizeof(float)));
+    const size_t row_bytes = iq_row_bytes(rows.type, rows.n_in);
+    float* w = nullptr;
+    if (const cudaError_t e = cudaMalloc((void**) &w, (size_t) (at_once * rows.n_in) * sizeof(float)); e != cudaSuccess)
+        cuda_failed("draft_proxy_pack: %s", cudaGetErrorString(e));
+    for (int64_t r0 = 0; r0 < rows.n; r0 += at_once) {
+        const int64_t n = std::min(at_once, rows.n - r0);
+        if (rows.at != nullptr)
+            iq_embed_rows(rows.type, rows.data, row_bytes, kAnyRow, rows.at + r0, n, rows.n_in, w, stream);
+        else iq_dequant_f32(rows.type, (const uint8_t*) rows.data + (size_t) r0 * row_bytes, n * rows.n_in, w, stream);
+        with_width(rows.n_in, [&](auto width) {
+            constexpr int K = decltype(width)::value;
+            pack_kernel<K>
+                <<<(unsigned) ((n * Row<K>::G + 127) / 128), 128, 0, s>>>(w, r0, n, c.codes, (uint16_t*) c.scales);
         });
-    });
+    }
+    cudaStreamSynchronize(s);
+    cudaFree(w);
     check("draft_proxy_pack");
 }
 
