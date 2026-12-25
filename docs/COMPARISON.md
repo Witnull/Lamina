@@ -53,9 +53,9 @@ measurements predate; the Gyro section's runs of 2026-12-25 use it.
   1.2-2.2x at its default).
   unsloth's other quants, from Q2_K to BF16, spot-checked: the files over 24 GB split over two or three cards.
 - [Mistral 5 Nano](#mistral-5-nano) (Mistral's preview, lmstudio-community's MXFP4_MOE over the three GPUs): with the
-  model's MTP block drafting in both, Lamina writes 1.9-2.2x as fast as llama.cpp's NemoChonk build (197 tok/s thinking
-  against 103, after a 63K prompt 183 against 82; edits 3.0x, with its prompt lookup) and reads prompts 4.5-5.3x as
-  fast.
+  model's MTP block drafting in both, Lamina writes 2.0-2.4x as fast as llama.cpp's NemoChonk build (211 tok/s thinking
+  against 103, after a 63K prompt 197 against 82; edits 3.3x, with its prompt lookup) and reads prompts 4.5-5.2x as
+  fast. ISTA-DASLab's smaller GSQ-RCO IQ3_S writes at 236-241 tok/s, 2.4-4.3x as fast as llama.cpp's faster run.
 
 ## The PC and the engines
 
@@ -722,7 +722,7 @@ Lamina generates at 115-142 tok/s after that prompt.
 The engine's nemochonk path (`src/nemochonk`) on lmstudio-community's MXFP4_MOE of Mistral 5 Nano Preview
 (NemoChonk-Nano-95B-A7B: 40 layers, 8 of them multi-query attention with an indexer, the others gated DeltaProduct; 512
 experts a layer, 10 used; MXFP4 experts, the rest Q8_0; 46 GiB) over the three cards (llama.cpp measured on
-2026-12-20, Lamina on 2026-12-24). Lamina divides the model by its experts, its default where the cards hold every one:
+2026-12-20, Lamina on 2026-12-25). Lamina divides the model by its experts, its default where the cards hold every one:
 the RTX 5070 Ti, which keeps 4 GiB free, runs every layer's dense part and holds the context, and the experts lie over
 it and the two RTX 3090s (18, 247 and 247 of each layer's 512; the embedding in pinned RAM). The model file's MTP block
 drafts up to 2 tokens a step over the head's first 131,072 token ids (`--draft-vocab`, the preset's); the context is
@@ -734,11 +734,11 @@ driver's.
 
 | MXFP4_MOE | llama.cpp | llama.cpp, MTP | Lamina, no MTP | Lamina | Lamina, whole layers |
 |---|---|---|---|---|---|
-| Generation: code, 33-token prompt (t/s) | 79.3 | 91.8 | 125.6 | 189.0 | 163.8 |
-| Generation: thinking (3,000 tokens) | 77.9 | 103.1 | 125.3 | 197.1 | 146.1 |
-| Edit: prompt / generation (t/s) | 1,561 / 54.1 | 1,564 / 152.6 | 7,502 / 413.0\* | 6,962 / 465.1\* | 4,474 / 365.6\* |
-| 15.8K-token prompt / generation after it (t/s) | 1,589 / 70.3 | 1,581 / 96.7 | 8,095 / 122.5 | 7,582 / 184.9 | 6,217 / 161.8 |
-| 63K-token prompt / generation after it (t/s) | 1,401 / 73.8 | 1,368 / 82.3 | 7,814 / 120.4 | 7,297 / 183.2 | 6,292 / 153.6 |
+| Generation: code, 33-token prompt (t/s) | 79.3 | 91.8 | 135.1 | 202.1 | 169.5 |
+| Generation: thinking (3,000 tokens) | 77.9 | 103.1 | 134.8 | 211.2 | 149.9 |
+| Edit: prompt / generation (t/s) | 1,561 / 54.1 | 1,564 / 152.6 | 7,477 / 442.3\* | 6,984 / 497.5\* | 4,386 / 376.6\* |
+| 15.8K-token prompt / generation after it (t/s) | 1,589 / 70.3 | 1,581 / 96.7 | 8,133 / 131.8 | 7,622 / 198.5 | 6,125 / 168.2 |
+| 63K-token prompt / generation after it (t/s) | 1,401 / 73.8 | 1,368 / 82.3 | 7,855 / 129.8 | 7,339 / 196.7 | 6,249 / 159.5 |
 
 \* With prompt lookup: 4.65 tokens a pass without the MTP block, 6.37 with it (6.35 with whole layers). The other rows
 take at most 1.01 without the block.
@@ -751,14 +751,39 @@ cores or over groups of tokens, the products on llama.cpp's MMQ, the experts' on
 GPU. With drafts the MTP block reads every prompt row (its cells), 6-7% of a prompt's time. Whole layers a card leave
 the cards idle between their parts of a token, and their clocks drop there.
 
-VRAM after the runs: Lamina 56,441 MiB over the three cards, 56,553 with its MTP block (its context takes what the
-reserves leave), 56,175 with whole layers; llama.cpp 54,623, 57,357 with its MTP block.
+VRAM after the runs: Lamina 56,550 MiB over the three cards, 56,666 with its MTP block (its context takes what the
+reserves leave), 56,300 with whole layers; llama.cpp 54,623, 57,357 with its MTP block.
 
 Agreement with llama.cpp: Lamina forced along llama.cpp's greedy text, the argmax agreeing at 98.0% / 98.0% / 99.25% /
 98.5% / 98.5% of the positions (the code prompt, thinking, the edit, the 15.8K and the 63K prompt; 200 /
 400 / 400 / 200 / 200), mean KL 2.7e-3 / 2.1e-3 / 5.5e-4 / 4.7e-3 / 3.0e-3.
 llama.cpp runs the DeltaProduct as a gated delta net over three sub-tokens a token, its queries zero-padded and its
 values padded to a square state, on its chunked kernel: its rounding cannot be matched, and the KL is of that order.
+
+ISTA-DASLab's GSQ-RCO IQ3_S (40 GB, every layer in a mix of formats from IQ2_XXS to Q8_0) with the MTP head of its
+repository (MXFP4), measured on 2026-12-25 as above. Its experts lie on the two RTX 3090s, 256 of each layer's 512 a
+card, and the context is 808,704 cells, 1,048,576 with whole layers.
+
+| GSQ-RCO IQ3_S | llama.cpp | llama.cpp, MTP | Lamina, no MTP | Lamina | Lamina, whole layers |
+|---|---|---|---|---|---|
+| Generation: code, 33-token prompt (t/s) | 74.7 | 84.8 | 167.9 | 239.4 | 176.7 |
+| Generation: thinking (3,000 tokens) | 55.4 | 48.8 | 169.3 | 235.8 | 162.9 |
+| Edit: prompt / generation (t/s) | 1,445 / 59.4 | 1,258 / 92.1 | 6,813 / 478.7\* | 6,496 / 515.3\* | 3,215 / 365.5\* |
+| 15.8K-token prompt / generation after it (t/s) | 1,575 / 77.4 | 1,527 / 92.1 | 7,663 / 165.4 | 7,228 / 235.6 | 5,311 / 170.3 |
+| 63K-token prompt / generation after it (t/s) | 1,391 / 74.4 | 1,357 / 98.9 | 7,446 / 162.5 | 6,990 / 241.4 | 5,319 / 170.6 |
+
+llama.cpp's cards lower their clocks in the long thinking answer. The repository's smaller files with the same MTP head
+in both engines: code, thinking, the edit (its prompt), the 15.8K-token prompt and the generation after it, in tok/s.
+
+| GSQ-RCO file | Lamina | llama.cpp |
+|---|---|---|
+| IQ3_XXS (37 GB) | 252.8 / 245.4 / 519.3\* (6,731) / 7,315 / 238.7 | 101.4 / 47.6 / 90.7 (1,291) / 1,540 / 100.5 |
+| IQ2_S (34 GB) | 245.3 / 250.6 / 545.2\* (6,691) / 7,305 / 245.2 | 107.7 / 46.7 / 87.3 (1,215) / 1,496 / 108.1 |
+| IQ2_XS (31 GB) | 263.8 / 245.7 / 529.8\* (6,691) / 7,404 / 254.0 | 108.9 / 48.9 / 91.2 (1,149) / 1,428 / 95.1 |
+| IQ2_XXS (28 GB) | 266.9 / 247.6 / 536.6\* (6,984) / 7,542 / 253.2 | 86.3 / 53.3 / 89.2 (1,113) / 1,234 / 102.5 |
+
+Agreement of the five files with llama.cpp (the code prompt, thinking, the edit, the 15.8K prompt): the argmax
+97.0-100%, mean KL 4e-4 to 4e-3. IQ3_S on three pictures, its answers forced along llama.cpp's: 97.5% / 99.0% / 98.0%.
 
 unsloth's UD-Q4_K_XL (its indexer's projections in F32; its MTP block in a file of its own, `mtp-*.gguf`, which the
 server takes from beside the model or `--drafter` names): the argmax 99.5% / 98.25% / 99.75%, mean KL 2.4e-3 / 3.7e-3 /

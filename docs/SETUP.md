@@ -651,10 +651,11 @@ The engine runs Mistral 5 Nano Preview (GGUF architecture `nemochonk`: NemoChonk
 multi-query attention whose queries an indexer keeps to 2,048 cells, the others gated DeltaProduct; 512 experts a layer,
 10 used, read through a latent of 768) on a path of its own (`src/nemochonk`): the engine switches to it from the model
 file's header. lmstudio-community's MXFP4_MOE runs (46 GiB: MXFP4 experts, Q8_0 the rest, the MTP block in its second
-shard), its BF16 (the same experts, BF16 matrices), and the files of unsloth's, AtomicChat's and ggml-org's
-repositories from IQ1_S to UD-Q8_K_XL (with F32 or BF16 matrices among them). Its layers split over the fewest of the config's
+shard), its BF16 (the same experts, BF16 matrices), ISTA-DASLab's GSQ-RCO from IQ2_XXS to IQ3_S (28 to 40 GB, every
+layer in formats of its own), and the files of unsloth's, AtomicChat's and ggml-org's repositories from IQ1_S to
+UD-Q8_K_XL (with F32 or BF16 matrices among them). Its layers split over the fewest of the config's
 cards that hold them at the longest context they hold (the preset's cards: an RTX 3090, then `auto`), or its experts do
-(below); the last card takes the head; the embedding (0.8 GiB) stays in pinned RAM, a row a token read across the bus. A
+(below); the last card takes the head; the embedding (0.8 GiB, in BF16 1.5) stays in pinned RAM, a row a token read across the bus. A
 forward's rows go from card to card, and a prompt's chunks of 1,024 rows overlap on the cards (each card runs the next
 chunk while the one after it runs this one). The attention layers keep K, V and the indexer's keys, 10 KiB a token in
 FP16 (6.25 with `--kv q8_0`: K and V in llama.cpp's q8_0 rounding), the DeltaProduct layers a state of a fixed size.
@@ -668,12 +669,12 @@ without drafts, at 106. With experts in RAM the model drafts one token a step
 (`--drafts-per-step N` another number): a further draft's rows use further experts there.
 
 Drafts come from the model's MTP block: the model file's own (lmstudio-community's), else a head file beside the model
-(`mtp-*.gguf`: unsloth's and ggml-org's repositories hold one; `--drafter FILE` names another). The block reads every
+(`mtp-*.gguf`: unsloth's, ggml-org's and ISTA-DASLab's repositories hold one; `--drafter FILE` names another). The block reads every
 row the model keeps into cells of its own; a step chains it from the token after the last kept row, up to 2 drafts
 (`--drafts-per-step N`, 0-7: 2 was the fastest), scored over the head's first 131,072 token ids in the preset
 (`--draft-vocab`), and verifies them in one window. Where the context leaves 120 MiB on the last card, a 2-bit copy of
-those rows finds the few to score exactly (steps of an answer 3-5% shorter). The block adds 1.7 GiB and its own cells on
-the last card, and answers come 1.5-1.6x as fast ([COMPARISON.md](COMPARISON.md#mistral-5-nano)). Verification reuses
+those rows finds the few to score exactly (steps of an answer 2-5% shorter). The block adds 1.7 GiB and its own cells on
+the last card, and answers come 1.4-1.6x as fast ([COMPARISON.md](COMPARISON.md#mistral-5-nano)). Verification reuses
 the prompt's expert buffer where it fits. The prompt cache keeps conversations as on the other paths, with a checkpoint (the DeltaProduct layers' states) at each 8,192 cells of a read, before a prompt's last message, where it
 parts from the request before, and at a prompt's end, which a request that edits the next message continues from;
 a parked conversation keeps its cells on the cards as Gemma 4's do.
@@ -689,15 +690,15 @@ layers are split.
 
 | Cards, file | Split | 16K prompt (t/s) | next 47K | a step of the answer after it (ms) |
 |---|---|---:|---:|---:|
-| RTX 5070 Ti and two RTX 3090s, MXFP4_MOE | layers | 6,230 | 5,985 | 14.2 |
-| | experts, dense parts on the 5070 Ti | 7,710 | 7,136 | 11.7 |
-| RTX 3090 and RTX 5070 Ti, UD-IQ2_XXS | layers | 4,796 | 4,608 | 12.3 |
-| | experts, dense parts on the 5070 Ti | 6,223 | 5,862 | 10.6 |
-| Two RTX 3090s, UD-IQ2_XXS | layers | 5,110 | 4,856 | 13.3 |
-| | experts, dense parts on both | 4,936 | 4,716 | 11.8 |
+| RTX 5070 Ti and two RTX 3090s, MXFP4_MOE | layers | 6,237 | 6,014 | 12.8 |
+| | experts, dense parts on the 5070 Ti | 7,726 | 7,145 | 10.3 |
+| RTX 3090 and RTX 5070 Ti, GSQ-RCO IQ2_XXS | layers | 4,036 | 3,849 | 10.9 |
+| | experts, dense parts on the 5070 Ti | 5,279 | 5,128 | 9.9 |
+| Two RTX 3090s, GSQ-RCO IQ3_S | layers | 4,957 | 4,755 | 12.4 |
+| | experts, dense parts on both | 4,696 | 4,508 | 10.7 |
 
 On the three cards the split by experts also leaves a longer context (335,616 cells against 236,032 with drafts). On two
-equal cards it reads prompts 5% slower and answers 11-13% faster. `--layer-split` beside `--expert-split 1` sets the
+equal cards it reads prompts 5% slower and answers 14-16% faster. `--layer-split` beside `--expert-split 1` sets the
 dense parts' layers a card, such as `20,20`, or `28,12,0` where the third card computes experts alone; each card with
 layers takes buffers of its own. `lamina check` shows the split, the shares and the context.
 
