@@ -148,8 +148,8 @@ int main() {
         {"iq_mmvq, 100 values", [&] { K::iq_mmvq(lamina::GgmlType::IQ3_S, bytes, bytes, buf, 100, 4, 1, s); }},
         {"iq_mmvq, no rows", [&] { K::iq_mmvq(lamina::GgmlType::IQ3_S, bytes, bytes, buf, 256, 0, 1, s); }},
         {"quantize_q8_1_rows, rows of 100", [&] { K::quantize_q8_1_rows(buf, 2, 100, bytes, s); }},
-        {"draft_proxy_top1, Q4_K rows",
-         [&] { K::draft_proxy_top1({lamina::GgmlType::Q4_K, 2560, 1, bytes}, bytes, buf, bytes, ids, buf, bytes, s); }},
+        {"draft_proxy_top1, Q3_K rows",
+         [&] { K::draft_proxy_top1({lamina::GgmlType::Q3_K, 2560, 1, bytes}, bytes, buf, bytes, ids, buf, bytes, s); }},
         {"draft_proxy_top1, a BF16 head without its FP32 column",
          [&] {
              K::draft_proxy_top1({lamina::GgmlType::BF16, 3072, 1, bytes}, bytes, nullptr, bytes, ids, buf, bytes, s);
