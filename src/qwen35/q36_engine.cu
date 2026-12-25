@@ -11,8 +11,10 @@
 #include "lamina/core/poll_wait.hpp"
 #include "lamina/kernels/activation.cuh"
 #include "lamina/kernels/expert_groups.cuh"
+#include "lamina/kernels/fa_dec.cuh"
 #include "lamina/kernels/gdn_norm.cuh"
 #include "lamina/kernels/mrope.hpp"
+#include "lamina/kernels/per_device.cuh"
 #include "lamina/kernels/q8_halves.cuh"
 #include "lamina/kernels/verify_kernels.hpp"
 #include "lamina/kernels/warp.cuh"
@@ -45,9 +47,6 @@ void Engine::make_attention() {
     const auto& g = m->g;
     const size_t T = (size_t) tmax;
     n_chunk = (ctx + kChunkCells - 1) / kChunkCells;
-    for (int r = 1; r <= kVerify; ++r)   // the decode attention's shared memory: past 48 KB from 3 rows
-        CK(cudaFuncSetAttribute(kAttnDec[m->kv_q8][r - 1], cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                (int) attn_dec_smem((int) (g.n_head / g.n_head_kv), r)));
     const FaPrompt fa = kFaPrompt[m->kv_q8][g.n_head / g.n_head_kv - 1];
     CK(cudaFuncSetAttribute(fa, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) q36a::smem_bytes(m->kv_q8)));
     // the prompt attention's blocks at once: its registers and shared memory against the card's SMs
@@ -528,19 +527,15 @@ void Engine::mixer_attention(const Layer& L, size_t li, int T, int64_t p0, const
             q, kc[li], vc[li], gate, att, T, H, ctx, (int) p0, 1.0f / sqrtf((float) HD), parts);
         if (np > 1) q36a::k_fa_merge<<<T * H, HD, 0, st>>>(parts, np, T * H, gate, att);
     } else {
-        // flash-decoding over 256-cell chunks (k_attn_dec); the chunk grid covers every cell a row can see
-        // (graph mode: the whole context, past-the-end chunks return at once)
-        const int rows_per = att_rows / H;
-        for (int t0 = 0; t0 < T; t0 += rows_per) {
-            const int nt = std::min(rows_per, T - t0);
-            const int nc =
-                graph_mode ? n_chunk : (int) std::min<int64_t>(n_chunk, (p0 + t0 + nt + kChunkCells - 1) / kChunkCells);
-            const int nr = rows_mode ? 1 : nt, G = H / HKV;
-            kAttnDec[m->kv_q8][nr - 1]<<<dim3(nc, HKV, rows_mode ? nt : 1), 32 * G, attn_dec_smem(G, nr), st>>>(
-                q, rows_mode ? nullptr : kc[li], rows_mode ? nullptr : vc[li], dpos, t0, H, ctx,
-                1.0f / sqrtf((float) HD), n_chunk, pacc, pm, pl, rs);
-            k_attn_merge<<<nt * H, HD, 0, st>>>(pacc, pm, pl, gate, dpos, t0, H, n_chunk, att, rs);
-        }
+        // flash-decoding on the tensor cores over kChunkCells chunks (lamina/kernels/fa_dec.cuh): those that hold a
+        // cell a row can see (graph mode: the whole context's, past-the-end chunks return at once)
+        const DecCells cells{kc[li], vc[li], ctx, dpos, rs};
+        const int nc =
+            graph_mode ? n_chunk : (int) std::min<int64_t>(n_chunk, (p0 + T + kChunkCells - 1) / kChunkCells);
+        const int block = (rows_mode ? 1 : T) * (H / HKV);
+        (m->kv_q8 ? attn_dec_for<true>(block) : attn_dec_for<false>(block))(q, cells, T, H, HKV, nc, n_chunk, pacc, pm,
+                                                                            pl, st);
+        k_attn_merge<<<T * H, HD, 0, st>>>(pacc, pm, pl, gate, dpos, H, n_chunk, att, rs);
     }
     mm(L.wo, att, y, T);
     lora_site(att, nullptr, L.wo.n_in, L.wo.n_in, T, {{L.wo.lora, y, N, N}});

@@ -1,9 +1,10 @@
 // src/gemma4/gemma4_kernels.cuh - the Gemma 4 path's own kernels beside the shared ones: the embedding's scale, the
 // per-layer inputs (E2B, E4B), the norms (each fused with the residual add before it and the norm after it), the
 // attention's preparation (q, k and v normed, RoPE, the cells' store, FP16 or q8_0), the 256-wide heads' decode
-// attention (flash-decoding over chunks, a window layer's over its ring; the 512-wide heads': gemma4_fa.cuh) and its
-// merge, GEGLU, the router's top-k, the experts' combine, the head's soft cap (the prompt attention: gemma4_fa.cuh).  A
-// part of gemma4_engine.cu: included there alone, inside an anonymous namespace, after the headers it reads.
+// attention (flash-decoding over chunks, a window layer's over its ring; the 512-wide heads':
+// lamina/kernels/fa_dec.cuh) and its merge, GEGLU, the router's top-k, the experts' combine, the head's soft cap (the
+// prompt attention: gemma4_fa.cuh).  A part of gemma4_engine.cu: included there alone, inside an anonymous namespace,
+// after the headers it reads.
 //
 // The arithmetic is ggml's where llama.cpp has the op (src/models/gemma4.cpp): an RMS norm is x * rsqrt(mean(x^2) +
 // eps) then times its weight; RoPE is NEOX's with ggml-cuda's theta (pos * theta_scale^i / freq_factor); GELU is the

@@ -712,6 +712,10 @@ if(LAMINA_ENABLE_CUDA)
   # start and deep); --bench times it.
   lamina_kernel_test(q36_fa_parity tests/kernels/q36_fa_parity.cu)
   set_tests_properties(q36_fa_parity PROPERTIES SKIP_RETURN_CODE 77)   # no device
+  # The decode attention on the tensor cores against FP64 (FP16 cells and q8_0 rows, both head widths, a window's rows
+  # and separate sessions').
+  lamina_kernel_test(fa_dec_parity tests/kernels/fa_dec_parity.cu)
+  set_tests_properties(fa_dec_parity PROPERTIES SKIP_RETURN_CODE 77)   # no device
   # The matrix products (halves and BF16 on the tensor cores, floats) against FP64 at shapes that take every form:
   # tiles past the rows and the outputs, K split, ragged and unaligned, the grouped launch; bitwise from run to run.
   lamina_kernel_test(gemm_parity tests/kernels/gemm_parity.cu)

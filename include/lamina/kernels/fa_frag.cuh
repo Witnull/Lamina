@@ -1,8 +1,9 @@
 // include/lamina/kernels/fa_frag.cuh - flash attention in FlashAttention-2's layout on the tensor cores, the
 // probabilities kept in registers: a thread holds rows rA (its m-tile's row lane / 4) and rB = rA + 8 of mma.m16n8k16's
 // fragments, a row's values on the four lanes of its quad (tig = lane & 3).  The queries as A fragments, a tile's
-// online softmax in base 2 (fex2_fm) into the A fragments of the P V step, a quad's sums and maxima: Gemma 4's prompt
-// and decode attention (src/gemma4/gemma4_fa.cuh), the qwen35 path's prompt attention (src/qwen35/q36_attn.cuh).
+// online softmax in base 2 (fex2_fm) into the A fragments of the P V step, a quad's sums and maxima: Gemma 4's
+// prompt attention (src/gemma4/gemma4_fa.cuh), the qwen35 path's (src/qwen35/q36_attn.cuh), the decode attention of
+// both (fa_dec.cuh).
 #pragma once
 
 #include "lamina/kernels/fast_math.cuh"

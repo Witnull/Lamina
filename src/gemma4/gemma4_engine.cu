@@ -7,6 +7,7 @@
 #include "lamina/kernels/bf16_gemv.hpp"
 #include "lamina/kernels/expert_groups.cuh"
 #include "lamina/kernels/f16_bits.hpp"
+#include "lamina/kernels/fa_dec.cuh"
 #include "lamina/kernels/fa_frag.cuh"
 #include "lamina/kernels/fa_q8.cuh"
 #include "lamina/kernels/fa_tile64.cuh"
@@ -57,20 +58,22 @@ template <int HD> int attn_pairs() {
     });
 }
 
-constexpr int kMTileRows = 16;   // an m-tile's rows (the tensor cores' m16n8k16)
+namespace fa_dec = K::fa_dec;
 
-/// A decode attention on the tensor cores (gemma4_fa.cuh's k_fa_dec), MT m-tiles a block, Q8: the cells in q8_0 rows:
+/// A decode attention on the tensor cores (lamina/kernels/fa_dec.cuh), MT m-tiles a block, Q8: the cells in q8_0 rows:
 /// its dynamic shared memory allowed on the first launch
 template <int HD, int MT, bool Q8>
 void dec_launch(const float* q, const g4k::Cells& c, const int32_t* pos0, int T, int H, int HKV, int window, int chunk,
                 int n_chunk, float* pacc, float* pm, float* pl, cudaStream_t st) {
     static K::SmemOnce smem;
-    constexpr size_t bytes = g4fa::dec_smem_bytes<HD, MT, Q8>();
-    smem(g4fa::k_fa_dec<HD, MT, Q8>, (int) bytes, "Gemma 4's decode attention");
+    constexpr size_t bytes = fa_dec::smem_bytes<HD, MT, Q8>();
+    constexpr int R = fa_dec::rows<MT>();
+    smem(fa_dec::k_fa_dec<HD, MT, Q8, g4fa::DecCells>, (int) bytes, "Gemma 4's decode attention");
     const int rows = T * (H / HKV);
-    const dim3 grid((unsigned) n_chunk, (unsigned) HKV, (unsigned) ((rows + kMTileRows * MT - 1) / (kMTileRows * MT)));
-    g4fa::k_fa_dec<HD, MT, Q8><<<grid, g4fa::dec_threads<HD, MT>(), bytes, st>>>(
-        q, g4fa::Src{c.k, c.v, c.cap, c.ring}, pos0, T, H, window, chunk, n_chunk, pacc, pm, pl);
+    const dim3 grid((unsigned) n_chunk, (unsigned) HKV, (unsigned) ((rows + R - 1) / R));
+    // (the q norm scales: the scores as they are)
+    fa_dec::k_fa_dec<HD, MT, Q8, g4fa::DecCells><<<grid, fa_dec::threads<HD, MT>(), bytes, st>>>(
+        q, g4fa::DecCells{{c.k, c.v, c.cap, c.ring}, pos0, window}, T, H, R, 1.f, chunk, n_chunk, pacc, pm, pl);
 }
 
 /// A decode or verify forward's attention of a layer, its chunks' partials merged into out, by its heads' width.  The
@@ -81,7 +84,7 @@ void dec_launch(const float* q, const g4k::Cells& c, const int32_t* pos0, int T,
 /// at long contexts).
 // k_fa_dec masks a tile only where the rows' bounds cross it: a chunk's cells are whole tiles, or the zeros past a
 // partial tile's cells would enter the sums
-static_assert(kChunkCells % g4fa::kDecBc == 0 && kSwaChunkCells % g4fa::kDecBc == 0, "a decode chunk in whole tiles");
+static_assert(kChunkCells % fa_dec::kBc == 0 && kSwaChunkCells % fa_dec::kBc == 0, "a decode chunk in whole tiles");
 template <int HD>
 void attn_launch(const float* q, const g4k::Cells& c, const int32_t* pos0, int T, int H, int HKV, int window,
                  int n_chunk, float* pacc, float* pm, float* pl, float* out, cudaStream_t st) {
@@ -89,9 +92,9 @@ void attn_launch(const float* q, const g4k::Cells& c, const int32_t* pos0, int T
     if constexpr (HD == sizes::kHeadWide) {
         const auto by_rows = [&](auto q8) {
             constexpr bool Q8 = decltype(q8)::value;
-            if (T * G <= kMTileRows)
+            if (T * G <= fa_dec::kMTileRows)
                 dec_launch<HD, 1, Q8>(q, c, pos0, T, H, HKV, window, chunk, n_chunk, pacc, pm, pl, st);
-            else if (T * G <= 2 * kMTileRows)
+            else if (T * G <= 2 * fa_dec::kMTileRows)
                 dec_launch<HD, 2, Q8>(q, c, pos0, T, H, HKV, window, chunk, n_chunk, pacc, pm, pl, st);
             else dec_launch<HD, 4, Q8>(q, c, pos0, T, H, HKV, window, chunk, n_chunk, pacc, pm, pl, st);
         };

@@ -11,9 +11,11 @@
 //     group_serial on the same picks.
 #include "../../src/qwen35/q36_attn.cuh"   // (the old kernels' file reads it)
 #include "lamina/kernels/expert_groups.cuh"
+#include "lamina/kernels/fa_dec.cuh"
 #include "lamina/kernels/gdn_norm.cuh"
 #include "lamina/kernels/native_mmvq.hpp"
 #include "lamina/kernels/native_router.hpp"
+#include "lamina/kernels/per_device.cuh"
 #include "lamina/kernels/q8_halves.cuh"
 #include "lamina/kernels/warp.cuh"
 

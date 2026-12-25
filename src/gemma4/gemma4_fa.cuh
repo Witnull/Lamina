@@ -8,7 +8,7 @@
 // tile's K is loaded while the tile before has its values summed, its V while its scores are taken.  Scores in FP32 at
 // scale 1 (the q norm scales), probabilities in FP16, the outputs in FP32.  A window layer's chunk keeps its own K and
 // V apart (Src::sk, sv) until the chunk is done: its ring holds the cells before the chunk.  The full layers' decode
-// attention (k_fa_dec) is the same arithmetic split over chunks of cells (flash-decoding).  The queries' fragments and
+// attention is the same arithmetic split over chunks of cells (lamina/kernels/fa_dec.cuh).  The queries' fragments and
 // the online softmax: lamina/kernels/fa_frag.cuh.  A full layer's cells in q8_0 rows (--kv q8_0, Q8; the window layers'
 // rings stay FP16) go through a raw stage into the FP16 tiles (lamina/kernels/fa_q8.cuh), loaded where the FP16 tiles'
 // are and turned into them by the thread that copied them before the barrier that hands the tile over.  Included by
@@ -277,164 +277,20 @@ __global__ void __launch_bounds__(kThreads, 1) k_fa(const float* __restrict__ q,
 }
 
 // ------------------------------------------------------------------------------------------------ decode attention
-constexpr int kDecDW = 128;   // a decode warp's dims of its rows
-constexpr int kDecBc = 16;    // cells a decode tile
-
-/// a decode block's m-tiles: MT, and a quarter of a 512-wide head's dims a warp (the 256-wide: k_attn_dec)
-template <int HD> __host__ __device__ constexpr int dec_parts() { return HD / kDecDW; }
-template <int HD, int MT> __host__ __device__ constexpr int dec_threads() { return 32 * MT * dec_parts<HD>(); }
-template <int HD, int MT> struct DecSmem {
-    __half k[kDecBc * HD];
-    __half v[kDecBc * HD];
-    float s[dec_parts<HD>() * MT * 16 * kDecBc];   // each part's scores [part][row][cell]
+/// A layer's cells for the decode attention on the tensor cores (lamina/kernels/fa_dec.cuh), a window's rows at
+/// positions *pos0 + t
+struct DecCells {
+    Src src;
+    const int32_t* pos0;
+    int win;
+    __device__ __forceinline__ const __half* k(int) const { return src.k; }
+    __device__ __forceinline__ const __half* v(int) const { return src.v; }
+    __device__ __forceinline__ size_t at(int kvh, int p) const {
+        return (size_t) kvh * src.cap + cell_slot(p, src.ring);
+    }
+    __device__ __forceinline__ int pos(int t) const { return *pos0 + t; }
+    __device__ __forceinline__ int window() const { return win; }
 };
-/// The decode attention's dynamic shared memory: q8_0's raw stage (a K or V tile's values) after DecSmem
-template <int HD, int MT, bool Q8> constexpr size_t dec_smem_bytes() {
-    return sizeof(DecSmem<HD, MT>) + (Q8 ? kDecBc * HD : 0);
-}
-
-/// Decode attention on the tensor cores (flash-decoding): T <= kMaxT rows at positions *pos0 + t, each seeing the cells
-/// [lo_r, p_r] (a full layer: from 0; a window layer: its last `window` positions).  A block takes one chunk of
-/// `chunk` cells of one KV head for MT m-tiles of the T G query rows (row r: token r / G, query head r % G; grid z:
-/// the next MT m-tiles), the layout of k_fa: a warp a part of the dims (kDecDW) of its m-tile, the parts' scores summed
-/// through shared memory, K and V in tiles of kDecBc cells.  Writes each row's partial accumulator, maximum and sum for
-/// the chunk as k_attn_dec does (k_attn_merge combines them); a chunk past a row's cells writes nothing for it.  Q8:
-/// c's cells in q8_0 rows (a full layer's).  grid (n_chunk, HKV, ceil(T G / (16 MT))), block dec_threads<HD, MT>(),
-/// dynamic shared dec_smem_bytes<HD, MT, Q8>().
-template <int HD, int MT, bool Q8>
-__global__ void __launch_bounds__(dec_threads<HD, MT>())
-k_fa_dec(const float* __restrict__ q, Src c, const int32_t* __restrict__ pos0, int T, int H, int window, int chunk,
-         int n_chunk, float* __restrict__ pacc, float* __restrict__ pm, float* __restrict__ pl) {
-    constexpr int NP = dec_parts<HD>(), KS = kDecDW / 16, OT = kDecDW / 8, R = 16 * MT, TH = dec_threads<HD, MT>();
-    extern __shared__ __align__(16) unsigned char dec_raw[];
-    DecSmem<HD, MT>& sm = *reinterpret_cast<DecSmem<HD, MT>*>(dec_raw);
-    uint8_t* const raw = dec_raw + sizeof(DecSmem<HD, MT>);   // (Q8)
-    const int w = (int) threadIdx.x >> 5, lane = (int) threadIdx.x & 31, tig = lane & 3;
-    const int li = lane >> 3, lr = lane & 7;
-    const int mt = w % MT, part = w / MT;
-    const int HKV = (int) gridDim.y, G = H / HKV, n_rows = T * G;
-    const int kvh = (int) blockIdx.y, row0 = (int) blockIdx.z * R;
-    const int rA = row0 + mt * 16 + (lane >> 2), rB = rA + 8;
-    const bool okA = rA < n_rows, okB = rB < n_rows;
-    const int tA = rA / G, tB = rB / G;
-    const int p_first = *pos0, posA = p_first + tA, posB = p_first + tB;
-    const int lo = window > 0 ? max(0, p_first - window + 1) : 0;
-    const int t_first = row0 / G, t_last = (min(n_rows, row0 + R) - 1) / G;   // the block's tokens
-    const int c0 = lo + (int) blockIdx.x * chunk;
-    const int end = min(c0 + chunk, p_first + t_last + 1);
-    if (c0 >= end) return;
-    // every row of the block sees the cells [open_lo, open_hi): a tile within them needs no mask
-    const int open_hi = p_first + t_first + 1, open_lo = window > 0 ? p_first + t_last - window + 1 : 0;
-    const SeenCells seenA{okA, posA, posA, window}, seenB{okB, posB, posB, window};
-    // a tile's cells from base, zeros past `end`: FP16 into its stage; q8_0 into the raw stage, which land() turns
-    // into the stage
-    __half2 d[Q8 ? fa_q8::pieces<HD, kDecBc, TH>() : 1];   // (q8_0: the raw pieces' scales)
-    constexpr size_t RB = fa_q8::row_bytes<HD>();
-    auto load = [&](__half* dst, const __half* cells, int base) {
-        const int n = min(kDecBc, end - base);
-        if constexpr (Q8) {
-            const auto* rows = reinterpret_cast<const uint8_t*>(cells) + ((size_t) kvh * c.cap + base) * RB;
-            fa_q8::load<HD, kDecBc, TH>(raw, rows, n, d);
-        } else {
-            load_each<HD, kDecBc, TH>(dst, cells, nullptr, c, kvh, HKV, base, n, 0);
-        }
-    };
-    const auto land = [&](__half* dst) {
-        if constexpr (Q8) fa_q8::store<HD, kDecBc, TH>(dst, raw, d);
-    };
-    const size_t qA = okA ? ((size_t) tA * H + kvh * G + rA % G) * HD + part * kDecDW : 0;
-    const size_t qB = okB ? ((size_t) tB * H + kvh * G + rB % G) * HD + part * kDecDW : 0;
-    unsigned qa[KS][4];
-    fa_frag::load_queries(qa, q + qA, q + qB, okA, okB, tig);
-    float mA = -INFINITY, mB = -INFINITY, lA = 0.f, lB = 0.f;
-    float o[OT][4];   // n-tile n: dims 8 n .. + 7 of the warp's part, rows rA (0, 1) and rB (2, 3)
-#pragma unroll
-    for (int n = 0; n < OT; ++n) o[n][0] = o[n][1] = o[n][2] = o[n][3] = 0.f;
-    load(sm.k, c.k, c0);
-    cp_commit();
-    if constexpr (Q8) {   // (one raw stage: K's turned into its stage before V's come)
-        cp_wait<0>();
-        land(sm.k);
-    }
-    load(sm.v, c.v, c0);
-    cp_commit();
-    if constexpr (!Q8) cp_wait<1>();
-    __syncthreads();
-    for (int base = c0; base < end; base += kDecBc) {
-        float s[2][4] = {};   // n-tile n: cells base + 8 n .. + 7
-#pragma unroll
-        for (int k = 0; k < KS; ++k) {
-            unsigned b[4];
-            ldsm4(b, sm.k + fa64::kv_at<HD>(((li >> 1) << 3) + lr, part * (kDecDW / 8) + 2 * k + (li & 1)));
-            mma16816(s[0], qa[k], b[0], b[1]);
-            mma16816(s[1], qa[k], b[2], b[3]);
-        }
-        float* mine = sm.s + (part * R + mt * 16) * kDecBc;
-#pragma unroll
-        for (int n = 0; n < 2; ++n) {
-            const int cell = 8 * n + 2 * tig;
-            *reinterpret_cast<float2*>(mine + (lane >> 2) * kDecBc + cell) = make_float2(s[n][0], s[n][1]);
-            *reinterpret_cast<float2*>(mine + ((lane >> 2) + 8) * kDecBc + cell) = make_float2(s[n][2], s[n][3]);
-        }
-        cp_wait<0>();   // this tile's V
-        land(sm.v);
-        __syncthreads();   // K read, V in place, the parts' scores written: the next tile's K into its stage
-        if (base + kDecBc < end) load(sm.k, c.k, base + kDecBc);
-        cp_commit();
-#pragma unroll
-        for (int other = 0; other < NP; ++other) {   // the other parts' scores added (the same sums on each part)
-            if (other == part) continue;
-            const float* their = sm.s + (other * R + mt * 16) * kDecBc;
-#pragma unroll
-            for (int n = 0; n < 2; ++n) {
-                const int cell = 8 * n + 2 * tig;
-                const float2 a = *reinterpret_cast<const float2*>(their + (lane >> 2) * kDecBc + cell);
-                const float2 b = *reinterpret_cast<const float2*>(their + ((lane >> 2) + 8) * kDecBc + cell);
-                s[n][0] += a.x;
-                s[n][1] += a.y;
-                s[n][2] += b.x;
-                s[n][3] += b.y;
-            }
-        }
-        const bool masked = base + kDecBc > open_hi || base < open_lo;
-        unsigned pa[1][4];   // the probabilities: the tile's one 16-cell step
-        fa_frag::online_softmax(s, base, tig, masked, kLog2e, seenA, seenB, mA, mB, lA, lB, pa, o);
-#pragma unroll
-        for (int n2 = 0; n2 < OT / 2; ++n2) {
-            unsigned b[4];
-            ldsm4t(b, sm.v + fa64::kv_at<HD>(((li & 1) << 3) + lr, part * (kDecDW / 8) + 2 * n2 + (li >> 1)));
-            mma16816(o[2 * n2], pa[0], b[0], b[1]);
-            mma16816(o[2 * n2 + 1], pa[0], b[2], b[3]);
-        }
-        cp_wait<0>();   // the next tile's K
-        if (base + kDecBc < end) land(sm.k);
-        __syncthreads();   // V and the scores read, the next K in place: the next tile's V into its stage
-        if (base + kDecBc < end) load(sm.v, c.v, base + kDecBc);
-        cp_commit();
-    }
-    lA = fa_frag::quad_sum(lA);
-    lB = fa_frag::quad_sum(lB);
-    // the partials, as k_attn_dec writes them: the maximum in natural units (the scores were in base 2)
-    const size_t oA = ((size_t) tA * H + kvh * G + rA % G) * n_chunk + blockIdx.x;
-    const size_t oB = ((size_t) tB * H + kvh * G + rB % G) * n_chunk + blockIdx.x;
-    const bool liveA = okA && c0 <= posA, liveB = okB && c0 <= posB;   // (a chunk past a row's cells: nothing)
-#pragma unroll
-    for (int n = 0; n < OT; ++n) {
-        const int d = part * kDecDW + n * 8 + 2 * tig;
-        if (liveA) *reinterpret_cast<float2*>(pacc + oA * HD + d) = make_float2(o[n][0], o[n][1]);
-        if (liveB) *reinterpret_cast<float2*>(pacc + oB * HD + d) = make_float2(o[n][2], o[n][3]);
-    }
-    if (part == 0 && tig == 0) {
-        if (liveA) {
-            pm[oA] = lA > 0.f ? mA / kLog2e : -INFINITY;
-            pl[oA] = lA;
-        }
-        if (liveB) {
-            pm[oB] = lB > 0.f ? mB / kLog2e : -INFINITY;
-            pl[oB] = lB;
-        }
-    }
-}
 
 /// A window layer's chunk's own K and V (sk, sv [T][HKV][hd]) of its last n rows into the ring at their positions p0 +
 /// t: grid (n, HKV), block hd / 8
