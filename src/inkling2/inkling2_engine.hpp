@@ -1188,8 +1188,27 @@ struct Engine : CardState {
     /// A row kernel's threads: one a four values of the stream's row
     unsigned row4() const { return (unsigned) ((m->g.n_embd / 4 + 31) / 32 * 32); }
     void copy(float* dst, const float* src, size_t n);
-    /// y[t] = W x[t] for T rows: x as q8_1 images (xq), or as floats (xf) for a BF16 matrix
-    void mm(const Mat& W, const K::BlockQ8_1* xq, const float* xf, float* y, int T);
+    /// y[t] = W x[t] for T rows: x as q8_1 images (xq), or as floats (xf) for a BF16 matrix; `il`: the images'
+    /// interleaved copy, where the caller has it
+    void mm(const Mat& W, const K::BlockQ8_1* xq, const float* xf, float* y, int T, const void* il = nullptr);
+    /// Whether a window's products of this format run on the int8 tensor cores
+    bool on_cores(int type, int T) const;
+    /// The rows from which products that mm() would take apart read a copy: a joined launch then runs on the tensor
+    /// cores where mm() does, whose sums round apart from the plain kernel's
+    int il_apart_min() const;
+    struct Product {   // mm()'s arguments
+        const Mat& W;
+        const K::BlockQ8_1* xq;
+        const float* xf;
+        const void* il;
+        float* y;
+    };
+    /// mm() for each of `ps`, those of one format in one launch where the format has that kernel: the same values, but
+    /// that without copies the launch takes the plain kernel also where mm() takes the tensor cores
+    void mm_group(std::initializer_list<Product> ps, int T);
+    bool mm_joined(int type, const K::MmvqJob* group, int n, int n_in, int T);
+    /// The interleaved copy of T rows in il_att[0], null under il_apart_min()
+    const void* il_copy(const K::BlockQ8_1* xq, int n_in, int T);
     /// The same for a chunk's T rows: MMQ over the rows' image for W's layout, made once an input (`input` 0-2 the
     /// attention's inputs, 3 its output)
     void mmb(Rows& R, const Mat& W, int input, const float* xf, float* y, int T);

@@ -1362,25 +1362,67 @@ void Engine::copy(float* dst, const float* src, size_t n) {
     CK(cudaMemcpyAsync(dst, src, n * 4, cudaMemcpyDeviceToDevice, st));
 }
 
-void Engine::mm(const Mat& W, const K::BlockQ8_1* xq, const float* xf, float* y, int T) {
+bool Engine::on_cores(int type, int T) const { return mma_q8 && type == GgmlType::Q8_0 && T >= mma_rows; }
+
+int Engine::il_apart_min() const { return mma_q8 ? std::min(il_proj_min, mma_rows) : il_proj_min; }
+
+void Engine::mm(const Mat& W, const K::BlockQ8_1* xq, const float* xf, float* y, int T, const void* il) {
     if (W.type == GgmlType::BF16) {
         K::bf16_gemv_fp32_mmvf_multi(xf, (const uint16_t*) W.d, y, W.n_in, W.n_out, T, st);
-    } else if (mma_q8 && W.type == GgmlType::Q8_0 && T >= mma_rows && W.n_in <= kIlIn) {   // (Q8_0 of a window on
-                                                                                           // the int8 tensor cores)
-        K::native_q8_1_il_from(xq, il_buf, (int) W.n_in, T, st);
-        const K::MmaJob j{W.d, il_buf, y, (int) W.n_out};
-        if (!K::native_mma_q8_0(&j, 1, (int) W.n_in, T, st))
-            K::native_mmvq_il(W.type, W.d, xq, il_buf, y, (int) W.n_in, (int) W.n_out, T, st, false);
-    } else if (il_on && T >= (W.n_out >= 16384 ? 2 : 4) && W.n_in <= kIlIn &&
-               K::native_mmvq_il_takes(W.type, (int) W.n_in, (int) W.n_out, T)) {   // (the copy is a launch: a small
-                                                                                    // product pays it from 4 rows)
-        K::native_q8_1_il_from(xq, il_buf, (int) W.n_in, T, st);
-        K::native_mmvq_il(W.type, W.d, xq, il_buf, y, (int) W.n_in, (int) W.n_out, T, st, false);
+        return;
+    }
+    const bool cores = on_cores(W.type, T);
+    // (the copy is a launch: a small product pays it from 4 rows)
+    if (W.n_in <= kIlIn && (cores || (il_on && T >= (W.n_out >= 16384 ? 2 : 4) &&
+                                      K::native_mmvq_il_takes(W.type, (int) W.n_in, (int) W.n_out, T)))) {
+        if (il == nullptr) {
+            K::native_q8_1_il_from(xq, il_buf, (int) W.n_in, T, st);
+            il = il_buf;
+        }
+        const K::MmaJob j{W.d, il, y, (int) W.n_out};
+        if (!cores || !K::native_mma_q8_0(&j, 1, (int) W.n_in, T, st))
+            K::native_mmvq_il(W.type, W.d, xq, il, y, (int) W.n_in, (int) W.n_out, T, st, false);
     } else if (K::native_mmvq_supported(W.type)) {
         K::native_mmvq(W.type, W.d, xq, y, W.n_in, W.n_out, T, st);
     } else {
         K::iq_mmvq(W.type, W.d, xq, y, W.n_in, W.n_out, T, st);
     }
+}
+
+bool Engine::mm_joined(int type, const K::MmvqJob* group, int n, int n_in, int T) {
+    if (group[0].x_il == nullptr) return K::native_mmvq_jobs(type, group, n, n_in, T, st);
+    if (on_cores(type, T)) {
+        K::MmaJob cores[K::kMmaJobs];
+        for (int i = 0; i < n; ++i) cores[i] = {group[i].weights, group[i].x_il, group[i].y, group[i].n_out};
+        if (K::native_mma_q8_0(cores, n, n_in, T, st)) return true;
+    }
+    return K::native_mmvq_il_jobs(type, group, n, n_in, T, st);
+}
+
+void Engine::mm_group(std::initializer_list<Product> ps, int T) {
+    static_assert(K::kMmaJobs <= K::kMmvqJobs, "a group fits a launch of either kernel");
+    K::MmvqJob group[K::kMmaJobs];
+    const Product* of[K::kMmaJobs];
+    int n = 0;
+    auto apart = [&](const Product& p) { mm(p.W, p.xq, p.xf, p.y, T, p.il); };
+    for (const Product& p : ps) {
+        const bool joins = n == 0 ? K::native_mmvq_jobs_format(p.W.type)
+                                  : n < K::kMmaJobs && p.W.type == of[0]->W.type && p.W.n_in == of[0]->W.n_in;
+        if (!fuse_products || !joins) {
+            apart(p);
+            continue;
+        }
+        group[n] = {p.W.d, p.xq, p.y, (int) p.W.n_out, p.il};
+        of[n++] = &p;
+    }
+    if (n > 1 && mm_joined((int) of[0]->W.type, group, n, (int) of[0]->W.n_in, T)) return;
+    for (int i = 0; i < n; ++i) apart(*of[i]);
+}
+
+const void* Engine::il_copy(const K::BlockQ8_1* xq, int n_in, int T) {
+    if (!il_proj || !fuse_products || T < il_apart_min()) return nullptr;
+    K::native_q8_1_il_from(xq, il_att[0], n_in, T, st);
+    return il_att[0];
 }
 
 void Engine::gemm(Rows& R, const float* A, int m_, int k, const float* B, int T, float* C) {

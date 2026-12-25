@@ -678,9 +678,13 @@ void Engine::visit(int v, int T, Rows& R, int64_t p0) {
         run("a: gates applied", [&] { ctrl_apply(a, T); });
     }
     tick_part("inputs: the loop gates");
-    bool ilp = !batch && il_proj && fuse_products && T >= il_proj_min;   // the projections from interleaved columns
-    for (const Mat* W : {&L.wq, &L.wgate, &L.wrel, &L.wk, &L.wv})
-        ilp = ilp && W->type == GgmlType::Q8_0 && W->n_in == N;
+    bool quantized = false, uniform = true;
+    for (const Mat* W : {&L.wq, &L.wgate, &L.wrel, &L.wk, &L.wv}) {
+        quantized = quantized || W->type != GgmlType::BF16;
+        uniform = uniform && W->type == L.wq.type;
+    }
+    // the projections from interleaved columns
+    const bool ilp = !batch && il_proj && fuse_products && quantized && T >= (uniform ? il_proj_min : il_apart_min());
     {
         ik::NormIn a{};
         for (int c = 0; c < n_in; ++c) {
@@ -718,39 +722,15 @@ void Engine::visit(int v, int T, Rows& R, int64_t p0) {
         mmb(R, L.wv, vi, fv, vraw, T);
     } else {
         const K::BlockQ8_1 *iq = R.img, *ikk = R.img + (size_t) ki * TB, *iv = R.img + (size_t) vi * TB;
-        // the five in one launch where their format has that kernel (the same values: a launch's own time once)
         const void *lq = ilp ? il_att[0] : nullptr, *lk = ilp ? il_att[ki] : nullptr, *lv = ilp ? il_att[vi] : nullptr;
-        constexpr int kFive = 5;   // q, gate, rel, k, v
-        static_assert(kFive <= K::kMmaJobs && kFive <= K::kMmvqJobs, "the five in one launch");
-        const K::MmvqJob five[kFive] = {{L.wq.d, iq, R.qraw, (int) L.wq.n_out, lq},
-                                        {L.wgate.d, iq, R.graw, (int) L.wgate.n_out, lq},
-                                        {L.wrel.d, iq, R.rraw, (int) L.wrel.n_out, lq},
-                                        {L.wk.d, ikk, kraw, (int) L.wk.n_out, lk},
-                                        {L.wv.d, iv, vraw, (int) L.wv.n_out, lv}};
-        bool as_one = fuse_products;
-        for (const Mat* W : {&L.wq, &L.wgate, &L.wrel, &L.wk, &L.wv})
-            as_one = as_one && W->type == L.wq.type && W->n_in == N;
-        if (as_one) {
-            bool took = false;
-            run("a: the projections", [&] {
-                if (ilp && mma_q8 && T >= mma_rows) {   // (a window's five on the int8 tensor cores)
-                    K::MmaJob jobs[kFive];
-                    for (int i = 0; i < kFive; ++i) jobs[i] = {five[i].weights, five[i].x_il, five[i].y, five[i].n_out};
-                    took = K::native_mma_q8_0(jobs, kFive, N, T, st);
-                }
-                if (!took)
-                    took = ilp ? K::native_mmvq_il_jobs(GgmlType::Q8_0, five, kFive, N, T, st)
-                               : K::native_mmvq_jobs((int) L.wq.type, five, kFive, N, T, st);
-            });
-            as_one = took;
-        }
-        if (!as_one) {
-            run("a: q's product", [&] { mm(L.wq, iq, fq, R.qraw, T); });
-            run("a: the gate's product", [&] { mm(L.wgate, iq, fq, R.graw, T); });
-            run("a: r's product", [&] { mm(L.wrel, iq, fq, R.rraw, T); });
-            run("a: k's product", [&] { mm(L.wk, ikk, fk, kraw, T); });
-            run("a: v's product", [&] { mm(L.wv, iv, fv, vraw, T); });
-        }
+        run("a: the projections", [&] {
+            mm_group({{L.wq, iq, fq, lq, R.qraw},
+                      {L.wgate, iq, fq, lq, R.graw},
+                      {L.wrel, iq, fq, lq, R.rraw},
+                      {L.wk, ikk, fk, lk, kraw},
+                      {L.wv, iv, fv, lv, vraw}},
+                     T);
+        });
     }
     // a decode forward takes the sink's product, tau, q's clip and the bias in one launch (q_bias_kernel)
     if (batch)
@@ -1335,8 +1315,10 @@ void Engine::spark_inject(Rows& R, int T) {
             }
         } else {
             const K::BlockQ8_1* ctx_q8 = R.f_img + (size_t) l * (size_t) R.cap * (size_t) (N / 32);
-            run("d: context k's product", [&] { mm(y.wk_ctx, ctx_q8, cx, R.f_kc, T); });
-            run("d: context v's product", [&] { mm(y.wv_ctx, ctx_q8, cx, R.f_vc, T); });
+            run("d: context's products", [&] {
+                const void* const il = il_copy(ctx_q8, N, T);
+                mm_group({{y.wk_ctx, ctx_q8, cx, il, R.f_kc}, {y.wv_ctx, ctx_q8, cx, il, R.f_vc}}, T);
+            });
         }
         run("d: context cells", [&] {
             ik::head_rope_kernel<<<dim3((unsigned) T, (unsigned) s.HK), ik::kHeadDim, 0, st>>>(
@@ -1401,9 +1383,9 @@ void Engine::spark_launches(int n1) {
         const SparkLayer& y = s.layers[(size_t) l];
         const SparkRing& r = sp_ring[(size_t) l];
         norm(b.x, y.attn_norm, b.xn, b.img);
-        mm(y.wq, b.img, b.xn, b.qr, T);
-        mm(y.wk, b.img, b.xn, b.kr, T);
-        mm(y.wv, b.img, b.xn, b.vr, T);
+        const void* const at_il = il_copy(b.img, N, T);
+        mm_group({{y.wq, b.img, b.xn, at_il, b.qr}, {y.wk, b.img, b.xn, at_il, b.kr}, {y.wv, b.img, b.xn, at_il, b.vr}},
+                 T);
         ik::head_rope_kernel<<<dim3((unsigned) T, (unsigned) s.H), ik::kHeadDim, 0, st>>>(b.qr, y.q_norm, b.cs, b.q,
                                                                                           s.H, s.D, s.eps);
         ik::head_rope_kernel<<<dim3((unsigned) T, (unsigned) s.HK), ik::kHeadDim, 0, st>>>(b.kr, y.k_norm, b.cs, b.kn,
@@ -1438,8 +1420,8 @@ void Engine::spark_launches(int n1) {
         ik::add_kernel<<<gN, ik::kTB, 0, st>>>(b.x, b.o, (long long) TN);
         tick("drafter: attention");
         norm(b.x, y.ffn_norm, b.xn, b.img);
-        mm(y.gate, b.img, b.xn, b.g, T);
-        mm(y.up, b.img, b.xn, b.u, T);
+        const void* const ff_il = il_copy(b.img, N, T);
+        mm_group({{y.gate, b.img, b.xn, ff_il, b.g}, {y.up, b.img, b.xn, ff_il, b.u}}, T);
         ik::swiglu_kernel<<<dim3((unsigned) ((F / 32 + 7) / 8), (unsigned) T), ik::kTB, 0, st>>>(b.g, b.u, b.h, b.himg,
                                                                                                  F);
         mm(y.down, b.himg, b.h, b.d, T);
