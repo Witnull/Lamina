@@ -46,6 +46,15 @@ Widths widths(const Geometry& g) {
     return w;
 }
 
+/// MMQ takes every layer's experts.  Else a prompt chunk's products all run on the MMVQ, in pieces of kMaxT rows; a
+/// dense matrix that MMQ does not take falls back alone (Products::mm).
+bool mmq_takes_experts(const Model& m) {
+    if (!MMQ::built()) return false;
+    return std::all_of(m.layers.begin(), m.layers.end(), [&](const Layer& L) {
+        return L.router == nullptr || (MMQ::fits(L.gl.gu_type, L.gl.n_ff) && MMQ::fits(L.gl.d_type, m.g.n_latent));
+    });
+}
+
 size_t expert_image_bytes(const Geometry& g, int rows) {
     return MMQ::q8_bytes((int64_t) rows * g.top_k, (int64_t) widths(g).ff_exp);
 }
@@ -339,7 +348,7 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, const std::vector<
     tmax = std::max(kMaxT, prefill);
     homes = std::vector<Home>(m->expert_devs.empty() ? 0 : (size_t) S);
     const int pass = pass_rows(tmax, expert_split());
-    use_mmq = tmax > kMaxT && MMQ::built();
+    use_mmq = tmax > kMaxT && mmq_takes_experts(*m);
     const Widths w = widths(g);
     const size_t Kp = (size_t) std::max<int64_t>(1, g.top_k);
     each_card([&](int s) {   // each card's stream and its buffers of a fixed size; the head's on the last
@@ -457,7 +466,7 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, const std::vector<
     }
     if (tmax > kMaxT)
         std::fprintf(stderr, "lamina: prompt chunks of %d rows, their products on %s\n", tmax,
-                     use_mmq ? "MMQ (int8)" : "the MMVQ");
+                     use_mmq ? "MMQ (int8)" : "the MMVQ (a format or width MMQ does not take)");
     std::fprintf(stderr, "lamina: %lld cells of context%s\n", (long long) ctx,
                  lamina::core::sessions_note(n_sessions()).c_str());
     if (mtp()) std::fprintf(stderr, "lamina: up to %d drafts a step\n", drafts);

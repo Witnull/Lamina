@@ -352,7 +352,8 @@ bool supported(int t) {
         case GGML_TYPE_TQK7:
         case GGML_TYPE_TQP5:
         case GGML_TYPE_TQP6:
-        case GGML_TYPE_TQP7:   // the Gyro files' (cmake/lamina_ggml_tq_overlay.cmake)
+        case GGML_TYPE_TQP7:    // the Gyro files'
+        case GGML_TYPE_IQ1_M:   // ISTA-DASLab's GSQ-RCO files (cmake/lamina_ggml_tq_overlay.cmake)
 #endif
             return true;
         default: return false;
@@ -431,6 +432,7 @@ void run_type(ggml_backend_cuda_context& ctx, ggml_type t, const mmq_args& a, gg
         case GGML_TYPE_TQP5: run_case<GGML_TYPE_TQP5>(ctx, a, prec, s); break;
         case GGML_TYPE_TQP6: run_case<GGML_TYPE_TQP6>(ctx, a, prec, s); break;
         case GGML_TYPE_TQP7: run_case<GGML_TYPE_TQP7>(ctx, a, prec, s); break;
+        case GGML_TYPE_IQ1_M: run_case<GGML_TYPE_IQ1_M>(ctx, a, prec, s); break;
 #endif
         default: lamina::kernels::refuse("prefill mmq: type %d is not covered", (int) t);
     }
@@ -586,6 +588,7 @@ namespace {
 // the types whose experts are read in place (mmq_args.x_tab): the gate/up and down types of the configs' files
 bool tab_type(int t) {
     switch (t) {
+        case GGML_TYPE_IQ1_M:
         case GGML_TYPE_IQ2_S:
         case GGML_TYPE_IQ3_XXS:
         case GGML_TYPE_IQ3_S:

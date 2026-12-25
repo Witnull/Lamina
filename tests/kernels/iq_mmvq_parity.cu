@@ -7,6 +7,7 @@
 #include "lamina/kernels/native_mmvq.hpp"
 
 #include "parity.hpp"
+#include "random_blocks.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -38,37 +39,6 @@ __global__ void ref_kernel(const uint8_t* w, size_t row_bytes, const block_q8_1*
     }
 }
 
-/// Random blocks of `TY`, their scales (and mins) finite: halves in [2^-8, 2^-6)
-template <int TY> std::vector<uint8_t> random_rows(size_t bytes, std::mt19937& rng) {
-    std::vector<uint8_t> h(bytes);
-    for (auto& b : h) b = (uint8_t) rng();
-    const size_t block = iq_row_bytes(TY, 256) * Fmt<TY>::qk / 256;
-    for (size_t o = 0; o < bytes; o += block) {
-        const auto half = [&](size_t at) {
-            const uint16_t v = (uint16_t) (0x1c00 + rng() % 0x800);
-            std::memcpy(&h[o + at], &v, 2);
-        };
-        if constexpr (TY == GgmlType::IQ1_M) {   // the scale in the high nibbles of its four 16-bit scale words
-            const uint16_t v = (uint16_t) (0x1c00 + rng() % 0x800);
-            for (int i = 0; i < 4; ++i) {
-                uint8_t& b = h[o + offsetof(block_iq1_m, scales) + 2 * i + 1];
-                b = (uint8_t) ((b & 0x0F) | (((v >> (4 * i)) & 0xF) << 4));
-            }
-        } else if constexpr (TY == GgmlType::MXFP4) {
-            h[o] = (uint8_t) (118 + rng() % 8);
-        } else if constexpr (TY == GgmlType::NVFP4) {
-            for (int i = 0; i < 4; ++i) h[o + i] = (uint8_t) (0x30 + rng() % 0x20);
-        } else if constexpr (TY == GgmlType::Q2_K) {
-            half(offsetof(block_q2_K, dm));
-            half(offsetof(block_q2_K, dm) + 2);
-        } else {
-            half(0);
-            if constexpr (TY == GgmlType::Q4_1 || TY == GgmlType::Q5_1) half(2);
-        }
-    }
-    return h;
-}
-
 size_t differing(const std::vector<float>& a, const std::vector<float>& b, size_t n) {
     size_t d = 0;
     for (size_t i = 0; i < n; ++i) d += !std::isfinite(a[i]) || std::memcmp(&a[i], &b[i], 4) != 0;
@@ -89,7 +59,7 @@ template <int TY> int check_format(const char* name, cudaStream_t s) {
     int bad = 0, il = 0;
     for (const int n_out : {kFew, kMany}) {
         const size_t rb = iq_row_bytes(TY, kIn);
-        const DevBuf<uint8_t> w(random_rows<TY>(rb * n_out, rng));
+        const DevBuf<uint8_t> w(random_blocks(TY, rb * n_out, rng));
         DevBuf<float> ref((size_t) kMmvqMaxCols * n_out), got(ref.n);
         ref_kernel<TY><<<(unsigned) ((n_out + 3) / 4), 4 * kWarpSize, 0, s>>>(w.p, rb, (const block_q8_1*) xq.p, ref.p,
                                                                               kIn, n_out, kMmvqMaxCols);

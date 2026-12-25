@@ -1,6 +1,6 @@
 // mmq_tab_parity - the prompt experts' products read in place (mmq::Product::tab: each expert's matrix where its blob
 // lies) byte for byte against the gathered products they replace (the experts copied `expert_bytes` apart, a zeroed
-// 4096-byte tail after the last), for the configs' files' gate/up types (IQ2_S IQ3_XXS IQ3_S IQ4_XS Q4_K Q5_K) at
+// 4096-byte tail after the last), for the configs' files' gate/up types (IQ1_M IQ2_S IQ3_XXS IQ3_S IQ4_XS Q4_K Q5_K) at
 // their shape [1280, 2560] and down types (Q2_0 IQ4_NL Q5_0 Q5_1 Q8_0) at [2560, 640], the trellis types (the Gyro
 // files') at both.  In place the matrices lie at
 // scattered 256-byte-aligned addresses of an arena filled with an fp16 NaN pattern (0xFF 0x7C), each followed by the
@@ -9,6 +9,8 @@
 // max_rows from 1 to 1,000 so that every tile width MMQ picks (8-128) is taken, few-tile launches (the stream-k grid
 // with its fixup) and many-tile ones, in both tile layouts (ggml's, and the experts' own from bounds on the host).
 // Both outputs are pre-filled with the NaN pattern and compared whole.
+#include "../kernels/random_blocks.hpp"
+
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/prefill/moe_mmq.hpp"
 
@@ -56,22 +58,6 @@ void fill_nan(const Dev& d) {
     upload(d.p, h.data(), d.n);
 }
 
-// random blocks with sane fp16 scales where each format keeps them (d first; the K-quants' dmin, Q5_1's m after it)
-void fill_matrix(uint8_t* m, ggml_type t, int64_t rows, int64_t cols, std::mt19937& rng) {
-    int block = 0, bytes = 0;
-    if (!lamina::block_geometry((uint32_t) t, block, bytes)) throw std::runtime_error("a type of no block size");
-    const size_t bs = (size_t) bytes, nb = (size_t) rows * (size_t) (cols / block);
-    std::uniform_int_distribution<int> byte(0, 255);
-    std::uniform_real_distribution<float> sc(0.0004f, 0.0024f);
-    for (size_t i = 0; i < nb * bs; ++i) m[i] = (uint8_t) byte(rng);
-    const bool dmin = t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q5_K || t == GGML_TYPE_Q5_1;
-    for (size_t b = 0; b < nb; ++b) {
-        const ggml_fp16_t d = ggml_fp32_to_fp16(sc(rng)), dm = ggml_fp32_to_fp16(sc(rng));
-        std::memcpy(m + b * bs, &d, 2);
-        if (dmin) std::memcpy(m + b * bs + 2, &dm, 2);
-    }
-}
-
 int g_cases = 0, g_fail = 0;
 
 // one product of n experts of [ROWS, COLS] with cnt[e] rows each
@@ -97,8 +83,8 @@ void product_case(mmq::Context& ctx, ggml_type t, int64_t ROWS, int64_t COLS, co
     mmq::iota((int32_t*) ids.p, ids_rows, s);
     if (total > 0) mmq::quantize((const float*) x.p, nullptr, xq.p, (int) t, COLS, COLS, total, s);
     ck(cudaStreamSynchronize(s), "acts");
-    std::vector<std::vector<uint8_t>> w((size_t) n, std::vector<uint8_t>(eb));
-    for (auto& m : w) fill_matrix(m.data(), t, ROWS, COLS, rng);
+    std::vector<std::vector<uint8_t>> w((size_t) n);
+    for (auto& m : w) m = random_blocks((int) t, eb, rng);
     // gathered: back to back, a zeroed tail
     Dev grp((size_t) n * eb + TAIL + 4096);
     fill_nan(grp);
@@ -196,8 +182,8 @@ int main() {
         static const int kMax[] = {1,  7,  8,  9,  16, 17,  24,  25,  32,  33,  40,  41,  48,  56,  64,
                                    65, 72, 80, 88, 96, 100, 104, 112, 120, 128, 129, 200, 256, 512, 1000};
         std::vector<std::pair<int, bool>> matrices;   // a type, down rows
-        for (const int t :
-             {GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K})
+        for (const int t : {GGML_TYPE_IQ1_M, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_XS,
+                            GGML_TYPE_Q4_K, GGML_TYPE_Q5_K})
             matrices.emplace_back(t, false);
         for (const int t : {GGML_TYPE_Q2_0, GGML_TYPE_IQ4_NL, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_Q8_0})
             matrices.emplace_back(t, true);

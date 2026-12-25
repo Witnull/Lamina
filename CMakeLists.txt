@@ -1007,8 +1007,9 @@ if(LAMINA_ENABLE_CUDA)
   set(_lamina_gg ${_lamina_ggml})
   set(_lamina_mmq ${_lamina_gg}/src/ggml-cuda)
   # An overlay of the pinned ggml-cuda headers, written at configure time (cmake/lamina_ggml_tq_overlay.cmake): the Gyro
-  # files' trellis types added, the MMQ kernels a CUDA build never launches left out, every MMQ instance compiled from it; off
-  # with a message on another ggml tree (trellis prompts then read in FP16, ggml's instances built from its own files)
+  # files' trellis types and IQ1_M added, the MMQ kernels a CUDA build never launches left out, every MMQ instance
+  # compiled from it; off with a message on another ggml tree (trellis and IQ1_M prompts then read without MMQ, ggml's
+  # instances built from its own files)
   include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/lamina_ggml_tq_overlay.cmake)
   set(_lamina_tq_dir ${CMAKE_BINARY_DIR}/ggml-tq-overlay)
   lamina_ggml_tq_overlay(${_lamina_gg} ${_lamina_tq_dir})
@@ -1046,12 +1047,12 @@ if(LAMINA_ENABLE_CUDA)
   set_target_properties(lamina_mmq_fp4 PROPERTIES CUDA_ARCHITECTURES "${_lamina_fp4_archs}")
   target_sources(lamina_mmq PRIVATE $<TARGET_OBJECTS:lamina_mmq_fp4>)
   if(LAMINA_TQ_OVERLAY_OK)
-    foreach(_t tq2_t tqk6 tqk7 tqp5 tqp6 tqp7)
+    foreach(_t tq2_t tqk6 tqk7 tqp5 tqp6 tqp7 iq1_m)
       target_sources(lamina_mmq PRIVATE ${_lamina_mmq_inst}/mmq-instance-${_t}.cu)
     endforeach()
     target_sources(lamina_mmq PRIVATE src/prefill/mmq_fixup.cu)   # every type's stream-k fixup (the overlay's)
     target_include_directories(lamina_mmq BEFORE PRIVATE ${_lamina_tq_dir} ${_lamina_tq_dir}/include)
-    # the overlay's kernels: the trellis types, each expert's matrix read where it lies (mmq_args.x_tab)
+    # the overlay's kernels: the trellis types and IQ1_M, each expert's matrix read where it lies (mmq_args.x_tab)
     target_compile_definitions(lamina_mmq PRIVATE LAMINA_MMQ_OVERLAY=1)
     target_include_directories(lamina_mmq_fp4 BEFORE PRIVATE ${_lamina_tq_dir} ${_lamina_tq_dir}/include)
   endif()
@@ -1125,6 +1126,9 @@ if(LAMINA_ENABLE_CUDA)
   target_link_libraries(mmq_tab_parity PRIVATE lamina_mmq CUDA::cudart_static)
   add_test(NAME mmq_tab_parity COMMAND mmq_tab_parity)
   set_tests_properties(mmq_tab_parity PROPERTIES SKIP_RETURN_CODE 77)
+  # a prompt chunk's product against a window's, format by format
+  lamina_kernel_test(mmq_format_parity tests/prefill/mmq_format_parity.cpp LIBS lamina_mmq)
+  set_tests_properties(mmq_format_parity PROPERTIES SKIP_RETURN_CODE 77)
   # an MMQ MoE launch's reads of its row map stay within mmq::ids_table_rows: each map ends at an address that is
   # not mapped (lamina_engine's VmmRange), where a read past it faults
   add_executable(mmq_ident_margin tests/prefill/mmq_ident_margin.cu)
