@@ -658,7 +658,8 @@ cards that hold them at the longest context they hold (the preset's cards: an RT
 forward's rows go from card to card, and a prompt's chunks of 1,024 rows overlap on the cards (each card runs the next
 chunk while the one after it runs this one). The attention layers keep K, V and the indexer's keys, 10 KiB a token in
 FP16 (6.25 with `--kv q8_0`: K and V in llama.cpp's q8_0 rounding), the DeltaProduct layers a state of a fixed size.
-Each card reuses the same workspace for attention, DeltaProduct, routed experts and the MLP, which run in sequence.
+Each card reuses one workspace for the parts of a layer that run in sequence. A step of the answer runs the products
+that do not read each other's results at once, the shared expert beside the routed ones among them.
 
 Where the cards do not hold a file at 32,768 tokens of context (or at `--max-context`), each MoE layer keeps part of its
 experts in pinned RAM ([below](#experts-in-ram-on-gemma-4-and-mistral-5-nano)). The MXFP4_MOE then thinks at 105 tok/s on

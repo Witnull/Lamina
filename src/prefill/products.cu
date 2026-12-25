@@ -12,6 +12,7 @@
 #include <cuda_fp16.h>
 
 #include <algorithm>
+#include <vector>
 
 namespace lamina::prefill {
 
@@ -96,34 +97,27 @@ void Products::mm(const Mat& w, float* out, int T, cudaStream_t st) {
 
 void Products::mm_group(std::initializer_list<Out> outs, int T, cudaStream_t st) {
     K::MmvqJob jobs[K::kMmvqJobs];
-    const Out* grouped[K::kMmvqJobs];
-    int n = 0;
+    std::vector<const Out*> grouped, alone;
     for (const Out& o : outs) {
         if (o.w.d == nullptr) continue;
-        const bool joins = n == 0 ? K::native_mmvq_jobs_format(o.w.type) : o.w.type == grouped[0]->w.type;
-        if (T <= window && joins && n < K::kMmvqJobs) {
-            jobs[n] = {o.w.d, xq, o.out, (int) o.w.n_out, xil};
-            grouped[n++] = &o;
+        const bool joins = grouped.empty() ? K::native_mmvq_jobs_format(o.w.type) : o.w.type == grouped[0]->w.type;
+        if (T <= window && joins && grouped.size() < K::kMmvqJobs) {
+            jobs[grouped.size()] = {o.w.d, xq, o.out, (int) o.w.n_out, xil};
+            grouped.push_back(&o);
         } else {
-            mm(o.w, o.out, T, st);
+            alone.push_back(&o);
         }
     }
-    if (n > 1 && launch_jobs(grouped[0]->w.type, jobs, n, pn, T, st)) return;
-    for (int i = 0; i < n; ++i) mm(grouped[i]->w, grouped[i]->out, T, st);
-}
-
-void Products::mm_pair(const Out& a, const float* xa, const Out& b, const float* xb, int T, cudaStream_t st) {
-    const int n = (int) a.w.n_in;
-    quant(xa, n, T, st);
-    if (T <= window && xq2 != nullptr && a.w.type == b.w.type && K::native_mmvq_jobs_format(a.w.type)) {
-        window_image(xb, xq2, xil2, n, T, st);
-        const K::MmvqJob jobs[] = {{a.w.d, xq, a.out, (int) a.w.n_out, xil},
-                                   {b.w.d, xq2, b.out, (int) b.w.n_out, xil2}};
-        if (launch_jobs(a.w.type, jobs, 2, n, T, st)) return;
-    }
-    mm(a.w, a.out, T, st);
-    quant(xb, n, T, st);
-    mm(b.w, b.out, T, st);
+    // (the joined launch last, on `st`)
+    const int n = (int) alone.size(), joined = grouped.empty() ? 0 : 1;
+    branches.each(st, n + joined, [&](int i, cudaStream_t on) {
+        if (i < n) {
+            mm(alone[(size_t) i]->w, alone[(size_t) i]->out, T, on);
+            return;
+        }
+        if (grouped.size() > 1 && launch_jobs(grouped[0]->w.type, jobs, (int) grouped.size(), pn, T, on)) return;
+        for (const Out* o : grouped) mm(o->w, o->out, T, on);
+    });
 }
 
 void Products::mm_float(const Mat& w, float* out, int T, cudaStream_t st) {

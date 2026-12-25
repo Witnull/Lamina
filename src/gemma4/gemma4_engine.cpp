@@ -178,10 +178,13 @@ void card_buffers(Engine& e, const Widths& w) {
         e.pr.steady = S == 1 && !e.ram.on();
         e.pr.use_mmq = e.use_mmq;
         CK(lamina::core::dmalloc(&e.pr.xil, K::native_q8_1_il_bytes((int) w.in, kMaxT)));
+        e.pr.branches.start();
         e.pick = dzero<int32_t>(kMaxT);
         e.argmax_scratch = dzero<uint8_t>(K::argmax_rows_scratch_bytes(kMaxT));
         if (s + 1 == S) e.logits = dzero<float>((size_t) kMaxT * g.n_vocab);
         if (g.moe()) {
+            CK(lamina::core::dmalloc(&e.pr.xq2, K::native_q8_1_bytes((int) w.in, kMaxT)));
+            CK(lamina::core::dmalloc(&e.pr.xil2, K::native_q8_1_il_bytes((int) w.in, kMaxT)));
             e.n_groups = dzero<int32_t>(1);
             CK(lamina::core::dmalloc(&e.escr, K::native_expert_scratch_bytes((int64_t) (kMaxT * Kp), g.n_ff_exp)));
         }

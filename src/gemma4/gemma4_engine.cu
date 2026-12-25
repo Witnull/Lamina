@@ -361,14 +361,22 @@ void Engine::experts_gemm(const Layer& L, int li, int T) {
 
 void Engine::ffn(const Layer& L, int li, int T) {
     const Geometry& g = m->g;
+    const auto dense = [&] {
+        const lamina::prefill::Products::SecondImage image(pr, T);
+        quant(h, (int) g.n_embd, T);
+        mm_group({{L.gate, fg}, {L.up, fu}}, T);
+        const int64_t nf = (int64_t) L.gate.n_out * T;
+        g4k::k_geglu<<<grid1(nf), kThreads, 0, st>>>(fg, fu, fg, nf);
+        quant(fg, L.gate.n_out, T);
+        mm(L.down, mlp, T);
+    };
+    // (a graph has the MLP on a branch beside the experts, where none of these wait for the CPU's)
+    constexpr int kNone = lamina::core::GraphBranches::kNone;
+    const int branch = L.router && !ram.split(li) ? pr.branches.launch(st, dense) : kNone;
     if (L.router && T <= kMaxT) route_rows(L, li, 0, T);   // (the CPU's experts beside the MLP)
-    quant(h, (int) g.n_embd, T);
-    mm_group({{L.gate, fg}, {L.up, fu}}, T);
-    const int64_t nf = (int64_t) L.gate.n_out * T;
-    g4k::k_geglu<<<grid1(nf), kThreads, 0, st>>>(fg, fu, fg, nf);
-    quant(fg, L.gate.n_out, T);
-    mm(L.down, mlp, T);
+    if (branch == kNone) dense();
     if (L.router) experts(L, li, T);
+    pr.branches.join(branch, st);
     const bool last = li + 1 == (int) m->layers.size();
     // the next layer's input norm: the next card's own after a split's hand-off (part_body)
     const bool edge = !last && li + 1 == m->stage_end[(size_t) cur];

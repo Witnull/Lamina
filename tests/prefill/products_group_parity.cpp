@@ -1,6 +1,6 @@
 // Products::mm_group against mm() a matrix: bitwise, for a window's rows and a chunk's (the MMVQ's pieces), Q8_0
-// matrices beside one of floats, one of Q4_0 and an absent one, and more of them than a launch takes; mm_pair the same
-// for two inputs, their matrices of one format, of two and of floats, and without the second input's images.
+// matrices beside one of floats, one of Q4_0 and an absent one, and more of them than a launch takes; the same in a
+// graph, its products on branches beside another input's.
 #include "../kernels/parity.hpp"
 
 #include "lamina/artifact/ggml_type.hpp"
@@ -12,7 +12,6 @@
 #include <iterator>
 #include <memory>
 #include <random>
-#include <utility>
 #include <vector>
 
 using lamina::GgmlType;
@@ -106,29 +105,45 @@ int main() {
         std::printf("%d rows: %s\n", T, eq ? "bitwise" : "DIFFERENT");
         same = same && eq;
     }
-    using Pair = std::pair<const Mat*, const Mat*>;
-    for (int T : {1, 2, 3, kWindow, kChunk}) {
-        for (const bool images : {true, false}) {
-            pr.xq2 = images ? xq2.p : nullptr;
-            pr.xil2 = images ? xil2.p : nullptr;
-            for (const auto& [a, b] : {Pair{&q8[0], &q8[2]}, Pair{&q8[2], &q4}, Pair{&f32, &q8[0]}}) {
-                if (a == &f32 && T > kWindow) continue;
-                apart.put(none);
-                grouped.put(none);
-                const size_t at_b = (size_t) a->n_out * kChunk;
-                pr.quant(x.p, kIn, T, st);
-                pr.mm(*a, apart.p, T, st);
-                pr.quant(x2.p, kIn, T, st);
-                pr.mm(*b, apart.p + at_b, T, st);
-                pr.mm_pair({*a, grouped.p}, x.p, {*b, grouped.p + at_b}, x2.p, T, st);
-                check(cudaStreamSynchronize(st), "a pair");
-                const std::vector<float> pa = apart.get(), pb = grouped.get();
-                const bool eq = std::memcmp(pa.data(), pb.data(), pa.size() * sizeof(float)) == 0;
-                std::printf("%d rows, a pair of types %d and %d%s: %s\n", T, a->type, b->type,
-                            images ? "" : ", no second images", eq ? "bitwise" : "DIFFERENT");
-                same = same && eq;
-            }
-        }
+    // a captured window: a group's products and, with the second pair of images, another input's at once
+    pr.xq2 = xq2.p;
+    pr.xil2 = xil2.p;
+    pr.branches.start();
+    for (int T : {1, 2, 3, kWindow}) {
+        apart.put(none);
+        grouped.put(none);
+        const Mat* const mats[] = {&q8[0], &q8[2], &q4, &f32};
+        std::vector<size_t> at{0};
+        for (const Mat* w : mats) at.push_back(at.back() + (size_t) w->n_out * kWindow);
+        const auto group = [&](float* y) {
+            pr.quant(x.p, kIn, T, st);
+            pr.mm_group({{*mats[0], y}, {*mats[1], y + at[1]}, {*mats[2], y + at[2]}, {*mats[3], y + at[3]}}, T, st);
+        };
+        const auto other = [&](float* y, cudaStream_t on) {
+            const Products::SecondImage image(pr, T);
+            pr.quant(x2.p, kIn, T, on);
+            pr.mm(q4, y + at[4], T, on);
+            pr.mm(q8[4], y + at[4] + (size_t) q4.n_out * kWindow, T, on);
+        };
+        group(apart.p);
+        other(apart.p, st);
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        check(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal), "capture");
+        pr.branches.each(st, 2, [&](int i, cudaStream_t on) {
+            if (i == 0) other(grouped.p, on);
+            else group(grouped.p);
+        });
+        check(cudaStreamEndCapture(st, &graph), "end of the capture");
+        check(cudaGraphInstantiate(&exec, graph, 0), "instantiate");
+        check(cudaGraphLaunch(exec, st), "launch");
+        check(cudaStreamSynchronize(st), "a graph");
+        const std::vector<float> pa = apart.get(), pb = grouped.get();
+        const bool eq = std::memcmp(pa.data(), pb.data(), pa.size() * sizeof(float)) == 0;
+        std::printf("%d rows, on a graph's branches: %s\n", T, eq ? "bitwise" : "DIFFERENT");
+        same = same && eq;
+        cudaGraphExecDestroy(exec);
+        cudaGraphDestroy(graph);
     }
     std::printf("products_group_parity: %s\n", same ? "PASS" : "FAIL");
     return same ? 0 : 1;

@@ -6,6 +6,7 @@
 #pragma once
 
 #include "lamina/core/gguf_loader.hpp"
+#include "lamina/core/graph_branches.hpp"
 #include "lamina/kernels/gemm.hpp"
 #include "lamina/prefill/moe_mmq.hpp"
 
@@ -14,6 +15,7 @@
 #include <cstdint>
 #include <initializer_list>
 #include <memory>
+#include <utility>
 
 namespace lamina::prefill {
 
@@ -35,11 +37,12 @@ struct Products {
                             ///< the MMVQ's pieces of `window` rows)
     void* xq = nullptr;     ///< q8_1 activations [rows][widest input]
     void* xil = nullptr;    ///< a window's q8_1 columns interleaved (native_quantize_q8_1_il)
-    void *xq2 = nullptr, *xil2 = nullptr;   ///< mm_pair's second input as xq and xil hold a window's (null: no pairs)
+    void *xq2 = nullptr, *xil2 = nullptr;   ///< a second pair, as xq and xil hold a window's (SecondImage)
     void* mq_x = nullptr;                   ///< MMQ's image of a prompt chunk's input
     uint16_t* x16 = nullptr;   ///< [rows][widest input] a prompt chunk's input in a float matrix's 16-bit form
     std::unique_ptr<mmq::Context> mctx;
-    lamina::kernels::GemmScratch gscr;   ///< the tensor cores' split sums
+    lamina::kernels::GemmScratch gscr;      ///< the tensor cores' split sums
+    lamina::core::GraphBranches branches;   ///< a captured window's (not started: its products run in turn)
     // the input quant() named last and the images held of it
     const float* px = nullptr;
     int pn = 0, pimg = kNoImage, p16 = kNoImage;
@@ -55,11 +58,27 @@ struct Products {
         float* out;
     };
     /// mm() for each of `outs` with a matrix (its d not null), bitwise: a window's of one format in one launch, where
-    /// the format has it (native_mmvq_jobs_format)
+    /// the format has it (native_mmvq_jobs_format), the others beside it on the graph's branches
     void mm_group(std::initializer_list<Out> outs, int T, cudaStream_t st);
-    /// quant(xa) and mm() of a, quant(xb) and mm() of b, bitwise, the matrices of one width: a window's in one launch,
-    /// where they are of one format that has it
-    void mm_pair(const Out& a, const float* xa, const Out& b, const float* xb, int T, cudaStream_t st);
+
+    /// A window's inputs in the second pair of buffers while it lives: the products of a branch beside another's
+    class SecondImage {
+    public:
+        SecondImage(Products& p, int T) : p_(p), on_(T <= p.window && p.xq2 != nullptr) { swap(); }
+        ~SecondImage() { swap(); }
+        SecondImage(const SecondImage&) = delete;
+        SecondImage& operator=(const SecondImage&) = delete;
+
+    private:
+        void swap() {
+            if (!on_) return;
+            std::swap(p_.xq, p_.xq2);
+            std::swap(p_.xil, p_.xil2);
+            p_.pimg = kNoImage;
+        }
+        Products& p_;
+        bool on_;
+    };
 
 private:
     void mm_float(const lamina::core::Mat& w, float* out, int T, cudaStream_t st);

@@ -131,9 +131,9 @@ template <class Take> void Engine::row_buffers(int rows, int64_t ncells, Take& t
     take(hs, all * g.hc * N);
     for (float** b : {&o, &hfin}) take(*b, all * N);
     for (float** b : {&x, &xr, &o2}) take(*b, t * N);
-    // One stream per card runs either mixer, then the MLP, then the routed experts. Only the experts' latent input
-    // and the router's logits are made before the MLP. Verification keeps its DeltaProduct inputs separately until
-    // commit.
+    // A card runs either mixer, then the MLP, then the routed experts; a window's graph has the last two at once, so
+    // the MLP's rows lie past a window's experts'. Only the experts' latent input and the router's logits are made
+    // before a chunk's MLP. Verification keeps its DeltaProduct inputs separately until commit.
     const auto workspace = [&](uint8_t* base) {
         lamina::core::Bump attention{base}, delta{base}, experts{base}, mlp_rows{base};
         xln = attention.take<float>(t * N);
@@ -156,6 +156,7 @@ template <class Take> void Engine::row_buffers(int rows, int64_t ncells, Take& t
         lg_r = experts.take<float>(t * g.n_expert);
         mlp_rows.take<float>(t * LT);   // (lat, which the experts read after the MLP, and lg_r)
         mlp_rows.take<float>(t * g.n_expert);
+        mlp_rows.take<float>((size_t) kMaxT * Kp * LT);   // (a window's erows)
         erows = experts.take<float>(ne * LT);
         if (use_mmq) mq_u = experts.take<float>(ne * w.ff_exp);
         fu = mlp_rows.take<float>(t * w.ff);
@@ -348,8 +349,9 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, const std::vector<
         pr.window = kMaxT;
         pr.use_mmq = use_mmq;
         CK(lamina::core::dmalloc(&pr.xil, K::native_q8_1_il_bytes((int) w.in, kMaxT)));
-        CK(lamina::core::dmalloc(&pr.xil2, K::native_q8_1_il_bytes((int) g.n_embd, kMaxT)));
-        CK(lamina::core::dmalloc(&pr.xq2, K::native_q8_1_bytes((int) g.n_embd, kMaxT)));
+        CK(lamina::core::dmalloc(&pr.xil2, K::native_q8_1_il_bytes((int) w.in, kMaxT)));
+        CK(lamina::core::dmalloc(&pr.xq2, K::native_q8_1_bytes((int) w.in, kMaxT)));
+        pr.branches.start();
         n_groups = dzero<int32_t>(1);
         CK(lamina::core::dmalloc(&escr, K::native_expert_scratch_bytes((int64_t) (kMaxT * Kp), w.ff_exp)));
         tok_stage.alloc(tmax);

@@ -76,17 +76,24 @@ void Engine::put_rows(const int32_t* toks, int64_t at, int T) {
 void Engine::attention(const Layer& L, const AttnCells& c, const int32_t* p0, int64_t at, int T) {
     const Geometry& g = m->g;
     const int N = (int) g.n_embd, H = (int) g.n_head, IH = (int) g.idx_heads, K = (int) g.idx_top_k;
-    quant(x, N, T);
-    mm_group({{L.wq, aq}, {L.wk, ak}, {L.wv, av}, {L.ik, ikr}, {L.iw, iw}}, T);
     const nck::Cells nc{c.k, c.v, c.ik, m->kv_q8};
-    nck::k_put_cells<<<T, nck::kIdxDim, 0, st>>>(ak, av, ikr, L.ik_norm, L.ik_norm_b, g.eps_ln, nc, p0);
-    check("k_put_cells");
     const bool picked = picks_at(at, T);
-    if (picked) {
+    const auto query = [&] {   // the indexer's
+        const lamina::prefill::Products::SecondImage image(pr, T);
         nck::k_layer_norm<<<T, nck::layer_norm_threads(T), nck::layer_norm_smem(N), st>>>(x, L.iq_norm, L.iq_norm_b,
                                                                                           xln, N, g.eps_ln);
         quant(xln, N, T);
         mm(L.iq, iq, T);
+    };
+    const auto heads = [&] {
+        quant(x, N, T);
+        mm_group({{L.wq, aq}, {L.wk, ak}, {L.wv, av}, {L.ik, ikr}, {L.iw, iw}}, T);
+        nck::k_put_cells<<<T, nck::kIdxDim, 0, st>>>(ak, av, ikr, L.ik_norm, L.ik_norm_b, g.eps_ln, nc, p0);
+        check("k_put_cells");
+    };
+    if (picked) beside(query, heads);
+    else heads();
+    if (picked) {
         const float wscale = 1.0f / std::sqrt((float) (g.idx_dim * IH));
         const bool window = T <= kMaxT;
         for (int r0 = 0; r0 < T; r0 += score_rows) {
@@ -156,17 +163,13 @@ void Engine::deltaproduct(size_t li, int T) {
     mm(L.wo, o, T);
 }
 
-void Engine::mlp_down(const Mat& down, int T) {
-    const int64_t n = (int64_t) T * down.n_in;
-    nck::k_relu2<<<nck::blocks(n), nck::kThreads, 0, st>>>(fu, n);
-    quant(fu, down.n_in, T);
-    mm(down, o, T);
-}
-
 void Engine::mlp(const Layer& L, int T) {
     quant(x, L.up.n_in, T);
     mm(L.up, fu, T);
-    mlp_down(L.down, T);
+    const int64_t n = (int64_t) T * L.down.n_in;
+    nck::k_relu2<<<nck::blocks(n), nck::kThreads, 0, st>>>(fu, n);
+    quant(fu, L.down.n_in, T);
+    mm(L.down, o, T);
 }
 
 void Engine::group(Card& c, const Layer& L, const int32_t* picks, int n_ent, const int32_t* cell,
@@ -277,13 +280,10 @@ void Engine::experts_mmq(const Layer& L, int li, int T) {
         });
 }
 
-void Engine::moe_start(const Layer& L, int li, int T) {
+void Engine::route(const Layer& L, int T) {
     const Geometry& g = m->g;
-    const int N = (int) g.n_embd, E = (int) g.n_expert, Kp = (int) g.top_k, LT = (int) g.n_latent;
-    // the shared expert on the streams after the mixer, the routed input's latent beside its up: both are ready
-    pr.mm_pair({L.up, fu}, x, {L.latent_down, lat}, xr, T, st);
-    const bool chunk = T > kMaxT;
-    if (chunk) {
+    const int N = (int) g.n_embd, E = (int) g.n_expert, Kp = (int) g.top_k;
+    if (T > kMaxT) {
         K::Gemm32 r;
         r.x = xr;
         r.w = L.router;
@@ -300,19 +300,24 @@ void Engine::moe_start(const Layer& L, int li, int T) {
     K::k_route_w<<<(unsigned) ((T + K::kRouteBlock / 32 - 1) / (K::kRouteBlock / 32)), K::kRouteBlock, 0, st>>>(
         lg_r, L.probs_b, E, Kp, g.w_norm, g.w_scale, T, ids, ewts, g.bias_on_logits);
     check("router");
-    if (shared(li)) {   // (the other cards' experts beside the shared one)
-        const lamina::core::ExpertRows r{ids, ewts, lat};
-        if (by_flags) home().exchange.post(r, T);
-        else {
-            home().exchange.send(half, r, T);
-            if (n_cards() == 1) peers_half(home(), half, L, T);   // (else run_chunks', once the rows are out)
-        }
-        mlp_down(L.down, T);
-        if (n_held > 0) share(*this, L, r, lsum, T);
+}
+
+void Engine::publish(const Layer& L, int li, const lamina::core::ExpertRows& r, int T) {
+    if (!shared(li)) {
+        if (ram.split(li) && T <= kMaxT) ram.publish(li, r.ids, r.x, T);   // (a chunk's: experts_here)
         return;
     }
-    if (ram.split(li) && !chunk) ram.publish(li, ids, lat, T);   // (the CPU's experts beside the shared one)
-    mlp_down(L.down, T);
+    if (by_flags) {
+        home().exchange.post(r, T);
+        return;
+    }
+    home().exchange.send(half, r, T);
+    if (n_cards() == 1) peers_half(home(), half, L, T);   // (else run_chunks', once the rows are out)
+}
+
+void Engine::experts_here(const Layer& L, int li, int T) {
+    const int Kp = (int) m->g.top_k, LT = (int) m->g.n_latent;
+    const bool chunk = T > kMaxT;
     if (chunk && use_mmq) experts_mmq(L, li, T);
     else
         for (int r0 = 0; r0 < T; r0 += kMaxT) {
@@ -323,6 +328,28 @@ void Engine::moe_start(const Layer& L, int li, int T) {
     K::k_moe_sum<<<dim3(nck::blocks(LT), T), nck::kThreads, 0, st>>>(erows, ewts, lsum, Kp, LT,
                                                                      chunk && use_mmq ? rinv : nullptr);
     check("experts");
+}
+
+void Engine::moe_start(const Layer& L, int li, int T) {
+    const lamina::core::ExpertRows r{ids, ewts, lat};
+    const auto shared_expert = [&] {
+        const lamina::prefill::Products::SecondImage image(pr, T);
+        mlp(L, T);
+    };
+    // a graph has the shared expert on a branch beside all of this, else (and with experts in RAM, whose picks the CPU
+    // waits for) it runs once the picks are out
+    constexpr int kNone = lamina::core::GraphBranches::kNone;
+    const int branch = ram.split(li) ? kNone : pr.branches.launch(st, shared_expert);
+    const auto latent = [&] {
+        quant(xr, (int) m->g.n_embd, T);
+        mm(L.latent_down, lat, T);
+    };
+    beside(latent, [&] { route(L, T); });
+    publish(L, li, r, T);
+    if (branch == kNone) shared_expert();
+    if (!shared(li)) experts_here(L, li, T);
+    else if (n_held > 0) share(*this, L, r, lsum, T);
+    pr.branches.join(branch, st);   // (before a wait for the other cards: a waiting kernel slows those beside it)
 }
 
 void Engine::moe_end(const Layer& L, int li, int T) {
@@ -402,17 +429,22 @@ void Engine::head(const float* rows, int n) {
 void Engine::commit_part(int n) {
     const Geometry& g = m->g;
     const int H = (int) g.ssm_heads, C = (int) g.ssm_channels();
-    for (int li = m->stages.begin(cur); li < m->stages.end[(size_t) cur]; ++li) {
+    const auto layer = [&](int li, cudaStream_t on) {
         const Layer& L = m->layers[(size_t) li];
-        if (L.attn) continue;
+        if (L.attn) return;
         const GdpWindow& w = wins[(size_t) li];
         const GdpState& s = states[(size_t) li];
         const nck::ConvIn in{w.q, w.k, w.v, L.wq.n_out, L.wk.n_out, L.wv.n_out};
-        nck::k_gdp_conv_state<<<nck::blocks(C), nck::kThreads, 0, st>>>(in, s.conv, n);
+        nck::k_gdp_conv_state<<<nck::blocks(C), nck::kThreads, 0, on>>>(in, s.conv, n);
         const nck::GdpGates gates{w.a, w.b, L.dt_b, L.ssm_a, g.decay_min};
-        nck::k_gdp_scan<<<dim3(H, nck::kSsmV / nck::kGdpCols), nck::kGdpScanThreads, 0, st>>>(s.s, w.mix, C, gates, H,
+        nck::k_gdp_scan<<<dim3(H, nck::kSsmV / nck::kGdpCols), nck::kGdpScanThreads, 0, on>>>(s.s, w.mix, C, gates, H,
                                                                                               nullptr, n, true);
-    }
+    };
+    // (the layers' states are apart: as many at once as there are branches)
+    const int first = m->stages.begin(cur), end = m->stages.end[(size_t) cur];
+    pr.branches.each(st, std::min(lamina::core::GraphBranches::kMost, end - first), [&](int i, cudaStream_t on) {
+        for (int li = first + i; li < end; li += lamina::core::GraphBranches::kMost) layer(li, on);
+    });
     check("commit");
 }
 

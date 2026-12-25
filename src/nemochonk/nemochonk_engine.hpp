@@ -392,10 +392,8 @@ struct Engine : Card,
     /// Attention layer L over cells c: T rows at the position `at` (p0: [0] the position, [1..] the tokens)
     void attention(const Layer& L, const AttnCells& c, const int32_t* p0, int64_t at, int T);
     void deltaproduct(size_t li, int T);
-    /// The dense FFN of x's rows into o
+    /// The dense FFN of x's rows into o, a shared expert too: down . relu^2(up . x)
     void mlp(const Layer& L, int T);
-    /// Its second half, a shared expert's too: o = down . relu^2(fu)
-    void mlp_down(const Mat& down, int T);
     /// The shared expert of x's rows into o, the routed experts of xr's into o2: their sum is the part's output
     /// (li: the trunk's layer, -1 the MTP block's)
     void moe(const Layer& L, int li, int T) {
@@ -406,6 +404,20 @@ struct Engine : Card,
     /// others' under way), and those after it
     void moe_start(const Layer& L, int li, int T);
     void moe_end(const Layer& L, int li, int T);
+    /// The router's picks of xr's rows and their weights
+    void route(const Layer& L, int T);
+    /// The rows out to whoever computes experts beside this card: the other cards, the CPU for a window's
+    void publish(const Layer& L, int li, const lamina::core::ExpertRows& r, int T);
+    /// The experts of a layer that is not shared, summed in lsum
+    void experts_here(const Layer& L, int li, int T);
+    /// Two parts of which neither reads the other's results: at once in a graph, else in turn
+    template <class A, class B> void beside(A&& a, B&& b) {
+        pr.branches.each(st, 2, [&](int i, cudaStream_t s) {
+            const lamina::core::OnStream on(st, s);
+            if (i == 0) a();
+            else b();
+        });
+    }
 
     // ---- an expert split: a layer's card runs its dense part, each of m->expert_devs its share of a trunk layer's
     // experts
