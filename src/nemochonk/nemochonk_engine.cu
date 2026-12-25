@@ -336,16 +336,19 @@ void Engine::moe_start(const Layer& L, int li, int T) {
         const lamina::prefill::Products::SecondImage image(pr, T);
         mlp(L, T);
     };
-    // a graph has the shared expert on a branch beside all of this, else (and with experts in RAM, whose picks the CPU
-    // waits for) it runs once the picks are out
+    // a graph has the shared expert on a branch: beside all of this, or, where other cards compute experts, behind the
+    // rows they wait for, which it would delay.  Else (and with experts in RAM, whose picks the CPU waits for) it runs
+    // once the picks are out
     constexpr int kNone = lamina::core::GraphBranches::kNone;
-    const int branch = ram.split(li) ? kNone : pr.branches.launch(st, shared_expert);
+    const auto start = [&] { return ram.split(li) ? kNone : pr.branches.launch(st, shared_expert); };
+    int branch = shared(li) ? kNone : start();
     const auto latent = [&] {
         quant(xr, (int) m->g.n_embd, T);
         mm(L.latent_down, lat, T);
     };
     beside(latent, [&] { route(L, T); });
     publish(L, li, r, T);
+    if (shared(li)) branch = start();
     if (branch == kNone) shared_expert();
     if (!shared(li)) experts_here(L, li, T);
     else if (n_held > 0) share(*this, L, r, lsum, T);
