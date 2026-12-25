@@ -31,10 +31,10 @@ measurements predate; the Gyro section's runs of 2026-12-25 use it.
   4-19% slower than IQ3_S on fixed text and Gyro-M 10-22%, with 29 and 36 GB of RAM taken instead of 54, and Gyro-S needs two of the
   three GPUs. Gyro-L (Huihui's abliterated build) writes 8-14% slower than IQ3_S and 6-23% faster than UD-Q4_K_XL, and takes IQ3_S's RAM.
   On human text, in Lamina, it stands closer to UD-Q4_K_XL than IQ3_S does.
-- [Qwen3.6-35B-A3B](#qwen36-35b-a3b), its layers split over both GPUs: generation 39-71% faster than llama.cpp's
-  with both GPUs (edits 2.6x as fast), prompts 49-85% faster; sampled at its config's settings 1-7% slower than greedy.
-  [Qwen3.8-27B](#qwen38-27b) (UD-Q6_K_M, the full context on both GPUs): Lamina writes code 56% faster than llama.cpp,
-  thinks 66% faster, edits 64% faster and reads prompts 34-42% faster.
+- [Qwen3.6-35B-A3B](#qwen36-35b-a3b), its layers split over both GPUs: generation 75-98% faster than llama.cpp's
+  with both GPUs (edits 3.0x as fast), prompts 50-88% faster; sampled at its config's settings within 4% of greedy.
+  [Qwen3.8-27B](#qwen38-27b) (UD-Q6_K_M, the full context on both GPUs): Lamina writes code 64% faster than llama.cpp,
+  thinks 68% faster, edits 71% faster, generates 62-90% faster after long prompts and reads them 35-36% faster.
 - [Qwen4-35B-A3B](#qwen4-35b-a3b) (unsloth's UD-Q4_K_XL on Flash-Next's path, its experts over the three GPUs):
   Lamina generates 1.5-1.8x as fast as llama.cpp with its faster drafter for each request (code 306 tok/s against
   184, after a 131K prompt 221 against 131; edits 2.0x) and reads 16-131K-token prompts 1.19-1.88x as fast as
@@ -316,21 +316,21 @@ server's API, greedy, the prompt cache off.
 
 | | llama.cpp, 3090 | llama.cpp, both GPUs | Lamina, 3090 | Lamina, both GPUs |
 |---|---|---|---|---|
-| Generation: code, 28-token prompt (t/s) | 179.3 | 214.4 | 253.9 | 367.0 |
-| Generation: thinking (3,000 tokens) | 181.5 | 196.8 | 274.8 | 316.5 |
-| Edit: prompt / generation (t/s) | 3,268 / 227.8 | 3,700 / 238.6 | 4,625 / 453.3* | 6,827 / 623.4* |
-| 16K-token prompt / generation after it (t/s) | 3,847 / 165.4 | 4,431 / 183.8 | 5,388 / 212.2 | 6,959 / 266.4 |
-| 32K-token prompt / generation after it (t/s) | 3,520 / 146.5 | 4,055 / 154.3 | 4,805 / 174.2 | 6,054 / 214.3 |
+| Generation: code, 28-token prompt (t/s) | 179.3 | 214.4 | 255.8 | 376.1 |
+| Generation: thinking (3,000 tokens) | 181.5 | 196.8 | 283.1 | 350.1 |
+| Edit: prompt / generation (t/s) | 3,268 / 227.8 | 3,700 / 238.6 | 4,604 / 505.9* | 6,942 / 721.2* |
+| 16K-token prompt / generation after it (t/s) | 3,847 / 165.4 | 4,431 / 183.8 | 5,361 / 273.2 | 6,971 / 333.0 |
+| 32K-token prompt / generation after it (t/s) | 3,520 / 146.5 | 4,055 / 154.3 | 4,810 / 257.1 | 6,095 / 305.0 |
 
 The path keeps K and V in fp16 (~22 KB a cell). On the 3090 alone, at 65,536 cells, 231 of the 256 experts a layer
-fit, those the text uses most, and the CPU computes the rest from RAM, within the window's graph. Split, every expert is in VRAM, and after a 32K-token prompt
-Lamina generates at 58% of its speed after a short one, llama.cpp at 72%. A follow-up turn continues from the
+fit, those the text uses most, and the CPU computes the rest from RAM, within the window's graph. Split, every expert is in VRAM,
+and after a 32K-token prompt Lamina generates at 81% of its speed after a short one, llama.cpp at 72%. A follow-up turn continues from the
 conversation's last checkpoint where its history differs from what the engine holds (0.1-0.3 s at 16-18K tokens), and
 a conversation another request replaced comes back from RAM.
 
 Sampled with the config's settings (temperature 0.7, top_p 0.95, top_k 20; the same requests, three seeds, medians,
-measured on 2026-12-24), Lamina with both GPUs thinks at 288.6 t/s (greedy 301.5; the seeds' texts 285.9-295.5),
-writes code at 325.8 (349.1) and edits at 588.4 (592.7): a sampled request drafts as a greedy one does, a draft
+measured on 2026-12-25), Lamina with both GPUs thinks at 356.1 t/s (greedy 346.8; the seeds' texts 335.9-362.1),
+writes code at 377.1 (390.9) and edits at 716.3 (720.9): a sampled request drafts as a greedy one does, a draft
 passing only as the token drawn.
 
 \* With prompt lookup: where the answer's last 16 tokens occurred before, a window verifies up to 7 of the tokens that
@@ -338,14 +338,15 @@ followed there in place of the MTP block's 2 drafts, 7.35 tokens a pass with bot
 against 3.00. The other rows draft as before.
 
 Agreement with llama.cpp (every expert in VRAM, 8,192 cells): along llama.cpp's own greedy
-text, the next-token distributions' mean KL against llama.cpp's CUDA backend is 4.8e-4 / 1.5e-3 / 1.4e-6 (a 27-token
+text, the next-token distributions' mean KL against llama.cpp's CUDA backend is 4.9e-4 / 2.0e-3 / 8.2e-7 (a 27-token
 coding request, the thinking task, the edit; 138 / 400 / 400 positions), where llama.cpp's CPU backend is 4.9e-4 /
-1.8e-3 / 1.1e-6 from it; the argmax agrees at 100% / 99.25% / 100% of the positions (the CPU backend's the same).
+1.8e-3 / 1.1e-6 from it; the argmax agrees at 100% / 98.75% / 100% of the positions (the CPU backend's 100% /
+99.25% / 100%).
 
 ## Qwen3.8-27B
 
 The same path on the dense model of the family (GGUF architecture `qwen35`), unsloth's UD-Q6_K_M (23.1 GB) at its full
-262,144 cells on the two GPUs, Lamina measured on 2026-12-24 (two runs, their mean), with the development PC's config
+262,144 cells on the two GPUs, Lamina measured on 2026-12-25 (two runs, their mean), with the development PC's config
 (`examples/qwen38-27b-ud-q6_k_m.json`): the RTX 5070 Ti first with layers 0-24, the RTX 3090 the rest with the
 head and the MTP block, K and V in q8_0, 1,536-token prompt chunks run on both GPUs at once (the first ones of 256,
 512 and 1,024, so the 3090 starts sooner), up to 7 drafts a step while their joint probability under the draft head
@@ -356,30 +357,31 @@ the prompt cache off.
 
 | | llama.cpp | Lamina |
 |---|---|---|
-| Generation: code, 28-token prompt (t/s) | 73.3 | 114.2 |
-| Generation: thinking (3,000 tokens) | 40.4 | 66.9 |
-| Edit: prompt / generation (t/s) | 1,360 / 119.5 | 1,928 / 195.5* |
-| 16K-token prompt / generation after it (t/s) | 1,451 / 58.4 | 1,958 / 75.5 |
-| 32K-token prompt / generation after it (t/s) | 1,352 / 50.7 | 1,824 / 63.6 |
-| 64K-token prompt / generation after it (t/s) | 1,175 / 40.9 | 1,576 / 49.5 |
+| Generation: code, 28-token prompt (t/s) | 73.3 | 120.2 |
+| Generation: thinking (3,000 tokens) | 40.4 | 67.9 |
+| Edit: prompt / generation (t/s) | 1,360 / 119.5 | 1,982 / 204.3* |
+| 16K-token prompt / generation after it (t/s) | 1,451 / 58.4 | 1,973 / 94.4 |
+| 32K-token prompt / generation after it (t/s) | 1,352 / 50.7 | 1,833 / 82.6 |
+| 64K-token prompt / generation after it (t/s) | 1,175 / 40.9 | 1,582 / 77.7 |
 
 The verify windows' products are tensor-core kernels for the K-quant matrices, which cost about the same at 2-8 tokens
-as at one, so a step verifies up to 8 tokens (7.9 on the edit, which quotes its prompt; 5.5 on the code request).
-Sampled with the config's settings (three seeds, medians, measured on 2026-12-24) Lamina thinks at 57.5 t/s (greedy
-66.7; the seeds' texts 55.4-60.0), writes code at 84.9 (114.5; the seeds' texts, which keep 3.5-5.3 tokens a pass,
-84.9-121.1) and edits at 194.9 (195.5).
+as at one, so a step verifies up to 8 tokens (7.9 on the edit, which quotes its prompt; 5.8 on the code request).
+Sampled with the config's settings (three seeds, medians, measured on 2026-12-25) Lamina thinks at 59.4 t/s (greedy
+67.6; the seeds' texts 57.9-61.6), writes code at 123.8 (120.4; the seeds' texts, which keep 5.0-5.2 tokens a pass,
+108.4-124.5) and edits at 202.6 (203.7).
 \* With prompt lookup: a window of the lookup's 7 tokens in place of the MTP block's chain of 7, which it skips (154.5
 t/s without it on 2026-11-28).
 Llama.cpp reads a chunk's micro-batches on both GPUs at once too. With the 3090 first instead of the 5070 Ti (layers
-0-43 there), Lamina's prompts read 8-15% slower, and its generation stands within 6%, by the text written. VRAM in use:
-13.3 GiB on the 5070 Ti, the desktop's 0.3 among it (2.6 left free), 22.5 on the 3090.
+0-43 there), Lamina's prompts read 7-16% slower, and its generation stands within 6%, but for the thinking task, whose
+text there keeps more drafts (83.5 t/s). VRAM in use: 13.4 GiB on the 5070 Ti, the desktop's 0.3 among it (2.5 left
+free), 22.5 on the 3090.
 
 Agreement with llama.cpp (8,192 cells, K and V in q8_0 in both engines):
-along llama.cpp's own greedy text, the next-token distributions' mean KL against llama.cpp's CUDA backend is 1.4e-4 /
-5.1e-4 / 2.7e-6 (the coding request, the thinking task, the edit; 159 / 400 / 400 positions), where llama.cpp's CPU
+along llama.cpp's own greedy text, the next-token distributions' mean KL against llama.cpp's CUDA backend is 1.1e-4 /
+4.6e-4 / 1.9e-6 (the coding request, the thinking task, the edit; 159 / 400 / 400 positions), where llama.cpp's CPU
 backend is 2.5e-4 / 2.2e-3 / 5.1e-6 from it; the argmax agrees at 99.4% / 99.25% / 100% of the positions (the CPU
 backend's 99.4% / 98.75% / 100%). With its drafts Lamina's greedy text is its text without them for 400 of 400 tokens on
-the thinking task and the edit, 348 on the code request (where a near-tie parts them).
+the edit, 377 on the code request and 267 on the thinking task (where near-ties part them).
 
 ## Qwen4-35B-A3B
 
