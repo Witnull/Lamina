@@ -20,6 +20,7 @@
 #include "lamina/core/cuda_owners.hpp"
 #include "lamina/core/expert_places.hpp"
 #include "lamina/core/expert_store.hpp"
+#include "lamina/core/host_door.hpp"
 #include "lamina/kernels/cpu/miss_jobs.hpp"
 #include "lamina/kernels/cpu/pool.hpp"
 #include "lamina/kernels/iq_kernels.hpp"
@@ -131,10 +132,7 @@ private:
         bool streams = false;   // its halves hold a layer's experts in RAM whole
         int turn = 0;           // the half the next streamed layer fills
         unsigned long long* staged = nullptr;
-        Mapped<float> rows, out;
-        Mapped<uint32_t> flags;   // rung, then done, a cache line each
-        kernels::RamDoor door;
-        uint32_t number = 0;   // the last layer's the host has seen or expects
+        HostDoor door;
         int32_t *cnt = nullptr, *place = nullptr;
         int32_t* cnt_h = nullptr;   // pinned
         double link_ms = 0;         // a MiB across the link
@@ -156,14 +154,9 @@ private:
     /// ... that divide its prompt chunks: the timed ones, fixed ones where no expert moves
     ChunkRates chunk_rates(const Layer& y) const;
     void say() const;
-    /// Whether the stream records a graph
-    static bool capturing(cudaStream_t st);
-    /// The host waits for the card's next number
-    void await_ring(Side& c);
     /// It answers layer y's window of T rows; its picks counted where `count`
     void answer(Layer& y, int T, bool counted);
     void compute(Side& c, Layer& y);   // jobs_, and the answer
-    void open(Side& c) noexcept;       // no card waits for the host any more
     void count(Layer& y, int rows, double weight);
     void passed(int64_t tokens, double weight, double half_life);
     void link_experts(Side& c, Layer& y, const Products& run);

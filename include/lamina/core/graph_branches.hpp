@@ -88,11 +88,6 @@ private:
         cudaEvent_t ev = nullptr;
         bool open = false;
     };
-    static bool capturing(cudaStream_t st) {
-        cudaStreamCaptureStatus s = cudaStreamCaptureStatusNone;
-        LAMINA_CK(cudaStreamIsCapturing(st, &s));
-        return s == cudaStreamCaptureStatusActive;
-    }
     std::array<Branch, kMost> branches_;
 };
 

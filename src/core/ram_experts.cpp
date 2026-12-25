@@ -4,7 +4,6 @@
 #include "lamina/core/cuda_fault.hpp"
 #include "lamina/core/cuda_host.hpp"
 #include "lamina/core/run_owned.hpp"
-#include "lamina/platform/cpu_arch.hpp"
 #include "lamina/platform/text.hpp"
 #include "lamina/platform/units.hpp"
 
@@ -47,20 +46,15 @@ constexpr double kCpuBeside = 1.25;
 // the card.
 constexpr double kFixedLink = 0.08, kFixedCpuOne = 0.02, kFixedCpuMost = 0.05;
 
-/// A line of the CPU's cache, which the card's flag and the host's do not share
-constexpr size_t kFlagWords = 64 / sizeof(uint32_t);
-constexpr unsigned kSpinsAQuery = 1u << 14;
-
 constexpr unsigned kMapped = cudaHostAllocMapped | cudaHostAllocPortable;
 
-template <class T> void map(Mapped<T>& m, size_t n) {
-    if (m.alloc(n * sizeof(T), kMapped)) return;
+/// `bytes` of pinned RAM, given or refused
+void need(bool given, size_t bytes) {
+    if (given) return;
     std::fprintf(stderr, "lamina: %.2f GiB of pinned RAM for the experts' rows was refused\n",
-                 (double) (n * sizeof(T)) / (double) lamina::kGiB);
+                 (double) bytes / (double) lamina::kGiB);
     throw Fatal{1};
 }
-
-uint32_t load(const uint32_t* p) { return *(const volatile uint32_t*) p; }
 
 /// The CPU's format of the blobs a card reads as `g`; false where ggml-cpu has no dot for a type of theirs
 bool cpu_format(const K::NativeExpertLayout& g, C::NativeFmt& f) {
@@ -77,7 +71,7 @@ bool cpu_format(const K::NativeExpertLayout& g, C::NativeFmt& f) {
 RamExperts::~RamExperts() {
     for (Side& c : sides_) {
         if (cuda_faulted() || c.st == nullptr) continue;
-        open(c);   // (a run that ends on an error leaves no kernel waiting for this host)
+        c.door.open();   // (a run that ends on an error leaves no kernel waiting for this host)
         (void) cudaStreamSynchronize(c.st);
         (void) cudaStreamSynchronize(c.copies);
         (void) cudaStreamSynchronize(c.evicts);
@@ -125,7 +119,8 @@ void RamExperts::card_memory(Side& c, size_t widest) {
         y.table_d = dalloc<int32_t>(y.places.table().size());
         y.stale = true;
         upload(y);
-        map(y.ids, (size_t) K::kDoorEntries);
+        constexpr size_t kIds = (size_t) K::kDoorEntries * sizeof(int32_t);
+        need(y.ids.alloc(kIds, kMapped), kIds);
         y.landed = event_new();
         if (!c.streams) continue;
         y.used = dzero<int32_t>((size_t) y.store->n);
@@ -133,10 +128,7 @@ void RamExperts::card_memory(Side& c, size_t widest) {
         y.copied = event_new();
         y.counted.assign((size_t) y.store->n, 0);
     }
-    map(c.rows, (size_t) kCpuRows * n_in_);
-    map(c.out, (size_t) kCpuRows * n_in_);
-    map(c.flags, 2 * kFlagWords);
-    c.door = {c.rows.d, c.out.d, c.flags.d, c.flags.d + kFlagWords, dzero<uint32_t>(1)};
+    need(c.door.make(kCpuRows, kCpuRows, n_in_, c.st), 2 * (size_t) kCpuRows * n_in_ * sizeof(float));
 }
 
 /// The cards' links: brought up to speed all at once, then each timed alone
@@ -291,50 +283,16 @@ void RamExperts::say() const {
 }
 
 // ------------------------------------------------------------------------------------------------ the door
-bool RamExperts::capturing(cudaStream_t st) {
-    cudaStreamCaptureStatus s = cudaStreamCaptureStatusNone;
-    LAMINA_CK(cudaStreamIsCapturing(st, &s));
-    return s != cudaStreamCaptureStatusNone;
-}
-
-void RamExperts::open(Side& c) noexcept {
-    if (c.flags.h == nullptr) return;
-    *(volatile uint32_t*) (c.flags.h + kFlagWords) = c.number + K::kDoorOpen;
-    lamina::platform::device_store_fence();
-}
-
-void RamExperts::await_ring(Side& c) {
-    const uint32_t* const rung = c.flags.h;
-    const uint32_t n = ++c.number;
-    const auto in = [&] { return (int32_t) (load(rung) - n) >= 0; };
-    (void) cudaStreamQuery(c.st);   // (submitted now, not at the next call into the driver)
-    for (unsigned spins = 1; !in(); ++spins) {
-        lamina::platform::cpu_relax();
-        if (spins % kSpinsAQuery != 0) continue;
-        const cudaError_t q = cudaStreamQuery(c.st);   // (a stream that stopped says why: no wait without an end)
-        if (q == cudaErrorNotReady) {
-            (void) cudaGetLastError();
-            continue;
-        }
-        LAMINA_CK(q);
-        if (in()) break;
-        std::fprintf(stderr, "lamina: a layer's picks did not reach the host\n");
-        throw Fatal{1};
-    }
-    lamina::platform::device_load_fence();   // (what the card wrote before the ring)
-}
-
 void RamExperts::compute(Side& c, Layer& y) {
     pool_->run_native(y.fmt, jobs_.jobs.data(), (int) jobs_.jobs.size());
-    lamina::platform::device_store_fence();   // (the outputs before the answer)
-    *(volatile uint32_t*) (c.flags.h + kFlagWords) = c.number;
+    c.door.answer();
 }
 
 // ------------------------------------------------------------------------------------------------ a window
 void RamExperts::publish(int li, const int32_t* ids, const float* x, int T) {
     Layer& y = layer(li);
     const Side& c = sides_[(size_t) y.card];
-    K::RamDoor door = c.door;
+    K::RamDoor door = c.door.card();
     if (!cpu_) door.rows = nullptr;
     if (!capturing(c.st)) {   // (a prompt's last few rows, its chunks' experts moved)
         landed(y);
@@ -348,7 +306,7 @@ void RamExperts::merge(int li, const int32_t* ids, float* parts, int T) {
     Layer& y = layer(li);
     Side& c = sides_[(size_t) y.card];
     if (!capturing(c.st)) answer(y, T, feeding_);
-    K::ram_merge(parts, ids, T * top_k_, y.table_d, n_in_, c.door, c.st);
+    K::ram_merge(parts, ids, T * top_k_, y.table_d, n_in_, c.door.card(), c.st);
 }
 
 const unsigned long long* RamExperts::stage(int li, const unsigned long long* grp_ptr, const int32_t* n_groups) {
@@ -367,19 +325,20 @@ void RamExperts::serve(int card, int T) {
     try {
         for (const int l : c.layers) answer(layers_[(size_t) l], T, false);
     } catch (...) {
-        open(c);
+        c.door.open();
         throw;
     }
 }
 
 void RamExperts::answer(Layer& y, int T, bool counted) {
     Side& c = sides_[(size_t) y.card];
-    await_ring(c);
-    jobs_.begin(T, y.store->n, y.fmt, c.rows.h, (size_t) n_in_, acts_.data());
+    c.door.await_ring();
+    jobs_.begin(T, y.store->n, y.fmt, c.door.rows(), (size_t) n_in_, acts_.data());
     for (int e = 0; e < T * top_k_; ++e) {
         const int x = y.ids.h[e], cell = y.places.cell(x);
         if (cell >= 0)
-            jobs_.add(e / top_k_, x, y.store->ram_h + (size_t) cell * y.store->stride, c.out.h + (size_t) e * n_in_);
+            jobs_.add(e / top_k_, x, y.store->ram_h + (size_t) cell * y.store->stride,
+                      c.door.out() + (size_t) e * n_in_);
     }
     if (!jobs_.jobs.empty()) compute(c, y);   // (none: the card waits for nothing)
     if (counted) count(y, T, 1);
@@ -467,7 +426,7 @@ void RamExperts::run_chunk(int li, const float* x, const int32_t* tok, float* pa
     const ChunkOrder& k = chunk_;
     const int first = y.store->on_card + k.link, r0 = k.bounds[(size_t) first],
               rows = k.bounds[(size_t) (first + k.cpu)] - r0;
-    if (rows > 0) K::ram_publish_rows(x, tok + r0, rows, n_in_, c.door, c.st);
+    if (rows > 0) K::ram_publish_rows(x, tok + r0, rows, n_in_, c.door.card(), c.st);
     if (y.store->on_card > 0) run(y.store->card, 0, y.store->on_card);
     link_experts(c, y, run);
     if (rows > 0) cpu_experts(c, y, parts + (size_t) r0 * n_in_);
@@ -535,16 +494,17 @@ void RamExperts::cpu_experts(Side& c, Layer& y, float* parts) {
     const ChunkOrder& k = chunk_;
     const int H = y.store->on_card, first = H + k.link, r0 = k.bounds[(size_t) first],
               rows = k.bounds[(size_t) (first + k.cpu)] - r0;
-    await_ring(c);
-    jobs_.begin(rows, y.store->n, y.fmt, c.rows.h, (size_t) n_in_, acts_.data());
+    c.door.await_ring();
+    jobs_.begin(rows, y.store->n, y.fmt, c.door.rows(), (size_t) n_in_, acts_.data());
     for (int p = first; p < first + k.cpu; ++p) {
         const int32_t ex = k.order[(size_t) (p - H)];
         const uint8_t* const blob = y.store->ram_h + (size_t) y.places.cell(ex) * y.store->stride;
         for (int r = k.bounds[(size_t) p] - r0; r < k.bounds[(size_t) p + 1] - r0; ++r)
-            jobs_.add(r, ex, blob, c.out.h + (size_t) r * n_in_);
+            jobs_.add(r, ex, blob, c.door.out() + (size_t) r * n_in_);
     }
     compute(c, y);
-    LAMINA_CK(cudaMemcpyAsync(parts, c.out.h, (size_t) rows * n_in_ * sizeof(float), cudaMemcpyHostToDevice, c.st));
+    LAMINA_CK(
+        cudaMemcpyAsync(parts, c.door.out(), (size_t) rows * n_in_ * sizeof(float), cudaMemcpyHostToDevice, c.st));
 }
 
 // ------------------------------------------------------------------------------------------------ the text

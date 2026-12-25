@@ -328,7 +328,7 @@ if(LAMINA_ENABLE_CUDA)
                profile_file "Embedding the expert profiles")
   add_library(lamina_engine STATIC src/core/layer.cpp src/core/session.cpp src/core/expert_source.cpp
     src/core/expert_cache.cpp src/core/native_head.cpp src/core/native_dense.cpp src/core/verify.cpp src/core/mtp.cpp src/core/dflash.cpp
-    src/core/ram_experts.cpp src/core/expert_places.cpp src/core/expert_exchange.cpp src/core/stage_hand.cpp src/core/kv_spans.cpp src/core/prompt_cache.cpp src/core/adaptive_tier.cpp src/core/tier_gpu.cpp src/core/arena_place.cpp
+    src/core/ram_experts.cpp src/core/host_door.cpp src/core/expert_places.cpp src/core/expert_exchange.cpp src/core/stage_hand.cpp src/core/kv_spans.cpp src/core/prompt_cache.cpp src/core/adaptive_tier.cpp src/core/tier_gpu.cpp src/core/arena_place.cpp
     src/core/split_head.cpp src/core/gpu_select.cpp src/core/peer_link.cpp src/core/poll_wait.cpp src/core/boot_cache.cpp
     src/core/peer_rules.cpp src/core/gpu_usable.cu src/core/warm_up.cu src/core/pack_image.cpp
     src/core/control_vector.cpp src/core/model_check.cpp src/core/ggml_floats.cpp
@@ -669,6 +669,9 @@ if(LAMINA_ENABLE_CUDA)
   # the experts between a card and RAM (RamExperts): a chunk's and a window's products, every blob whole after the moves
   lamina_kernel_test(ram_experts_test tests/core/ram_experts_test.cpp LIBS lamina_engine lamina_kernels_cpu)
   set_tests_properties(ram_experts_test PROPERTIES SKIP_RETURN_CODE 77)   # no device
+  # the host's part of a captured graph (HostDoor): its rows and outputs, no wait without an end on either side
+  lamina_kernel_test(host_door_test tests/core/host_door_test.cpp LIBS lamina_engine)
+  set_tests_properties(host_door_test PROPERTIES SKIP_RETURN_CODE 77)   # no device
   # an expert split's cards passing each other a layer's rows and sums: a window's in graphs, a chunk's halves
   lamina_kernel_test(expert_exchange_test tests/core/expert_exchange_test.cpp LIBS lamina_engine)
   set_tests_properties(expert_exchange_test PROPERTIES SKIP_RETURN_CODE 77)   # no device

@@ -200,6 +200,12 @@ inline void capture_abandon(cudaStream_t s) {
     }
     (void) cudaGetLastError();
 }
+/// Whether `s` records a graph
+inline bool capturing(cudaStream_t s) {
+    cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+    LAMINA_CK(cudaStreamIsCapturing(s, &st));
+    return st != cudaStreamCaptureStatusNone;
+}
 /// A capture on `s` begun, thread-local: the calls a capture refuses (cudaMalloc, cudaFree, syncs) are refused to this
 /// thread alone.  (The global mode refuses them to every thread of the process: another thread's cudaMalloc fails, and
 /// the capture is invalidated with it.)
