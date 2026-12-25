@@ -4,6 +4,7 @@
 #include "lamina/core/cuda_fault.hpp"
 #include "lamina/core/cuda_host.hpp"
 #include "lamina/core/run_owned.hpp"
+#include "lamina/kernels/mapped_copy.hpp"
 #include "lamina/platform/text.hpp"
 #include "lamina/platform/units.hpp"
 
@@ -12,6 +13,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <iterator>
 #include <limits>
 #include <numeric>
 #include <utility>
@@ -26,10 +28,11 @@ constexpr double kMiB = 1024.0 * 1024.0;
 
 // ---- which experts are on the cards
 // (an answer uses other experts than its prompt, and the next answers those of the last: its tokens weigh more)
-constexpr double kFeedHalfLife = 8192, kAnswerHalfLife = 2048;   // the tokens over which a pick's count halves
-constexpr double kAnswerWeight = 8;                              // an answer's pick in a prompt's
-constexpr int kMoveEvery = 32;                                   // an answer's tokens between its moves
-constexpr size_t kAnswerMoves = 32;                              // the most at once
+// (an answer's moves hold the card up, and few answers are long)
+constexpr TextUse kPrompt{.weight = 1, .half_life = 8192, .pay = 4000},
+    kAnswer{.weight = 8, .half_life = 2048, .pay = 500};
+constexpr int kMoveEvery = 32;        // an answer's tokens between its moves
+constexpr size_t kAnswerMoves = 32;   // the most at once
 
 // ---- a prompt chunk
 constexpr int kHalf = kStageHalf;
@@ -79,7 +82,7 @@ RamExperts::~RamExperts() {
 }
 
 // ------------------------------------------------------------------------------------------------ the start
-void RamExperts::add(int li, int card, const ExpertStore& store, const K::NativeExpertLayout& layout) {
+void RamExperts::add(int li, int card, const ExpertStore& store, const K::NativeExpertLayout& layout, bool drafts) {
     if ((int) index_.size() <= li) index_.resize((size_t) li + 1, -1);
     index_[(size_t) li] = (int) layers_.size();
     Layer& y = layers_.emplace_back();
@@ -88,6 +91,7 @@ void RamExperts::add(int li, int card, const ExpertStore& store, const K::Native
     y.store = &store;
     if (!cpu_format(layout, y.fmt)) y.fmt.bytes = 0;
     y.places = ExpertPlaces(store.n, store.on_card);
+    y.drafts = drafts;
 }
 
 void RamExperts::card_memory(Side& c, size_t widest) {
@@ -168,19 +172,22 @@ void RamExperts::time_links() {
     }
 }
 
+/// The median of rounds that each read other blobs, a layer's after another's: few of one layer's would come from the
+/// CPU's cache, and a PC's RAM is not equally fast everywhere
 void RamExperts::time_cpu() {
-    const Layer& y = layers_.front();
-    const int cells = y.store->n - y.store->on_card, blobs = std::min(kTimedBlobs, cells);
-    std::vector<float> x((size_t) n_in_, 1.f), out((size_t) blobs * C::MAXT * n_in_);
+    std::vector<float> x((size_t) n_in_, 1.f), out((size_t) kTimedBlobs * C::MAXT * n_in_);
     std::vector<uint8_t> act(C::kNativeActBytes);
-    C::native_quant_act(y.fmt, x.data(), act.data());
-    const auto best = [&](int nt) {
-        double ms = std::numeric_limits<double>::max();
-        for (int r = 0, cell = 0; r < kTimedLayers; ++r) {
+    const auto usual = [&](int nt) {
+        std::vector<double> ms;
+        for (int r = 0; r < kTimedLayers; ++r) {
+            const Layer& y = layers_[(size_t) r % layers_.size()];
+            const int cells = y.store->n - y.store->on_card, blobs = std::min(kTimedBlobs, cells);
+            const int from = r / (int) layers_.size() * blobs;
+            C::native_quant_act(y.fmt, x.data(), act.data());
             std::vector<C::ExpertJobMulti> jobs((size_t) blobs);
-            for (int b = 0; b < blobs; ++b, cell = (cell + 1) % cells) {
+            for (int b = 0; b < blobs; ++b) {
                 C::ExpertJobMulti& j = jobs[(size_t) b];
-                j.blob = y.store->ram_h + (size_t) cell * y.store->stride;
+                j.blob = y.store->ram_h + (size_t) ((from + b) % cells) * y.store->stride;
                 j.nt = nt;
                 for (int t = 0; t < nt; ++t) {
                     j.nact[t] = act.data();
@@ -189,12 +196,13 @@ void RamExperts::time_cpu() {
             }
             const auto t = std::chrono::steady_clock::now();
             pool_->run_native(y.fmt, jobs.data(), blobs);
-            ms = std::min(ms, ms_since(t));
+            ms.push_back(ms_since(t) / ((double) blobs * (double) y.store->stride / kMiB));
         }
-        return ms / ((double) blobs * (double) y.store->stride / kMiB);
+        std::nth_element(ms.begin(), ms.begin() + kTimedLayers / 2, ms.end());
+        return ms[kTimedLayers / 2];
     };
-    rate_.one = best(1);
-    rate_.most = best(C::MAXT);
+    rate_.one = usual(1);
+    rate_.most = usual(C::MAXT);
 }
 
 ChunkRates RamExperts::rates(const Layer& y, double link, const CpuRate& cpu) const {
@@ -299,7 +307,7 @@ void RamExperts::publish(int li, const int32_t* ids, const float* x, int T) {
         upload(y);
     }
     K::ram_publish(ids, T * top_k_, top_k_, y.table_d, x, n_in_, y.ids.d, door, c.st);
-    if (!capturing(c.st)) pending_ = T;
+    if (!capturing(c.st)) y.rows = T;
 }
 
 void RamExperts::merge(int li, const int32_t* ids, float* parts, int T) {
@@ -317,13 +325,25 @@ const unsigned long long* RamExperts::stage(int li, const unsigned long long* gr
     return c.staged;
 }
 
-void RamExperts::serve(int card, int T) {
+void RamExperts::settle(int card) {
     if (!on()) return;
-    pending_ = T;
-    if (!cpu_) return;
+    for (const int l : sides_[(size_t) card].layers) {
+        Layer& y = layers_[(size_t) l];
+        landed(y);
+        upload(y);
+    }
+}
+
+void RamExperts::serve(int card, int T, int first, int end) {
+    if (!on()) return;
     Side& c = sides_[(size_t) card];
     try {
-        for (const int l : c.layers) answer(layers_[(size_t) l], T, false);
+        for (const int l : c.layers) {
+            Layer& y = layers_[(size_t) l];
+            if (y.li < first || y.li >= end) continue;
+            y.rows = T;
+            if (cpu_) answer(y, T, false);
+        }
     } catch (...) {
         c.door.open();
         throw;
@@ -341,7 +361,7 @@ void RamExperts::answer(Layer& y, int T, bool counted) {
                       c.door.out() + (size_t) e * n_in_);
     }
     if (!jobs_.jobs.empty()) compute(c, y);   // (none: the card waits for nothing)
-    if (counted) count(y, T, 1);
+    if (counted) count(y, 0, T, kPrompt);
 }
 
 // ------------------------------------------------------------------------------------------------ a prompt chunk
@@ -351,7 +371,7 @@ const ChunkOrder* RamExperts::plan_chunk(int li, int32_t* ids, int n_ent) {
     const int n = y.store->n;
     if (&y == &layers_.front()) --chunks_;
     if (streams(li)) {
-        if (&y == &layers_.front()) passed(n_ent / top_k_, 1, kFeedHalfLife);
+        if (&y == &layers_.front()) passed(n_ent / top_k_, kPrompt);
         K::ram_count(ids, n_ent, y.used, c.st);
         copy_uses(c, y);
         const std::vector<int32_t> place = y.places.by_cell();
@@ -364,8 +384,8 @@ const ChunkOrder* RamExperts::plan_chunk(int li, int32_t* ids, int n_ent) {
     K::ram_count(ids, n_ent, c.cnt, c.st);
     LAMINA_CK(cudaMemcpyAsync(c.cnt_h, c.cnt, (size_t) n * sizeof(int32_t), cudaMemcpyDeviceToHost, c.st));
     LAMINA_CK(cudaStreamSynchronize(c.st));
-    if (&y == &layers_.front()) passed(n_ent / top_k_, 1, kFeedHalfLife);
-    for (int x = 0; x < n; ++x) y.places.uses[(size_t) x] += c.cnt_h[x] * clock_.weight();
+    if (&y == &layers_.front()) passed(n_ent / top_k_, kPrompt);
+    for (int x = 0; x < n; ++x) y.places.uses[(size_t) x] += c.cnt_h[x] * kPrompt.weight * clock_.weight();
 
     ChunkOrder& k = chunk_;
     plan_order(y.places, c.cnt_h, chunk_rates(y), k);
@@ -456,7 +476,8 @@ void RamExperts::link_experts(Side& c, Layer& y, const Products& run) {
 }
 
 std::vector<int32_t> RamExperts::promotions(const Layer& y, const std::vector<int32_t>& incoming) const {
-    return moves_ ? plan_promotions(y.places, incoming, least_gain(y, 1)) : std::vector<int32_t>(incoming.size(), -1);
+    return moves_ && !warming_ ? plan_promotions(y.places, incoming, least_gain(y, 1, kPrompt))
+                               : std::vector<int32_t>(incoming.size(), -1);
 }
 
 bool RamExperts::promote(Side& c, Layer& y, uint8_t* staged, const int32_t* x, const int32_t* held, int n) {
@@ -508,12 +529,13 @@ void RamExperts::cpu_experts(Side& c, Layer& y, float* parts) {
 }
 
 // ------------------------------------------------------------------------------------------------ the text
-void RamExperts::count(Layer& y, int rows, double weight) {
-    for (int e = 0; e < rows * top_k_; ++e) y.places.uses[(size_t) y.ids.h[e]] += weight * clock_.weight();
+void RamExperts::count(Layer& y, int r0, int rows, const TextUse& use) {
+    for (int e = r0 * top_k_; e < (r0 + rows) * top_k_; ++e)
+        y.places.uses[(size_t) y.ids.h[e]] += use.weight * clock_.weight();
 }
 
-void RamExperts::passed(int64_t tokens, double weight, double half_life) {
-    clock_.pass(tokens, weight, half_life);
+void RamExperts::passed(int64_t tokens, const TextUse& use) {
+    clock_.pass(tokens, use);
     if (const double by = clock_.rescale(); by > 0)
         for (Layer& y : layers_)
             for (double& u : y.places.uses) u /= by;
@@ -530,12 +552,12 @@ void RamExperts::begin_feed(int64_t chunks) {
 
 void RamExperts::end_feed() {
     feeding_ = false;
-    pending_ = 0;
     since_ = 0;
+    for (Layer& y : layers_) y.rows = 0;
     if (std::exchange(streaming_, false)) last_uses();
     if (!on() || !moves_) return;
     for (Layer& y : layers_) landed(y);
-    move(std::numeric_limits<size_t>::max());
+    move(std::numeric_limits<size_t>::max(), kPrompt);
 }
 
 /// The feed's uses counted to the last (every card's work is done), none left for the next
@@ -559,43 +581,81 @@ void RamExperts::last_uses() {
 }
 
 void RamExperts::kept(int n) {
-    if (!on() || pending_ == 0) return;
-    passed(n, kAnswerWeight, kAnswerHalfLife);
-    for (Layer& y : layers_) count(y, (int) std::min<int64_t>(n, pending_), kAnswerWeight);
-    pending_ = 0;
-    if ((since_ += n) < kMoveEvery || !moves_) return;
+    if (std::none_of(layers_.begin(), layers_.end(), [](const Layer& y) { return y.rows > 0; })) return;
+    for (int r = 0; r < n; ++r) {
+        passed(1, kAnswer);
+        for (Layer& y : layers_)
+            if (!y.drafts && r < y.rows) count(y, r, 1, kAnswer);
+    }
+    for (Layer& y : layers_) {
+        if (y.drafts) count(y, 0, y.rows, kAnswer);
+        y.rows = 0;
+    }
+    if (feeding_ || (since_ += n) < kMoveEvery || !moves_) return;
     since_ = 0;
-    move(kAnswerMoves);
+    move(kAnswerMoves, kAnswer);
 }
 
-double RamExperts::least_gain(const Layer& y, int links) const {
+int RamExperts::until_move() const {
+    return on() && moves_ ? (int) std::max<int64_t>(1, kMoveEvery - since_) : std::numeric_limits<int>::max();
+}
+
+void RamExperts::warm_up(bool on) {
+    warming_ = on;
+    if (on) return;
+    clock_ = {};
+    since_ = 0;
+    for (Layer& y : layers_) std::fill(y.places.uses.begin(), y.places.uses.end(), 0.0);
+}
+
+double RamExperts::least_gain(const Layer& y, int links, const TextUse& use) const {
     // (what the link's copies cost in picks served from RAM: a blob on the CPU each, or across the link)
     const ChunkRates r = rates(y);
-    return clock_.least_gain(links * r.link / (cpu_ ? r.cpu(1) : r.link));
+    return clock_.least_gain(links * r.link / (cpu_ ? r.cpu(1) : r.link), use);
 }
 
-void RamExperts::move(size_t most) {
-    std::vector<ExpertTrade> trades;
-    for (size_t l = 0; l < layers_.size(); ++l)
-        add_trades(layers_[l].places, (int) l, least_gain(layers_[l], 2), trades);
-    keep_best(trades, most);
-    for (const ExpertTrade& t : trades) {
-        Layer& y = layers_[(size_t) t.layer];
-        swap(sides_[(size_t) y.card], y, t.held, t.other);
+void RamExperts::move(size_t most, const TextUse& use) {
+    if (warming_) return;
+    for (const bool drafts : {false, true}) {   // (apart: a drafter's trades take none of the text's)
+        std::vector<ExpertTrade> trades;
+        for (size_t l = 0; l < layers_.size(); ++l)
+            if (layers_[l].drafts == drafts)
+                add_trades(layers_[l].places, (int) l, least_gain(layers_[l], 2, use), trades);
+        keep_best(trades, most);
+        for (size_t card = 0; card < sides_.size(); ++card) {
+            std::vector<ExpertTrade> here;
+            std::copy_if(trades.begin(), trades.end(), std::back_inserter(here),
+                         [&](const ExpertTrade& t) { return layers_[(size_t) t.layer].card == (int) card; });
+            swap(sides_[card], here);
+        }
     }
     for (Layer& y : layers_) upload(y);
 }
 
-/// Expert `held`'s blob and `other`'s change places, on the card's stream
-void RamExperts::swap(Side& c, Layer& y, int held, int other) {
+/// A pair at a time: the blob from RAM into a half of the stage, the card's into the cell it leaves, then the staged
+/// one into the slot; the card's stream goes on once every blob is in its place.  A kernel reads the RAM, so that the
+/// link carries the next pair's blob beside this one's the other way: a GeForce's copies go one way at a time.
+void RamExperts::swap(Side& c, const std::vector<ExpertTrade>& trades) {
+    if (trades.empty()) return;
     const OnDevice on(c.dev);
-    const size_t stride = y.store->stride;
-    uint8_t* const slot = y.store->card + (size_t) y.places.slot(held) * stride;
-    uint8_t* const cell = y.store->ram_h + (size_t) y.places.cell(other) * stride;
-    LAMINA_CK(cudaMemcpyAsync(c.spare, cell, stride, cudaMemcpyHostToDevice, c.st));
-    LAMINA_CK(cudaMemcpyAsync(cell, slot, stride, cudaMemcpyDeviceToHost, c.st));
-    LAMINA_CK(cudaMemcpyAsync(slot, c.spare, stride, cudaMemcpyDeviceToDevice, c.st));
-    trade(y, held, other);
+    for (const cudaEvent_t e : c.free) LAMINA_CK(cudaEventRecord(e, c.st));
+    int h = 0;
+    for (const ExpertTrade& t : trades) {
+        Layer& y = layers_[(size_t) t.layer];
+        const size_t n = y.store->stride, cell = (size_t) y.places.cell(t.other) * n;
+        uint8_t* const slot = y.store->card + (size_t) y.places.slot(t.held) * n;
+        LAMINA_CK(cudaStreamWaitEvent(c.copies, c.free[h], 0));
+        K::copy_from_mapped(c.half[h], y.store->ram + cell, (int64_t) (n / sizeof(float)), c.copies);
+        LAMINA_CK(cudaEventRecord(c.ready[h], c.copies));
+        LAMINA_CK(cudaStreamWaitEvent(c.evicts, c.ready[h], 0));
+        LAMINA_CK(cudaMemcpyAsync(y.store->ram_h + cell, slot, n, cudaMemcpyDeviceToHost, c.evicts));
+        LAMINA_CK(cudaEventRecord(c.exchanged, c.evicts));
+        LAMINA_CK(cudaStreamWaitEvent(c.st, c.exchanged, 0));
+        LAMINA_CK(cudaMemcpyAsync(slot, c.half[h], n, cudaMemcpyDeviceToDevice, c.st));
+        LAMINA_CK(cudaEventRecord(c.free[h], c.st));
+        trade(y, t.held, t.other);
+        h ^= 1;
+    }
 }
 
 void RamExperts::trade(Layer& y, int held, int other) {

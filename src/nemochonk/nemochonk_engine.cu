@@ -777,8 +777,8 @@ bool Engine::graphed(int T, int heads) const { return use_graphs && T <= kMaxT &
 
 void Engine::forward_part(int T, int heads) {
     if (graphed(T, heads)) {   // (a graph each: the rows, whether the indexer picks)
-        lamina::core::graph_launch(st, gx[verifying ? 1 : 0][picks(T) ? 1 : 0][T], [&] { part_body(T, heads); });
-        ram.serve(cur, T);
+        cudaGraphExec_t& g = gx[verifying ? 1 : 0][picks(T) ? 1 : 0][T];
+        ram.window(cur, T, [&] { lamina::core::graph_launch(st, g, [&] { part_body(T, heads); }); });
         return;
     }
     part_body(T, heads);

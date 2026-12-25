@@ -44,15 +44,20 @@ void places() {
 }
 
 void use_clock() {
+    constexpr TextUse kText{.weight = 1, .half_life = 100, .pay = 1000};
+    constexpr TextUse kHeavy{.weight = 8, .half_life = 100, .pay = 1000},
+        kShort{.weight = 1, .half_life = 100, .pay = 10};
     UseClock c;
-    c.pass(100, 1, 100);
+    c.pass(100, kText);
     check(c.weight() == 2, "a half-life: a new pick weighs two old ones");
-    check(c.least_gain(0) == 4 * 2, "the least gain: four picks of now");
-    check(c.least_gain(1e6) > c.least_gain(1e5), "a dear move needs a greater gain");
+    check(c.least_gain(0, kText) == 4 * 2, "the least gain: four picks of now");
+    check(c.least_gain(0, kHeavy) == 8 * c.least_gain(0, kText), "... each of its text's weight");
+    check(c.least_gain(1e6, kText) > c.least_gain(1e5, kText), "a dear move needs a greater gain");
+    check(c.least_gain(1e6, kShort) == 100 * c.least_gain(1e6, kText), "... and one that is to pay sooner");
     check(c.rescale() == 0, "no rescale yet");
-    c.pass(100 * 400, 1, 100);   // (2^400 > 1e100)
-    const double w = c.weight(), gain = c.least_gain(1e6);
-    check(c.rescale() == w && c.weight() == 1 && std::abs(c.least_gain(1e6) * w / gain - 1) < 1e-9,
+    c.pass(100 * 400, kText);   // (2^400 > 1e100)
+    const double w = c.weight(), gain = c.least_gain(1e6, kText);
+    check(c.rescale() == w && c.weight() == 1 && std::abs(c.least_gain(1e6, kText) * w / gain - 1) < 1e-9,
           "rescaled: the same rule in the new unit");
 }
 

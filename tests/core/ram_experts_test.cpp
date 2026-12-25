@@ -2,9 +2,10 @@
 // prompt chunk's experts each multiplied once from their blob (the card's, those across the link) or by the CPU (its
 // rows bitwise the pool's on the blob as loaded), a window's likewise, and every expert's blob whole in the cell the
 // tables name after the chunks' promotions, the moves after a prompt and an answer's; the same with a split's streamed
-// chunks.  No device: skipped (77).
+// chunks; the moves of a drafted answer those of an undrafted one, none in a warm-up.  No device: skipped (77).
 #include "ggml.h"
 #include "lamina/core/ram_experts.hpp"
+#include "lamina/core/run_owned.hpp"
 #include "lamina/kernels/cpu/native_expert.hpp"
 #include "lamina/kernels/ram_experts.hpp"
 
@@ -209,12 +210,17 @@ struct Rig {
     }
 
     /// A window of T rows run eagerly on the CPU: the rows of its experts in RAM, those on the card left alone
-    bool window(int T, int hot) {
-        const std::vector<int32_t> v = picks(T, hot);
+    bool window(int T, int hot) { return window(T, picks(T, hot)); }
+    /// ... `gx`: as a captured graph
+    bool window(int T, const std::vector<int32_t>& v, cudaGraphExec_t* gx = nullptr) {
         ids.put(v);
         parts.put(std::vector<float>(parts.n, kSentinel));
-        ram.publish(kLi, ids.d, x.d, T);
-        ram.merge(kLi, ids.d, parts.d, T);
+        const auto run = [&] {
+            ram.publish(kLi, ids.d, x.d, T);
+            ram.merge(kLi, ids.d, parts.d, T);
+        };
+        if (gx == nullptr) run();
+        else ram.window(0, T, [&] { graph_launch(st, *gx, run); });
         ck(cudaStreamSynchronize(st));
         std::vector<int32_t> slot((size_t) kExperts);
         ck(cudaMemcpy(slot.data(), ram.slots(kLi), slot.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
@@ -267,6 +273,82 @@ void stays(bool split) {
     r.ram.end_feed();
     check(ok && r.blobs_whole() && r.held(0, r.on_card) == r.on_card,
           "no moves: the experts stay as loaded" + std::string(split ? ", streamed" : ""));
+}
+
+/// The experts on the card after a text of `text`'s picks written in windows of `drafted` + 1 rows, none kept past the
+/// next moves; a window's last row is another text's, and not kept
+std::vector<int32_t> written(const std::vector<int32_t>& text, int drafted) {
+    RamOptions o;
+    o.workers = 2;
+    Rig r(o, kFew, false);
+    const int n = (int) text.size() / kTopK;
+    for (int at = 0; at < n;) {
+        const int kept = std::min({drafted + 1, r.ram.until_move(), n - at});
+        std::vector<int32_t> v(text.begin() + at * kTopK, text.begin() + (at + kept) * kTopK);
+        if (kept < kWindow)
+            for (int k = 0; k < kTopK; ++k) v.push_back(k);
+        (void) r.window((int) v.size() / kTopK, v);
+        r.ram.kept(kept);
+        at += kept;
+    }
+    std::vector<int32_t> slot((size_t) kExperts);
+    ck(cudaMemcpy(slot.data(), r.ram.slots(kLi), slot.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+    return slot;
+}
+
+/// Drafted windows move the experts that single tokens do
+void drafts_move_alike() {
+    constexpr int kText = 80;   // (short: the moves then hang on the picks alone, not on the speeds the start timed)
+    std::vector<int32_t> text;
+    for (int t = 0; t < kText; ++t)
+        for (int k = 0; k < kTopK; ++k) text.push_back(20 + (t % 2) * kTopK + k);
+    const std::vector<int32_t> one = written(text, 0), loaded = [] {
+        std::vector<int32_t> v((size_t) kExperts, -1);
+        std::iota(v.begin(), v.begin() + kFew, 0);
+        return v;
+    }();
+    check(one != loaded, "an answer a token at a time moves experts");
+    check(one == written(text, 1) && one == written(text, kWindow - 1), "drafted windows move the same ones");
+}
+
+/// Another session's captured windows between a prompt's chunks, each of which moves experts
+void windows_between_chunks() {
+    RamOptions o;
+    o.workers = 2;
+    Rig r(o, kFew, false);
+    cudaGraphExec_t gx = nullptr;
+    r.ram.begin_feed(kChunks);
+    bool ok = true;
+    int moved = 0;
+    for (int i = 0; i < kChunks; ++i) {
+        const int hot = i % 2 == 0 ? 16 : 28, before = r.held(hot, kTopK * 2);
+        for (int k = 0; k <= 4 * i; ++k) ok = r.chunk(hot) && ok;
+        ok = r.window(kWindow, r.picks(kWindow, hot), &gx) && ok;
+        r.ram.kept(kWindow);
+        moved += r.held(hot, kTopK * 2) != before;
+    }
+    r.ram.end_feed();
+    check(moved > 0 && ok && r.blobs_whole(), "captured windows between a prompt's chunks that move experts");
+    ck(cudaGraphExecDestroy(gx));
+}
+
+/// Between warm_up(true) and warm_up(false) nothing moves, and nothing of it counts after
+void warms_up() {
+    RamOptions o;
+    o.workers = 2;
+    Rig r(o, kFew, false);
+    const int first = r.ram.until_move();
+    r.ram.warm_up(true);
+    r.ram.begin_feed(2);
+    bool ok = r.chunk(16) && r.chunk(16);
+    r.ram.end_feed();
+    for (int i = 0; i < 20; ++i) {
+        ok = r.window(kWindow, 16) && ok;
+        r.ram.kept(kWindow);
+    }
+    r.ram.warm_up(false);
+    check(ok && r.blobs_whole() && r.held(0, kFew) == kFew, "a warm-up leaves the experts as loaded");
+    check(r.ram.until_move() == first, "... and the text's count at its start");
 }
 
 /// --ram-stream 0: a split's chunks read the experts they use
@@ -349,6 +431,9 @@ int main() {
     follows_the_text(RamRun::Cpu, kMost, true, "split");
     stays(false);
     stays(true);
+    drafts_move_alike();
+    windows_between_chunks();
+    warms_up();
     no_stream();
     one_chunk();
     stages();

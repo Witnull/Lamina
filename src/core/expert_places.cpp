@@ -8,9 +8,8 @@
 namespace lamina::core {
 namespace {
 
-constexpr double kPayTokens = 4000;   // a move has paid for itself within so many tokens, the text's picks staying ...
-constexpr double kLeastGain = 4;      // ... and is not made for fewer picks more than its pair has
-constexpr double kRescale = 1e100;    // (far from a double's end)
+constexpr double kLeastGain = 4;     // the picks more than its pair a move needs, however cheap
+constexpr double kRescale = 1e100;   // (far from a double's end)
 
 }   // namespace
 
@@ -50,11 +49,13 @@ std::vector<int32_t> ExpertPlaces::by_use(bool on_card) const {
     return v;
 }
 
-double UseClock::least_gain(double cost) const { return std::max(kLeastGain * weight_, seen_ * cost / kPayTokens); }
+double UseClock::least_gain(double cost, const TextUse& use) const {
+    return std::max(kLeastGain * use.weight * weight_, seen_ * cost / use.pay);
+}
 
-void UseClock::pass(int64_t tokens, double each, double half_life) {
-    weight_ *= std::exp2((double) tokens / half_life);
-    seen_ += (double) tokens * each * weight_;
+void UseClock::pass(int64_t tokens, const TextUse& use) {
+    weight_ *= std::exp2((double) tokens / use.half_life);
+    seen_ += (double) tokens * use.weight * weight_;
 }
 
 double UseClock::rescale() {

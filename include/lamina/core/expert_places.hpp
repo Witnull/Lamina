@@ -40,15 +40,22 @@ private:
     std::vector<int32_t> table_;
 };
 
+/// How the picks of a kind of text count, a prompt's or an answer's
+struct TextUse {
+    double weight = 1;      ///< a pick's
+    double half_life = 1;   ///< the tokens over which every count halves
+    double pay = 1;         ///< the tokens within which a move is to have paid for itself, the picks staying alike
+};
+
 /// The text's time, over which the counts of its picks fade: a new pick weighs more, so the old counts stay as they are
 class UseClock {
 public:
     double weight() const { return weight_; }   ///< a pick's now
     /// The least a blob in RAM must have been picked more than the one whose place it takes, for a move that costs as
-    /// much as `cost` picks served from RAM
-    double least_gain(double cost) const;
-    /// `tokens` of the text, each of the weight `each`, the counts halving every `half_life`
-    void pass(int64_t tokens, double each, double half_life);
+    /// much as `cost` picks served from RAM, in a text of `use`
+    double least_gain(double cost, const TextUse& use) const;
+    /// `tokens` of a text of `use`
+    void pass(int64_t tokens, const TextUse& use);
     /// What every count is divided by for the weight to start again at 1 (0: not yet)
     double rescale();
 

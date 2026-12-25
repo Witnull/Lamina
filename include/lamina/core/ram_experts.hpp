@@ -30,6 +30,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -55,8 +56,10 @@ public:
     RamExperts(const RamExperts&) = delete;
     RamExperts& operator=(const RamExperts&) = delete;
 
-    /// Layer li's experts (split ones; `store` outlives this) on card `card` as the card's kernels read them
-    void add(int li, int card, const ExpertStore& store, const kernels::NativeExpertLayout& layout);
+    /// Layer li's experts (split ones; `store` outlives this) on card `card` as the card's kernels read them; `drafts`:
+    /// a drafter's layer, whose windows are not the text's
+    void add(int li, int card, const ExpertStore& store, const kernels::NativeExpertLayout& layout,
+             bool drafts = false);
     /// Everything the layers added take, on the cards of the streams `st` (current after: the first): rows of n_in
     /// floats, top_k picks a row, windows of up to `window` rows; the rates timed, said on the console
     void start(const RamOptions& o, const std::vector<int>& devs, const std::vector<cudaStream_t>& st, int n_in,
@@ -79,8 +82,15 @@ public:
     void merge(int li, const int32_t* ids, float* parts, int T);
     /// The groups' blobs in RAM into the card's stage: their addresses there
     const unsigned long long* stage(int li, const unsigned long long* grp_ptr, const int32_t* n_groups);
-    /// The CPU's part of a launched window of T rows on `card`
-    void serve(int card, int T);
+    /// A captured window of T rows: `launch` puts it on `card`, then the CPU does its part of `card`'s layers in
+    /// [first, end).  Before, the card's tables are the host's: a chunk of another session's prompt may have moved
+    /// experts since the last window, and a card that looks for one elsewhere than the host waits for it forever
+    template <class Launch>
+    void window(int card, int T, Launch&& launch, int first = 0, int end = std::numeric_limits<int>::max()) {
+        settle(card);
+        launch();
+        serve(card, T, first, end);
+    }
 
     // ---- a prompt chunk: plan_chunk, the entries sorted by place, then run_streamed or run_chunk
     /// Layer li's chunks read each of its experts in RAM across the link whether the chunk uses it or not: the host
@@ -102,8 +112,14 @@ public:
     void begin_feed(int64_t chunks);
     /// The prompt is read (every card's work done): the experts move
     void end_feed();
-    /// The last window's first n rows are the text's
+    /// The last window's first n rows are the text's (between a prompt's chunks they move nothing: its end does).  They
+    /// count one after another, so that drafted text moves the same experts as text written a token at a time where no
+    /// window is kept past until_move()
     void kept(int n);
+    /// The text's tokens until the experts next move
+    int until_move() const;
+    /// Between warm_up(true) and warm_up(false) no expert moves, and the picks count for nothing
+    void warm_up(bool on);
 
 private:
     struct Layer {
@@ -111,6 +127,8 @@ private:
         const ExpertStore* store = nullptr;
         kernels::cpu::NativeFmt fmt;
         ExpertPlaces places;
+        bool drafts = false;
+        int rows = 0;                          // the last window's, their picks uncounted
         int32_t* table_d = nullptr;            // places.table() on the card
         Mapped<int32_t> ids;                   // the last window's picks
         cudaEvent_t landed = nullptr;          // a chunk's evicted blobs are in RAM
@@ -157,8 +175,9 @@ private:
     /// It answers layer y's window of T rows; its picks counted where `count`
     void answer(Layer& y, int T, bool counted);
     void compute(Side& c, Layer& y);   // jobs_, and the answer
-    void count(Layer& y, int rows, double weight);
-    void passed(int64_t tokens, double weight, double half_life);
+    /// The picks of the last window's rows [r0, r0 + rows)
+    void count(Layer& y, int r0, int rows, const TextUse& use);
+    void passed(int64_t tokens, const TextUse& use);
     void link_experts(Side& c, Layer& y, const Products& run);
     /// The staged experts x[i] at `staged` (i blobs on) into the places of held[i] (-1: none), those on their way to
     /// RAM; whether any was
@@ -168,24 +187,29 @@ private:
     void count_uses(Layer& y);   // the copy that has arrived
     void last_uses();
     void landed(Layer& y);   // the host waits for its evicted blobs
+    void settle(int card);   // ... for `card`'s layers', and their tables go up
+    void serve(int card, int T, int first, int end);
     void trade(Layer& y, int held, int other);
     void upload(Layer& y);   // table_d, where it is stale
-    /// The picks more than its pair a blob needs to change places, `links` blobs crossing the link for it
-    double least_gain(const Layer& y, int links) const;
+    /// The picks more than its pair a blob needs to change places, `links` blobs crossing the link for it, in a text
+    /// of `use`
+    double least_gain(const Layer& y, int links, const TextUse& use) const;
     void cpu_experts(Side& c, Layer& y, float* parts);
-    void move(size_t most);
-    void swap(Side& c, Layer& y, int held, int other);
+    /// `most` trades of the text's layers, and of the drafters', in a text of `use`
+    void move(size_t most, const TextUse& use);
+    /// Each trade's two blobs change places
+    void swap(Side& c, const std::vector<ExpertTrade>& trades);
 
     std::vector<Layer> layers_;
     std::vector<int> index_;   // by layer: its entry, -1
     std::vector<Side> sides_;
     int n_in_ = 0, top_k_ = 0;
     bool cpu_ = false, moves_ = true;
+    bool warming_ = false;
     bool feeding_ = false;   // between begin_feed and end_feed
     bool may_stream_ = false;
     bool streaming_ = false;   // ... of more than one chunk
     int64_t chunks_ = 0;       // ... those not begun
-    int64_t pending_ = 0;      // the last window's rows, their picks uncounted
     int64_t since_ = 0;        // tokens since the last moves
     UseClock clock_;
     CpuRate rate_;

@@ -453,8 +453,7 @@ void Engine::part_body(int T, int heads) {
 void Engine::forward_part(int T, int heads) {
     // graphs for the decode and verify windows (every row's logits), eagerly otherwise
     if (use_graphs && !map_on && heads == T) {
-        lamina::core::graph_launch(st, gx[T], [&] { part_body(T, heads); });
-        ram.serve(cur, T);
+        ram.window(cur, T, [&] { lamina::core::graph_launch(st, gx[T], [&] { part_body(T, heads); }); });
         return;
     }
     part_body(T, heads);
