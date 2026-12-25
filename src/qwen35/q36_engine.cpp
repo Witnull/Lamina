@@ -147,6 +147,7 @@ void Engine::init(const Model& model, int ctx_, int tmax_, int n_sessions, bool 
     const size_t T = (size_t) tmax, N = (size_t) g.n_embd;
     gdn_sh = lamina::core::gdn_shape(g);
     st = stream_new();
+    branches.start();
     make_activations();
     setup_mmq();
     make_gemm();
@@ -519,12 +520,35 @@ void Engine::prep_in(int T) {
     prep(h, (int) m->g.n_embd, T, xq);
 }
 
+void Engine::prep_post(int T) {
+    if (!xq_post) quant(h, (int) m->g.n_embd, T, xq);
+    xq_post = true;
+}
+
+bool Engine::on_il(const Mat& w, const void* xq81, int T) {
+    return il_ok(xq81) != nullptr && il_mode && T >= 2 && T <= 8 && il_pays(w, T);
+}
+
+void Engine::il_ready(const void* xq81, std::initializer_list<const Mat*> ws, int T) {
+    for (const Mat* w : ws) {
+        if (!on_il(*w, xq81, T) || *il_ok(xq81)) continue;
+        K::native_q8_1_il_from(xq81, il_buf(xq81), w->n_in, T, st);
+        *il_ok(xq81) = true;
+    }
+}
+
+void Engine::products(const void* xq81, int T, std::initializer_list<Product> ps) {
+    for (const Product& p : ps) il_ready(xq81, {&p.w}, T);
+    branches.each(st, (int) ps.size(), [&](int i, cudaStream_t on) {
+        const lamina::core::OnStream part(st, on);
+        const Product& p = ps.begin()[i];
+        apply(p.w, xq81, p.out, T);
+    });
+}
+
 void Engine::mmq(const Mat& w, const void* xq81, float* out, int T) {
-    if (bool* ok = il_ok(xq81); ok && il_mode && T >= 2 && T <= 8 && il_pays(w, T)) {
-        if (!*ok) {   // these rows' interleaved copy, on its first use
-            K::native_q8_1_il_from(xq81, il_buf(xq81), w.n_in, T, st);
-            *ok = true;
-        }
+    if (on_il(w, xq81, T)) {
+        il_ready(xq81, {&w}, T);
         K::native_mmvq_il(w.type, w.d, xq81, il_buf(xq81), out, w.n_in, w.n_out, T, st, il_mode == 2);
         return;
     }
@@ -651,7 +675,7 @@ void Engine::moe_hybrid_gpu(const Layer& L, size_t li, int T) {
     CK(cudaMemcpyAsync(h_h, h, (size_t) T * N * 4, cudaMemcpyDeviceToHost, st));
     CK(cudaEventRecord(ev_route, st));
     group_entries(L, hy[li].slot_of_d, T);
-    if (!xq_post) quant(h, N, T, xq);   // the experts' and the shared expert's input
+    prep_post(T);
     K::native_expert_grouped(L.L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, std::min<int64_t>(n_ent, g.n_expert),
                              n_ent, xq, (int64_t) (N / 32) * kQ8_1Bytes, escr, eparts, st);
 }

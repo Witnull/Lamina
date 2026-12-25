@@ -326,6 +326,24 @@ void Engine::layer(const Layer& L, size_t li, int T, int64_t p0, const int32_t* 
     ffn_moe(L, li, T, wn, hout);
 }
 
+void Engine::gdn_rates(const Layer& L, int T, float* al, float* be) {
+    const int N = (int) m->g.n_embd, HV = (int) m->g.ssm_v_heads;
+    if (T <= kGemmT) {
+        const float* dab = nullptr;   // the adapters' alpha / beta deltas, added before the epilogues
+        if (lora_live && (L.lora_alpha != nullptr || L.lora_beta != nullptr)) {
+            lora_site(h, nullptr, N, N, T, {{L.lora_alpha, l_dab, 2 * HV, HV}, {L.lora_beta, l_dab + HV, 2 * HV, HV}},
+                      true);
+            dab = l_dab;
+        }
+        k_gdn_ab<<<dim3(rows8(2 * HV), T), kThreads, 0, st>>>(L.alpha, L.beta, h, L.dt, L.ssm_a, al, be, N, HV, dab);
+        return;
+    }
+    f32mm(L.alpha, h, al, N, HV, T);
+    f32mm(L.beta, h, be, N, HV, T);
+    lora_site(h, nullptr, N, N, T, {{L.lora_alpha, al, HV, HV}, {L.lora_beta, be, HV, HV}});
+    k_gdn_gb<<<grid1((int64_t) HV * T), kThreads, 0, st>>>(al, L.dt, L.ssm_a, be, HV, T);
+}
+
 void Engine::mixer_gdn(const Layer& L, size_t li, int T, bool verify) {
     const auto& g = m->g;
     const int N = (int) g.n_embd;
@@ -336,25 +354,16 @@ void Engine::mixer_gdn(const Layer& L, size_t li, int T, bool verify) {
     float* al_b = verify ? v_alpha[li] : alpha;
     float* be_b = verify ? v_beta[li] : beta;
     prep_in(T);
-    apply(L.qkv, xq, qkv_b, T);
-    apply(L.zg, xq, z, T);
+    il_ready(xq, {&L.qkv, &L.zg}, T);
+    constexpr int kInputs = 3;
+    branches.each(st, kInputs, [&](int i, cudaStream_t on) {
+        const lamina::core::OnStream part(st, on);
+        if (i == 0) apply(L.zg, xq, z, T);
+        else if (i == 1) gdn_rates(L, T, al_b, be_b);
+        else apply(L.qkv, xq, qkv_b, T);
+    });
     lora_site(h, nullptr, N, N, T,
               {{L.qkv.lora, qkv_b, L.qkv.n_out, L.qkv.n_out}, {L.zg.lora, z, L.zg.n_out, L.zg.n_out}});
-    if (T <= kGemmT) {
-        const float* dab = nullptr;   // the adapters' alpha / beta deltas, added before the epilogues
-        if (lora_live && (L.lora_alpha != nullptr || L.lora_beta != nullptr)) {
-            lora_site(h, nullptr, N, N, T, {{L.lora_alpha, l_dab, 2 * HV, HV}, {L.lora_beta, l_dab + HV, 2 * HV, HV}},
-                      true);
-            dab = l_dab;
-        }
-        k_gdn_ab<<<dim3(rows8(2 * HV), T), kThreads, 0, st>>>(L.alpha, L.beta, h, L.dt, L.ssm_a, al_b, be_b, N, HV,
-                                                              dab);
-    } else {
-        f32mm(L.alpha, h, al_b, N, HV, T);
-        f32mm(L.beta, h, be_b, N, HV, T);
-        lora_site(h, nullptr, N, N, T, {{L.lora_alpha, al_b, HV, HV}, {L.lora_beta, be_b, HV, HV}});
-        k_gdn_gb<<<grid1((int64_t) HV * T), kThreads, 0, st>>>(al_b, L.dt, L.ssm_a, be_b, HV, T);
-    }
     if (rows_mode) {   // batch rows: a slot's rows (one, or a verify window's two) in sequence on its own state
         k_conv_seq<<<dim3(C / 128, rows_G), 128, 0, st>>>(nullptr, qkv_b, L.conv, hc_b, C, 2 * HK, m->eps, 1, !verify,
                                                           d_conv_tab + li * n_sess, d_gslot, d_grow0, d_gcnt);
@@ -430,9 +439,7 @@ void Engine::mixer_attention(const Layer& L, size_t li, int T, int64_t p0, const
     const int N = (int) g.n_embd;
     const int H = (int) g.n_head, HKV = (int) g.n_head_kv, HD = (int) g.head_dim;
     prep_in(T);
-    apply(L.wq, xq, qg, T);
-    apply(L.wk, xq, kx, T);
-    apply(L.wv, xq, vx, T);
+    products(xq, T, {{L.wk, kx}, {L.wv, vx}, {L.wq, qg}});
     lora_site(h, nullptr, N, N, T,
               {{L.wq.lora, qg, L.wq.n_out, L.wq.n_out},
                {L.wk.lora, kx, L.wk.n_out, L.wk.n_out},
@@ -485,7 +492,10 @@ void Engine::mixer_attention(const Layer& L, size_t li, int T, int64_t p0, const
 
 void Engine::ffn_moe(const Layer& L, size_t li, int T, const float* wn, float* hout) {
     const auto& g = m->g;
-    const int N = (int) g.n_embd, Kp = (int) m->top_k, FF = (int) g.n_ff, FS = (int) g.n_ff_shexp;
+    const int N = (int) g.n_embd, Kp = (int) m->top_k, FF = (int) g.n_ff;
+    auto shared_expert = [&] { glu(L.sh_gate, L.sh_up, L.sh_down, (int) g.n_ff_shexp, T); };
+    // in a captured window beside the router and the routed experts
+    const int beside = xq_post ? branches.launch(st, shared_expert) : lamina::core::GraphBranches::kNone;
     // routed experts (one token: the router and the shared expert's gate in one product, the gate its last row)
     const bool one = T == 1;
     // a decode batch of up to kGemmT rows takes the router and the shared expert's gate in one product too (rows of
@@ -544,57 +554,43 @@ void Engine::ffn_moe(const Layer& L, size_t li, int T, const float* wn, float* h
         prow = rinv;
     } else {
         group_entries(L, nullptr, T);
-        if (!xq_post) quant(h, N, T, xq);   // the experts' and the shared expert's input
+        prep_post(T);
         K::native_expert_grouped(L.L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok,
                                  std::min<int64_t>(n_ent, g.n_expert), n_ent, xq, (int64_t) (N / 32) * kQ8_1Bytes, escr,
                                  eparts, st);
     }
     // the shared expert, scaled by sigmoid(w . h)
-    if (T > kGemmT) prep(h, N, T, xq);
-    if (T <= kGemmT) {
-        apply(L.sh_gate, xq, sg, T);
-        apply(L.sh_up, xq, su, T);
-        lora_site(h, nullptr, N, N, T, {{L.sh_gate.lora, sg, FS, FS}, {L.sh_up.lora, su, FS, FS}});
-        K::native_swiglu_quantize_q8_1(sg, su, q8, FS, T, st);   // SwiGLU and its q8_1 image in one launch
-        il_stale(q8);
-        mmq(L.sh_down, q8, sy, T);
-        lora_site(sg, su, FS, FS, T, {{L.sh_down.lora, sy, N, N}});
-    } else {
-        apply(L.sh_gate, xq, sg, T);
-        apply(L.sh_up, xq, su, T);
-        lora_site(h, nullptr, N, N, T, {{L.sh_gate.lora, sg, FS, FS}, {L.sh_up.lora, su, FS, FS}});
-        k_swiglu<<<grid1((int64_t) T * FS), kThreads, 0, st>>>(sg, su, shh, (int64_t) T * FS);
-        mm(L.sh_down, shh, sy, T);
-        lora_site(shh, nullptr, FS, FS, T, {{L.sh_down.lora, sy, N, N}});
-    }
+    if (beside == lamina::core::GraphBranches::kNone) shared_expert();
+    else branches.join(beside, st);
     if (!ext) f32mm(L.sh_gate_inp, h, sgate, N, 1, T);
     if (hy_rows) moe_hybrid_cpu(li, T);   // the CPU pool's experts (while the GPU runs the rest), merged
     // the combine, the shared expert's gate, the residual add and the next norm in one launch
     moe_end(T, prow, sy, ext ? logits_r + g.n_expert : sgate, wn, hout, ext ? (int) g.n_expert + 1 : 1);
 }
 
-void Engine::dense_ffn(const Layer& L, int T, const float* wn, float* hout) {
-    const int N = (int) m->g.n_embd, FF = (int) m->g.n_ff;
-    if (T <= kGemmT) {
-        if (!xq_post) quant(h, N, T, xq);
-        apply(L.ffn_gate, xq, sg, T);
-        apply(L.ffn_up, xq, su, T);
-        lora_site(h, nullptr, N, N, T, {{L.ffn_gate.lora, sg, FF, FF}, {L.ffn_up.lora, su, FF, FF}});
-        K::native_swiglu_quantize_q8_1(sg, su, q8, FF, T, st);   // SwiGLU and its q8_1 image in one launch
-        il_stale(q8);                                            // SwiGLU(gate, up), as the product
-        mmq(L.ffn_down, q8, sy, T);
-        lora_site(sg, su, FF, FF, T, {{L.ffn_down.lora, sy, N, N}});   // SwiGLU(gate, up), as the product
+void Engine::glu(const Mat& wg, const Mat& wu, const Mat& wd, int width, int T) {
+    const int N = (int) m->g.n_embd;
+    const bool window = T <= kGemmT;
+    if (window) prep_post(T);
+    else prep(h, N, T, xq);
+    products(xq, T, {{wg, sg}, {wu, su}});
+    lora_site(h, nullptr, N, N, T, {{wg.lora, sg, width, width}, {wu.lora, su, width, width}});
+    if (window) {
+        K::native_swiglu_quantize_q8_1(sg, su, q8, width, T, st);   // SwiGLU and its q8_1 image in one launch
+        il_stale(q8);
+        mmq(wd, q8, sy, T);
+        lora_site(sg, su, width, width, T, {{wd.lora, sy, N, N}});   // SwiGLU(gate, up), as the product
     } else {
-        prep(h, N, T, xq);
-        apply(L.ffn_gate, xq, sg, T);
-        apply(L.ffn_up, xq, su, T);
-        lora_site(h, nullptr, N, N, T, {{L.ffn_gate.lora, sg, FF, FF}, {L.ffn_up.lora, su, FF, FF}});
-        k_swiglu<<<grid1((int64_t) T * FF), kThreads, 0, st>>>(sg, su, shh, (int64_t) T * FF);
-        mm(L.ffn_down, shh, sy, T);
-        lora_site(shh, nullptr, FF, FF, T, {{L.ffn_down.lora, sy, N, N}});
+        k_swiglu<<<grid1((int64_t) T * width), kThreads, 0, st>>>(sg, su, shh, (int64_t) T * width);
+        mm(wd, shh, sy, T);
+        lora_site(shh, nullptr, width, width, T, {{wd.lora, sy, N, N}});
     }
+}
+
+void Engine::dense_ffn(const Layer& L, int T, const float* wn, float* hout) {
+    glu(L.ffn_gate, L.ffn_up, L.ffn_down, (int) m->g.n_ff, T);
     xq_ready = false;
-    k_add_rms<<<T, kThreads, 0, st>>>(x, sy, wn, hout, N, m->eps);
+    k_add_rms<<<T, kThreads, 0, st>>>(x, sy, wn, hout, (int) m->g.n_embd, m->eps);
 }
 
 void Engine::forward(int T, int64_t p0, int heads, bool graph_mode, bool verify) {

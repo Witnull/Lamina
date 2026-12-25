@@ -31,8 +31,8 @@ measurements predate; the Gyro section's runs of 2026-12-25 use it.
   4-19% slower than IQ3_S on fixed text and Gyro-M 10-22%, with 29 and 36 GB of RAM taken instead of 54, and Gyro-S needs two of the
   three GPUs. Gyro-L (Huihui's abliterated build) writes 8-14% slower than IQ3_S and 6-23% faster than UD-Q4_K_XL, and takes IQ3_S's RAM.
   On human text, in Lamina, it stands closer to UD-Q4_K_XL than IQ3_S does.
-- [Qwen3.6-35B-A3B](#qwen36-35b-a3b), its layers split over both GPUs: generation 33-61% faster than llama.cpp's
-  with both GPUs (edits 2.5x as fast), prompts 49-86% faster; sampled at its config's settings 1-7% slower than greedy.
+- [Qwen3.6-35B-A3B](#qwen36-35b-a3b), its layers split over both GPUs: generation 39-71% faster than llama.cpp's
+  with both GPUs (edits 2.6x as fast), prompts 49-85% faster; sampled at its config's settings 1-7% slower than greedy.
   [Qwen3.8-27B](#qwen38-27b) (UD-Q6_K_M, the full context on both GPUs): Lamina writes code 56% faster than llama.cpp,
   thinks 66% faster, edits 64% faster and reads prompts 34-42% faster.
 - [Qwen4-35B-A3B](#qwen4-35b-a3b) (unsloth's UD-Q4_K_XL on Flash-Next's path, its experts over the three GPUs):
@@ -306,8 +306,8 @@ another quantization, not from the original weights, and the abliterated build d
 ## Qwen3.6-35B-A3B
 
 The engine's qwen35 path (`src/qwen35`, Strata's driver on Lamina's kernels) on unsloth's UD-Q4_K_XL (the MTP GGUF,
-22.9 GB). Lamina, measured on 2026-12-24 (two runs, their mean), with its config (65,536 cells, 2 drafts) on the RTX
-3090 alone and with the 5070 Ti (its second card, the development PC's config: a layer split by the cards' speeds,
+22.9 GB). Lamina (two runs, their mean) with its config (65,536 cells, 2 drafts) on the RTX 3090 alone, measured on
+2026-12-24, and with the 5070 Ti, measured on 2026-12-25 (its second card, the development PC's config: a layer split by the cards' speeds,
 layers 0-20 on the 3090, 21-39 with the head and the MTP block on the 5070 Ti, 12.7 and 13.1 GiB). Mainline llama.cpp
 build 11606, measured on 2026-10-29, on the same file with this PC's former Qwen3.6 preset (64K cells, 8-bit KV,
 2048-token micro-batches, MTP drafts up to 3, the token embedding on the CPU): on the 3090 alone (`--fit`: the experts
@@ -316,15 +316,15 @@ server's API, greedy, the prompt cache off.
 
 | | llama.cpp, 3090 | llama.cpp, both GPUs | Lamina, 3090 | Lamina, both GPUs |
 |---|---|---|---|---|
-| Generation: code, 28-token prompt (t/s) | 179.3 | 214.4 | 219.8 | 345.8 |
-| Generation: thinking (3,000 tokens) | 181.5 | 196.8 | 202.6 | 298.9 |
-| Edit: prompt / generation (t/s) | 3,268 / 227.8 | 3,700 / 238.6 | 1,518 / 379.0* | 6,864 / 589.0* |
-| 16K-token prompt / generation after it (t/s) | 3,847 / 165.4 | 4,431 / 183.8 | 2,530 / 171.8 | 6,949 / 255.1 |
-| 32K-token prompt / generation after it (t/s) | 3,520 / 146.5 | 4,055 / 154.3 | 2,442 / 138.7 | 6,062 / 204.6 |
+| Generation: code, 28-token prompt (t/s) | 179.3 | 214.4 | 219.8 | 367.0 |
+| Generation: thinking (3,000 tokens) | 181.5 | 196.8 | 202.6 | 316.5 |
+| Edit: prompt / generation (t/s) | 3,268 / 227.8 | 3,700 / 238.6 | 1,518 / 379.0* | 6,827 / 623.4* |
+| 16K-token prompt / generation after it (t/s) | 3,847 / 165.4 | 4,431 / 183.8 | 2,530 / 171.8 | 6,959 / 266.4 |
+| 32K-token prompt / generation after it (t/s) | 3,520 / 146.5 | 4,055 / 154.3 | 2,442 / 138.7 | 6,054 / 214.3 |
 
 The path keeps K and V in fp16 (~22 KB a cell). On the 3090 alone, at 65,536 cells, 217 of the 256 experts a layer fit
 and the CPU computes the routed entries of the rest. Split, every expert is in VRAM, and after a 32K-token prompt
-Lamina generates at 59% of its speed after a short one, llama.cpp at 72%. A follow-up turn continues from the
+Lamina generates at 58% of its speed after a short one, llama.cpp at 72%. A follow-up turn continues from the
 conversation's last checkpoint where its history differs from what the engine holds (0.1-0.3 s at 16-18K tokens), and
 a conversation another request replaced comes back from RAM.
 

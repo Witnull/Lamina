@@ -36,6 +36,7 @@
 #include "lamina/core/family_layout.hpp"
 #include "lamina/core/gguf_loader.hpp"
 #include "lamina/core/gpu_select.hpp"
+#include "lamina/core/graph_branches.hpp"
 #include "lamina/core/kv_spans.hpp"
 #include "lamina/core/model_check.hpp"
 #include "lamina/core/prompt_marks.hpp"
@@ -468,6 +469,8 @@ struct Engine {
     // h is already quantized in xq (k_moe_out_small of the layer before), xq_post = the MoE input h is (k_add_rms_q)
     bool xq_ready = false, xq_post = false;
     void prep_in(int T);
+    /// The FFN's input h quantized in xq, unless the norm wrote it
+    void prep_post(int T);
     void add_rms_post(const Layer& L, int T);
     void group_old(const Layer& L, const int32_t* slot_of, int T, unsigned long long* o_ptr, int32_t* o_start,
                    int32_t* o_ng, int32_t* o_dst, int32_t* o_tok);
@@ -484,6 +487,17 @@ struct Engine {
                  int sgs = 1);
     /// y [T][n_out] = W x from x's q8_1 image, 8 columns per launch.
     void mmq(const Mat& w, const void* xq81, float* out, int T);
+    /// Whether mmq reads the interleaved copy of T rows for `w`
+    bool on_il(const Mat& w, const void* xq81, int T);
+    /// That copy, where one of `ws` reads it: before their products run at once
+    void il_ready(const void* xq81, std::initializer_list<const Mat*> ws, int T);
+    struct Product {
+        const Mat& w;
+        float* out;
+    };
+    /// apply() for each of `ps` over one input, at once in a captured window
+    void products(const void* xq81, int T, std::initializer_list<Product> ps);
+    lamina::core::GraphBranches branches;   // a captured window's independent products
 
     // ---- LoRA adapters
     /// The scales of the pass's rows on every stage: row r's are session rows[r]'s (its request's), every row's the
@@ -515,6 +529,8 @@ struct Engine {
     /// delta rule's state step (a batch's slots each on its own state), the gated norm and the output product
     /// (`verify`: a verify window's own buffers, the state read alone)
     void mixer_gdn(const Layer& L, size_t li, int T, bool verify);
+    /// Its decay `al` and rate `be` of T rows, with their LoRA sites
+    void gdn_rates(const Layer& L, int T, float* al, float* be);
     /// The attention of an attention layer: q, k and v with their LoRA sites, the rope and the cells' store, the
     /// scores over the cells (a prompt chunk's FP16 GEMMs, a decode window's flash-decoding), the output product
     void mixer_attention(const Layer& L, size_t li, int T, int64_t p0, const int32_t* dpos, bool graph_mode);
@@ -526,6 +542,8 @@ struct Engine {
     /// A qwen35 layer's dense FFN over h: x += down(silu(gate . h) * (up . h)), then h = rms(x) * wn (none: a stage's
     /// last layer hands x over).
     void dense_ffn(const Layer& L, int T, const float* wn, float* hout);
+    /// sy = wd(silu(wg . h) * (wu . h)) of `width` hidden values, with its LoRA sites: the dense FFN, the shared expert
+    void glu(const Mat& wg, const Mat& wu, const Mat& wd, int width, int T);
 
     /// The main model over T rows (device `tok`, positions p0 .. p0 + T - 1, also at *pos0): hmain gets every row's
     /// final normed hidden; `heads` rows from the end get logits (rows [T - heads, T): logits row r - (T - heads)) and
