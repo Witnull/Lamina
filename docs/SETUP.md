@@ -466,8 +466,8 @@ peer access](#the-gpus-peer-access)). A prompt of several chunks (`--prefill`: 2
 the development PC's RTX 5070 Ti and RTX 3090, 2.8% sooner there, the same over two RTX 3090s) runs on the GPUs at
 once: the first takes the next chunk while the second runs this one. Split, every Qwen3.6 expert is in VRAM and
 none takes RAM: on the
-development PC, over the RTX 3090 and the RTX 5070 Ti (~4.7 GiB on the second), it generates 1.6-1.7x as fast and
-reads prompts 1.9-3.3x as fast as on the 3090 alone ([COMPARISON.md](COMPARISON.md#qwen36-35b-a3b)). Where no split
+development PC, over the RTX 3090 and the RTX 5070 Ti (~4.7 GiB on the second), it generates 1.3-1.4x as fast and
+reads prompts 2.5-4.5x as fast as on the 3090 alone ([COMPARISON.md](COMPARISON.md#qwen36-35b-a3b)). Where no split
 holds every expert, or on one GPU, the main GPU keeps the experts that fit in its VRAM and the CPU computes the rest:
 on a 24 GB GPU 212 of 256 a layer at the example's 65,536 cells, every one at 8,192 (`--context` sets another).
 Qwen3.8-27B's example takes the longest context its GPUs hold (`--max-context auto`), split over the fewest that

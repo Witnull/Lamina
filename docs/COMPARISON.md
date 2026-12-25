@@ -306,8 +306,8 @@ another quantization, not from the original weights, and the abliterated build d
 ## Qwen3.6-35B-A3B
 
 The engine's qwen35 path (`src/qwen35`, Strata's driver on Lamina's kernels) on unsloth's UD-Q4_K_XL (the MTP GGUF,
-22.9 GB). Lamina (two runs, their mean) with its config (65,536 cells, 2 drafts) on the RTX 3090 alone, measured on
-2026-12-24, and with the 5070 Ti, measured on 2026-12-25 (its second card, the development PC's config: a layer split by the cards' speeds,
+22.9 GB). Lamina (two runs, their mean, measured on 2026-12-25) with its config (65,536 cells, 2 drafts) on the RTX
+3090 alone and with the 5070 Ti (its second card, the development PC's config: a layer split by the cards' speeds,
 layers 0-20 on the 3090, 21-39 with the head and the MTP block on the 5070 Ti, 12.7 and 13.1 GiB). Mainline llama.cpp
 build 11606, measured on 2026-10-29, on the same file with this PC's former Qwen3.6 preset (64K cells, 8-bit KV,
 2048-token micro-batches, MTP drafts up to 3, the token embedding on the CPU): on the 3090 alone (`--fit`: the experts
@@ -316,14 +316,14 @@ server's API, greedy, the prompt cache off.
 
 | | llama.cpp, 3090 | llama.cpp, both GPUs | Lamina, 3090 | Lamina, both GPUs |
 |---|---|---|---|---|
-| Generation: code, 28-token prompt (t/s) | 179.3 | 214.4 | 219.8 | 367.0 |
-| Generation: thinking (3,000 tokens) | 181.5 | 196.8 | 202.6 | 316.5 |
-| Edit: prompt / generation (t/s) | 3,268 / 227.8 | 3,700 / 238.6 | 1,518 / 379.0* | 6,827 / 623.4* |
-| 16K-token prompt / generation after it (t/s) | 3,847 / 165.4 | 4,431 / 183.8 | 2,530 / 171.8 | 6,959 / 266.4 |
-| 32K-token prompt / generation after it (t/s) | 3,520 / 146.5 | 4,055 / 154.3 | 2,442 / 138.7 | 6,054 / 214.3 |
+| Generation: code, 28-token prompt (t/s) | 179.3 | 214.4 | 258.0 | 367.0 |
+| Generation: thinking (3,000 tokens) | 181.5 | 196.8 | 249.6 | 316.5 |
+| Edit: prompt / generation (t/s) | 3,268 / 227.8 | 3,700 / 238.6 | 1,511 / 447.8* | 6,827 / 623.4* |
+| 16K-token prompt / generation after it (t/s) | 3,847 / 165.4 | 4,431 / 183.8 | 2,529 / 204.4 | 6,959 / 266.4 |
+| 32K-token prompt / generation after it (t/s) | 3,520 / 146.5 | 4,055 / 154.3 | 2,445 / 159.2 | 6,054 / 214.3 |
 
 The path keeps K and V in fp16 (~22 KB a cell). On the 3090 alone, at 65,536 cells, 217 of the 256 experts a layer fit
-and the CPU computes the routed entries of the rest. Split, every expert is in VRAM, and after a 32K-token prompt
+and the CPU computes the routed entries of the rest, within the window's graph. Split, every expert is in VRAM, and after a 32K-token prompt
 Lamina generates at 58% of its speed after a short one, llama.cpp at 72%. A follow-up turn continues from the
 conversation's last checkpoint where its history differs from what the engine holds (0.1-0.3 s at 16-18K tokens), and
 a conversation another request replaced comes back from RAM.

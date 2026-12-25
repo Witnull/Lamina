@@ -37,6 +37,7 @@
 #include "lamina/core/gguf_loader.hpp"
 #include "lamina/core/gpu_select.hpp"
 #include "lamina/core/graph_branches.hpp"
+#include "lamina/core/host_door.hpp"
 #include "lamina/core/kv_spans.hpp"
 #include "lamina/core/model_check.hpp"
 #include "lamina/core/prompt_marks.hpp"
@@ -348,7 +349,8 @@ struct Engine {
 
     // ---- the hybrid mode (Model::hybrid): per state index (the layers, then the MTP block) the slot tables; a
     // batch of up to hybrid_t rows runs its VRAM-resident experts on the GPU and the others on the CPU pool, side by
-    // side; a bigger prompt chunk streams each layer's experts into a staging buffer for MMQ (two, double-buffered)
+    // side (a decode window as one graph, the host answering its layers in turn: serve_graph); a bigger prompt chunk
+    // streams each layer's experts into a staging buffer for MMQ (two, double-buffered)
     struct Hy {
         std::vector<int> slot_of, exp_in_slot;
         std::vector<double> score;   // routing counts, halved at each rebalance
@@ -357,17 +359,23 @@ struct Engine {
     };
     std::vector<Hy> hy;
     int hybrid_t = 32;
-    bool main_hybrid = false;   // some main layer is hybrid (else only the MTP block is: the decode graph stays)
-    bool mtp_graph = true;      // the MTP draft step may be a graph (not when its layer is hybrid)
+    bool main_hybrid = false;   // some main layer is hybrid (else only the MTP block is)
     /// state index li's layer runs hybrid (its experts not all in VRAM)
     bool lhy(size_t li) const;
     std::unique_ptr<lamina::kernels::cpu::ExpertPool> pool;
     std::unique_ptr<lamina::kernels::cpu::HostPin> host_pin;   // the host loop on the core the pool's workers leave
     lamina::kernels::cpu::MissJobs miss;                       // the CPU pool's jobs a layer
-    float *h_h = nullptr, *cpu_out = nullptr, *cpu_out_d = nullptr;   // (the CPU's rows, mapped: their device view)
-    int32_t *h_ids = nullptr, *h_miss = nullptr, *h_miss_d = nullptr, *h_cnt = nullptr;
+    lamina::core::HostDoor door;             // a batch's rows to the CPU pool and back, inside a captured graph too
+    lamina::core::Mapped<int32_t> h_picks;   // [state index][tmax * top_k]: the last batch's picks
+    int32_t* h_cnt = nullptr;
     uint8_t* acts = nullptr;   // per token: its quantized activation (kNativeActBytes)
-    cudaEvent_t ev_route = nullptr;
+    /// The CPU's part of a captured graph: a hybrid layer it publishes, the batch's rows
+    struct HostPart {
+        size_t li;
+        int T;
+    };
+    std::vector<HostPart> published;   // the capture's under way
+    std::map<cudaGraphExec_t, std::vector<HostPart>> host_parts;
     uint8_t* stage[2] = {};   // a streamed prompt's staging buffers: one block (stage_bytes), the second half way in
     size_t stage_bytes = 0;
     /// A batch of T rows streams its hybrid layers' experts through the staging buffers for MMQ: a prompt chunk past
@@ -609,24 +617,31 @@ struct Engine {
     const uint8_t* stream_take(int li);
     void stream_done();
 
-    /// The GPU half of a hybrid MoE: the routing to the host, the resident experts' entries grouped and run.
-    void moe_hybrid_gpu(const Layer& L, size_t li, int T);
-    /// The CPU half: the entries without a slot on the pool (ggml-cpu's arithmetic for the layer's formats), their
-    /// rows uploaded and merged into the entries' rows.
-    void moe_hybrid_cpu(size_t li, int T);
+    /// A hybrid MoE's picks, and the rows of h that read experts without a slot, to the host
+    void publish_picks(size_t li, int T);
+    /// The CPU half: the entries without a slot on the pool (ggml-cpu's arithmetic for the layer's formats)
+    void host_experts(size_t li, int T);
 
     /// The slots to the experts the routing used most: at most max_swaps replacements over all layers, the ones that
     /// gain the most first (a replacement's gain: its expert's count less the count of the one it replaces), then
     /// every layer's counts halved; between forwards (the copies are on the engine's stream).
     void rebalance(int max_swaps);
 
+    /// `body`'s work launched, as graph `gx` (captured at the first call), and the CPU's part of it
     template <class F> void graph_run(cudaGraphExec_t& gx, F body) {
         if (!use_graph) {
             body();
             return;
         }
-        lamina::core::graph_launch(st, gx, body);
+        if (!gx) {
+            published.clear();
+            gx = lamina::core::graph_capture(st, body);
+            if (!published.empty()) host_parts[gx] = std::move(published);
+        }
+        CK(cudaGraphLaunch(gx, st));
+        serve_graph(gx);
     }
+    void serve_graph(cudaGraphExec_t gx);
 
     // ---- pictures (--vision).  A request with pictures hands the engine its rows (the encoder's, in prompt order),
     // the cell -> row map of its <|image_pad|> cells and the M-RoPE table of its prompt cells; the cells below the

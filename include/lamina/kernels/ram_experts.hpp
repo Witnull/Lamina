@@ -34,7 +34,8 @@ void ram_publish(const int32_t* ids, int n_ent, int top_k, const int32_t* slot_o
 void ram_merge(float* parts, const int32_t* ids, int n_ent, const int32_t* slot_of, int n_in, const RamDoor& door,
                void* stream);
 
-/// A prompt chunk's: row i of door.rows = x[tok[i]], i < n, then the ring (its outputs the host copies back itself)
+/// A prompt chunk's: row i of door.rows = x[tok[i]] (tok null: x[i]), i < n, then the ring (its outputs the host copies
+/// back itself)
 void ram_publish_rows(const float* x, const int32_t* tok, int n, int n_in, const RamDoor& door, void* stream);
 
 /// A window's groups' blobs in RAM (grp_ptr's: `blob` bytes each, 16-byte aligned) into the card's `stage`, back to

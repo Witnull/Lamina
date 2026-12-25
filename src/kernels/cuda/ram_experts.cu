@@ -74,7 +74,7 @@ __global__ void __launch_bounds__(kDoorThreads) ram_publish_rows_kernel(const fl
                                                                         const int32_t* __restrict__ tok, int n4,
                                                                         float4* __restrict__ rows) {
     const int i = blockIdx.x;
-    const float4* const in = x + (size_t) tok[i] * n4;
+    const float4* const in = x + (size_t) (tok != nullptr ? tok[i] : i) * n4;
     for (int c = threadIdx.x; c < n4; c += blockDim.x) rows[(size_t) i * n4 + c] = in[c];
 }
 __global__ void ram_ring_kernel(RamDoor door) { ring(door); }

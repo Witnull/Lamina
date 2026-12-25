@@ -667,17 +667,57 @@ void Engine::stream_done() {
     ++stream_pos;
 }
 
-void Engine::moe_hybrid_gpu(const Layer& L, size_t li, int T) {
-    const auto& g = m->g;
-    const int N = (int) g.n_embd, Kp = (int) m->top_k;
-    const int64_t n_ent = (int64_t) T * Kp;
-    CK(cudaMemcpyAsync(h_ids, ids, (size_t) n_ent * 4, cudaMemcpyDeviceToHost, st));
-    CK(cudaMemcpyAsync(h_h, h, (size_t) T * N * 4, cudaMemcpyDeviceToHost, st));
-    CK(cudaEventRecord(ev_route, st));
-    group_entries(L, hy[li].slot_of_d, T);
-    prep_post(T);
-    K::native_expert_grouped(L.L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, std::min<int64_t>(n_ent, g.n_expert),
-                             n_ent, xq, (int64_t) (N / 32) * kQ8_1Bytes, escr, eparts, st);
+void Engine::publish_picks(size_t li, int T) {
+    const int N = (int) m->g.n_embd, Kp = (int) m->top_k, n_ent = T * Kp;
+    const size_t at = li * (size_t) tmax * (size_t) Kp;
+    if (T <= K::kDoorRows) {
+        K::ram_publish(ids, n_ent, Kp, hy[li].slot_of_d, h, N, h_picks.d + at, door.card(), st);
+    } else {
+        CK(cudaMemcpyAsync(h_picks.h + at, ids, (size_t) n_ent * 4, cudaMemcpyDeviceToHost, st));
+        K::ram_publish_rows(h, nullptr, T, N, door.card(), st);
+    }
+    if (lamina::core::capturing(st)) published.push_back({li, T});
+}
+
+void Engine::host_experts(size_t li, int T) {
+    const int N = (int) m->g.n_embd, Kp = (int) m->top_k, n_ent = T * Kp;
+    Hy& H = hy[li];
+    const Layer& L = layer_at((int) li);
+    door.await_ring();
+    const auto t0 = Clock::now();
+    const int32_t* const picks = h_picks.h + li * (size_t) tmax * (size_t) Kp;
+    // the missed entries per expert (up to MAXT tokens per job)
+    miss.begin(T, (int) m->g.n_expert, H.fmt, door.rows(), N, acts);
+    const bool defer = rows_deferred && li < m->layers.size();
+    if (defer) {
+        if (row_ids.size() < m->layers.size()) row_ids.resize(m->layers.size());
+        row_ids[li].assign(picks, picks + n_ent);
+    }
+    int n_miss = 0;
+    for (int e = 0; e < n_ent; ++e) {
+        const int ex = picks[e];
+        if (!defer) H.score[(size_t) ex] += 1.0;
+        if (H.slot_of[(size_t) ex] >= 0) continue;
+        ++n_miss;
+        miss.add(e / Kp, ex, L.hblobs + (size_t) ex * L.stride, door.out() + (size_t) e * N);
+    }
+    hy_cpu += n_miss;
+    hy_gpu += n_ent - n_miss;
+    if (n_miss == 0) return;   // (the card waits for nothing)
+    pool->run_native(H.fmt, miss.jobs.data(), (int) miss.jobs.size());
+    door.answer();
+    hy_cpu_ms += ms_since(t0);
+}
+
+void Engine::serve_graph(cudaGraphExec_t gx) {
+    const auto parts = host_parts.find(gx);
+    if (parts == host_parts.end()) return;
+    try {
+        for (const HostPart& p : parts->second) host_experts(p.li, p.T);
+    } catch (...) {
+        door.open();
+        throw;
+    }
 }
 
 void Engine::rebalance(int max_swaps) {
@@ -1183,10 +1223,8 @@ int Engine::spec_step(int x_tok, const std::vector<int32_t>& fix, int D, std::ve
         CK(cudaMemcpyAsync(L.pos0_m, L.hpin + 1, 4, cudaMemcpyHostToDevice, L.st));
         CK(cudaMemcpyAsync(seeds, L.hmtp + (size_t) last_row * N, (size_t) N * 4, cudaMemcpyDeviceToDevice, L.st));
         last_row = 0;
-        if (L.mtp_graph)
-            L.graph_run(L.draft_wide ? L.gs().gm1w : L.gs().gm1,
-                        [&] { L.forward_mtp(1, pos() + d, seeds, true, L.use_graph); });
-        else L.forward_mtp(1, pos() + d, seeds, true, false);
+        L.graph_run(L.draft_wide ? L.gs().gm1w : L.gs().gm1,
+                    [&] { L.forward_mtp(1, pos() + d, seeds, true, L.use_graph); });
         take(d);
     }
     drafts.resize((size_t) D);
@@ -1417,8 +1455,6 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     namespace C = lamina::kernels::cpu;
     m.hybrid = true;
     E.main_hybrid = !mtp_only;
-    if (E.main_hybrid) E.use_graph = false;   // the host takes part in every layer
-    E.mtp_graph = false;                      // the MTP block's layer is hybrid either way
     // (MMQ takes a batch of more than kGemmT rows: a --hybrid-rows under that streams from there too)
     E.hybrid_t = std::max(Engine::kGemmT, std::min(hybrid_t, E.tmax));
     if (!E.use_mmq) E.hybrid_t = E.tmax;   // no streamed prompt path: every batch on slots + the pool
@@ -1439,11 +1475,10 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
         const size_t left = budget2 > total_main ? budget2 - total_main : 0;
         S = (int) std::min<size_t>((size_t) ne, left / m.mtp.stride);
     }
-    {   // what the hybrid mode allocates next (the staging pair, the CPU part's
-        // outputs, the slots) against the VRAM the sessions and the context left: said
-        // with the numbers instead of a cudaMalloc failure (8 slots on a 12 GB card)
-        const size_t Tn = (size_t) E.tmax, Nn = (size_t) g.n_embd, Kn = (size_t) m.top_k;
-        size_t need = staging + Tn * Kn * Nn * 4 + Tn * Kn * 4;
+    {   // what the hybrid mode allocates next (the staging pair, the slots)
+        // against the VRAM the sessions and the context left: said with the
+        // numbers instead of a cudaMalloc failure (8 slots on a 12 GB card)
+        size_t need = staging;
         for (Layer* L : all) {
             if (mtp_only && L != &m.mtp) need += L->stride * (size_t) ne + kWeightPad;
             else need += (S > 0 ? (size_t) S * L->stride + kWeightPad : 0);
@@ -1527,13 +1562,12 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
         if (!lamina::core::upload_parallel(main_jobs, "the main layers' routed experts' upload", err)) return false;
     }
     const size_t T = (size_t) E.tmax, N = (size_t) g.n_embd, Kp = (size_t) m.top_k;
-    CK(hmalloc((void**) &E.h_h, T * N * 4, cudaHostAllocDefault));
-    E.cpu_out = lamina::core::hmapped<float>(T * Kp * N, &E.cpu_out_d);
-    CK(hmalloc((void**) &E.h_ids, T * Kp * 4, cudaHostAllocDefault));
-    E.h_miss = lamina::core::hmapped<int32_t>(T * Kp, &E.h_miss_d);
+    if (!E.door.make(T, T * Kp, (int) N, E.st) || !E.h_picks.alloc(all.size() * T * Kp * sizeof(int32_t))) {
+        err = "no pinned memory for the rows of the experts in RAM";
+        return false;
+    }
     CK(hmalloc((void**) &E.h_cnt, all.size() * (size_t) ne * 4, cudaHostAllocDefault));
     E.acts = (uint8_t*) heap_new(T * C::kNativeActBytes + 64);
-    E.ev_route = event_new();
     if (staging) {
         E.cst = stream_new();
         CK(dmalloc(&E.stage[0], staging));

@@ -494,8 +494,11 @@ void Engine::ffn_moe(const Layer& L, size_t li, int T, const float* wn, float* h
     const auto& g = m->g;
     const int N = (int) g.n_embd, Kp = (int) m->top_k, FF = (int) g.n_ff;
     auto shared_expert = [&] { glu(L.sh_gate, L.sh_up, L.sh_down, (int) g.n_ff_shexp, T); };
-    // in a captured window beside the router and the routed experts
-    const int beside = xq_post ? branches.launch(st, shared_expert) : lamina::core::GraphBranches::kNone;
+    // in a captured window beside the router and the routed experts; behind the picks that the CPU waits for
+    const auto fork_shared = [&] {
+        return xq_post ? branches.launch(st, shared_expert) : lamina::core::GraphBranches::kNone;
+    };
+    int beside = lhy(li) ? lamina::core::GraphBranches::kNone : fork_shared();
     // routed experts (one token: the router and the shared expert's gate in one product, the gate its last row)
     const bool one = T == 1;
     // a decode batch of up to kGemmT rows takes the router and the shared expert's gate in one product too (rows of
@@ -516,8 +519,10 @@ void Engine::ffn_moe(const Layer& L, size_t li, int T, const float* wn, float* h
     const int64_t n_ent = (int64_t) T * Kp;
     const int32_t* prow = nullptr;
     if (hy_rows) {
-        moe_hybrid_gpu(L, li, T);
-    } else if (T > kGemmT && use_mmq) {
+        publish_picks(li, T);
+        beside = fork_shared();
+    }
+    if (mmq_rows) {
         // a prompt chunk: the experts on llama.cpp's MMQ (int8, the weights read once per expert): the entries
         // sorted by expert on the device, gate+up as one [2 FF] product per expert, SwiGLU, down into rows the
         // combine reads through entry -> sorted row
@@ -553,7 +558,7 @@ void Engine::ffn_moe(const Layer& L, size_t li, int T, const float* wn, float* h
         if (lhy(li)) stream_done();
         prow = rinv;
     } else {
-        group_entries(L, nullptr, T);
+        group_entries(L, hy_rows ? hy[li].slot_of_d : nullptr, T);
         prep_post(T);
         K::native_expert_grouped(L.L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok,
                                  std::min<int64_t>(n_ent, g.n_expert), n_ent, xq, (int64_t) (N / 32) * kQ8_1Bytes, escr,
@@ -563,7 +568,10 @@ void Engine::ffn_moe(const Layer& L, size_t li, int T, const float* wn, float* h
     if (beside == lamina::core::GraphBranches::kNone) shared_expert();
     else branches.join(beside, st);
     if (!ext) f32mm(L.sh_gate_inp, h, sgate, N, 1, T);
-    if (hy_rows) moe_hybrid_cpu(li, T);   // the CPU pool's experts (while the GPU runs the rest), merged
+    if (hy_rows) {   // the CPU pool's experts (while the GPU runs the rest), merged
+        if (!lamina::core::capturing(st)) host_experts(li, T);
+        K::ram_merge(eparts, ids, (int) n_ent, hy[li].slot_of_d, N, door.card(), st);
+    }
     // the combine, the shared expert's gate, the residual add and the next norm in one launch
     moe_end(T, prow, sy, ext ? logits_r + g.n_expert : sgate, wn, hout, ext ? (int) g.n_expert + 1 : 1);
 }
@@ -681,40 +689,6 @@ void Engine::commit_own(int n_keep) {
                                        v_alpha[l], v_beta[l], z, L.ssm_norm, m->eps, nullptr, HK, HV, n_keep, true,
                                        true, st);
     }
-}
-
-void Engine::moe_hybrid_cpu(size_t li, int T) {
-    namespace C = lamina::kernels::cpu;
-    const auto& g = m->g;
-    const int N = (int) g.n_embd, Kp = (int) m->top_k;
-    const int n_ent = T * Kp;
-    Hy& H = hy[li];
-    const Layer& L = layer_at((int) li);
-    while (cudaEventQuery(ev_route) == cudaErrorNotReady) {}
-    const auto t0 = Clock::now();
-    // the missed entries per expert (up to MAXT tokens per job)
-    miss.begin(T, (int) m->g.n_expert, H.fmt, h_h, N, acts);
-    int n_miss = 0;
-    const bool defer = rows_deferred && li < m->layers.size();
-    if (defer) {
-        if (row_ids.size() < m->layers.size()) row_ids.resize(m->layers.size());
-        row_ids[li].assign(h_ids, h_ids + n_ent);
-    }
-    for (int e = 0; e < n_ent; ++e) {
-        const int ex = h_ids[e];
-        if (!defer) H.score[(size_t) ex] += 1.0;
-        h_miss[e] = H.slot_of[(size_t) ex] < 0;
-        if (!h_miss[e]) continue;
-        ++n_miss;
-        miss.add(e / Kp, ex, L.hblobs + (size_t) ex * L.stride, cpu_out + (size_t) e * N);
-    }
-    hy_cpu += n_miss;
-    hy_gpu += n_ent - n_miss;
-    if (n_miss == 0) return;
-    pool->run_native(H.fmt, miss.jobs.data(), (int) miss.jobs.size());
-    hy_cpu_ms += ms_since(t0);
-    // (the CPU's rows and the flags read through the mapping: only the rows the CPU computed cross the bus)
-    K::merge_cpu_rows<<<n_ent, kThreads, 0, st>>>(eparts, cpu_out_d, h_miss_d, N);
 }
 
 int64_t Engine::process_tokens(const int32_t* toks, int64_t n, const std::function<bool(int64_t)>& on_chunk,
@@ -887,8 +861,6 @@ void Engine::mtp_rows(const MtpRow* rows, int T) {
     rows_mode = true;
     rows_G = T;
     rows_deferred = true;
-    // a hybrid MTP layer's host part (the CPU pool's experts) is no graph's: run as it is
-    const bool graphed = use_graph && mtp_graph;
     auto body = [&] {
         K::iq_embed_rows(m->embd_type, m->embd, m->embd_row, m->embd_rows, tok_m, T, N, y, st);
         k_rms_ld<<<T, kThreads, 0, st>>>(y, N, m->mtp_enorm, mtp_cat, 2 * N, N, m->eps);                // [e | ...]
@@ -896,14 +868,13 @@ void Engine::mtp_rows(const MtpRow* rows, int T) {
         mm(m->eh_proj, mtp_cat, x, T);
         lora_site(mtp_cat, nullptr, 2 * N, 2 * N, T, {{m->eh_proj.lora, x, N, N}});
         k_rms_ld<<<T, kThreads, 0, st>>>(x, N, m->mtp.attn_norm, h, N, N, m->eps);
-        layer(m->mtp, m->layers.size(), T, pmax, pos0_m, graphed, false, m->mtp_shnorm, hmtp);
+        layer(m->mtp, m->layers.size(), T, pmax, pos0_m, use_graph, false, m->mtp_shnorm, hmtp);
         mm(m->head, hmtp, logits_mr, T);
         lora_site(hmtp, nullptr, N, N, T, {{m->head.lora, logits_mr, (int) g.n_vocab, (int) g.n_vocab}});
         k_argmax<<<dim3(kArgBlocks, T), kThreads, 0, st>>>(logits_mr, (int) g.n_vocab, pick_mr, amv, ami, false);
         k_argmax<<<dim3(1, T), kThreads, 0, st>>>(logits_mr, kArgBlocks, pick_mr, amv, ami, true);
     };
-    if (graphed) run_graph_key(3000 + T, body);
-    else body();
+    run_graph_key(3000 + T, body);
     rows_deferred = false;
     rows_mode = false;
     CK(cudaMemcpyAsync(hrow + 32, pick_mr, (size_t) T * 4, cudaMemcpyDeviceToHost, st));
