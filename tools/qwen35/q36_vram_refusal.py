@@ -31,7 +31,7 @@ def run(exe, model, extra, timeout):
         for line in p.stdout:
             if line.startswith("READY"):
                 ready = True
-                p.stdin.write("STOP\n")
+                p.stdin.write("QUIT\n")
                 p.stdin.flush()
                 break
         p.wait(timeout=timeout)
@@ -45,14 +45,14 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--exe", required=True)
     ap.add_argument("--model", required=True)
-    ap.add_argument("--timeout", type=int, default=900)
+    ap.add_argument("--timeout", type=int, default=120)
     a = ap.parse_args()
     ok = True
     for extra in CONFIGS:
         time.sleep(5)   # the previous engine's VRAM is back
         ready, rc, err = run(a.exe, a.model, extra, a.timeout)
         if ready:
-            print("START  %-62s ready" % " ".join(extra))
+            print("START  %-62s ready" % " ".join(extra), flush=True)
             continue
         clear = [l for l in err.splitlines() if any(c in l for c in CLEAR)]
         raw = [l for l in err.splitlines() if any(r in l for r in RAW)]
