@@ -1081,12 +1081,27 @@ void Engine::draft_step(const std::vector<int32_t>& rows, const std::vector<Sess
 void Engine::plan_ramp(const std::vector<float>& ms) {
     ramp.clear();
     const auto slow = std::max_element(ms.begin(), ms.end());
-    const double g = slow == ms.begin() ? 1.0 : *slow / *std::max_element(ms.begin(), slow);
+    const double g =
+        slow == ms.begin() ? 1.0 : std::round(*slow / *std::max_element(ms.begin(), slow) * kRampSteps) / kRampSteps;
     const double least = kRampTile / (g - 1);   // a chunk under it grows by less than a tile (g 1: none grows)
     if (least < tmax)
         for (int r = std::max(kRampFirst, (int) std::ceil(least / kRampTile) * kRampTile); r < tmax;
              r = (int) (r * g) / kRampTile * kRampTile)
             ramp.push_back(r);
+}
+
+void Engine::time_stages(std::vector<float>& ms) {
+    size_t i = 0;
+    for_each([&](Engine& e) {
+        float t = 0;
+        CK(cudaEventElapsedTime(&t, e.ev_tb, e.ev_te));
+        if (i == ms.size()) ms.push_back(t);
+        ms[i] = std::min(ms[i], t);
+        ++i;
+    });
+}
+
+void Engine::say_ramp(const std::vector<float>& ms) const {
     std::string at, rows;
     for (const float t : ms) at += (at.empty() ? "" : " / ") + std::to_string((int) std::lround(t));
     for (const int r : ramp) rows += (rows.empty() ? "" : ", ") + std::to_string(r);
@@ -1123,17 +1138,25 @@ void Engine::warmup() {
             set_scales(w);
             reset();
         }
+        const auto chunk = [&] {
+            process(toks.data(), (int64_t) toks.size(), [](int64_t) {}, timed ? &lead : nullptr);
+        };
         timing = timed && round == 0;
-        process(toks.data(), (int64_t) toks.size(), [](int64_t) {}, timed ? &lead : nullptr);
+        chunk();
         if (timing) {
             std::vector<float> ms;
-            for_each([&](Engine& e) {
-                float t = 0;
-                CK(cudaEventElapsedTime(&t, e.ev_tb, e.ev_te));
-                ms.push_back(t);
-            });
-            timing = false;
+            time_stages(ms);
             plan_ramp(ms);
+            // (now and then a chunk takes half as long again: a slow stage counts when it is slow twice)
+            if (!ramp.empty()) {
+                ramp.clear();
+                reset();
+                chunk();
+                time_stages(ms);
+                plan_ramp(ms);
+            }
+            say_ramp(ms);
+            timing = false;
         }
         if (tmax > kGemmT + 1) process(toks.data(), kGemmT + 1, [](int64_t) {});   // the smallest GEMM chunk too
         process(&filler, 1, [](int64_t) {});
