@@ -1030,9 +1030,13 @@ void Engine::logits_in(const std::vector<float>& lg) {
 }
 
 std::vector<int32_t> Engine::draft(const std::vector<int32_t>& rows, int64_t p0, int n) {
-    std::vector<int32_t> out, src(rows.size());
-    for (size_t i = 0; i < rows.size(); ++i) src[i] = ring_src(p0 + (int64_t) i);
-    mtp_forward(rows.data(), src.data(), (int) rows.size(), p0, true);
+    // (a window of looked-up drafts kept whole, and the token after it, are a row more than a forward takes)
+    const int64_t early = std::max<int64_t>(0, (int64_t) rows.size() - kMaxT);
+    mtp_catch_up(rows.data(), early, p0);
+    const int T = (int) ((int64_t) rows.size() - early);
+    std::vector<int32_t> out, src((size_t) T);
+    for (int t = 0; t < T; ++t) src[(size_t) t] = ring_src(p0 + early + t);
+    mtp_forward(rows.data() + early, src.data(), T, p0 + early, true);
     int64_t at = p0 + (int64_t) rows.size();
     double joint = 1.0;
     for (int i = 0; i < n; ++i) {
