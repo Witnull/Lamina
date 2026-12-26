@@ -11,40 +11,23 @@
 
 namespace lamina::core {
 
-bool SessionBank::init(const ModelGeometry& g, SessionState& ss, std::vector<QsaState*> kv,
-                       const std::vector<Region>& more, int n, void* stream, std::string& err) {
-    ss_ = &ss;
-    kv_ = std::move(kv);
-    stream_ = stream;
-    kept_.assign((size_t) std::max(n, 1), Kept{});
-    if (n < 2) return true;
-    parts_.clear();
-    const auto add = [&](void* dev, uint64_t bytes) {   // (the layers' states follow each other: one part)
-        if (!parts_.empty() && (uint8_t*) parts_.back().dev + parts_.back().bytes == (uint8_t*) dev)
-            parts_.back().bytes += bytes;
-        else parts_.push_back({dev, bytes});
-    };
-    for (const CkptPart& p : session_ckpt_parts(ss, g, 0, g.n_layers, 0)) add(p.dev, p.bytes);
-    for (const Region& r : more) add(r.dev, r.bytes);
-    uint64_t each = 0;
-    for (const Region& p : parts_) each += p.bytes;
-    vram_ = each * (uint64_t) (n - 1);
-    if (!room_.alloc(vram_)) {
-        err = "no VRAM for " + std::to_string(n) + " sessions' states (" + std::to_string(vram_ >> 20) + " MiB)";
+bool SessionBank::Group::alloc(int n, void* stream, std::string& err) {
+    kept.assign((size_t) n, nullptr);
+    each = 0;
+    for (const Region& p : of.regions) each += p.bytes;
+    const uint64_t bytes = each * (uint64_t) (n - 1);
+    if (bytes == 0) return true;
+    if (!room.alloc(bytes)) {
+        err = "no VRAM for " + std::to_string(n) + " sessions' states (" + std::to_string(bytes >> 20) + " MiB)";
         return false;
     }
-    cudaMemsetAsync(room_.get(), 0, vram_, (cudaStream_t) stream_);
-    if (const cudaError_t e = cudaStreamSynchronize((cudaStream_t) stream_); e != cudaSuccess) {
-        err = std::string("the sessions' states: ") + cudaGetErrorString(e);
-        return false;
-    }
-    for (int s = 1; s < n; ++s) kept_[(size_t) s].at = room_.as<uint8_t>() + each * (uint64_t) (s - 1);
+    cudaMemsetAsync(room.get(), 0, bytes, (cudaStream_t) stream);
+    for (int s = 1; s < n; ++s) kept[(size_t) s] = room.as<uint8_t>() + each * (uint64_t) (s - 1);
     return true;
 }
 
-const void* SessionBank::kept(int s, const void* dev) const {
-    const uint8_t* at = kept_[(size_t) s].at;
-    for (const Region& p : parts_) {
+void* SessionBank::Group::at(uint8_t* at, const void* dev) const {
+    for (const Region& p : of.regions) {
         const uint8_t* const from = (const uint8_t*) p.dev;
         if ((const uint8_t*) dev >= from && (const uint8_t*) dev < from + p.bytes)
             return at + ((const uint8_t*) dev - from);
@@ -53,22 +36,74 @@ const void* SessionBank::kept(int s, const void* dev) const {
     return nullptr;
 }
 
-void SessionBank::select(int s) {
-    if (s == cur_) return;
-    Kept &in = kept_[(size_t) s], &out = kept_[(size_t) cur_];
-    for (QsaState* st : kv_)
-        if (!qsa_state_select(*st, s, stream_)) throw std::runtime_error("a session's K/V could not be selected");
-    uint8_t* at = in.at;
-    for (const Region& p : parts_) {
-        lamina::kernels::exchange(p.dev, at, p.bytes, stream_);
+void SessionBank::Group::move(int s, void* stream) {
+    if (s == cur) return;
+    for (QsaState* st : of.kv)
+        if (!qsa_state_select(*st, s, stream)) throw std::runtime_error("a session's K/V could not be selected");
+    uint8_t* at = kept[(size_t) s];
+    for (const Region& p : of.regions) {
+        lamina::kernels::exchange(p.dev, at, p.bytes, stream);
         at += p.bytes;
     }
+    kept[(size_t) cur] = std::exchange(kept[(size_t) s], nullptr);
+    cur = s;
+}
+
+bool SessionBank::init(const ModelGeometry& g, SessionState& ss, States trunk, States draft, int n, void* stream,
+                       std::string& err) {
+    ss_ = &ss;
+    stream_ = stream;
+    trunk_.of = std::move(trunk);
+    draft_.of = std::move(draft);
+    ple_prev_.assign((size_t) std::max(n, 1), std::array<int32_t, 2>{-1, -1});
+    if (n < 2) return true;
+    std::vector<Region>& parts = trunk_.of.regions;
+    const auto add = [&](void* dev, uint64_t bytes) {   // (the layers' states follow each other: one part)
+        if (!parts.empty() && (uint8_t*) parts.back().dev + parts.back().bytes == (uint8_t*) dev)
+            parts.back().bytes += bytes;
+        else parts.push_back({dev, bytes});
+    };
+    for (const CkptPart& p : session_ckpt_parts(ss, g, 0, g.n_layers, 0)) add(p.dev, p.bytes);
+    if (!trunk_.alloc(n, stream_, err) || !draft_.alloc(n, stream_, err)) return false;
+    if (const cudaError_t e = cudaStreamSynchronize((cudaStream_t) stream_); e != cudaSuccess) {
+        err = std::string("the sessions' states: ") + cudaGetErrorString(e);
+        return false;
+    }
+    return true;
+}
+
+const void* SessionBank::kept(int s, const void* dev) const {
+    for (const Group* g : {&trunk_, &draft_})
+        if (s != g->cur)
+            if (const void* const at = g->at(g->kept[(size_t) s], dev)) return at;
+    return dev;
+}
+
+int SessionBank::place(int s) const {
+    return s == trunk_.cur ? 0
+                           : 1 + (int) ((uint64_t) (trunk_.kept[(size_t) s] - trunk_.room.as<uint8_t>()) / trunk_.each);
+}
+
+void SessionBank::settle(const char* what) const {
     if (const cudaError_t e = cudaStreamSynchronize((cudaStream_t) stream_); e != cudaSuccess)
-        throw std::runtime_error(std::string("a session's state could not be selected: ") + cudaGetErrorString(e));
-    out.at = std::exchange(in.at, nullptr);
-    std::copy(ss_->ple_prev, ss_->ple_prev + 2, out.ple_prev);
-    std::copy(in.ple_prev, in.ple_prev + 2, ss_->ple_prev);
-    cur_ = s;
+        throw std::runtime_error(std::string(what) + " could not be selected: " + cudaGetErrorString(e));
+}
+
+void SessionBank::select(int s) {
+    if (s == trunk_.cur && s == draft_.cur) return;
+    const int out = trunk_.cur;
+    trunk_.move(s, stream_);
+    draft_.move(s, stream_);
+    settle("a session's state");
+    if (out == s) return;
+    std::copy(ss_->ple_prev, ss_->ple_prev + 2, ple_prev_[(size_t) out].begin());
+    std::copy(ple_prev_[(size_t) s].begin(), ple_prev_[(size_t) s].end(), ss_->ple_prev);
+}
+
+void SessionBank::select_draft(int s) {
+    if (s == draft_.cur) return;
+    draft_.move(s, stream_);
+    settle("a session's drafter");
 }
 
 }   // namespace lamina::core

@@ -262,10 +262,10 @@ holds nothing, else the one with the smallest conversation, which is parked), an
 start with one in another session copies that start's K and V from there on the GPU
 ([SETUP.md](SETUP.md#qwen36-35b-a3b-and-qwen38-27b)). Every other model keeps
 such sessions too, over all its GPUs, and decodes them in turns: each step is one session's, the step it would run
-alone. Gemma 4, Mistral 5 Nano and Inkling 2, with every expert in VRAM, run the steps of several sessions as one pass
-of up to eight rows instead: the matrices are read once for all rows, and only the attention, the convolutions and the
-recurrent state work a session at a time. Flash-Next and Qwen4 exchange the session's recurrent state on the GPU
-between two steps, and each session's K/V is a range of the same mapped pools, which its page table points at. On
-every path a prompt read beside running answers leaves them a quarter of the time, between its chunks, which are
+alone. Flash-Next and Qwen4, and with every expert in VRAM Gemma 4, Mistral 5 Nano and Inkling 2, run the steps of
+several sessions as one pass of up to eight rows instead: the matrices are read once for all rows, and only the
+attention, the convolutions and the recurrent state work a session at a time. On Flash-Next and Qwen4 each session's
+K/V is a range of the same mapped pools, which its page table points at; a shared pass reads a session's recurrent
+state where it is kept, while a step of one session alone exchanges it on the GPU first. On every path a prompt read beside running answers leaves them a quarter of the time, between its chunks, which are
 shorter then (512 tokens on a dense model, 2,048 on a mixture of experts) unless they bring experts from RAM:
 Flash-Next and Qwen4 then read 4,096 tokens at a time, or whole chunks where the experts take over two seconds to come.

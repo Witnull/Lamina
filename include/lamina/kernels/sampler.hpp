@@ -86,8 +86,9 @@ void top_k_lists(const float* logits, int n_tokens, int first, int n_rows, int n
 /// The lists of the ids from `first` on, from mapped memory into the same places of the device's
 void copy_top_k_lists(void* dst, const void* src, int n_tokens, int first, int n_vocab, const SamplerParams& p,
                       void* stream);
-/// The picks from every id's lists
-void sample_from_lists(const void* lists, int n_tokens, int n_vocab, const SamplerParams& p, int* out, void* stream);
+/// The picks from every id's lists, of `n_tokens` tokens from the lists' token `first` on
+void sample_from_lists(const void* lists, int n_tokens, int n_vocab, const SamplerParams& p, int* out, void* stream,
+                       int first = 0);
 
 // flags[t] = 1 where row t of `logits` (n floats a row) holds a NaN or an infinity, else 0.  Device pointers; the
 // launch zeroes the flags first.

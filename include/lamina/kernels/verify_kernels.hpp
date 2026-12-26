@@ -63,10 +63,23 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
                          const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
                          const int32_t* n_keep, void* stream, int t_out_begin = 0, void* y_q8_1 = nullptr,
                          void* y_il = nullptr);
+/// A layer's recurrence state of the session in place *place of a core::SessionBank: 0 the selected one's, at
+/// `selected`; else at `kept`, `stride` floats a place
+struct GdnKeptState {
+    float *selected, *kept;
+    size_t stride;
+    const int32_t* place;
+};
+/// gdn_step_norm_multi's outputs of T tokens from that state, which stays as it is
+void gdn_step_norm_multi(const GdnKeptState& state, const float* h, int conv_channels, const float* gate,
+                         const float* beta, const float* z, const float* gamma, float eps, float* y, int h_k, int h_v,
+                         int n_tok, void* stream);
 /// The commit's replay: the state after the first *n_keep of n_tok tokens, no outputs.  Bitwise gdn_step_norm_multi's
 /// state.
 void gdn_step_commit(float* state, const float* h, int conv_channels, const float* gate, const float* beta, int h_k,
                      int h_v, int n_tok, const int32_t* n_keep, void* stream);
+void gdn_step_commit(const GdnKeptState& state, const float* h, int conv_channels, const float* gate, const float* beta,
+                     int h_k, int h_v, int n_tok, const int32_t* n_keep, void* stream);
 /// Spin until *flag >= value (a mapped host flag).  The value is fixed at capture, so several rings can be
 /// outstanding at once (the split verify window keeps two).
 void wait_flag_ge(const uint32_t* flag, uint32_t value, void* stream);

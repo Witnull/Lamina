@@ -56,6 +56,7 @@
 #include "lamina/prefill/experts.hpp"
 #include "lamina/prefill/prefill.hpp"
 #include "lamina/prefill/split.hpp"
+#include "lamina/program/batch_slots.hpp"
 #include "lamina/program/engine.hpp"
 #include "lamina/program/gpu_cards.hpp"
 #include "lamina/program/options.hpp"
@@ -289,7 +290,11 @@ int FlashEngine::select_gpus() {
         rv.tier_cards.empty() || rv.tier_cards[0].has_vram_only() ? 0 : (uint64_t) (o.second_gpu_pin_gib * kGiB);
     rv.second_gpu = rv.tier_gpus.empty() ? -1 : rv.tier_gpus[0];
     // the VRAM the main GPU keeps free: the command line's, else the card's (more where the desktop draws on it)
-    if (rv.vram_reserve_mib < 0) rv.vram_reserve_mib = (int) (lamina::core::gpu_default_reserve(rv.main_gpu) >> 20);
+    if (rv.vram_reserve_mib < 0) {
+        rv.vram_reserve_mib = (int) (lamina::core::gpu_default_reserve(rv.main_gpu) >> 20);
+        if (o.sessions > 1 && lamina::program::shared_passes_on())
+            rv.vram_reserve_mib += lamina::core::Verifier::kSharedMib;
+    }
     // A main GPU that shares the system's memory (the DGX Spark's GB10, a Jetson) reads the RAM experts where they lie
     // at its own memory's rate: no second copy of them in its "VRAM" (the same memory) - every expert the cache does
     // not hold read in place (--pcie-frac 1, --pcie-mode direct), a cache of kUmaCacheSlots, the prompt path's buffers
@@ -840,15 +845,17 @@ int FlashEngine::place_experts() {
 
 // the drafter: the MTP draft layer or a DFlash2 block drafter
 int FlashEngine::make_sessions() {
-    for (int64_t i = 0; i < g.n_qsa_layers(); ++i) kv_states.push_back(&ss.qsa_states[i]);
-    if (!rv.mtp.empty()) kv_states.push_back(&mtp.kv_state());
-    std::vector<lamina::core::SessionBank::Region> more;
+    lamina::core::SessionBank::States trunk, draft;
+    for (int64_t i = 0; i < g.n_qsa_layers(); ++i) trunk.kv.push_back(&ss.qsa_states[i]);
+    if (!rv.mtp.empty()) draft.kv.push_back(&mtp.kv_state());
+    kv_states = trunk.kv;
+    kv_states.insert(kv_states.end(), draft.kv.begin(), draft.kv.end());
     const int n = lamina::core::qsa_kv_sessions();
     if (!rv.dflash.empty()) {
-        more.push_back({dflash.ring(), dflash.ring_bytes()});
+        draft.regions.push_back({dflash.ring(), dflash.ring_bytes()});
         dflash.make_sessions(n);
     }
-    if (!bank.init(g, ss, kv_states, more, n, main_cs, err)) {
+    if (!bank.init(g, ss, std::move(trunk), std::move(draft), n, main_cs, err)) {
         std::fprintf(stderr, "lamina: --batch: %s\n", err.c_str());
         return 1;
     }
@@ -2228,6 +2235,7 @@ void FlashEngine::hook_verifier(lamina::core::Verifier& ver) {
     if (o.deterministic_adapt && tier.on()) tier.set_after(ver.window_done());
     ver.set_split(o.spec_split);
     ver.set_profile(o.window_profile);
+    if (lamina::program::shared_passes_on()) ver.set_sessions(&bank);
     bool prefetching = false;
     for (int t = 0; t < n_tiers; ++t)
         prefetching =

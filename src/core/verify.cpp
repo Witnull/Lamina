@@ -38,6 +38,7 @@
 #include "lamina/kernels/verify_kernels.hpp"
 #include "lamina/platform/cpu_arch.hpp"
 #include "lamina/platform/units.hpp"
+#include "verify_shared.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -254,13 +255,13 @@ Verifier::~Verifier() {
     if (copy_) cudaStreamSynchronize(copy_);
 }
 
-int Verifier::nonfinite(int T) {
+int Verifier::nonfinite(int T, int first) {
     if (!nan_guard_) return -1;
     ++guard_calls_;
     if (std::find(nan_inject_.begin(), nan_inject_.end(), guard_calls_) != nan_inject_.end()) return 0;
     for (int t = 0; t < T; ++t)
-        if (((volatile const uint32_t*) io_.bad.h)[t] != 0 ||
-            (shead_ != nullptr && ((volatile const uint32_t*) shead_->nonfinite())[t] != 0))
+        if (((volatile const uint32_t*) io_.bad.h)[first + t] != 0 ||
+            (shead_ != nullptr && ((volatile const uint32_t*) shead_->nonfinite())[first + t] != 0))
             return t;
     return -1;
 }
@@ -602,12 +603,24 @@ bool Verifier::upload_tables(std::string& err) {
 // (capture): its methods are the window's steps, record() calls them in order.
 class Verifier::WindowRecorder : WindowDims {   // the window's widths as its own (init's)
 public:
-    WindowRecorder(Verifier& owner, int window, cudaStream_t stream, std::string& error);
+    /// `shares`: the rows of each session where the window is several's (run_shared)
+    WindowRecorder(Verifier& owner, int window, cudaStream_t stream, std::string& error,
+                   const std::vector<int>& shares = {});
     /// The window's calls in their order; false, with `err` set, at the first that fails.
     bool record();
 
 private:
     float* Rt(int t) const { return ver.R_ + (size_t) t * HC * N; }
+    /// A token group's rows that follow the same states: all of them, or each share's.  `n` rows from row `first` on;
+    /// `base`: the first row since the states were as they are
+    struct Rows {
+        int base, first, n;
+        RowStates of;
+    };
+    std::vector<Rows> rows_of(int grp) const {
+        if (shares.empty()) return {{0, tg.begin[grp], tg.end[grp] - tg.begin[grp], {}}};
+        return shares;
+    }
     // a control vector after layer l's FFN write (core/control_vector.hpp): its kernel applies the write itself
     const float* cvec(int64_t l) const;
     // --window-profile: row l < n_layers holds layer l's stages, row n_layers the window's own stamps
@@ -628,6 +641,7 @@ private:
 
     // the window's steps
     bool inputs();
+    void share_states();
     bool ple_branch();
     void embeddings();
     bool shared(int64_t l, int grp);
@@ -662,11 +676,13 @@ private:
     // layer 1 joins it
     const bool ple_beside;
     const bool beside;   // the shared expert on a branch of its own (a window of one token group: shared())
+    std::vector<Rows> shares;
     // per-layer state indices (GDN and QSA layers are numbered separately)
     std::vector<int64_t> gdn_idx, qsa_idx;
 };
 
-Verifier::WindowRecorder::WindowRecorder(Verifier& owner, int window, cudaStream_t stream, std::string& error)
+Verifier::WindowRecorder::WindowRecorder(Verifier& owner, int window, cudaStream_t stream, std::string& error,
+                                         const std::vector<int>& share_rows)
     : WindowDims(owner.d_), ver(owner), g(*owner.g_), ss(*owner.ss_), T(window), cs(stream), err(error),
       hc_shape{g.n_embd, g.hc}, ple_on(ss.ple.ready()), tg(owner.token_groups(window)), G(tg.n),
       ple_beside(ple_on && ss.ple.w.key_bf16 != nullptr), beside(G == 1), gdn_idx((size_t) g.n_layers, -1),
@@ -675,6 +691,11 @@ Verifier::WindowRecorder::WindowRecorder(Verifier& owner, int window, cudaStream
     for (int64_t l = 0; l < g.n_layers; ++l) {
         if (is_qsa_layer(g, l)) qsa_idx[(size_t) l] = qi++;
         else gdn_idx[(size_t) l] = gi++;
+    }
+    int first = 0;
+    for (const int n : share_rows) {
+        shares.push_back({first, first, n, {ver.joined_.get(), first}});
+        first += n;
     }
 }
 
@@ -708,9 +729,21 @@ bool Verifier::WindowRecorder::inputs() {
                               {ver.step_, ver.io_.step.d, (int64_t) T * kStepCount},
                               {ver.pos_, ver.io_.pos.d, (int64_t) T * NH}};
     copy_from_mapped_multi(in, 3, cs);
+    share_states();
     if (!fork(ver.shs_, ver.shfork_)) return false;
     copy_from_mapped(ver.res_, ver.io_.res.d, ver.res_words_, ver.shs_);
     return mark(ver.shs_, ver.res_ready_);
+}
+
+// ---- each share's session: its place, the page table of its cells, the copies of its small states
+void Verifier::WindowRecorder::share_states() {
+    for (const Rows& r : shares) {
+        const Shared& sh = *r.of.shared;
+        int32_t* const words = sh.words(r.first);
+        copy_from_mapped(words, sh.staged_words(r.first), Shared::kStartWords, cs);
+        kv_page_table_from(sh.pages(r.first), sh.n_pages(), words + Shared::kFirstPage, cs);
+        sh.copy_states(r.first, false, cs);
+    }
 }
 
 bool Verifier::WindowRecorder::ple_branch() {
@@ -861,17 +894,19 @@ bool Verifier::WindowRecorder::ple_block(int grp, bool pending) {
     const PleWeights& pw = ss.ple.w;
     const float* emb = ver.ple_ + tb * N;
     const int64_t D = HC * N;   // the PLE block's rows: the hyper-connection streams'
-    float* key = ver.ple_key_ + (size_t) (tb * D);
-    float* norm = ver.ple_norm_ + (size_t) (tb * D);
     if (!ple_beside) {
         quant(emb, N, n);
-        mm(pw.key_native_type, pw.key_native_data, key, N, D, n, cs);
+        mm(pw.key_native_type, pw.key_native_data, ver.ple_key_ + (size_t) (tb * D), N, D, n, cs);
         bf16_gemv_fp32_mmvf_multi(emb, pw.value_bf16, ver.ple_val_ + tb * N, N, N, n, cs);
     }
-    const NativePleTokensBuffers pb{ver.ple_nkey_ + (size_t) (tb * D),  norm, ver.ple_gate_ + tb * HC,
-                                    ver.ple_gated_ + (size_t) (tb * D), norm, Rt(tb)};
-    native_ple_postops_tokens(key, Rt(tb), ver.ple_val_ + tb * N, ss.ple.hist, pw, pb, n, cs,
-                              ver.hist_snap_ + (size_t) tb * HS, SH);
+    for (const Rows& r : rows_of(grp)) {
+        const size_t at = (size_t) (r.first * D);
+        float* const norm = ver.ple_norm_ + at;
+        const NativePleTokensBuffers pb{ver.ple_nkey_ + at,  norm, ver.ple_gate_ + r.first * HC,
+                                        ver.ple_gated_ + at, norm, Rt(r.first)};
+        native_ple_postops_tokens(ver.ple_key_ + at, Rt(r.first), ver.ple_val_ + r.first * N, r.of.small(ss.ple.hist),
+                                  pw, pb, r.n, cs, ver.hist_snap_ + (size_t) r.first * HS, SH);
+    }
     return true;
 }
 
@@ -899,13 +934,22 @@ bool Verifier::WindowRecorder::gdn(const FlashLayer& L, int grp, float* xm) {
     proj(wg, xm, ver.z_ + (size_t) tb * ZV, N, ZV, n, ver.shs_);
     if (!mark(ver.shs_, ver.pjoin_)) return false;
     // a one-token window keeps its token: it advances the conv history and the state itself (commit)
-    gdn_conv_l2_multi(conv, qkv, (const float*) wc->data, hb, (int) C, (int) (2 * HK), EPS, n, cs, tb, T == 1);
+    for (const Rows& r : rows_of(grp))
+        gdn_conv_l2_multi(r.of.small(conv), qkv + (size_t) r.base * C, (const float*) wc->data,
+                          hb + (size_t) r.base * C, (int) C, (int) (2 * HK), EPS, r.n, cs, r.first - r.base, T == 1);
     if (!wait(ver.bjoin_) || !wait(ver.pjoin_)) return false;
     // the recurrence from the untouched state over tokens [0, te); outputs only for this group's, and their q8_1 rows
     // for a quantized out projection (what quant() writes)
-    gdn_step_norm_multi(state, hb, (int) C, gate, beta, ver.z_, (const float*) wnm->data, EPS, ver.y_, (int) HK,
-                        (int) HV, te, T == 1 ? ver.one_ : nullptr, cs, tb, reads_q8(wout) ? ver.xq_ : nullptr,
-                        ver.xil_);
+    if (shares.empty())
+        gdn_step_norm_multi(state, hb, (int) C, gate, beta, ver.z_, (const float*) wnm->data, EPS, ver.y_, (int) HK,
+                            (int) HV, te, T == 1 ? ver.one_ : nullptr, cs, tb, reads_q8(wout) ? ver.xq_ : nullptr,
+                            ver.xil_);
+    for (const Rows& r : shares) {
+        const size_t c = (size_t) r.first * C, h = (size_t) r.first * HV, v = (size_t) r.first * ZV;
+        gdn_step_norm_multi(r.of.shared->kept(r.first, state), hb + c, (int) C, gate + h, beta + h, ver.z_ + v,
+                            (const float*) wnm->data, EPS, ver.y_ + v, (int) HK, (int) HV, r.n, cs);
+    }
+    if (!shares.empty() && reads_q8(wout)) quant(ver.y_, ZV, n);
     proj(wout, ver.y_ + (size_t) tb * ZV, ver.bo_ + tb * N, ZV, N, n, cs);
     return true;
 }
@@ -933,13 +977,19 @@ bool Verifier::WindowRecorder::qsa(const FlashLayer& L, int grp, float* xm) {
     bf16_gemv_fp32_mmvf_multi(xm, (const uint16_t*) wik->data, idx_raw + tb * ID, N, ID, n, ver.side_,
                               (const uint16_t*) wiq->data, ver.qidx_ + tb * IQ * ID, IQ * ID);
     if (!mark(ver.side_, ver.iproj_)) return false;
-    const QsaIndexerBuffers ib = qsa_indexer_buffers(st);
-    native_qsa_indexer_append_multi(idx_raw + tb * ID, ver.step_ + tb * kStepCount + kStepPos, (int) kStepCount, n,
-                                    (const float*) wikn->data, EPS, ib, s, st.max_cells, rope_scaling(), ver.side_,
-                                    grp == 0 ? ver.tail_snap_ + (size_t) qi * TS : nullptr);
+    const std::vector<Rows> rows = rows_of(grp);
+    for (const Rows& r : rows)
+        native_qsa_indexer_append_multi(idx_raw + r.first * ID, ver.step_ + r.first * kStepCount + kStepPos,
+                                        (int) kStepCount, r.n, (const float*) wikn->data, EPS,
+                                        qsa_indexer_buffers(r.of.qsa(st)), s, st.max_cells, rope_scaling(), ver.side_,
+                                        shares.empty() && grp == 0 ? ver.tail_snap_ + (size_t) qi * TS : nullptr);
     norm_rope(ver.qidx_ + tb * IQ * ID, (int) ID, ver.qidx_ + tb * IQ * ID, wiqn, (int) IQ, (int) ID, ver.side_);
-    qsa_block_scores(ib.pooled, ib.dead, ver.qidx_ + tb * IQ * ID, ver.step_ + tb * kStepCount, n, ver.max_blocks_, s,
-                     ver.scores_ + (size_t) tb * ver.max_blocks_, ver.side_, qsa_score_grid_blocks(), ib.row0);
+    for (const Rows& r : rows) {
+        const QsaIndexerBuffers ib = qsa_indexer_buffers(r.of.qsa(st));
+        qsa_block_scores(ib.pooled, ib.dead, ver.qidx_ + r.first * IQ * ID, ver.step_ + r.first * kStepCount, r.n,
+                         ver.max_blocks_, s, ver.scores_ + (size_t) r.first * ver.max_blocks_, ver.side_,
+                         qsa_score_grid_blocks(), ib.row0);
+    }
     qsa_block_topk(ver.scores_ + (size_t) tb * ver.max_blocks_, ver.step_ + tb * kStepCount, n, ver.max_blocks_,
                    ver.cap_, s, ver.sel_ + (size_t) tb * ver.cap_, ver.side_);
     if (!mark(ver.side_, ver.bjoin_)) return false;
@@ -954,14 +1004,15 @@ bool Verifier::WindowRecorder::qsa(const FlashLayer& L, int grp, float* xm) {
     norm_rope(ver.qfull_ + tb * NH * 2 * HD, (int) (2 * HD), ver.qcur_ + tb * NH * HD, wqn, (int) NH, (int) HD,
               ver.shs_);
     if (!mark(ver.shs_, ver.pjoin_) || !wait(ver.kjoin_)) return false;
-    qsa_kv_append_steps(st, g, ver.step_ + tb * kStepCount, (int) kStepCount, ver.kcur_ + tb * NKV * HD,
-                        ver.vcur_ + tb * NKV * HD, n, cs);
+    for (const Rows& r : rows)
+        qsa_kv_append_steps(r.of.qsa(st), g, ver.step_ + r.first * kStepCount, (int) kStepCount,
+                            ver.kcur_ + r.first * NKV * HD, ver.vcur_ + r.first * NKV * HD, r.n, cs);
     if (!wait(ver.bjoin_) || !wait(ver.pjoin_)) return false;
-    const QsaAttnPools pools = qsa_attn_pools(st);
-    qsa_decode_attn_batch(ver.qcur_ + tb * NH * HD, pools, ver.sel_ + (size_t) tb * ver.cap_,
-                          ver.step_ + tb * kStepCount, ver.cap_, s,
-                          ver.attn_scratch_ + (size_t) tb * ver.attn_scratch_floats_, ver.attn32_ + tb * NH * HD, n, cs,
-                          ver.qfull_ + tb * NH * 2 * HD);
+    for (const Rows& r : rows)
+        qsa_decode_attn_batch(ver.qcur_ + r.first * NH * HD, qsa_attn_pools(r.of.qsa(st)),
+                              ver.sel_ + (size_t) r.first * ver.cap_, ver.step_ + r.first * kStepCount, ver.cap_, s,
+                              ver.attn_scratch_ + (size_t) r.first * ver.attn_scratch_floats_,
+                              ver.attn32_ + r.first * NH * HD, r.n, cs, ver.qfull_ + r.first * NH * 2 * HD);
     if (reads_q8(wo)) quant(ver.attn32_ + tb * NH * HD, NH * HD, n);
     proj(wo, ver.attn32_ + tb * NH * HD, ver.bo_ + tb * N, NH * HD, N, n, cs);
     return true;
@@ -1228,41 +1279,68 @@ bool Verifier::capture_all(std::string& err) {
     for (int T = 1; T <= max_t_; ++T)
         if (!capture(T, err)) return false;
     if (shead_ != nullptr && shead_->on() && !shead_->capture_all(err)) return false;   // the split head's parts
-    return capture_commit(err);
+    return capture_commit(err) && make_shared(err);
+}
+
+cudaGraphExec_t Verifier::shared_graph(const std::vector<WindowShare>& of, std::string& err) {
+    std::vector<int> rows;
+    std::string name;
+    for (const WindowShare& s : of) {
+        name += (rows.empty() ? "" : "+") + std::to_string(s.rows);
+        rows.push_back(s.rows);
+    }
+    GraphExec& x = joined_->window_of(rows);
+    if (x != nullptr) return x;
+    const int T = of.back().first + of.back().rows;
+    if (!capture_graph(
+            cs_, x, "verify: the window of " + name + " tokens", err,
+            [&] { return WindowRecorder(*this, T, cs_, err, rows).record(); }, "verify_" + name))
+        return nullptr;
+    VDBG("captured the shared window of %s tokens\n", name.c_str());
+    return x;
 }
 
 bool Verifier::capture_commit(std::string& err) {
     if (commit_exec_ != nullptr) return true;
-    const ModelGeometry& g = *g_;
-    SessionState& ss = *ss_;
-    const WindowDims& d = d_;
     const auto record = [&] {
-        copy_from_mapped(commit_, io_.commit.d, 2 + d.MT, cs_);
-        int64_t qsa_index = 0, gdn_index = 0;
-        for (int64_t l = 0; l < g.n_layers; ++l) {
-            if (!is_qsa_layer(g, l)) {
-                const auto [state, conv] = gdn_layer_state(ss, g, gdn_index);
-                const float* qkv = qkv_L_ + (size_t) gdn_index * d.MT * d.C;
-                gdn_conv_commit(conv, qkv, (int) d.C, commit_, cs_);
-                gdn_step_commit(state, h_L_ + (size_t) gdn_index * d.MT * d.C, (int) d.C,
-                                gate_L_ + (size_t) gdn_index * d.MT * d.HV, beta_L_ + (size_t) gdn_index * d.MT * d.HV,
-                                (int) d.HK, (int) d.HV, (int) d.MT, commit_, cs_);
-                ++gdn_index;
-            } else {
-                const QsaState& st = ss.qsa_states[qsa_index];
-                const WeightRef* wikn = layers_[(size_t) l].idx_k_norm;
-                copy_from_mapped(st.idx_tail, tail_snap_ + (size_t) qsa_index * d.TS, d.TS, cs_);
-                const QsaIndexerBuffers ib = qsa_indexer_buffers(st);
-                native_qsa_indexer_append_multi(idx_raw_L_ + (size_t) (qsa_index * d.MT) * d.ID, commit_ + 2, 1,
-                                                (int) d.MT, (const float*) wikn->data, EPS, ib, d.s, st.max_cells,
-                                                rope_scaling(), cs_);
-                ++qsa_index;
-            }
-        }
-        if (ss.ple.ready()) copy_indexed(ss.ple.hist, hist_snap_, d.HS, commit_ + 1, d.HS, cs_);
+        copy_from_mapped(commit_, io_.commit.d, 2 + d_.MT, cs_);
+        record_commit({}, commit_);
         return true;
     };
     return capture_graph(cs_, commit_exec_, "verify: the commit", err, record, "verify_commit");
+}
+
+// (a share's tails are its states' copies, made again before: only the state in place has them from the snapshot)
+void Verifier::record_commit(const RowStates& at, const int32_t* words) {
+    const ModelGeometry& g = *g_;
+    const SessionState& ss = *ss_;
+    const WindowDims& d = d_;
+    const int n = (int) d.MT - at.first;   // the most rows it may keep
+    int64_t qsa_index = 0, gdn_index = 0;
+    for (int64_t l = 0; l < g.n_layers; ++l) {
+        if (!is_qsa_layer(g, l)) {
+            const auto [state, conv] = gdn_layer_state(ss, g, gdn_index);
+            const size_t row = (size_t) (gdn_index * d.MT + at.first);
+            gdn_conv_commit(at.small(conv), qkv_L_ + row * d.C, (int) d.C, words, cs_);
+            const auto replay = [&](const auto& into) {
+                gdn_step_commit(into, h_L_ + row * d.C, (int) d.C, gate_L_ + row * d.HV, beta_L_ + row * d.HV,
+                                (int) d.HK, (int) d.HV, n, words, cs_);
+            };
+            if (at.shared != nullptr) replay(at.shared->kept(at.first, state));
+            else replay(state);
+            ++gdn_index;
+        } else {
+            const QsaState st = at.qsa(ss.qsa_states[qsa_index]);
+            const WeightRef* wikn = layers_[(size_t) l].idx_k_norm;
+            if (at.shared == nullptr) copy_from_mapped(st.idx_tail, tail_snap_ + (size_t) qsa_index * d.TS, d.TS, cs_);
+            native_qsa_indexer_append_multi(idx_raw_L_ + (size_t) (qsa_index * d.MT + at.first) * d.ID, words + 2, 1, n,
+                                            (const float*) wikn->data, EPS, qsa_indexer_buffers(st), d.s, st.max_cells,
+                                            rope_scaling(), cs_);
+            ++qsa_index;
+        }
+    }
+    if (ss.ple.ready())
+        copy_indexed(at.small(ss.ple.hist), hist_snap_ + (size_t) at.first * d.HS, d.HS, words + 1, d.HS, cs_);
 }
 
 // ================================ A WINDOW, RUN ================================
@@ -1273,9 +1351,11 @@ bool Verifier::capture_commit(std::string& err) {
 // finished.  A failure once launched releases the window (release()).
 class Verifier::WindowRun {
 public:
-    WindowRun(Verifier& owner, int window, int64_t first, std::string& error);
-    /// The window of `tokens`, `out[t]` the pick after token t; false, with `err` set, when it failed.
-    bool run(const int32_t* tokens, PoolMultiFn pool, void* user, int32_t* out);
+    /// `of`: the window's rows by session (a window of one: all of them, `session` unread)
+    WindowRun(Verifier& owner, const std::vector<WindowShare>& of, std::string& error);
+    /// The window of `tokens` by its graph `exec`, `out[t]` the pick after token t; false, with `err` set, when it
+    /// failed.
+    bool run(cudaGraphExec_t exec, const int32_t* tokens, PoolMultiFn pool, void* user, int32_t* out);
 
 private:
     /// Per GPU tier, a pool whose rows came after the CPU's: the host time until they were in (ms_late2, late2).
@@ -1320,15 +1400,17 @@ private:
     static bool no_poll() { return true; }
 
     void stage(const int32_t* tokens);
+    void stage_share(const WindowShare& s, const int32_t* tokens);
     bool collect_ple();
     bool wait_ring(uint32_t want, int64_t l);
     void serve_ring(int64_t l, int grp, uint32_t want, PoolMultiFn pool, void* user);
     void take_prediction(int64_t l);
     bool drain();
-    SplitHead::Take head_take(bool sampled, const SamplerParams& p) const;
+    bool draws(const WindowShare& s) const;
+    SplitHead::Take head_take() const;
     bool start_head_part(SplitHead::Take take, const SamplerParams& p);
     bool join_head_part(SplitHead::Take take, const SamplerParams& p);
-    bool draw(SplitHead::Take take, const SamplerParams& p);
+    void draw(SplitHead::Take take, const WindowShare& s);
     bool finish_head(int32_t* out);
     bool release();
     bool tiers_in(uint32_t want) const;   // every GPU tier's rows of ring `want`
@@ -1336,8 +1418,8 @@ private:
     Verifier& v;
     const ModelGeometry& g;
     SessionState& ss;
+    const std::vector<WindowShare>& shares;
     const int T;
-    const int64_t pos0;
     std::string& err;
     const TokenGroups tg;
     const int64_t rings;   // a layer's token group each
@@ -1348,9 +1430,9 @@ private:
     Lateness late;
 };
 
-Verifier::WindowRun::WindowRun(Verifier& owner, int window, int64_t first, std::string& error)
-    : v(owner), g(*owner.g_), ss(*owner.ss_), T(window), pos0(first), err(error), tg(owner.token_groups(window)),
-      rings(g.n_layers * tg.n), late(owner.n_tiers_, owner.ms_late2) {
+Verifier::WindowRun::WindowRun(Verifier& owner, const std::vector<WindowShare>& of, std::string& error)
+    : v(owner), g(*owner.g_), ss(*owner.ss_), shares(of), T(of.back().first + of.back().rows), err(error),
+      tg(owner.token_groups(T)), rings(g.n_layers * tg.n), late(owner.n_tiers_, owner.ms_late2) {
     int n = 0;
     for (uint32_t* f : {v.io_.flag.h, v.io_.flagA.h, v.io_.flagB.h, v.io_.flagB.h + 1, v.io_.pleflag.h}) flags[n++] = f;
     for (int grp = 0; grp < 2; ++grp)
@@ -1375,11 +1457,11 @@ Verifier::WindowRun::Spun Verifier::WindowRun::spin_until(Ready ready, Clock::du
     return Spun::Ready;
 }
 
-bool Verifier::WindowRun::run(const int32_t* tokens, PoolMultiFn pool, void* user, int32_t* out) {
+bool Verifier::WindowRun::run(cudaGraphExec_t exec, const int32_t* tokens, PoolMultiFn pool, void* user, int32_t* out) {
     VDBG("staging\n");
     stage(tokens);
     VDBG("staged; launching\n");
-    if (const cudaError_t le = cudaGraphLaunch(v.exec_[T], v.cs_); le != cudaSuccess) {
+    if (const cudaError_t le = cudaGraphLaunch(exec, v.cs_); le != cudaSuccess) {
         err = std::string("verify: launch: ") + cudaGetErrorString(le);
         return false;
     }
@@ -1421,26 +1503,29 @@ bool Verifier::WindowRun::run(const int32_t* tokens, PoolMultiFn pool, void* use
     return finish_head(out);
 }
 
-// the window's inputs in mapped staging: its tokens, their steps and positions, the PLE rows' reads, the residency it
-// decides the main GPU's hits by; the host's flags lowered
+// a session's rows in mapped staging: their tokens, steps and positions, the PLE rows' reads
+void Verifier::WindowRun::stage_share(const WindowShare& s, const int32_t* tokens) {
+    const QsaShapes shapes = lamina::kernels::qsa_shapes(g);
+    const int32_t* const from = shares.size() > 1 ? v.bank_->ple_prev(s.session) : ss.ple_prev;
+    int32_t prev[2] = {from[0], from[1]};
+    for (int t = s.first; t < s.first + s.rows; ++t) {
+        const int64_t pos = s.pos0 + t - s.first;
+        v.io_.tok.h[t] = tokens[t];
+        qsa_step_fill(v.io_.step.h + t * kStepCount, pos, shapes);
+        for (int64_t h = 0; h < g.n_head; ++h) v.io_.pos.h[t * g.n_head + h] = (int32_t) pos;
+        if (!ss.ple.ready()) continue;
+        uint32_t rows[PLE_N_HEADS];   // the reads start here unless ple_ahead started them
+        ngram_rows(&tokens[t], prev, 1, ss.ple.consts, rows);
+        if (!ss.ple.table->ahead_holds(t, rows)) ss.ple.table->ahead(t, rows);
+        prev[0] = prev[1];
+        prev[1] = tokens[t];
+    }
+}
+
+// the window's inputs in mapped staging, the residency it decides the main GPU's hits by; the host's flags lowered
 void Verifier::WindowRun::stage(const int32_t* tokens) {
     const Clock::time_point t0 = Clock::now();
-    const QsaShapes s = lamina::kernels::qsa_shapes(g);
-    for (int t = 0; t < T; ++t) {
-        v.io_.tok.h[t] = tokens[t];
-        qsa_step_fill(v.io_.step.h + t * kStepCount, pos0 + t, s);
-        for (int64_t h = 0; h < g.n_head; ++h) v.io_.pos.h[t * g.n_head + h] = (int32_t) (pos0 + t);
-    }
-    if (ss.ple.ready()) {   // the reads start here unless ple_ahead started them
-        int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
-        for (int t = 0; t < T; ++t) {
-            uint32_t rows[PLE_N_HEADS];
-            ngram_rows(&tokens[t], prev, 1, ss.ple.consts, rows);
-            if (!ss.ple.table->ahead_holds(t, rows)) ss.ple.table->ahead(t, rows);
-            prev[0] = prev[1];
-            prev[1] = tokens[t];
-        }
-    }
+    for (const WindowShare& s : shares) stage_share(s, tokens);
     // the residency this window decides the main GPU's hits by, and the pool reads (`residency`)
     std::memcpy(v.io_.res.h, v.hits_.res, (size_t) (g.n_layers * g.n_expert) * sizeof(int32_t));
     for (uint32_t* f : flags) *(volatile uint32_t*) f = 0;
@@ -1449,7 +1534,7 @@ void Verifier::WindowRun::stage(const int32_t* tokens) {
     for (uint32_t& r : v.sink_.tier_ring) r = 0;
     std::atomic_thread_fence(std::memory_order_seq_cst);
     v.last_t_ = T;
-    v.last_pos0_ = pos0;
+    v.last_pos0_ = shares.front().pos0;
     for (int t = 0; t < T; ++t) v.last_tokens_[t] = tokens[t];
     v.ms_host += ms_since(t0);
 }
@@ -1574,15 +1659,28 @@ bool Verifier::WindowRun::drain() {
     return true;
 }
 
-// what the window takes of a split head's part beside its picks: a drawn token's top_k lists, or the whole rows where
-// the draw or the caller needs them
-SplitHead::Take Verifier::WindowRun::head_take(bool sampled, const SamplerParams& p) const {
+// whether a session's rows are drawn: a sampled, penalized or biased request's (see set_sampling)
+bool Verifier::WindowRun::draws(const WindowShare& s) const {
+    const SamplerParams& p = s.sampling;
+    return v.head_sampling_ &&
+           ((!p.greedy && p.temperature > 0.0f) || s.history_d != nullptr || p.logit_bias != nullptr);
+}
+
+// what the window takes of a split head's part beside its picks: the drawn tokens' top_k lists, all as long, or the
+// whole rows where a draw or the caller needs them
+SplitHead::Take Verifier::WindowRun::head_take() const {
     using Take = SplitHead::Take;
     if (v.logits_wanted_) return Take::Rows;
-    if (!sampled) return Take::Picks;
-    const bool lists =
-        head_lists() && v.sample_scratch_ != nullptr && samples_by_lists(p, v.hist_d_, T, (int) v.n_vocab_);
-    return lists ? Take::Lists : Take::Rows;
+    const WindowShare* one = nullptr;
+    for (const WindowShare& s : shares) {
+        if (!draws(s)) continue;
+        if (!head_lists() || v.sample_scratch_ == nullptr ||
+            !samples_by_lists(s.sampling, s.history_d, T, (int) v.n_vocab_) ||
+            (one != nullptr && one->sampling.top_k != s.sampling.top_k))
+            return Take::Rows;
+        one = &s;
+    }
+    return one != nullptr ? Take::Lists : Take::Picks;
 }
 
 // the second GPU's part of a split head, once this GPU has handed its input over (after the last layer)
@@ -1616,28 +1714,27 @@ bool Verifier::WindowRun::join_head_part(SplitHead::Take take, const SamplerPara
     return true;
 }
 
-// a sampled, penalized or biased request's tokens, drawn after the graph (see set_sampling) in place of the picks
-bool Verifier::WindowRun::draw(SplitHead::Take take, const SamplerParams& p) {
+// a session's tokens drawn after the graph, in place of the picks
+void Verifier::WindowRun::draw(SplitHead::Take take, const WindowShare& s) {
+    SamplerParams p = s.sampling;
+    p.counter = (uint64_t) s.pos0;
+    int32_t* const out = v.io_.out.d + s.first;
     if (take == SplitHead::Take::Lists) {
-        sample_from_lists(v.sample_scratch_, T, (int) v.n_vocab_, p, v.io_.out.d, v.cs_);
-    } else {
-        if (v.hist_d_ != nullptr) copy_from_mapped(v.hist_d_, v.hist_rows_, (int64_t) T * v.hist_len_, v.cs_);
-        sample_tokens(v.shead_ != nullptr ? v.head_full_ : v.head_logits_, T, (int) v.n_vocab_, v.hist_d_, v.hist_len_,
-                      p, v.io_.out.d, v.cs_, v.sample_scratch_);
+        sample_from_lists(v.sample_scratch_, s.rows, (int) v.n_vocab_, p, out, v.cs_, s.first);
+        return;
     }
-    if (cudaStreamSynchronize(v.cs_) == cudaSuccess) return true;
-    err = "verify: the head sampling failed";
-    return false;
+    if (s.history_d != nullptr) copy_from_mapped(s.history_d, s.history, (int64_t) s.rows * s.history_len, v.cs_);
+    const float* const logits = v.shead_ != nullptr ? v.head_full_ : v.head_logits_;
+    sample_tokens(logits + (size_t) (s.first * v.n_vocab_), s.rows, (int) v.n_vocab_, s.history_d, s.history_len, p,
+                  out, v.cs_, v.sample_scratch_);
 }
 
 // the head: each token's pick over the whole vocabulary, or its draw
 bool Verifier::WindowRun::finish_head(int32_t* out) {
-    const bool sampled = v.head_sampling_ && ((!v.sampling_.greedy && v.sampling_.temperature > 0.0f) ||
-                                              v.hist_d_ != nullptr || v.sampling_.logit_bias != nullptr);
+    const auto drawn = std::find_if(shares.begin(), shares.end(), [&](const WindowShare& s) { return draws(s); });
     const bool split = v.shead_ != nullptr;
-    SamplerParams p = v.sampling_;
-    p.counter = (uint64_t) pos0;
-    const SplitHead::Take take = split ? head_take(sampled, p) : SplitHead::Take::Picks;
+    const SamplerParams& p = (drawn != shares.end() ? *drawn : shares.front()).sampling;   // (the lists' top_k)
+    const SplitHead::Take take = split ? head_take() : SplitHead::Take::Picks;
     if (split && !start_head_part(take, p)) return false;
     const cudaError_t se = cudaStreamSynchronize(v.cs_);
     if (se != cudaSuccess) {
@@ -1646,7 +1743,12 @@ bool Verifier::WindowRun::finish_head(int32_t* out) {
     }
     cudaStreamSynchronize(v.copy_);   // no host function of this window may raise flag B in the next one
     if (split && !join_head_part(take, p)) return false;
-    if (sampled && !draw(take, p)) return false;
+    for (const WindowShare& s : shares)
+        if (draws(s)) draw(take, s);
+    if (drawn != shares.end() && cudaStreamSynchronize(v.cs_) != cudaSuccess) {
+        err = "verify: the head sampling failed";
+        return false;
+    }
     for (int t = 0; t < T; ++t) out[t] = ((volatile int32_t*) v.io_.out.h)[t];
     if (v.prof_ != nullptr && tg.n == 1) v.prof_->add(T, g, v.n_tiers_);
     VDBG("window done\n");
@@ -1680,8 +1782,7 @@ bool Verifier::predicts(int64_t l, int n_groups) const {
     return predict_ != nullptr && n_groups == 1 && l + 1 < g_->n_layers;
 }
 
-bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out,
-                   std::string& err) {
+bool Verifier::can_run(int T, std::string& err) const {
     if (released_) {
         err = kReleased;
         return false;
@@ -1690,15 +1791,47 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         err = "verify: window size out of range";
         return false;
     }
-    if (pos0 + T > ss_->qsa_states[0].max_cells) {
-        err = "verify: the window runs past the context";
-        return false;
-    }
     if (exec_[T] == nullptr || commit_exec_ == nullptr) {
         err = "verify: the windows' graphs are not captured (capture_all)";
         return false;
     }
-    return WindowRun(*this, T, pos0, err).run(tokens, pool, user, out);
+    return true;
+}
+
+bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out,
+                   std::string& err) {
+    if (!can_run(T, err)) return false;
+    if (pos0 + T > ss_->qsa_states[0].max_cells) {
+        err = "verify: the window runs past the context";
+        return false;
+    }
+    const std::vector<WindowShare> one = {{0, T, pos0, 0, sampling_, hist_rows_, hist_d_, hist_len_}};
+    return WindowRun(*this, one, err).run(exec_[T], tokens, pool, user, out);
+}
+
+bool Verifier::run_shared(const std::vector<WindowShare>& of, const int32_t* tokens, PoolMultiFn pool, void* user,
+                          int32_t* out, std::string& err) {
+    int T = 0;
+    bool fits = shares() && of.size() > 1;
+    for (const WindowShare& s : of) {   // (longest first: rows_to_front)
+        fits = fits && s.rows > 0 && s.first == T && s.rows <= of.front().rows &&
+               s.pos0 + s.rows <= ss_->qsa_states[0].max_cells;
+        T += s.rows;
+    }
+    if (!fits) {
+        err = "verify: the sessions' rows cannot share a window";
+        return false;
+    }
+    if (!can_run(T, err)) return false;
+    const cudaGraphExec_t exec = shared_graph(of, err);
+    if (exec == nullptr) return false;
+    for (const WindowShare& s : of) {
+        int32_t* const w = joined_->host_words(s.first);
+        w[Shared::kPlace] = bank_->place(s.session);
+        w[Shared::kFirstPage] = (int32_t) qsa_state_of(ss_->qsa_states[0], s.session).first_page;
+    }
+    joined_->last = of;
+    return WindowRun(*this, of, err).run(exec, tokens, pool, user, out);
 }
 
 void Verifier::set_taps(const std::vector<int64_t>& layers, float* out) {
@@ -1807,34 +1940,51 @@ void Verifier::publish_plan(void* ctx) {
     *(volatile uint32_t*) v->io_.flagA.h = v->cur_layer_ + 1;
 }
 
-bool Verifier::commit(int n_keep, std::string& err, bool wait) {
+bool Verifier::can_commit(int n_keep, int rows, std::string& err) const {
     if (released_) {
         err = kReleased;
         return false;
     }
-    if (n_keep < 1 || n_keep > last_t_) {
+    if (n_keep < 1 || n_keep > rows) {
         err = "verify: commit count out of range";
         return false;
     }
+    return true;
+}
+
+void Verifier::commit_words(int32_t* to, int n_keep, int64_t pos0) const {
+    to[0] = n_keep;
+    to[1] = n_keep - 1;
+    for (int t = 0; t < max_t_; ++t) to[2 + t] = t < n_keep ? (int32_t) (pos0 + t) : -1;
+}
+
+bool Verifier::launch_commit(cudaGraphExec_t graph, std::string& err) {
     const Clock::time_point t0 = Clock::now();
-    io_.commit.h[0] = n_keep;
-    io_.commit.h[1] = n_keep - 1;
-    for (int t = 0; t < max_t_; ++t) io_.commit.h[2 + t] = t < n_keep ? (int32_t) (last_pos0_ + t) : -1;
-    if (last_t_ > 1) {   // a one-token window has advanced the state itself (WindowRecorder::gdn)
-        std::atomic_thread_fence(std::memory_order_seq_cst);
-        const cudaError_t le = cudaGraphLaunch(commit_exec_, cs_);
-        if (le != cudaSuccess) {
-            err = std::string("verify: commit launch: ") + cudaGetErrorString(le);
-            return false;
-        }
-        (void) cudaStreamQuery(cs_);   // submit now, not at the next driver call
-        commit_pending_ = true;
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    const cudaError_t le = cudaGraphLaunch(graph, cs_);
+    if (le != cudaSuccess) {
+        err = std::string("verify: commit launch: ") + cudaGetErrorString(le);
+        return false;
     }
-    for (int t = 0; t < n_keep; ++t) {
-        ss_->ple_prev[0] = ss_->ple_prev[1];
-        ss_->ple_prev[1] = last_tokens_[t];
-    }
+    (void) cudaStreamQuery(cs_);   // submit now, not at the next driver call
+    commit_pending_ = true;
     ms_commit += ms_since(t0);
+    return true;
+}
+
+void Verifier::keep_tokens(int32_t* prev, const int32_t* tokens, int n) {
+    for (int t = 0; t < n; ++t) {
+        prev[0] = prev[1];
+        prev[1] = tokens[t];
+    }
+}
+
+bool Verifier::commit(int n_keep, std::string& err, bool wait) {
+    if (!can_commit(n_keep, last_t_, err)) return false;
+    commit_words(io_.commit.h, n_keep, last_pos0_);
+    // a one-token window has advanced the state itself (WindowRecorder::gdn)
+    if (last_t_ > 1 && !launch_commit(commit_exec_, err)) return false;
+    keep_tokens(ss_->ple_prev, last_tokens_, n_keep);
     return !wait || wait_commit(err);
 }
 

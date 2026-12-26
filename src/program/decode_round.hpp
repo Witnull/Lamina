@@ -57,6 +57,23 @@ public:
     void begin(int64_t p0, int32_t x0, int64_t max_out, const DecodeRules& r);
     /// One window: Go, or why the decode ends (Failed: `fail`, `err` said)
     Step step(std::string& err);
+
+    /// step()'s parts, for a window that shares its pass with other answers' (their rounds on one verifier and drive).
+    /// The next window into `window`, of `most` rows at most, `chain` of the drafter's drafts at most: its rows, 0 at
+    /// the context's end
+    int propose(int most, int chain);
+    /// The answers' windows, `of` and `tokens` theirs in turn, in one pass (Verifier::run_shared)
+    Fail run_shared(const std::vector<lamina::core::WindowShare>& of, const int32_t* tokens, int32_t* picks,
+                    std::string& err);
+    /// Where a window's rows lie in its pass: a share of it (-1: the pass is this window alone), the first one's row
+    struct Rows {
+        int n = 1, first = 0, share = -1;
+    };
+    /// The window's picks in `outv`: its confirmed rows kept and emitted, the next window's drafts made, `drafts` of
+    /// the drafter's at most.  The commit may still run: close(), once every answer of the pass has settled
+    Step settle(const Rows& at, int drafts, std::string& err);
+    Step close(Step settled, std::string& err);
+
     /// `window[0..T)` at `pos` through the drive and the verifier (`prompt`: a feed window, no adaptation at its tail)
     Fail run_window(int T, int64_t pos, bool prompt, std::string& err);
 
@@ -81,6 +98,12 @@ public:
 
 private:
     bool is_eos(int64_t id) const;
+    Step failed(Fail f) {
+        fail = f;
+        return Step::Failed;
+    }
+    /// A pass of T rows, the first at `pos`, through the drive; `run` the verifier's
+    template <class Run> Fail drive_pass(int T, int64_t pos, bool prompt, Run run);
 
     lamina::core::Verifier& ver_;
     lamina::core::Drafter* const drafter_;
@@ -91,6 +114,7 @@ private:
     DecodeRules r_;
     const int W_, S_, spec_lookup_, adapt_every_;
     const int64_t max_context_;
+    int T_ = 0, a_ = 0;   // the last window's rows, its confirmed drafts
 };
 
 }   // namespace lamina::program

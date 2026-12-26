@@ -579,15 +579,14 @@ double ServeLoop::stream_s() const {
 }
 
 void ServeLoop::select(int s) {
-    if (s == bank.selected()) return;
     bank.select(s);
     kvg.select(s);
     if (use_dflash) dflash.select(s);
 }
 
-bool ServeLoop::put_positions() {
-    const std::vector<int32_t>& own = positions[(size_t) bank.selected()];
-    const int want = own.empty() ? -1 : bank.selected();
+bool ServeLoop::put_positions(int s) {
+    const std::vector<int32_t>& own = positions[(size_t) s];
+    const int want = own.empty() ? -1 : s;
     if (want == placed_positions) return true;
     cudaDeviceSynchronize();
     if (!mrope.upload(own.empty() ? mrope_host : own)) return false;
@@ -597,7 +596,7 @@ bool ServeLoop::put_positions() {
 
 bool ServeLoop::take_up(Request& rq) {
     select(rq.session);
-    if (!put_positions()) {
+    if (!put_positions(rq.session)) {
         err = "the image position upload failed";
         return false;
     }
@@ -1114,18 +1113,8 @@ void ServeLoop::begin(Request& rq) {
               .min_p = (float) rq.spec_min_p});
     ver.set_logits_wanted(!rq.score.empty() || ddump.on());   // score=: a split head's first row whole
     rq.dd_logits.resize(ddump.on() ? (size_t) W * (size_t) n_vocab : 0);
-    dr.before_run = [this, &rq, &dr](int T, std::string& e) {
-        if (!vram_check(e, false, !drive.lent)) return false;   // Windows' VRAM budget
-        // the elastic K/V: the window's cells and the drafter's beyond them
-        if (kvg.on && dr.p + T + 64 > kvg.cells && !kvg.ensure(dr.p + T + 64)) {
-            e = "the K/V cannot grow: no VRAM is left";
-            return false;
-        }
-        if (rq.hist_n > 0)   // row t counts what plain decode would have: the state's tokens, then window[0..t]
-            lamina::kernels::penalty_rows(rq.consumed.data(), (int64_t) rq.consumed.size(), dr.window.data(), T,
-                                          rq.hist_n, hist_rows.h);
-        tr("window", dr.p, T);
-        return true;
+    dr.before_run = [this, &rq](int T, std::string& e) {
+        return vram_check(e, false, !drive.lent) && make_window(rq, T, 0, e);   // (Windows' VRAM budget first)
     };
     dr.after_run = [this, &rq, &dr](int, std::string& e) {
         // score=: the first window's row is the distribution right after the prompt; the candidates'
@@ -1173,48 +1162,128 @@ void ServeLoop::begin(Request& rq) {
     if (!rq.going) end(rq);
 }
 
+bool ServeLoop::make_window(Request& rq, int T, int first, std::string& e) {
+    // the elastic K/V: the window's cells and the drafter's beyond them
+    const int64_t p = rq.dr.p;
+    if (kvg.on && p + T + 64 > kvg.cells && !kvg.ensure(p + T + 64)) {
+        e = "the K/V cannot grow: no VRAM is left";
+        return false;
+    }
+    if (rq.hist_n > 0)   // row t counts what plain decode would have: the state's tokens, then window[0..t]
+        lamina::kernels::penalty_rows(rq.consumed.data(), (int64_t) rq.consumed.size(), rq.dr.window.data(), T,
+                                      rq.hist_n, hist_rows.h + (size_t) first * kPenaltyWindow);
+    tr("window", p, T);
+    return true;
+}
+
+// (an idle session's room where the others' have taken it; none: the answer ends as at the context's end)
+bool ServeLoop::has_room(Request& rq) {
+    const int64_t cells = std::min<int64_t>(rq.dr.p + W, rv.max_context) + 64;
+    return !slots.on() || kvg.room(cells) || (!reading && pcache->make_room_for(rq.session, cells, slots.sessions()));
+}
+
+/// The routed entries counted so far: those a GPU's VRAM held, all of them, those read over PCIe
+struct Entries {
+    int64_t hits, all, pcie;
+    explicit Entries(const Drive& drive)
+        : hits(drive.d.vram_entries()), all(drive.d.routed_entries()), pcie(drive.d.pcie_entries) {}
+};
+
 int ServeLoop::turn(Request& rq) {
     if (!take_up(rq)) {
         report(err);
         return 1;
     }
-    DecodeRound& dr = rq.dr;
-    const auto stopped = [&] { return rq.admitted ? rq.stop : in->stop.load(); };
-    // the window's cells and the drafter's: an idle session's where the others' have taken the room (none: the answer
-    // ends as at the context's end)
-    const int64_t cells = std::min<int64_t>(dr.p + W, rv.max_context) + 64;
-    const bool room =
-        !slots.on() || kvg.room(cells) || (!reading && pcache->make_room_for(rq.session, cells, slots.sessions()));
-    if (stopped()) {   // the client went away
+    if (rq.admitted ? rq.stop : in->stop.load()) {   // the client went away
         rq.finish = proto::kFinishCancel;
-    } else if (room) {
-        const int64_t hits = drive.d.vram_entries(), lookups_ = drive.d.routed_entries(), pcie = drive.d.pcie_entries;
-        const DecodeRound::Step s = dr.step(err);
-        rq.hits += drive.d.vram_entries() - hits;
-        rq.lookups += drive.d.routed_entries() - lookups_;
-        rq.pcie += drive.d.pcie_entries - pcie;
-        rq.decode_ms = lamina::core::ms_since(rq.d0);
-        if (s == DecodeRound::Step::Failed) {
-            using Fail = DecodeRound::Fail;
-            if (dr.fail == Fail::Adapt) report("an adaptive refill failed: " + drive.adapt_err);
-            else if ((dr.fail == Fail::Run || dr.fail == Fail::Pool) && drive.d.failed && drive.d.fail)
-                report(drive.d.fail);
-            else report(err);
-            return 1;
-        }
-        if (s == DecodeRound::Step::Go && dr.produced < rq.max_new) return 0;
-        if (s == DecodeRound::Step::Nonfinite) {
-            rq.poison_at = dr.nonfinite_at;
-            rq.finish = proto::kFinishNonfinite;
-        } else if (s == DecodeRound::Step::Eos) {
-            rq.finish = proto::kFinishStop;
-        } else if (stopped()) {
-            // max_new (or the context's end) reached where the client stopped too: "cancel", as finish_of has it on
-            // the other paths (a stop is looked at a window's start)
-            rq.finish = proto::kFinishCancel;
-        }
+    } else if (has_room(rq)) {
+        const Entries before(drive);
+        const DecodeRound::Step s = rq.dr.step(err);
+        const Entries after(drive);
+        rq.hits += after.hits - before.hits;
+        rq.lookups += after.all - before.all;
+        rq.pcie += after.pcie - before.pcie;
+        return settled(rq, s);
     }
     end(rq);
+    return 0;
+}
+
+int ServeLoop::settled(Request& rq, DecodeRound::Step s) {
+    const DecodeRound& dr = rq.dr;
+    rq.decode_ms = lamina::core::ms_since(rq.d0);
+    if (s == DecodeRound::Step::Failed) {
+        using Fail = DecodeRound::Fail;
+        if (dr.fail == Fail::Adapt) report("an adaptive refill failed: " + drive.adapt_err);
+        else if ((dr.fail == Fail::Run || dr.fail == Fail::Pool) && drive.d.failed && drive.d.fail)
+            report(drive.d.fail);
+        else report(err);
+        return 1;
+    }
+    if (s == DecodeRound::Step::Go && dr.produced < rq.max_new) return 0;
+    if (s == DecodeRound::Step::Nonfinite) {
+        rq.poison_at = dr.nonfinite_at;
+        rq.finish = proto::kFinishNonfinite;
+    } else if (s == DecodeRound::Step::Eos) {
+        rq.finish = proto::kFinishStop;
+    } else if (rq.admitted ? rq.stop : in->stop.load()) {
+        // max_new (or the context's end) reached where the client stopped too: "cancel", as finish_of has it on
+        // the other paths (a stop is looked at a window's start)
+        rq.finish = proto::kFinishCancel;
+    }
+    end(rq);
+    return 0;
+}
+
+bool ServeLoop::shares_passes() const {
+    return ver.shares() && !ddump.on() &&
+           slots.all([this](const Request& rq) { return positions[(size_t) rq.session].empty(); });
+}
+
+int ServeLoop::shared_turn(std::vector<Request*>& pass) {
+    std::stable_sort(pass.begin(), pass.end(), [](const Request* a, const Request* b) { return a->rows > b->rows; });
+    std::vector<lamina::core::WindowShare> of;
+    std::vector<int32_t> tokens;
+    bool ok = put_positions(pass.front()->session) && vram_check(err, false, !drive.lent);
+    for (Request* const r : pass) {
+        const int first = (int) tokens.size();
+        kvg.select(r->session);
+        ok = ok && make_window(*r, r->rows, first, err);
+        const size_t history = (size_t) first * kPenaltyWindow;
+        of.push_back({first, r->rows, r->dr.p, r->session, r->sp, r->hist_n > 0 ? hist_rows.d + history : nullptr,
+                      r->hist_n > 0 ? d_hist + history : nullptr, r->hist_n});
+        tokens.insert(tokens.end(), r->dr.window.begin(), r->dr.window.begin() + r->rows);
+    }
+    kvg.select(bank.selected());
+    const int T = (int) tokens.size();
+    std::vector<int32_t> picks((size_t) T);
+    const Entries before(drive);
+    if (ok) {
+        DecodeRound& any = pass.front()->dr;
+        any.fail = any.run_shared(of, tokens.data(), picks.data(), err);
+        ok = any.fail == DecodeRound::Fail::None;
+    }
+    if (!ok) return settled(*pass.front(), pass.front()->dr.close(DecodeRound::Step::Failed, err));
+    const Entries after(drive);
+    // the drafts a chain can bring into the next pass (TurnSlots::next_pass)
+    const int busy = std::min(slots.busy(), W), drafts = std::min(o.spec, (W + busy - 1) / busy) - 1;
+    placed = nullptr;   // (the drafter's sampling: each answer's in turn)
+    std::vector<DecodeRound::Step> steps;
+    for (size_t i = 0; i < pass.size(); ++i) {
+        Request& rq = *pass[i];
+        const auto part = [&](int64_t n) { return n * rq.rows / T; };   // (by its rows)
+        rq.hits += part(after.hits - before.hits);
+        rq.lookups += part(after.all - before.all);
+        rq.pcie += part(after.pcie - before.pcie);
+        bank.select_draft(rq.session);
+        if (use_dflash) dflash.select(rq.session);
+        if (drafter != nullptr) drafter->set_sampling(rq.sp);
+        std::copy_n(picks.begin() + of[i].first, rq.rows, rq.dr.outv.begin());
+        steps.push_back(rq.dr.settle({rq.rows, of[i].first, (int) i}, drafts, err));
+        if (steps.back() == DecodeRound::Step::Failed) return settled(rq, rq.dr.close(steps.back(), err));
+    }
+    for (size_t i = 0; i < pass.size(); ++i)
+        if (const int rc = settled(*pass[i], pass[i]->dr.close(steps[i], err)); rc != 0) return rc;
     return 0;
 }
 
@@ -1319,14 +1388,24 @@ void ServeLoop::slot_ended(int slot) {
 
 bool ServeLoop::slot_turn() {
     in->take_slot_stops([this](int slot) { slots.stop(slot); });
-    Request* const r = slots.next();
-    if (r == nullptr) return false;
-    if (turn(*r) != 0) throw SlotFailed{};
-    if (!r->going) {
+    const bool sharing = shares_passes();
+    const std::vector<Request*> next = slots.next_pass(W, sharing, [&](Request& rq, int most, int chain) {
+        kvg.select(rq.session);
+        rq.rows = sharing && !rq.stop && has_room(rq) ? rq.dr.propose(most, chain) : 0;
+        return rq.rows;
+    });
+    kvg.select(bank.selected());
+    std::vector<Request*> together;
+    std::copy_if(next.begin(), next.end(), std::back_inserter(together), [](const Request* r) { return r->rows > 0; });
+    const bool shared = together.size() > 1;
+    if (shared && shared_turn(together) != 0) throw SlotFailed{};
+    for (Request* const r : next) {
+        if ((!shared || r->rows == 0) && turn(*r) != 0) throw SlotFailed{};
+        if (r->going) continue;
         print_slot_done(r->slot, r->dr.produced, r->finish, r->decode_ms, r->draft_accepted, r->draft_offered);
         slot_ended(r->slot);
     }
-    return true;
+    return !next.empty();
 }
 
 }   // namespace lamina::program

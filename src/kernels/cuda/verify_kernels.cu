@@ -121,9 +121,13 @@ gdn_ab_multi_kernel(const float* __restrict__ x, const uint16_t* __restrict__ wa
 // the unnormalized output (o times rsqrt(S)) of tokens t_out_begin.. into y, normalized by gdn_out_norm_kernel; else
 // the state only (the commit's replay).
 constexpr int GS_COLS = 32;
-template <bool OUT>
+__device__ __forceinline__ float* state_at(float* state) { return state; }
+__device__ __forceinline__ float* state_at(const GdnKeptState& s) {
+    return *s.place == 0 ? s.selected : s.kept + (size_t) (*s.place - 1) * s.stride;
+}
+template <bool OUT, class State>
 __global__ void __launch_bounds__(GS_COLS* RG)
-gdn_step_split_kernel(float* __restrict__ state, const float* __restrict__ hbuf, int C, const float* __restrict__ gate,
+gdn_step_split_kernel(State state, const float* __restrict__ hbuf, int C, const float* __restrict__ gate,
                       const float* __restrict__ beta, float* __restrict__ y, int h_k, int h_v, int T,
                       const int32_t* __restrict__ n_keep, int t_out_begin) {
     __shared__ float sk[S], sq[S];
@@ -138,7 +142,7 @@ gdn_step_split_kernel(float* __restrict__ state, const float* __restrict__ hbuf,
     const int value_dim = S * h_v;
     const int n = n_keep ? *n_keep : T;
     float s[RPG];
-    float* base = state + ((size_t) (rg * RPG) * h_v + head) * S + col;
+    float* __restrict__ const base = state_at(state) + ((size_t) (rg * RPG) * h_v + head) * S + col;
     const size_t row_stride = (size_t) h_v * S;
 #pragma unroll
     for (int r = 0; r < RPG; ++r) s[r] = base[r * row_stride];
@@ -659,10 +663,15 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
     check("gdn_ab_multi");
 }
 
-void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
-                         const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
-                         const int32_t* n_keep, void* stream, int t_out_begin, void* y_q8_1, void* y_il) {
-    if (!state || !h || !gate || !beta || !z || !gamma || !y || h_k <= 0 || h_v % h_k || n_tok < 1 ||
+namespace {
+bool state_ok(const float* state) { return state != nullptr; }
+bool state_ok(const GdnKeptState& s) { return s.selected && s.kept && s.place; }
+
+template <class State>
+void step_norm_multi(State state, const float* h, int conv_channels, const float* gate, const float* beta,
+                     const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
+                     const int32_t* n_keep, void* stream, int t_out_begin, void* y_q8_1, void* y_il) {
+    if (!state_ok(state) || !h || !gate || !beta || !z || !gamma || !y || h_k <= 0 || h_v % h_k || n_tok < 1 ||
         n_tok > kVerifyMaxT || t_out_begin < 0) {
         refuse("gdn_step_norm_multi: invalid arguments");
     }
@@ -681,14 +690,38 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
     check("gdn_step_norm_multi");
 }
 
-void gdn_step_commit(float* state, const float* h, int conv_channels, const float* gate, const float* beta, int h_k,
-                     int h_v, int n_tok, const int32_t* n_keep, void* stream) {
-    if (!state || !h || !gate || !beta || !n_keep || h_k <= 0 || h_v % h_k || n_tok < 1 || n_tok > kVerifyMaxT) {
+template <class State>
+void step_commit(State state, const float* h, int conv_channels, const float* gate, const float* beta, int h_k, int h_v,
+                 int n_tok, const int32_t* n_keep, void* stream) {
+    if (!state_ok(state) || !h || !gate || !beta || !n_keep || h_k <= 0 || h_v % h_k || n_tok < 1 ||
+        n_tok > kVerifyMaxT) {
         refuse("gdn_step_commit: invalid arguments");
     }
     gdn_step_split_kernel<false><<<dim3((unsigned) h_v, S / GS_COLS), dim3(GS_COLS, RG), 0, (cudaStream_t) stream>>>(
         state, h, conv_channels, gate, beta, nullptr, h_k, h_v, n_tok, n_keep, 0);
     check("gdn_step_commit");
+}
+}   // namespace
+
+void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
+                         const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
+                         const int32_t* n_keep, void* stream, int t_out_begin, void* y_q8_1, void* y_il) {
+    step_norm_multi(state, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, n_keep, stream, t_out_begin,
+                    y_q8_1, y_il);
+}
+void gdn_step_norm_multi(const GdnKeptState& state, const float* h, int conv_channels, const float* gate,
+                         const float* beta, const float* z, const float* gamma, float eps, float* y, int h_k, int h_v,
+                         int n_tok, void* stream) {
+    step_norm_multi(state, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, nullptr, stream, 0, nullptr,
+                    nullptr);
+}
+void gdn_step_commit(float* state, const float* h, int conv_channels, const float* gate, const float* beta, int h_k,
+                     int h_v, int n_tok, const int32_t* n_keep, void* stream) {
+    step_commit(state, h, conv_channels, gate, beta, h_k, h_v, n_tok, n_keep, stream);
+}
+void gdn_step_commit(const GdnKeptState& state, const float* h, int conv_channels, const float* gate, const float* beta,
+                     int h_k, int h_v, int n_tok, const int32_t* n_keep, void* stream) {
+    step_commit(state, h, conv_channels, gate, beta, h_k, h_v, n_tok, n_keep, stream);
 }
 
 namespace {

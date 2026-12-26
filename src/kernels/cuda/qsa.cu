@@ -59,6 +59,11 @@ __global__ void kv_page_table_kernel(int32_t* __restrict__ table, int pages, int
     if (i < pages) table[i] = max(i - first, 0);
 }
 
+__global__ void kv_page_table_from_kernel(int32_t* __restrict__ table, int pages, const int32_t* __restrict__ start) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < pages) table[i] = *start + i;
+}
+
 inline unsigned grid_for(long long n, int threads) { return (unsigned) ((n + threads - 1) / threads); }
 
 // the launch of n tokens' cells: the grid's x the tokens, its y the KV heads, its z a head's values by THREADS
@@ -87,6 +92,14 @@ void kv_page_table(int32_t* page_table, int64_t pages, int64_t first, void* stre
         page_table, (int) pages, (int) std::min<int64_t>(first, pages));
     check_launch("kv_page_table");
     if (stream == nullptr) check_sync("kv_page_table");
+}
+
+void kv_page_table_from(int32_t* page_table, int64_t pages, const int32_t* start, void* stream) {
+    if (page_table == nullptr || start == nullptr || pages < 1 || pages > INT32_MAX)
+        fail("kv_page_table_from: a table of 1 to INT32_MAX pages and their start");
+    kv_page_table_from_kernel<<<grid_for(pages, THREADS), THREADS, 0, (cudaStream_t) stream>>>(page_table, (int) pages,
+                                                                                               start);
+    check_launch("kv_page_table_from");
 }
 
 void kv_append_steps(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_table, const int32_t* step,

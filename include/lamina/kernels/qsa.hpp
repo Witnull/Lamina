@@ -162,5 +162,7 @@ void kv_append_rows(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_tabl
 /// The page table of `pages` logical pages, written on `stream` (null: the legacy stream, waited for): page p at
 /// physical page p - first, the pages before `first` at the first (0: the identity; below 0: a later region's).
 void kv_page_table(int32_t* page_table, int64_t pages, int64_t first, void* stream);
+/// ... page p at physical page *start + p, `start` in device memory (graph-capturable)
+void kv_page_table_from(int32_t* page_table, int64_t pages, const int32_t* start, void* stream);
 
 }   // namespace lamina::kernels

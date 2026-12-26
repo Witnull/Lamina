@@ -30,6 +30,10 @@ public:
     bool decoding() const {
         return std::any_of(at_.begin(), at_.end(), [](const auto& r) { return r != nullptr; });
     }
+    /// Whether every answer that decodes in a slot is `such`
+    template <class Such> bool all(Such such) const {
+        return std::all_of(at_.begin(), at_.end(), [&](const auto& r) { return r == nullptr || such(*r); });
+    }
     /// The sessions the slots decode in (bit s: session s)
     uint64_t sessions() const {
         uint64_t busy = 0;

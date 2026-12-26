@@ -848,10 +848,12 @@ void copy_top_k_lists(void* dst, const void* src, int n_tokens, int first, int n
     }
 }
 
-void sample_from_lists(const void* lists, int n_tokens, int n_vocab, const SamplerParams& p, int* out, void* stream) {
+void sample_from_lists(const void* lists, int n_tokens, int n_vocab, const SamplerParams& p, int* out, void* stream,
+                       int first) {
     if (n_tokens <= 0) return;
+    const int k = sampled_k(p.top_k, n_vocab), blocks = split_blocks(n_vocab);
     sampler_split_merge_kernel<<<(unsigned) n_tokens, 32, 0, (cudaStream_t) stream>>>(
-        static_cast<const int2*>(lists), split_blocks(n_vocab), n_vocab, p, sampled_k(p.top_k, n_vocab), out);
+        static_cast<const int2*>(lists) + (size_t) first * (size_t) blocks * (size_t) k, blocks, n_vocab, p, k, out);
     launched("sample_from_lists launch");
 }
 

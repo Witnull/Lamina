@@ -82,6 +82,7 @@ private:
         bool admitted = false;   // it decodes in its slot
         bool stop = false;       // BSTOP
         bool going = false;      // its decode has windows left
+        int rows = 0;            // its window's in the pass being made (0: it takes a turn of its own)
         int session = 0;
         lamina::kernels::SamplerParams sp;
         std::vector<int32_t> consumed;   // what the state has read, for the penalties
@@ -128,26 +129,37 @@ private:
     /// The session the request runs in, from the prompt cache's choice, with the cells, positions and sampling it
     /// needs: 0 with `rq.reuse` set, else the run's exit code; `runs` false: refused (the ERR sent)
     int resume(Request& rq, bool& runs);
-    int prompt_part(Request& rq);    ///< the prompt's batched part, the checkpoints on the way
-    int feed_prompt(Request& rq);    ///< the rest of the prompt through verify windows, the turn's checkpoints
-    void begin(Request& rq);         ///< the decode's start
-    int turn(Request& rq);           ///< its next verify window, in its session: 0, or the run's exit code
-    void end(Request& rq);           ///< the decode's end
-    void print_tiers(Request& rq);   ///< TIERS
-    void print_done(Request& rq);    ///< TIERS, CACHE and DONE
-    void answer(Request& rq);        ///< print_done, then the loop's work between requests
+    int prompt_part(Request& rq);   ///< the prompt's batched part, the checkpoints on the way
+    int feed_prompt(Request& rq);   ///< the rest of the prompt through verify windows, the turn's checkpoints
+    void begin(Request& rq);        ///< the decode's start
+    int turn(Request& rq);          ///< its next verify window, in its session: 0, or the run's exit code
+    /// The windows of `pass`'s answers, made (Request::rows), in one pass: 0, or the run's exit code
+    int shared_turn(std::vector<Request*>& pass);
+    /// Whether the slots' answers can share passes: each one's cells at the same positions, no rows to dump
+    bool shares_passes() const;
+    /// The selected session's cells for `rq`'s next window and its drafts: false, no room is left for them
+    bool has_room(Request& rq);
+    /// What a window of `T` rows reads, the first at row `first` of its pass, before it runs: the K/V's room, the
+    /// penalties' rows
+    bool make_window(Request& rq, int T, int first, std::string& e);
+    int settled(Request& rq, DecodeRound::Step s);      ///< after a window: its answer goes on, or ends; an exit code
+    void end(Request& rq);                              ///< the decode's end
+    void print_tiers(Request& rq);                      ///< TIERS
+    void print_done(Request& rq);                       ///< TIERS, CACHE and DONE
+    void answer(Request& rq);                           ///< print_done, then the loop's work between requests
     void rest(Request& rq, const std::string& where);   ///< after an answer: its log line, the work it leaves
     void admit(std::unique_ptr<Request> r);   ///< a BGEN's prompt is read and its first window through: into its slot
     void slot_ended(int slot);                ///< the slot is free, its session's conversation the cache's
-    /// A window of the slot whose turn it is: false, none decodes.  Throws SlotFailed.
+    /// A window of the slot whose turn it is, in a shared pass those after it too: false, none decodes.  Throws
+    /// SlotFailed.
     bool slot_turn();
     /// The seconds a prompt's chunk takes to bring the experts its GPUs lack from RAM, over the link of the GPU that
     /// computes them
     double stream_s() const;
     /// Session `s` into the engine: its state, its cells, the drafter's context; nothing may be running
     void select(int s);
-    /// The selected session's positions in the GPUs' tables (--vision); false: they could not be uploaded
-    bool put_positions();
+    /// Session `s`'s positions in the GPUs' tables (--vision); false: they could not be uploaded
+    bool put_positions(int s);
     /// `rq`'s session, positions and sampling, where another request's are in place
     bool take_up(Request& rq);
     void report(const std::string& e);   ///< a failed request: said, then ERR (the engine exits after it)

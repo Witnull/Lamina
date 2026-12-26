@@ -36,14 +36,17 @@
 #include "lamina/core/expert_source.hpp"
 #include "lamina/core/layer.hpp"
 #include "lamina/core/session.hpp"
+#include "lamina/core/session_bank.hpp"
 #include "lamina/core/split_head.hpp"
 #include "lamina/kernels/cpu/expert_layout.hpp"
+#include "lamina/kernels/exchange.hpp"
 #include "lamina/kernels/sampler.hpp"
 #include "lamina/kernels/verify_kernels.hpp"
 
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -76,6 +79,19 @@ struct VerifyHits {
     int64_t slots = 0;
     int64_t blob = 0;
     const lamina::kernels::cpu::ExpertLayout* layout = nullptr;   ///< the model's experts' layout (the run's)
+};
+
+/// A session's rows in a window of several (Verifier::run_shared): `rows` from row `first` on, at its positions from
+/// `pos0`, picked by its request's chain
+struct WindowShare {
+    int first = 0, rows = 0;
+    int64_t pos0 = 0;
+    int session = 0;
+    lamina::kernels::SamplerParams sampling;
+    // the rows' penalty histories (Verifier::set_history), of `history_len` ids: these rows' alone
+    const int32_t* history = nullptr;
+    int32_t* history_d = nullptr;
+    int history_len = 0;
 };
 
 class Verifier {
@@ -122,10 +138,27 @@ public:
     /// before anything outside the next `run` reads the sequence state.
     bool commit(int n_keep, std::string& err, bool wait = true);
     bool wait_commit(std::string& err);
+    /// Windows of several sessions of `bank`, whose rows share the products, the experts and the head: before
+    /// capture_all.  A window's graph is captured at its first use and depends on the sessions' numbers of rows alone.
+    void set_sessions(SessionBank* bank) { bank_ = bank; }
+    /// The VRAM their graphs and buffers take at most
+    static constexpr int kSharedMib = 192;
+    /// Whether windows can be shared: several sessions, one token group, no profile
+    bool shares() const { return joined_ != nullptr; }
+    /// run() for the rows of several sessions, `of` in the rows' order: each reads its state where the bank keeps it
+    /// and its cells through a page table of its own.  Then commit_shared for each share.
+    bool run_shared(const std::vector<WindowShare>& of, const int32_t* tokens, PoolMultiFn pool, void* user,
+                    int32_t* out, std::string& err);
+    /// commit() of the last shared window's share `i`, launched alone (wait_commit)
+    bool commit_shared(int i, int n_keep, std::string& err);
+    /// The final rows and the drafter's (set_taps) of the window's rows [first, first + n), copied to the first rows,
+    /// where a drafter reads its round's; n <= first
+    bool rows_to_front(int first, int n, std::string& err);
     /// The first token of the last window whose logits held a NaN or an infinity, or -1 (upstream #879): its picks are
     /// not to be used, and the sequence state behind them is poisoned.  Read from flags the head's argmax wrote.
     /// LAMINA_NAN_GUARD=0: always -1.  LAMINA_NAN_INJECT=n[,n...]: the n-th call reports token 0 (a test of the path).
-    int nonfinite(int T);
+    /// Of its T tokens from row `first` on (counted from there).
+    int nonfinite(int T, int first = 0);
 
     /// The residency the window decides the main GPU's hits by: `VerifyHits::res` as `init` and the last `run` found
     /// it.  The pool reads this one (`ExpertDispatch::host_res`), so it leaves exactly the GPU's rows to the GPU.
@@ -257,6 +290,20 @@ private:
     }
     bool capture(int T, std::string& err);
     bool capture_commit(std::string& err);
+    /// What the windows of several sessions work with (verify_shared.cpp)
+    struct Shared;
+    bool make_shared(std::string& err);
+    cudaGraphExec_t shared_graph(const std::vector<WindowShare>& of, std::string& err);
+    bool shared_commit_graph(int first, std::string& err);
+    bool can_run(int T, std::string& err) const;
+    bool can_commit(int n_keep, int rows, std::string& err) const;
+    /// What a commit's graph reads: [n_keep, n_keep - 1, each kept row's position, -1 for the rest]
+    void commit_words(int32_t* to, int n_keep, int64_t pos0) const;
+    bool launch_commit(cudaGraphExec_t graph, std::string& err);
+    static void keep_tokens(int32_t* prev, const int32_t* tokens, int n);
+    /// The commit's calls: the window's rows into the states they follow
+    struct RowStates;
+    void record_commit(const RowStates& at, const int32_t* words);
     class WindowRecorder;   // one window size's graph, as captured (verify.cpp)
     class WindowRun;        // one window's host side, launched and served (verify.cpp)
     /// The window's widths, from the geometry and the largest window: what init sizes the buffers by and the
@@ -305,6 +352,8 @@ private:
     int hist_len_ = 0;
     bool head_sampling_ = true;
 
+    SessionBank* bank_ = nullptr;
+    std::unique_ptr<Shared> joined_;
     const WeightTable* wt_ = nullptr;
     std::vector<FlashLayer> layers_;   // each layer's tensors, bound at init
     const ModelGeometry* g_ = nullptr;

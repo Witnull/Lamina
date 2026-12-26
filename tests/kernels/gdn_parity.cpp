@@ -476,6 +476,43 @@ int check_step(const Geo& g, std::mt19937& rng) {
     return bad;
 }
 
+/// the kernels on a state a session bank keeps (GdnKeptState), in the selected place and in the second beside it,
+/// against the same calls on that state alone, bitwise: the failures
+int check_kept(const Geo& g, std::mt19937& rng) {
+    const int C = g.C(), T = kMaxT, keep = 3;
+    const StepInputs in = step_inputs(g, T, rng);
+    std::normal_distribution<float> gauss(0.0f, 0.1f);
+    std::vector<float> st0((size_t) S * g.h_v * S);
+    for (auto& v : st0) v = gauss(rng);
+    DevBuf<float> d_h(in.h), d_gate(in.gate), d_beta(in.beta), d_z(in.z), d_gamma(in.gamma), d_st(st0);
+    DevBuf<float> d_y((size_t) T * g.vd()), d_kept(2 * st0.size());
+    DevBuf<int32_t> d_n(std::vector<int32_t>{keep});
+    kn::gdn_step_norm_multi(d_st.p, d_h.p, C, d_gate.p, d_beta.p, d_z.p, d_gamma.p, kEps, d_y.p, g.h_k, g.h_v, T,
+                            nullptr, nullptr);
+    const std::vector<float> y = d_y.get();
+    kn::gdn_step_commit(d_st.p, d_h.p, C, d_gate.p, d_beta.p, g.h_k, g.h_v, T, d_n.p, nullptr);
+    const std::vector<float> after = d_st.get();
+    std::vector<float> beside(st0.size(), 1.0f);   // the first place's, another session's
+    int bad = 0;
+    for (const int place : {0, 2}) {
+        DevBuf<int32_t> d_place(std::vector<int32_t>{place});
+        const kn::GdnKeptState state{d_st.p, d_kept.p, st0.size(), d_place.p};
+        std::vector<float> kept = beside;
+        kept.insert(kept.end(), place == 0 ? beside.begin() : st0.begin(), place == 0 ? beside.end() : st0.end());
+        d_kept.put(kept);
+        d_st.put(place == 0 ? st0 : beside);
+        const std::string at = "a kept state, place " + std::to_string(place) + ": ";
+        kn::gdn_step_norm_multi(state, d_h.p, C, d_gate.p, d_beta.p, d_z.p, d_gamma.p, kEps, d_y.p, g.h_k, g.h_v, T,
+                                nullptr);
+        bad += differs(at + "y", d_y.get(), y);
+        kn::gdn_step_commit(state, d_h.p, C, d_gate.p, d_beta.p, g.h_k, g.h_v, T, d_n.p, nullptr);
+        if (place != 0) std::copy(after.begin(), after.end(), kept.begin() + (ptrdiff_t) st0.size());
+        bad += differs(at + "the state in place", d_st.get(), place == 0 ? after : beside);
+        bad += differs(at + "the states beside it", d_kept.get(), kept);
+    }
+    return bad;
+}
+
 /// gdn_step_norm_multi's windows of T tokens (verify, from t_out_begin, commit, a commit of fewer) and gdn_step_commit
 /// against T one-token windows in turn, each committing its token (decode steps); fused_gdn_seq's T tokens in one
 /// launch against a launch a token, with either gate, and its sigmoid gate against the one-token windows; bitwise: the
@@ -563,6 +600,7 @@ int run(const lamina::core::ModelGeometry& mg, unsigned seed) {
     bad += conv_windows(g, rng);
     bad += check_ab(g, rng);
     bad += check_step(g, rng);
+    bad += check_kept(g, rng);
     bad += step_windows(g, rng);
     return bad;
 }
