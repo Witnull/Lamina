@@ -358,6 +358,11 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, int prefill_max, c
         e.stage.alloc(tmax);
         e.tok_pos = dzero<int32_t>((size_t) tmax + 1);
         e.x = dzero<float>((size_t) tmax * g.n_embd);
+        if (n_sessions() > 1) hands.resize((size_t) S);
+        for (int s = 0; s < (int) hands.size(); ++s) {
+            const auto on = [&](int k) { return k == cur ? dev : cards[(size_t) k].dev; };
+            hands[(size_t) s].start(on((s + S - 1) % S), on(s), (int) g.n_embd, kMaxT, S);
+        }
     }
     if (tmax > kMaxT)
         std::fprintf(stderr, "lamina: prompt chunks of %d rows, their products on %s%s\n", tmax,

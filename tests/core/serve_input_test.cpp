@@ -4,6 +4,7 @@
 // turn, the slots' windows between the lines and after the input's end, a loop without idle steps; the slots' answers
 // in turn (program/batch_slots.hpp). CPU only.
 #include "lamina/program/batch_slots.hpp"
+#include "lamina/program/passes.hpp"
 #include "lamina/program/serve_io.hpp"
 
 #include <chrono>
@@ -165,10 +166,89 @@ int main() {
         put(1, 1);
         const int fourth = slots.next()->slot, fifth = slots.next()->slot;
         check(fourth == 0 && fifth == 1, "an answer that joins has its turn in the slots' order");
+        const auto pass = [&](int rows, int answers, bool all) {
+            std::string windows;
+            for (const Answer* a : slots.next_pass(
+                     rows, answers,
+                     [&](Answer& r, int most, int chain) {
+                         windows +=
+                             std::to_string(r.slot) + ":" + std::to_string(most) + "/" + std::to_string(chain) + " ";
+                         return 1 + chain;
+                     },
+                     [&](const Answer& r) { return all || r.slot != 2; }))
+                windows += std::to_string(a->slot);
+            return windows;
+        };
+        check(pass(8, 3, true) == "2:8/2 0:5/2 1:2/1 201", "a pass's rows divide evenly among its answers' chains");
+        check(pass(8, 1, true) == "2:8/7 2", "one answer: every row its own");
+        check(pass(8, 3, false) == "0:8/3 1:4/3 01", "the answers that wait alone");
         slots.stop(1);
         slots.stop(7);
         const std::unique_ptr<Answer> done = slots.take(1);
         check(done->stop && slots.free(1) && slots.sessions() == 0b101, "a BSTOP reaches its slot; taken, it is free");
+    }
+    {   // passes under way at once on a layer split
+        struct Window {
+            std::vector<int32_t> w;
+            const std::vector<int32_t>& rows() const { return w; }
+        };
+        struct Answer {
+            int slot = 0, session = 0, left = 0;   // (windows)
+            bool stop = false, going = true;
+            std::unique_ptr<Window> answer = std::make_unique<Window>();
+        };
+        using lamina::program::OverlappedPasses;
+        using lamina::program::Pass;
+        lamina::program::TurnSlots<Answer> slots(4);
+        std::string said;
+        const auto say = [&](const char* what, const Pass<Answer>& p) {
+            said += what;
+            for (const Answer* a : p.answers) said += std::to_string(a->slot);
+            said += ' ';
+        };
+        const auto passes = [&](int cards) {
+            OverlappedPasses<Answer>::Steps steps;
+            steps.propose = [](Answer& a, int, int chain) {
+                a.answer->w.assign((size_t) std::min(chain, 1 + a.slot) + 1, a.slot);
+                return (int) a.answer->w.size();
+            };
+            steps.pos = [](int session) { return (int64_t) session * 100; };
+            steps.begin = [&](const Pass<Answer>& p) { say("+", p); };
+            steps.end = [&](const Pass<Answer>& p) { say(">", p); };
+            steps.land = [&](const Pass<Answer>& p) {
+                say("=", p);
+                for (Answer* a : p.answers) a->going = --a->left > 0;
+            };
+            return OverlappedPasses<Answer>(slots, 8, cards, steps);
+        };
+        const auto put = [&](int slot, int left) { slots.put(std::make_unique<Answer>(Answer{slot, slot, left})); };
+        const auto turns = [&](OverlappedPasses<Answer>& on, int n) {
+            said.clear();
+            for (int i = 0; i < n; ++i)
+                for (const Answer* a : on.turn())
+                    if (!a->going) slots.take(a->slot);
+            return said;
+        };
+        const auto down = [&](OverlappedPasses<Answer>& on) {
+            said.clear();
+            while (on.under_way()) (void) on.wind_down();
+            return said;
+        };
+        put(1, 9);
+        put(2, 2);
+        OverlappedPasses<Answer> two = passes(2);
+        // (+ begun, > at its last card, = landed)
+        check(turns(two, 2) == "+1 +2 >1 =1 +1 >2 =2 +2 >1 ",
+              "two answers on two cards: a pass each, one behind the other");
+        check(turns(two, 3) == "=1 +1 >2 =2 >1 =1 +1 >1 ", "one ends: the other's passes go on alone");
+        put(0, 9);
+        put(3, 9);
+        check(turns(two, 3) == "=1 +30 +1 >30 =30 +30 >1 =1 +1 >30 ",
+              "two more join: the answers divide over the passes, the longest window first");
+        check(down(two) == "=30 >1 =1 ", "wound down: none begun after those under way");
+        const Pass<Answer> one = lamina::program::joined_pass(std::vector<Answer*>{slots.next()},
+                                                              [](int session) { return (int64_t) session; });
+        check(one.of.size() == 1 && one.of[0].first == 0 && one.of[0].pos == one.answers[0]->session, "a pass of one");
     }
     {   // a loop without idle steps, at an input that ends while it waits
         Script script;

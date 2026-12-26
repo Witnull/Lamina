@@ -1389,11 +1389,12 @@ void ServeLoop::slot_ended(int slot) {
 bool ServeLoop::slot_turn() {
     in->take_slot_stops([this](int slot) { slots.stop(slot); });
     const bool sharing = shares_passes();
-    const std::vector<Request*> next = slots.next_pass(W, sharing, [&](Request& rq, int most, int chain) {
-        kvg.select(rq.session);
-        rq.rows = sharing && !rq.stop && has_room(rq) ? rq.dr.propose(most, chain) : 0;
-        return rq.rows;
-    });
+    const std::vector<Request*> next =
+        slots.next_pass(W, sharing ? slots.count() : 1, [&](Request& rq, int most, int chain) {
+            kvg.select(rq.session);
+            rq.rows = sharing && !rq.stop && has_room(rq) ? rq.dr.propose(most, chain) : 0;
+            return rq.rows;
+        });
     kvg.select(bank.selected());
     std::vector<Request*> together;
     std::copy_if(next.begin(), next.end(), std::back_inserter(together), [](const Request* r) { return r->rows > 0; });

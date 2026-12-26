@@ -5,7 +5,7 @@
 //   kFamily, kWindow (a decode or verify window's rows), kRewind (cells its state goes back without a checkpoint),
 //   kDrafts (it verifies windows of drafts: window(), whose rows' logits stay, and keep_rows(); its drafter's chain
 //   draft(), none without one), kShares (a window's rows can be several sessions': window() of their SessionRows, where
-//   shares()),
+//   shares()), kOverlaps (such windows in two parts, window_ahead() and window_end(), where overlaps()),
 //   kPictures (it reads pictures: vision, img), kWholePictures (a picture's rows in one forward: they see each other);
 //   m (its Model: g.n_vocab, end_ids, image_pad), ctx, tmax, ram, pos, seq, st, logits, sampler, drafts, logits_held,
 //   held_logits, end_logits;
@@ -30,6 +30,7 @@
 #include "lamina/program/encoder_loan.hpp"
 #include "lamina/program/gpu_cards.hpp"
 #include "lamina/program/head_sampler.hpp"
+#include "lamina/program/passes.hpp"
 #include "lamina/program/ram_flags.hpp"
 #include "lamina/program/read_share.hpp"
 #include "lamina/program/sampling.hpp"
@@ -568,7 +569,8 @@ private:
 /// is read and its first token sent the same way, then the answer goes on in the slot (BT lines, BDONE; BSTOP <slot>
 /// ends it) while others are read or decode.  The slots decode in turns, a window each: the window the request alone
 /// would run, its drafts among them.  Where the engine shares passes (kShares), the windows that fit a forward's rows
-/// together run in one.
+/// together run in one.  Where it overlaps them (kOverlaps: a layer split), the answers divide into as many passes as
+/// there are cards, each on the card behind the one before it.
 template <class E> struct SplitServe {
     using Clock = std::chrono::steady_clock;
     E& e;
@@ -606,6 +608,8 @@ template <class E> struct SplitServe {
         const char* finish = proto::kFinishLength;
     };
     TurnSlots<Request> slots;
+    using SharedPass = Pass<Request>;
+    std::optional<OverlappedPasses<Request>> overlapped;   // (a layer split whose engine overlaps them)
 
     SplitServe(E& engine, const lamina::core::CacheOptions& co, const DraftArgs& da, lamina::core::WarmUp* w)
         : e(engine), copt(co), warm(w), share(engine.m->g.n_expert > 0, engine.ram.on()),
@@ -646,6 +650,7 @@ template <class E> struct SplitServe {
         } held(*this);
         auto r = std::make_unique<Request>();
         loan.await(*in, [this] { return slot_turn(); });
+        end_passes();
         if (!parse(line, *r) || !resume(*r) || !read(*r)) return;
         begin(*r);
         if (r->slot >= 0) {
@@ -655,6 +660,7 @@ template <class E> struct SplitServe {
         while (r->going) {
             turn(*r);
             (void) slot_turn();
+            end_passes();
         }
         answer_done(*r);
     }
@@ -803,6 +809,7 @@ template <class E> struct SplitServe {
             if (at < n && in->stop.load()) break;
             if (at < n && slots.decoding()) {
                 share.beside(lamina::core::ms_since(piece_from), [this] { return slot_turn(); });
+                end_passes();
                 e.select(r.session);
             }
         }
@@ -874,39 +881,61 @@ template <class E> struct SplitServe {
         propose(r);
         run(r);
     }
-    /// The proposed windows of several answers in one forward
-    void run_shared(std::vector<Request*>& pass) {
+    /// The pass's picks queued behind its forward
+    void queue_picks(const SharedPass& p) {
+        for (size_t i = 0; i < p.answers.size(); ++i) {
+            e.select(p.answers[i]->session);
+            p.answers[i]->answer->queue(p.of[i].first);
+        }
+    }
+    /// ... waited for: each answer's rows kept and emitted
+    void settle(const SharedPass& p) {
+        int32_t picks[E::kWindow];
+        e.sampler.take((int) p.rows.size(), picks, e.st);
+        for (size_t i = 0; i < p.answers.size(); ++i) {
+            Request& r = *p.answers[i];
+            const int first = p.of[i].first;
+            e.select(r.session);
+            r.going = r.answer->settle(picks + first, first, [&](int32_t t, int) { return emit(r, t); });
+            settle(r);
+        }
+    }
+    int64_t pos_of(int session) const { return e.session_of(session).pos; }
+    void run_shared(const std::vector<Request*>& answers) {
         if constexpr (E::kShares) {
-            // (the longest first: fewer shapes to capture)
-            std::stable_sort(pass.begin(), pass.end(), [](const Request* a, const Request* b) {
-                return a->answer->rows().size() > b->answer->rows().size();
-            });
-            std::vector<lamina::core::SessionRows> of;
-            std::vector<int32_t> rows;
-            for (const Request* r : pass) {
-                const std::vector<int32_t>& w = r->answer->rows();
-                of.push_back({r->session, (int) rows.size(), (int) w.size(), e.session_of(r->session).pos});
-                rows.insert(rows.end(), w.begin(), w.end());
-            }
-            e.window(rows, of);
-            for (size_t i = 0; i < pass.size(); ++i) {
-                e.select(pass[i]->session);
-                pass[i]->answer->queue(of[i].first);
-            }
-            int32_t picks[E::kWindow];
-            e.sampler.take((int) rows.size(), picks, e.st);
-            for (size_t i = 0; i < pass.size(); ++i) {
-                Request& r = *pass[i];
-                e.select(r.session);
-                r.going =
-                    r.answer->settle(picks + of[i].first, of[i].first, [&](int32_t t, int) { return emit(r, t); });
-                settle(r);
-            }
+            const SharedPass p = joined_pass(answers, [this](int s) { return pos_of(s); });
+            e.window(p.rows, p.of);
+            queue_picks(p);
+            settle(p);
         }
     }
     bool shares() const {
         if constexpr (E::kShares) return shared_passes && e.shares();
         else return false;
+    }
+
+    void overlap_passes() {
+        if constexpr (E::kOverlaps) {
+            if (!slots.on() || !shares() || !e.overlaps() || !overlapped_passes_on()) return;
+            typename OverlappedPasses<Request>::Steps steps;
+            steps.propose = [this](Request& r, int most, int chain) { return propose(r, most, chain); };
+            steps.pos = [this](int s) { return pos_of(s); };
+            steps.begin = [this](const SharedPass& p) { e.window_ahead(p.rows, p.of); };
+            steps.end = [this](const SharedPass& p) {
+                e.window_end(p.rows, p.of);
+                queue_picks(p);
+            };
+            steps.land = [this](const SharedPass& p) { settle(p); };
+            overlapped.emplace(slots, E::kWindow, e.n_cards(), std::move(steps));
+        }
+    }
+    /// The passes under way to their ends, before the cards serve anything else
+    void end_passes() {
+        while (overlapped && overlapped->under_way()) end_answers(overlapped->wind_down());
+    }
+    void end_answers(const std::vector<Request*>& answers) {
+        for (const Request* r : answers)
+            if (!r->going) slot_done(*r);
     }
 
     /// After a window: the cache told the tokens the state took, or a non-finite answer's state dropped
@@ -923,17 +952,21 @@ template <class E> struct SplitServe {
 
     /// A window of the slot whose turn it is, in a shared pass those after it too.  False: none decodes.
     bool slot_turn() {
-        if (slots.decoding()) loan.await_weights(*in);
+        if (!slots.decoding()) return false;
+        loan.await_weights(*in);
         in->take_slot_stops([this](int b) { slots.stop(b); });
-        std::vector<Request*> pass = slots.next_pass(
-            E::kWindow, shares(), [this](Request& r, int most, int chain) { return propose(r, most, chain); });
-        if (pass.empty()) return false;
-        if (pass.size() > 1) run_shared(pass);
-        else run(*pass.front());
-        for (const Request* r : pass)
-            if (!r->going) slot_done(*r);
+        if (overlapped && (overlapped->under_way() || slots.busy() > 1)) end_answers(overlapped->turn());
+        else one_pass();
         if (warm) warm->end();   // (no pause while a slot decodes)
         return true;
+    }
+    void one_pass() {
+        const std::vector<Request*> pass =
+            slots.next_pass(E::kWindow, shares() ? slots.count() : 1,
+                            [this](Request& r, int most, int chain) { return propose(r, most, chain); });
+        if (pass.size() > 1) run_shared(pass);
+        else run(*pass.front());
+        end_answers(pass);
     }
 
     void print_done_line(const Request& r) {
@@ -993,6 +1026,7 @@ template <class E> struct SplitServe {
 
     int run() {
         if (cache) cache->warm = warm;
+        overlap_passes();
         std::string words;
         if (slots.on()) {
             print_turn_slots(slots.count(), cache != nullptr);
@@ -1004,7 +1038,10 @@ template <class E> struct SplitServe {
         in = &input;
         ServeLines lines;
         lines.request = [this](const std::string& line, bool) { request(line); };
-        lines.lend = [this](const std::string& line) { loan.lend(line); };
+        lines.lend = [this](const std::string& line) {
+            end_passes();
+            loan.lend(line);
+        };
         lines.unlend = [this] { loan.back(); };
         lines.idle = [this] { return cache && cache->write_ahead(); };
         if (slots.on()) {

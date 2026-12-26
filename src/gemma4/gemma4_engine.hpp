@@ -28,6 +28,7 @@
 #include "lamina/core/cuda_host.hpp"
 #include "lamina/core/draft_head.hpp"
 #include "lamina/core/kv_spans.hpp"
+#include "lamina/core/pass_hand.hpp"
 #include "lamina/core/ram_experts.hpp"
 #include "lamina/core/run_owned.hpp"
 #include "lamina/core/sessions.hpp"
@@ -168,7 +169,7 @@ struct Engine : Card,
     static constexpr ModelFamily kFamily = ModelFamily::Gemma4;
     static constexpr int kWindow = kMaxT;
     static constexpr int64_t kRewind = kMaxT;
-    static constexpr bool kDrafts = true, kPictures = true, kWholePictures = true, kShares = true;
+    static constexpr bool kDrafts = true, kPictures = true, kWholePictures = true, kShares = true, kOverlaps = true;
     const Model* m = nullptr;
     int64_t ctx = 0;    // the full layers' cells
     int64_t ring = 0;   // a window layer's ring: the window and a window's rows
@@ -202,6 +203,9 @@ struct Engine : Card,
     } split_embd;
     /// The T tokens' embedding rows to the first card, once it is through with the rows it has
     void embed_ahead(const int32_t* toks, int T);
+    /// ... into split_embd.x (the last card's), the tokens by send(from, bytes)
+    template <class Send> void embed_rows(const int32_t* toks, int T, Send send);
+    std::vector<lamina::core::PassHand> hands;   // a pass's rows into each card, the first one's the embedding's
     /// A prompt chunk, forward()'s work; `next`: the rows of the chunk after it, whose tokens follow (0: none)
     void chunk(const int32_t* toks, int T, int heads, int next);
 
@@ -236,6 +240,13 @@ struct Engine : Card,
     void window(const std::vector<int32_t>& rows, const std::vector<lamina::core::SessionRows>& of);
     /// (not with experts in RAM: the CPU's work grows with the rows)
     bool shares() const { return !ram.on(); }
+    /// A shared pass in two parts, so that a layer split's cards work on several at once: on every card but the last,
+    /// behind the passes before, then on the last, the passes in their order.  The last card current after either.
+    bool overlaps() const { return !cards.empty() && shares(); }
+    void window_ahead(const std::vector<int32_t>& rows, const std::vector<lamina::core::SessionRows>& of);
+    void window_end(const std::vector<int32_t>& rows, const std::vector<lamina::core::SessionRows>& of);
+    /// The current card's part of a pass: its rows in, then its layers
+    void shared_part(const std::vector<int32_t>& rows, const std::vector<lamina::core::SessionRows>& of);
 
     /// The rows' tokens and position on the device (pinned staging)
     void put_tokens(const int32_t* toks, int T);

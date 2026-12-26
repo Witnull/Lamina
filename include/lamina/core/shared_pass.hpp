@@ -5,6 +5,7 @@
 #pragma once
 
 #include "lamina/core/run_owned.hpp"
+#include "lamina/core/session_rows.hpp"
 #include "lamina/core/token_stage.hpp"
 
 #include <algorithm>
@@ -14,12 +15,6 @@
 #include <vector>
 
 namespace lamina::core {
-
-/// The rows of a shared pass which are one session's: `rows` of them from row `first` on, at its position `pos`
-struct SessionRows {
-    int session = 0, first = 0, rows = 0;
-    int64_t pos = 0;
-};
 
 /// A window's rows as the kernels take them: `rows` from row `first` on, the first one's position in a device word,
 /// their session's number in another (null: the selected session's)

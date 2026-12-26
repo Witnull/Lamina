@@ -813,11 +813,12 @@ struct Serve {
     /// A window of the slot whose turn it is, in a shared pass those after it too: false, none decodes
     bool slot_turn() {
         in->take_slot_stops([this](int b) { slots.stop(b); });
-        std::vector<Request*> pass = slots.next_pass(kMaxT, shared_passes && E.shares(slots.sessions()),
-                                                     [this](Request& r, int most, int chain) {
-                                                         E.select(r.session);
-                                                         return (int) r.answer->propose(most, chain).size();
-                                                     });
+        std::vector<Request*> pass =
+            slots.next_pass(kMaxT, shared_passes && E.shares(slots.sessions()) ? slots.count() : 1,
+                            [this](Request& r, int most, int chain) {
+                                E.select(r.session);
+                                return (int) r.answer->propose(most, chain).size();
+                            });
         if (pass.empty()) return false;
         if (pass.size() > 1) run_shared(pass);
         else run(*pass.front());

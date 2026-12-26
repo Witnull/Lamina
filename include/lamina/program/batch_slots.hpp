@@ -49,31 +49,42 @@ public:
     }
     /// The slot's answer out of it: the slot is free
     std::unique_ptr<Request> take(int slot) { return std::move(at_[(size_t) slot]); }
-    /// The slots that decode
-    int busy() const {
-        return (int) std::count_if(at_.begin(), at_.end(), [](const auto& r) { return r != nullptr; });
+    /// The answers that decode and are `such`
+    template <class Such> int count(Such such) const {
+        return (int) std::count_if(at_.begin(), at_.end(), [&](const auto& r) { return r != nullptr && such(*r); });
     }
-    /// The answer whose turn it is, the slots one after another (null: none decodes)
-    Request* next() {
+    int busy() const {
+        return count([](const Request&) { return true; });
+    }
+    /// The answer whose turn it is, the slots one after another, of those that are `ready` (null: none decodes)
+    template <class Ready> Request* next(Ready ready) {
         for (size_t k = 1; k <= at_.size(); ++k) {
             const size_t b = (last_ + k) % at_.size();
-            if (!at_[b]) continue;
+            if (!at_[b] || !ready(*at_[b])) continue;
             last_ = b;
             return at_[b].get();
         }
         return nullptr;
     }
-    /// The answers whose windows run next: the one whose turn it is, with `share` those after it too, as many as a
-    /// pass's `rows` hold.  propose(answer, most, chain) makes its window: its rows, `most` at most, the drafter's
-    /// chain at most `chain` of the drafts - the chains share the rows evenly (a chain's first drafts are kept the most
-    /// often), a lookup's drafts, which a text repeats, take what is left.  None: no slot decodes.
-    template <class Propose> std::vector<Request*> next_pass(int rows, bool share, Propose propose) {
+    Request* next() {
+        return next([](const Request&) { return true; });
+    }
+    /// The answers whose windows run next, of those that are `ready`: the one whose turn it is and those after it,
+    /// `answers` at most, as many as a pass's `rows` hold.  propose(answer, most, chain) makes its window: its rows,
+    /// `most` at most, the drafter's chain at most `chain` of the drafts - the chains share the rows evenly (a chain's
+    /// first drafts are kept the most often), a lookup's drafts, which a text repeats, take what is left.  None: no
+    /// slot decodes.
+    template <class Propose, class Ready>
+    std::vector<Request*> next_pass(int rows, int answers, Propose propose, Ready ready) {
         std::vector<Request*> pass;
-        for (int waiting = share ? std::min(busy(), rows) : std::min(busy(), 1); waiting > 0 && rows > 0; --waiting) {
-            pass.push_back(next());
+        for (int waiting = std::min({count(ready), answers, rows}); waiting > 0 && rows > 0; --waiting) {
+            pass.push_back(next(ready));
             rows -= propose(*pass.back(), rows, (rows + waiting - 1) / waiting - 1);
         }
         return pass;
+    }
+    template <class Propose> std::vector<Request*> next_pass(int rows, int answers, Propose propose) {
+        return next_pass(rows, answers, propose, [](const Request&) { return true; });
     }
     /// BSTOP: the slot's answer ends at its next window
     void stop(int slot) {

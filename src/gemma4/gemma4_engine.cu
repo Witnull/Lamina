@@ -4,6 +4,7 @@
 
 #include "lamina/kernels/activation.cuh"
 #include "lamina/kernels/bf16_gemv.hpp"
+#include "lamina/kernels/expert_exchange.hpp"
 #include "lamina/kernels/expert_groups.cuh"
 #include "lamina/kernels/f16_bits.hpp"
 #include "lamina/kernels/fa_dec.cuh"
@@ -164,6 +165,38 @@ void Engine::window(const std::vector<int32_t>& rows, const std::vector<lamina::
     each_card([&](int) { shared_pass.begin(of, st); });
     forward(T, T);
     each_card([&](int) { shared_pass.end(); });
+}
+
+void Engine::shared_part(const std::vector<int32_t>& rows, const std::vector<lamina::core::SessionRows>& of) {
+    // (its words by kernels, as its rows: lamina/core/pass_hand.hpp)
+    const int T = (int) rows.size();
+    hands[(size_t) cur].receive(x, T, st);
+    tok_stage.put(pos, rows.data(), T, st,
+                  [&](const int32_t* from, size_t bytes) { K::exchange_copy(pos0, from, bytes, st); });
+    shared_pass.begin(of, st,
+                      [&](int32_t* to, const int32_t* from, size_t bytes) { K::exchange_copy(to, from, bytes, st); });
+    forward_part(T, T);
+    shared_pass.end();
+}
+
+void Engine::window_ahead(const std::vector<int32_t>& rows, const std::vector<lamina::core::SessionRows>& of) {
+    const int T = (int) rows.size(), last = n_cards() - 1;
+    use_card(last);
+    embed_rows(rows.data(), T, [&](const int32_t* from, size_t bytes) {
+        K::exchange_copy(split_embd.tok_pos, from, bytes, split_embd.st);
+    });
+    hands[0].send(split_embd.x, T, split_embd.st);
+    for (int s = 0; s < last; ++s) {
+        use_card(s);
+        shared_part(rows, of);
+        hands[(size_t) s + 1].send(x, T, st);
+    }
+    use_card(last);
+}
+
+void Engine::window_end(const std::vector<int32_t>& rows, const std::vector<lamina::core::SessionRows>& of) {
+    use_card(n_cards() - 1);
+    shared_part(rows, of);
 }
 
 void Engine::attention(const Layer& L, int li, int T) {
@@ -465,13 +498,19 @@ void Engine::forward_part(int T, int heads) {
     part_body(T, heads);
 }
 
+template <class Send> void Engine::embed_rows(const int32_t* toks, int T, Send send) {
+    SplitEmbedding& e = split_embd;
+    e.stage.put(pos, toks, T, e.st, send);
+    K::iq_embed_rows(m->embd.type, m->embd.d, m->embd_row, m->g.n_vocab, e.tok_pos + 1, T, m->g.n_embd, e.x, e.st);
+}
+
 void Engine::embed_ahead(const int32_t* toks, int T) {
     SplitEmbedding& e = split_embd;
-    const int64_t N = m->g.n_embd;
     use_card(n_cards() - 1);
-    e.stage.put(e.tok_pos, pos, toks, T, e.st);
-    K::iq_embed_rows(m->embd.type, m->embd.d, m->embd_row, m->g.n_vocab, e.tok_pos + 1, T, N, e.x, e.st);
-    hand_off(0, cards[0].x, e.x, (size_t) (T * N) * sizeof(float), e.st, e.ev);
+    embed_rows(toks, T, [&](const int32_t* from, size_t bytes) {
+        CK(cudaMemcpyAsync(e.tok_pos, from, bytes, cudaMemcpyHostToDevice, e.st));
+    });
+    hand_off(0, cards[0].x, e.x, (size_t) T * m->g.n_embd * sizeof(float), e.st, e.ev);
 }
 
 void Engine::chunk(const int32_t* toks, int T, int heads, int next) {
