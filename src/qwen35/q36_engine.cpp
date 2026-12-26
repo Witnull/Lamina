@@ -1187,24 +1187,10 @@ constexpr size_t kLeftFree = (size_t) 256 << 20;    // the least of the card's V
 constexpr size_t kTightFree = (size_t) 512 << 20;   // ... and what they leave where their budget would take more
 constexpr size_t kMtpRoom = (size_t) 64 << 20;      // the stage of the MTP block's experts beside the main layers
 
-/// `held` of L's experts in VRAM: their blobs taken from the model's weight range and zeroed, each expert's three parts
-/// queued in `jobs` straight from the mapping to their places in its blob (expert_blob's layout) for upload_parallel;
-/// the others filled into pinned RAM, mapped for the card
-bool lay_out(Model& m, Layer& L, int held, std::vector<lamina::core::Upload>& jobs, std::string& err) {
+/// `held` of L's experts are its card's (take_card), the others filled into pinned RAM, mapped for the card
+bool pin_rest(Model& m, Layer& L, int held, std::string& err) {
     lamina::core::ExpertStore& x = L.ex;
     x.on_card = held;
-    if (x.split()) m.weights.moving();   // (its experts trade places)
-    if (held > 0) {
-        const size_t bytes = (size_t) held * x.stride + kWeightPad;
-        x.card = m.weights.take(bytes);
-        CK(cudaMemset(x.card, 0, bytes));
-    }
-    for (int e = 0; e < held; ++e) {
-        uint8_t* const b = x.card + (size_t) e * x.stride;
-        jobs.push_back({b, L.src_g + (size_t) e * L.src_gsz, L.src_gsz});
-        jobs.push_back({b + L.L.up_off, L.src_u + (size_t) e * L.src_gsz, L.src_gsz});
-        jobs.push_back({b + L.L.down_off, L.src_d + (size_t) e * L.src_dsz, L.src_dsz});
-    }
     if (!x.split()) return true;
     lamina::core::Mapped<uint8_t>& ram = m.ram_experts.emplace_back();
     const size_t rest = (size_t) (x.n - held) * x.stride + kWeightPad;
@@ -1216,6 +1202,25 @@ bool lay_out(Model& m, Layer& L, int held, std::vector<lamina::core::Upload>& jo
     x.ram_h = ram.h;
     for (int e = held; e < x.n; ++e) expert_blob(L, e, ram.h + (size_t) (e - held) * x.stride);
     return true;
+}
+
+/// The card's experts of L (pin_rest): their blobs taken from the model's weight range and zeroed, each expert's three
+/// parts queued in `jobs` straight from the mapping to their places in its blob (expert_blob's layout) for
+/// upload_parallel
+void take_card(Model& m, Layer& L, std::vector<lamina::core::Upload>& jobs) {
+    lamina::core::ExpertStore& x = L.ex;
+    const int held = x.on_card;
+    if (x.split()) m.weights.moving();   // (its experts trade places)
+    if (held == 0) return;
+    const size_t bytes = (size_t) held * x.stride + kWeightPad;
+    x.card = m.weights.take(bytes);
+    CK(cudaMemset(x.card, 0, bytes));
+    for (int e = 0; e < held; ++e) {
+        uint8_t* const b = x.card + (size_t) e * x.stride;
+        jobs.push_back({b, L.src_g + (size_t) e * L.src_gsz, L.src_gsz});
+        jobs.push_back({b + L.L.up_off, L.src_u + (size_t) e * L.src_gsz, L.src_gsz});
+        jobs.push_back({b + L.L.down_off, L.src_d + (size_t) e * L.src_dsz, L.src_dsz});
+    }
 }
 
 /// Whether this PC's RAM takes `bytes` of `what`, said on the console
@@ -1312,10 +1317,13 @@ bool place_experts(Model& m, Engine& E, const ExpertOptions& o, std::string& err
             return false;
     }
     std::vector<lamina::core::Upload> jobs;
+    // every layer's RAM before any of their VRAM: pinned on a card nearly full, it leaves Windows refusing the CUDA
+    // calls that follow, out of memory
     for (Layer* L : all) {
         const bool part = std::find(divided.begin(), divided.end(), L) != divided.end();
-        if (!lay_out(m, *L, part ? held : ne, jobs, err)) return false;
+        if (!pin_rest(m, *L, part ? held : ne, err)) return false;
     }
+    for (Layer* L : all) take_card(m, *L, jobs);
     if (!lamina::core::upload_parallel(jobs, "the routed experts' upload", err)) return false;
     size_t in_vram = 0;
     for (const Layer* L : all) in_vram += (size_t) L->ex.on_card * L->ex.stride;
