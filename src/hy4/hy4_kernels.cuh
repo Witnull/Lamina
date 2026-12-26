@@ -58,7 +58,40 @@ __device__ __forceinline__ float block_sum(float v, float* sh) {
     return s;
 }
 
-/// y[r] = x[r] / sqrt(mean(x[r]^2) + eps) (* w when non-null), a block per row of n; rows `ld` floats apart.
+/// The sum of f(i) over a row of n as block_sum takes it over kThreads threads (the same bits), every thread's of a
+/// wider block (`sh` kRowWarps floats)
+template <class F> __device__ __forceinline__ float row_sum(float* sh, int n, const F& f) {
+    __syncthreads();
+    if (threadIdx.x < kThreads) {
+        float s = 0.f;
+        for (int i = threadIdx.x; i < n; i += kThreads) s += f(i);
+        s = warp_sum(s);
+        if ((threadIdx.x & 31) == 0) sh[threadIdx.x >> 5] = s;
+    }
+    __syncthreads();
+    float s = 0.f;
+    for (int i = 0; i < kRowWarps; ++i) s += sh[i];
+    return s;
+}
+
+/// k_rms of a window's few rows of at most kRowMaxN values: a wide block a row reads its values at once and holds them
+/// in shared memory.  Into y, into q8_1 rows (yq, n a multiple of 32) or both.
+__global__ void __launch_bounds__(kRowThreads) k_rms_wide(const float* x, int ldx, const float* w, float* y, int ldy,
+                                                          BlockQ8_1* yq, int n, float eps) {
+    __shared__ float sh[kRowWarps];
+    __shared__ float held[kRowMaxN];
+    const float* xr = x + (size_t) blockIdx.x * ldx;
+    for (int i = threadIdx.x; i < n; i += kRowThreads) held[i] = xr[i];
+    const float r = rsqrtf(row_sum(sh, n, [&](int i) { return held[i] * held[i]; }) / (float) n + eps);
+    for (int i = threadIdx.x; i < n; i += kRowThreads) {
+        const float v = held[i] * r * w[i];
+        if (y) y[(size_t) blockIdx.x * ldy + i] = v;
+        if (yq) q8_1_warp_block(v, yq + ((size_t) blockIdx.x * n + i) / 32, threadIdx.x & 31);
+    }
+}
+
+/// y[r] = x[r] / sqrt(mean(x[r]^2) + eps) (* w when non-null), a block per row of n; rows `ld` floats apart; y may
+/// be x.
 __global__ void k_rms(const float* x, int ldx, const float* w, float* y, int ldy, int n, float eps) {
     __shared__ float sh[32];
     const float* xr = x + (size_t) blockIdx.x * ldx;
@@ -128,7 +161,7 @@ __global__ void __launch_bounds__(kThreads) k_hc_pre(const float* X, const float
 
 /// iHC's pre-mix of T rows in two passes (k_hc_pre's results; the decode's few rows over many blocks): kHcSlices
 /// blocks a row each sum over a slice of the row's hc*n values the m mixes' fn . x and the squares (part[t][g][0..m]:
-/// the mixes, then the squares); then a block a row the rest of k_hc_pre (the mixes times the rms).
+/// the mixes, then the squares); then a wide block a row the rest of k_hc_pre (the mixes times the rms).
 constexpr int kHcMixes = 2 * sizes::kHcMax;   // the mixes k_hc_pre1 and k_hc_pre2 take at most: a layer's 2 hc
 static_assert(sizes::kHcMax <= 8, "k_hc_pre's, k_hc_pre2's and k_engram_mix's per-stream arrays");
 __global__ void __launch_bounds__(kThreads) k_hc_pre1(const float* __restrict__ X, const float* __restrict__ fn,
@@ -161,11 +194,12 @@ __global__ void __launch_bounds__(kThreads) k_hc_pre1(const float* __restrict__ 
         part[((size_t) t * kHcSlices + g) * (m + 1) + threadIdx.x] = v;
     }
 }
-__global__ void __launch_bounds__(kThreads) k_hc_pre2(const float* X, const float* part, const float* scale,
-                                                      const float* base, int hc, int n, int m, float eps_rms,
-                                                      float hc_eps, float mag, float* post, float* xh, const float* wn,
-                                                      float* xn, float eps_n, void* xq = nullptr) {
-    __shared__ float sh[32];
+__global__ void __launch_bounds__(kRowThreads) k_hc_pre2(const float* X, const float* part, const float* scale,
+                                                         const float* base, int hc, int n, int m, float eps_rms,
+                                                         float hc_eps, float mag, float* post, float* xh,
+                                                         const float* wn, float* xn, float eps_n, void* xq = nullptr) {
+    __shared__ float sh[kRowWarps];
+    __shared__ float held[kRowMaxN];
     __shared__ float mix[kHcMixes + 1];
     __shared__ float wpre[8];
     const int t = blockIdx.x;
@@ -184,18 +218,16 @@ __global__ void __launch_bounds__(kThreads) k_hc_pre2(const float* X, const floa
         if (m > hc) post[(size_t) t * hc + i] = sigmoid_fast(mix[hc + i] * r * scale[1] + base[hc + i]) * mag + hc_eps;
     }
     __syncthreads();
-    float s2 = 0.f;
-    for (int c = threadIdx.x; c < n; c += blockDim.x) {
+    for (int c = threadIdx.x; c < n; c += kRowThreads) {
         float v = xr[c] * wpre[0];
         for (int i = 1; i < hc; ++i) v = v + xr[(size_t) i * n + c] * wpre[i];
         xh[(size_t) t * n + c] = v;
-        s2 += v * v;
+        held[c] = v;
     }
     if (wn == nullptr) return;
-    s2 = block_sum(s2, sh);
-    const float r2 = rsqrtf(s2 / (float) n + eps_n);
-    for (int c = threadIdx.x; c < n; c += blockDim.x) {
-        const float v = xh[(size_t) t * n + c] * r2 * wn[c];
+    const float r2 = rsqrtf(row_sum(sh, n, [&](int c) { return held[c] * held[c]; }) / (float) n + eps_n);
+    for (int c = threadIdx.x; c < n; c += kRowThreads) {
+        const float v = held[c] * r2 * wn[c];
         xn[(size_t) t * n + c] = v;
         if (xq) q8_1_warp_block(v, reinterpret_cast<BlockQ8_1*>(xq) + ((size_t) t * n + c) / 32, threadIdx.x & 31);
     }
@@ -212,18 +244,6 @@ __global__ void k_hc_post(float* X, const float* y, const float* post, int hc, i
             x = x + v * post[(size_t) t * hc + i];
         }
     }
-}
-
-/// y = rms(y) * w in place on T rows of n, then (when `add` is non-null) y += add (the routed + shared sum is made
-/// first by the caller); a block per row.
-__global__ void k_rms_inplace(float* y, const float* w, int n, float eps) {
-    __shared__ float sh[32];
-    float* yr = y + (size_t) blockIdx.x * n;
-    float s = 0.f;
-    for (int i = threadIdx.x; i < n; i += blockDim.x) s += yr[i] * yr[i];
-    s = block_sum(s, sh);
-    const float r = rsqrtf(s / (float) n + eps);
-    for (int i = threadIdx.x; i < n; i += blockDim.x) yr[i] = yr[i] * r * w[i];
 }
 
 /// M-RoPE, the checkpoint's mrope_section: a rope pair's position from the cell's (t, h, w) in `tab` ([cell][3]: a
@@ -549,19 +569,6 @@ __global__ void k_moe_end_q(const float* __restrict__ parts, const float* cpu, c
     q8_1_warp_block(acc, y + ((size_t) t * n + c) / 32, threadIdx.x & 31);
 }
 
-/// k_rms of row t (a block, 256) with its result quantized into q8_1 rows (n a multiple of 32) instead of written
-__global__ void __launch_bounds__(kThreads) k_rms_q(const float* x, int ldx, const float* w, BlockQ8_1* y, int n,
-                                                    float eps) {
-    __shared__ float sh[32];
-    const float* xr = x + (size_t) blockIdx.x * ldx;
-    float s = 0.f;
-    for (int i = threadIdx.x; i < n; i += blockDim.x) s += xr[i] * xr[i];
-    s = block_sum(s, sh);
-    const float r = rsqrtf(s / (float) n + eps);
-    for (int i = threadIdx.x; i < n; i += blockDim.x)
-        q8_1_warp_block(w ? xr[i] * r * w[i] : xr[i] * r, y + ((size_t) blockIdx.x * n + i) / 32, threadIdx.x & 31);
-}
-
 /// k_q_split, k_rope_norm of the rope part and the q8_1 rows of the nope part in one: block (h, t) of 256; the nope
 /// part's 32-value blocks a warp each, the rope's pairs by the last warp
 __global__ void __launch_bounds__(kThreads) k_qsplit_rope_q(const float* q, BlockQ8_1* qnq, float* qabs, int H,
@@ -591,29 +598,23 @@ __global__ void k_gate_mul_q(const float* o, const float* g, BlockQ8_1* y, int64
     q8_1_warp_block(gated(o[i], g[i]), y + i / 32, threadIdx.x & 31);
 }
 
-/// k_add, k_rms_inplace and iHC's post of row t in one (y + add, `add` optional, normed by w into X[t][i] += v *
-/// post[t][i]; y itself left as it was): grid (n / 256, T) of 256, each block its row's sum of squares as
-/// k_rms_inplace's 256 threads take it (the same rms in every block), then its 256 columns
-__global__ void __launch_bounds__(kThreads) k_rms_post(const float* y, const float* add, const float* w, float* X,
-                                                       const float* post, int hc, int n, float eps) {
-    __shared__ float sh[32];
-    const int t = blockIdx.y;
-    const float* yr = y + (size_t) t * n;
-    const float* ar = add ? add + (size_t) t * n : nullptr;
-    float s = 0.f;
-    for (int i = threadIdx.x; i < n; i += blockDim.x) {
-        const float v = ar ? yr[i] + ar[i] : yr[i];
-        s += v * v;
-    }
-    s = block_sum(s, sh);
-    const float r = rsqrtf(s / (float) n + eps);
-    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+/// k_add, k_rms and iHC's post of row t in one (y + add, `add` optional, normed by w into X[t][i] += v *
+/// post[t][i]; y itself left as it was): grid (n / kRowThreads, T) of wide blocks, each the row's norm and then a
+/// thread a column of every stream, loaded while the row's values are
+__global__ void __launch_bounds__(kRowThreads) k_rms_post(const float* y, const float* add, const float* w, float* X,
+                                                          const float* post, int hc, int n, float eps) {
+    __shared__ float sh[kRowWarps];
+    __shared__ float held[kRowMaxN];
+    const size_t t = blockIdx.y, row = t * n;
+    const int c = blockIdx.x * kRowThreads + threadIdx.x;
+    float at[sizes::kHcMax] = {};
+    for (int i = threadIdx.x; i < n; i += kRowThreads) held[i] = add ? y[row + i] + add[row + i] : y[row + i];
+    if (c < n)
+        for (int j = 0; j < hc; ++j) at[j] = X[(t * hc + j) * n + c];
+    const float r = rsqrtf(row_sum(sh, n, [&](int i) { return held[i] * held[i]; }) / (float) n + eps);
     if (c >= n) return;
-    const float v = (ar ? yr[c] + ar[c] : yr[c]) * r * w[c];
-    for (int j = 0; j < hc; ++j) {
-        float& x = X[((size_t) t * hc + j) * n + c];
-        x = x + v * post[(size_t) t * hc + j];
-    }
+    const float v = held[c] * r * w[c];
+    for (int j = 0; j < hc; ++j) X[(t * hc + j) * n + c] = at[j] + v * post[t * hc + j];
 }
 
 /// Waits until *flag (mapped host memory) is nonzero, or `limit_ns` passed (an error on the host's side must not

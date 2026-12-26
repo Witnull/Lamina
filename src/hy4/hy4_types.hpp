@@ -12,8 +12,10 @@ namespace hy4k {
 namespace sizes = lamina::hy4::sizes;
 
 constexpr int kThreads = 256;
-constexpr int kRowWarps = kThreads / 32;   // the warp-a-row kernels' warps a block
-constexpr int kAttnChunk = 32;             // cells a block of the latent attention takes (a warp's lanes)
+constexpr int kRowWarps = kThreads / 32;    // the warp-a-row kernels' warps a block
+constexpr int kRowThreads = 1024;           // the wide row kernels' block: a window's row in few loads a thread
+constexpr int kRowMaxN = sizes::kEmbdMax;   // the widest row they hold in shared memory
+constexpr int kAttnChunk = 32;              // cells a block of the latent attention takes (a warp's lanes)
 constexpr int kLatent = sizes::kLatent;
 constexpr int kRot = sizes::kRot;        // a head's rotated values (n_rot)
 constexpr int kKvRow = kLatent + kRot;   // halves of a cached latent row: the kernels' fixed width

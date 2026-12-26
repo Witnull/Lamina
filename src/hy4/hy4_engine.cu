@@ -66,10 +66,16 @@ void Engine::front(Layer& l, int T) {
     const bool post_fused = fuse && trace < 3;
     attend(l, T, xq_made, post_fused);
     if (post_fused)   // the post-attention norm and iHC's post in one
-        hy4k::k_rms_post<<<dim3(blocks(N), T), hy4k::kThreads, 0, st>>>(y, nullptr, l.post_attn, X, post, hc, N, g.eps);
+        hy4k::k_rms_post<<<dim3(row_blocks(N), T), hy4k::kRowThreads, 0, st>>>(y, nullptr, l.post_attn, X, post, hc, N,
+                                                                               g.eps);
     else hc_post(T);
     if (!hc_pre(l.hcf_fn, l.hcf_scale, l.hcf_base, 2 * hc, g.hc_mag, post, l.ffn_norm, T, true)) quant(xn, T, N, xq);
     ph(2);
+}
+
+void Engine::rms_rows(const float* x, const float* w, float* out, uint8_t* image, int n, int rows, int ld) {
+    hy4k::k_rms_wide<<<rows, hy4k::kRowThreads, 0, st>>>(x, n, w, out, ld ? ld : n,
+                                                         reinterpret_cast<K::BlockQ8_1*>(image), n, m->g.eps);
 }
 
 void Engine::attend(Layer& l, int T, bool xq_made, bool post_fused) {
@@ -87,12 +93,10 @@ void Engine::attend(Layer& l, int T, bool xq_made, bool post_fused) {
         kva, l.kv_a_norm, l.kv, pos_d, l.swa ? (int) ring : 0, 0, l.theta, g.eps, mr);
     mmvq(l.gate, xq, gt, T, s2);
     mmvq(l.q_a, xq, qa, T);
-    if (fz && g.q_lora % 256 == 0) {
-        hy4k::k_rms_q<<<T, hy4k::kThreads, 0, st>>>(qa, (int) g.q_lora, l.q_a_norm,
-                                                    reinterpret_cast<K::BlockQ8_1*>(qrq), (int) g.q_lora, g.eps);
+    if (fz) {
+        rms_rows(qa, l.q_a_norm, nullptr, qrq, (int) g.q_lora, T);
     } else {
-        hy4k::k_rms<<<T, hy4k::kThreads, 0, st>>>(qa, (int) g.q_lora, l.q_a_norm, qa, (int) g.q_lora, (int) g.q_lora,
-                                                  g.eps);
+        rms_rows(qa, l.q_a_norm, qa, nullptr, (int) g.q_lora, T);
         quant(qa, T, g.q_lora, qrq);
     }
     const int32_t* cells = cells_swa;
@@ -167,7 +171,7 @@ void Engine::attend(Layer& l, int T, bool xq_made, bool post_fused) {
         quant(o, T, (int64_t) H * g.v_head, oq);
     }
     mmvq(l.wo, oq, y, T);
-    if (!post_fused) hy4k::k_rms_inplace<<<T, hy4k::kThreads, 0, st>>>(y, l.post_attn, N, g.eps);
+    if (!post_fused) rms_rows(y, l.post_attn, y, nullptr, N, T);
     ph(7);
 }
 
@@ -202,7 +206,7 @@ void Engine::dense_ffn(Layer& l, int T) {
     hy4k::k_swiglu<<<blocks((int64_t) T * g.n_ff), hy4k::kThreads, 0, st>>>(fg, fu, fh, (int64_t) T * g.n_ff);
     quant(fh, T, g.n_ff, hq);
     mmvq(l.f_down, hq, y, T);
-    hy4k::k_rms_inplace<<<T, hy4k::kThreads, 0, st>>>(y, l.post_ffw, N, g.eps);
+    rms_rows(y, l.post_ffw, y, nullptr, N, T);
     hc_post(T);
 }
 
@@ -249,7 +253,7 @@ void Engine::moe_end(Layer& l, int T) {
     const bool post_fused = fuse && trace < 3;
     moe_out(l, T, post_fused);
     if (post_fused)   // y + the shared expert's, the FFN's norm and iHC's post in one
-        hy4k::k_rms_post<<<dim3(blocks(m->g.n_embd), T), hy4k::kThreads, 0, st>>>(
+        hy4k::k_rms_post<<<dim3(row_blocks(m->g.n_embd), T), hy4k::kRowThreads, 0, st>>>(
             y, sy, l.post_ffw, X, post, (int) m->g.hc, (int) m->g.n_embd, m->g.eps);
     else hc_post(T);
 }
@@ -258,10 +262,10 @@ bool Engine::hc_pre(const float* fn, const float* scale, const float* base, int 
                     const float* wn, int T, bool with_q) {
     const auto& g = m->g;
     const int N = (int) g.n_embd, hc = (int) g.hc;
-    const bool fq = with_q && fuse_pre && wn != nullptr && N % 256 == 0;
+    const bool fq = with_q && fuse && wn != nullptr;
     hy4k::k_hc_pre1<<<dim3(hy4k::kHcSlices, T), hy4k::kThreads, 0, st>>>(X, fn, hc * N, m_mix, hc_part);
-    hy4k::k_hc_pre2<<<T, hy4k::kThreads, 0, st>>>(X, hc_part, scale, base, hc, N, m_mix, g.eps, g.hc_eps, mag, post_out,
-                                                  xh, wn, xn, g.eps, fq ? (void*) xq : nullptr);
+    hy4k::k_hc_pre2<<<T, hy4k::kRowThreads, 0, st>>>(X, hc_part, scale, base, hc, N, m_mix, g.eps, g.hc_eps, mag,
+                                                     post_out, xh, wn, xn, g.eps, fq ? (void*) xq : nullptr);
     return fq;
 }
 
@@ -295,7 +299,7 @@ void Engine::moe_out(Layer& l, int T, bool post_fused) {
     mmvq(l.r_up, moeq, y, T);
     if (post_fused) return;
     hy4k::k_add<<<blocks((int64_t) T * N), hy4k::kThreads, 0, st>>>(y, sy, (int64_t) T * N);
-    hy4k::k_rms_inplace<<<T, hy4k::kThreads, 0, st>>>(y, l.post_ffw, N, g.eps);
+    rms_rows(y, l.post_ffw, y, nullptr, N, T);
 }
 
 void Engine::mtp_forward(const int32_t* toks, const int32_t* src, int T, int64_t p0, bool drafting) {
@@ -313,25 +317,24 @@ void Engine::mtp_forward(const int32_t* toks, const int32_t* src, int T, int64_t
     CK(cudaMemcpyAsync(mtp_src, h_src, (size_t) T * 4, cudaMemcpyHostToDevice, st));
     hy4k::k_gather_states<<<T, hy4k::kThreads, 0, st>>>(hring, mtp_h, mtp_src, mtp_hs, N);
     K::iq_embed_rows(m->embd_type, m->embd, m->embd_row, g.n_vocab, tok_d, T, N, emb, st);
-    hy4k::k_rms<<<T, hy4k::kThreads, 0, st>>>(emb, N, m->mtp_enorm, mtp_cat, 2 * N, N, g.eps);
-    hy4k::k_rms<<<T, hy4k::kThreads, 0, st>>>(mtp_hs, N, m->mtp_hnorm, mtp_cat + N, 2 * N, N, g.eps);
+    rms_rows(emb, m->mtp_enorm, mtp_cat, nullptr, N, T, 2 * N);
+    rms_rows(mtp_hs, m->mtp_hnorm, mtp_cat + N, nullptr, N, T, 2 * N);
     quant(mtp_cat, T, 2 * N, mtp_catq);
     mmvq(m->eh_proj, mtp_catq, mtp_x, T);
-    hy4k::k_rms<<<T, hy4k::kThreads, 0, st>>>(mtp_x, N, l.attn_norm, xn, N, N, g.eps);
-    attend(l, T);
+    rms_rows(mtp_x, l.attn_norm, xn, xq, N, T);
+    attend(l, T, /*xq_made=*/true);
     if (!drafting) return;
     // the last row on: the residual, the FFN
     float* xl = mtp_x + (size_t) (T - 1) * N;
     hy4k::k_add<<<blocks(N), hy4k::kThreads, 0, st>>>(xl, y + (size_t) (T - 1) * N, N);
-    hy4k::k_rms<<<1, hy4k::kThreads, 0, st>>>(xl, N, l.ffn_norm, xn, N, N, g.eps);
-    quant(xn, 1, N, xq);
+    rms_rows(xl, l.ffn_norm, xn, xq, N, 1);
     ev_moe = ev_mtp;
     moe_front(l, 1);
     cpu_part(l, 1);
     ev_moe = ev;
     moe_out(l, 1);
     hy4k::k_add<<<blocks(N), hy4k::kThreads, 0, st>>>(xl, y, N);
-    hy4k::k_rms<<<1, hy4k::kThreads, 0, st>>>(xl, N, m->mtp_shnorm, mtp_h, N, N, g.eps);
+    rms_rows(xl, m->mtp_shnorm, mtp_h, nullptr, N, 1);
 }
 
 void Engine::dfly_block(int W, bool dump) {
@@ -348,9 +351,9 @@ void Engine::dfly_block(int W, bool dump) {
         dfly_dump_emb.resize((size_t) W * N);
         CK(cudaMemcpyAsync(dfly_dump_emb.data(), dfly_h, dfly_dump_emb.size() * 4, cudaMemcpyDeviceToHost, st));
     }
-    hy4k::k_rms<<<1, hy4k::kThreads, 0, st>>>(dfly_h, N, d.enorm, dfly_cat, 2 * N, N, g.eps);
+    rms_rows(dfly_h, d.enorm, dfly_cat, nullptr, N, 1);
     hy4k::k_ring_row<<<blocks(N), hy4k::kThreads, 0, st>>>(hring, dfly_prm_d, dfly_ring, N);
-    hy4k::k_rms<<<1, hy4k::kThreads, 0, st>>>(dfly_ring, N, d.hnorm, dfly_cat + N, 2 * N, N, g.eps);
+    rms_rows(dfly_ring, d.hnorm, dfly_cat + N, nullptr, N, 1);
     quant(dfly_cat, 1, 2 * N, dfly_catq);
     mmvq(d.eh_proj, dfly_catq, dfly_d, 1);
     hy4k::k_gated_add<<<blocks(N), hy4k::kThreads, 0, st>>>(dfly_h, d.fgate, dfly_d, N);
@@ -360,11 +363,10 @@ void Engine::dfly_block(int W, bool dump) {
         Layer& l = m->dfly.layers[i];
         if (i > 0) hy4k::k_add<<<blocks(WN), hy4k::kThreads, 0, st>>>(dfly_h, dfly_res, WN);
         CK(cudaMemcpyAsync(dfly_res, dfly_h, (size_t) WN * 4, cudaMemcpyDeviceToDevice, st));
-        hy4k::k_rms<<<W, hy4k::kThreads, 0, st>>>(dfly_h, N, l.attn_norm, xn, N, N, g.eps);
-        attend(l, W);
+        rms_rows(dfly_h, l.attn_norm, xn, xq, N, W);
+        attend(l, W, /*xq_made=*/true);
         hy4k::k_add<<<blocks(WN), hy4k::kThreads, 0, st>>>(dfly_res, y, WN);
-        hy4k::k_rms<<<W, hy4k::kThreads, 0, st>>>(dfly_res, N, l.ffn_norm, xn, N, N, g.eps);
-        quant(xn, W, N, xq);
+        rms_rows(dfly_res, l.ffn_norm, xn, xq, N, W);
         const int F = l.f_gate.n_out;
         mmvq(l.f_gate, xq, fg, W);
         mmvq(l.f_up, xq, fu, W);
@@ -373,7 +375,7 @@ void Engine::dfly_block(int W, bool dump) {
         mmvq(l.f_down, hq, dfly_h, W);
     }
     hy4k::k_add<<<blocks(WN), hy4k::kThreads, 0, st>>>(dfly_h, dfly_res, WN);
-    hy4k::k_rms<<<W, hy4k::kThreads, 0, st>>>(dfly_h, N, d.norm, dfly_out, N, N, g.eps);
+    rms_rows(dfly_h, d.norm, dfly_out, nullptr, N, W);
 }
 
 std::vector<int32_t> Engine::dfly_draft(int32_t bonus, int64_t anchor, int n) {
@@ -414,8 +416,8 @@ std::vector<int32_t> Engine::dfly_draft(int32_t bonus, int64_t anchor, int n) {
             CK(cudaMemcpyAsync(tok_d, h_tok, 4, cudaMemcpyHostToDevice, st));
         }
         K::iq_embed_rows(m->embd_type, m->embd, m->embd_row, g.n_vocab, tok_d, 1, N, emb, st);
-        hy4k::k_rms<<<1, hy4k::kThreads, 0, st>>>(hk, N, d.hc_hnorm, dfly_cat, 2 * N, N, g.eps);
-        hy4k::k_rms<<<1, hy4k::kThreads, 0, st>>>(emb, N, d.hc_enorm, dfly_cat + N, 2 * N, N, g.eps);
+        rms_rows(hk, d.hc_hnorm, dfly_cat, nullptr, N, 1);
+        rms_rows(emb, d.hc_enorm, dfly_cat + N, nullptr, N, 1);
         quant(dfly_cat, 1, 2 * N, dfly_catq);
         const int F = d.hc_gate.n_out;
         mmvq(d.hc_gate, dfly_catq, fg, 1);
@@ -876,7 +878,7 @@ void Prompt::attend(Layer& l, int T, int64_t p0) {
         q8(qg, T, (int64_t) kG * g.v_head, oq + (size_t) h0 * g.v_head / 128 * T * kQ8Block);
     }
     dense(l.wo, oq, T, y);
-    hy4k::k_rms_inplace<<<T, hy4k::kThreads, 0, st>>>(y, l.post_attn, N, g.eps);
+    hy4k::k_rms<<<T, hy4k::kThreads, 0, st>>>(y, N, l.post_attn, y, N, N, g.eps);
 }
 
 void Prompt::indexer(Layer& l, int T, int64_t p0) {
@@ -929,7 +931,7 @@ void Prompt::dense_ffn(Layer& l, int T) {
         q8(fh, n, FF, subq);
         dense(l.f_down, subq, n, y + (size_t) r0 * N);
     }
-    hy4k::k_rms_inplace<<<T, hy4k::kThreads, 0, st>>>(y, l.post_ffw, N, g.eps);
+    hy4k::k_rms<<<T, hy4k::kThreads, 0, st>>>(y, N, l.post_ffw, y, N, N, g.eps);
     hy4k::k_hc_post<<<dim3(1, T), hy4k::kThreads, 0, st>>>(Xc, y, postc, hc, N);
 }
 
@@ -1052,7 +1054,7 @@ void Prompt::finish_moe(Layer& l, int T, int r0, int hf) {
     q8(acc, T, Ld, mq);
     dense(l.r_up, mq, T, yr);
     hy4k::k_add<<<blocks((int64_t) T * N), hy4k::kThreads, 0, st>>>(yr, sy + (size_t) r0 * N, (int64_t) T * N);
-    hy4k::k_rms_inplace<<<T, hy4k::kThreads, 0, st>>>(yr, l.post_ffw, N, g.eps);
+    hy4k::k_rms<<<T, hy4k::kThreads, 0, st>>>(yr, N, l.post_ffw, yr, N, N, g.eps);
     hy4k::k_hc_post<<<dim3(1, T), hy4k::kThreads, 0, st>>>(X + (size_t) r0 * hc * N, yr, post + (size_t) r0 * hc, hc,
                                                            N);
 }

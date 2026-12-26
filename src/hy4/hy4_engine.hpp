@@ -450,8 +450,6 @@ struct Engine {
         const char* v = std::getenv("LAMINA_HY4_FUSE");
         return v == nullptr || std::atoi(v) != 0;
     }();
-    // the pre-mix's second pass quantizing xn too: its one block a row made it slower (an A/B, off)
-    bool fuse_pre = std::getenv("LAMINA_HY4_FUSE_PRE") != nullptr;
     cudaEvent_t ev_fork = nullptr, ev_j1 = nullptr, ev_j2 = nullptr, ev_q = nullptr;
     bool br_on() const { return branches && sb1 != nullptr && trace < 3; }
     void fork(cudaStream_t a, cudaStream_t b = nullptr);
@@ -498,6 +496,12 @@ struct Engine {
 
     /// Engram, the attention, and the FFN's input (xn, its q8_1 rows in xq; iHC's post weights in `post`)
     void front(Layer& l, int T);
+
+    /// The wide row kernels' blocks a row of n values
+    static unsigned row_blocks(int64_t n) { return (unsigned) ((n + hy4k::kRowThreads - 1) / hy4k::kRowThreads); }
+    /// out = rms(x) * w over a window's `rows` rows of n (out may be x, its rows ld apart, 0: n) and with `q` their
+    /// q8_1 rows (out null: those alone)
+    void rms_rows(const float* x, const float* w, float* out, uint8_t* image, int n, int rows, int ld = 0);
 
     /// A layer's attention over T rows: its input normed in xn, its output (wo, the post-attention norm) in y
     /// `xq_made`: xn's q8_1 rows are in xq already; `post_fused`: y left before the post-attention norm (the caller's

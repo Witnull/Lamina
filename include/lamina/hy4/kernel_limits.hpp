@@ -7,6 +7,7 @@
 #include "lamina/hy4/geometry.hpp"
 #include "lamina/hy4/kernel_sizes.hpp"
 
+#include <algorithm>
 #include <string>
 
 namespace lamina::hy4 {
@@ -31,6 +32,9 @@ inline std::string kernel_limits(const Geometry& g) {
     for (int64_t h : g.n_head)
         if (h % k::kHeadGroup != 0)
             return no("a layer of " + to_string(h) + " heads", "whole groups of " + to_string(k::kHeadGroup));
+    if (std::max(g.n_embd, g.q_lora) > k::kEmbdMax || g.n_embd % kQ8Values != 0 || g.q_lora % kQ8Values != 0)
+        return no("a hidden width of " + to_string(g.n_embd) + " with a query latent of " + to_string(g.q_lora),
+                  "whole " + to_string(kQ8Values) + "s of values, at most " + to_string(k::kEmbdMax));
     if (g.hc > k::kHcMax) return no(to_string(g.hc) + " hyper-connection streams", "at most " + to_string(k::kHcMax));
     if (g.n_expert > k::kExpertMax || g.top_k > k::kPicksMax)
         return no(to_string(g.n_expert) + " experts a layer, " + to_string(g.top_k) + " a token",
