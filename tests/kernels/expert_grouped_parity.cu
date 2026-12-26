@@ -723,7 +723,8 @@ int main(int argc, char** argv) {
             });
         }
         for (const auto& [gu, dn] : pairs) {
-            lamina::kernels::NativeExpertLayout L = lamina::kernels::native_expert_layout(gu, dn, H, FF);
+            lamina::kernels::NativeExpertLayout L =
+                lamina::kernels::native_expert_layout(gu, dn, H, FF, lamina::GgmlType::Q8_1, lamina::GgmlType::Q8_1);
             if (lamina::is_trellis(gu)) L.had_block = 128;
             const size_t stride = (L.bytes + 255) & ~(size_t) 255;
             uint8_t* arena = make_arena(L, stride, gu * 100 + dn);

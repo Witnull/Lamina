@@ -27,11 +27,6 @@ struct PlanLayout {
           bytes(((size_t) ptr * 4 + (size_t) (2 * cap + 3) * 8 + 15) & ~(size_t) 15) {}
 };
 
-// a token's gate/up activation row: Q8_K's or q8_1's
-int64_t act_row_bytes(int act, int64_t n_embd) {
-    return act == GgmlType::Q8_K ? (n_embd / 256) * kQ8KBytes : (n_embd / 32) * kQ8_1Bytes;
-}
-
 // the group counts the grouped kernels' grids are sized for: 1, 2, 3, then each twice the one two before (4, 6, 8,
 // 12, ...), the last `cap` (a layer's share has at most an entry a group)
 std::vector<int> bucket_sizes(int cap) {
@@ -67,10 +62,11 @@ bool TierGpu::init(int device, int64_t n_embd, int64_t n_ff, int max_t, int64_t 
         return false;
     }
     // whole float4s: copy_from_mapped's unit (Q8_K's 730 words a token are not, for an odd max_t)
-    const size_t xb = ((size_t) max_t * (size_t) std::max(act_row_bytes(GgmlType::Q8_1, n_embd),
-                                                          act_row_bytes(GgmlType::Q8_K, n_embd)) +
-                       15) &
-                      ~(size_t) 15;
+    const size_t xb =
+        ((size_t) max_t * (size_t) std::max(lamina::kernels::native_expert_x_bytes(GgmlType::Q8_1, n_embd),
+                                            lamina::kernels::native_expert_x_bytes(GgmlType::Q8_K, n_embd)) +
+         15) &
+        ~(size_t) 15;
     const size_t ob = (size_t) cap_ * (size_t) n_embd * sizeof(float);
     const size_t pb = PlanLayout(cap_).bytes;
     const unsigned pm = cudaHostAllocPortable | cudaHostAllocMapped;
@@ -215,7 +211,7 @@ bool TierGpu::record_graph(const lamina::kernels::cpu::NativeFmt& f, int groups,
     const PlanLayout P(cap_);
     const auto* pi = d_plan_.as<const int32_t>();
     const auto* p64 = (const unsigned long long*) (pi + P.ptr);
-    const int64_t act_bytes = act_row_bytes(L.gu_act, n_embd_);
+    const int64_t act_bytes = lamina::kernels::native_expert_x_bytes(L.gu_act, n_embd_);
     const auto record = [&] {
         if (prep) {
             // one kernel copies the plan and the activations in (a copy node costs ~15 us on this link: one each
@@ -282,7 +278,7 @@ bool TierGpu::submit(int64_t layer, const uint8_t* x, int64_t x_stride, int n_to
     int ng[2] = {0, 0};
     fill_plan(share, out, flag, ring, ng);
     const auto& f = lay_->fmt[(size_t) layer];
-    const int64_t act_bytes = act_row_bytes(f.gpu_gu_act(), n_embd_);
+    const int64_t act_bytes = lamina::kernels::native_expert_x_bytes(f.gpu_gu_act(), n_embd_);
     for (int t = 0; t < n_tok; ++t)
         std::memcpy(x_.h + (size_t) t * act_bytes, x + (size_t) t * x_stride, (size_t) act_bytes);
     OnDevice scope(dev_);

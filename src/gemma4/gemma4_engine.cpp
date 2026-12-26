@@ -120,10 +120,6 @@ template <class Take> Engine::RowSizes Engine::row_buffers(int T, Take& take) {
         take(grp_ptr, ne + 1);
         take(grp_start, ne + 1);
     }
-    if (g.moe() && bf16_experts) {   // the BF16 experts' gate+up and GEGLU rows, a window's too
-        take(mq_gu, ne * 2 * (size_t) g.n_ff_exp);
-        take(mq_h, ne * (size_t) g.n_ff_exp);
-    }
     if (T <= kMaxT) return rs;
     // a prompt chunk's: the window layers' own K and V, the F16 and BF16 matrices' input, MMQ's images and the
     // experts' rows
@@ -145,10 +141,8 @@ template <class Take> Engine::RowSizes Engine::row_buffers(int T, Take& take) {
     take(ident, (size_t) rs.ident_rows);
     take(rinv, ne);
     if (bf16_experts) take(ex16, ne * std::max(N, FE));
-    else {
-        take(mq_gu, ne * 2 * FE);
-        take(mq_h, ne * FE);
-    }
+    take(mq_gu, ne * 2 * FE);
+    take(mq_h, ne * FE);
     take(mq_hq, MMQ::q8_bytes((int64_t) ne, (int64_t) FE));
     return rs;
 }
@@ -186,7 +180,8 @@ void card_buffers(Engine& e, const Widths& w) {
             CK(lamina::core::dmalloc(&e.pr.xq2, K::native_q8_1_bytes((int) w.in, kMaxT)));
             CK(lamina::core::dmalloc(&e.pr.xil2, K::native_q8_1_il_bytes((int) w.in, kMaxT)));
             e.n_groups = dzero<int32_t>(1);
-            CK(lamina::core::dmalloc(&e.escr, K::native_expert_scratch_bytes((int64_t) (kMaxT * Kp), g.n_ff_exp)));
+            CK(lamina::core::dmalloc(
+                &e.escr, K::native_expert_scratch_bytes((int64_t) (kMaxT * Kp), g.n_ff_exp, e.bf16_experts)));
         }
         if (e.use_mmq) e.pr.mctx = std::make_unique<MMQ::Context>();
         if (e.use_mmq && g.moe()) {

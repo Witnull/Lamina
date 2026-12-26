@@ -203,7 +203,8 @@ int run_dump(const char* path, int remote, ggml_type gt, ggml_type dt, int most)
     mmq::Context ctx;
     // the grouped kernel: a batch's blobs [gate | up | down] from the same weights, the rows as q8_1 blocks, a plan per
     // batch
-    const lamina::kernels::NativeExpertLayout L = lamina::kernels::native_expert_layout((int) gt, (int) dt, N, FF);
+    const lamina::kernels::NativeExpertLayout L = lamina::kernels::native_expert_layout(
+        (int) gt, (int) dt, N, FF, lamina::GgmlType::Q8_1, lamina::GgmlType::Q8_1);
     const size_t stride = (L.bytes + 255) & ~(size_t) 255;
     uint8_t* dblob;
     void *dx81, *dscr;

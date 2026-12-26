@@ -86,22 +86,6 @@ __global__ void f32_mmvf_multi_kernel(const float* __restrict__ x, const uint16_
                 if (r < rows && k < n_tok) (first ? y : y2)[(size_t) k * n + row0 + r] = acc[r][k];
 }
 
-/// `bf16_expert_mmvf`'s: entry blockIdx.y's kRows rows of its expert's matrix against its input row
-template <int BLOCK_SIZE>
-__global__ void bf16_expert_mmvf_kernel(const uint8_t* __restrict__ w, size_t stride, size_t off,
-                                        const int32_t* __restrict__ ids, const float* __restrict__ x, int per_row,
-                                        float* __restrict__ y, int n_in, int n_out) {
-    const int e = (int) blockIdx.y, row0 = (int) blockIdx.x * kRows, rows = min(kRows, n_out - row0);
-    if (ids[e] < 0) return;
-    const uint16_t* W = reinterpret_cast<const uint16_t*>(w + (size_t) ids[e] * stride + off) + (size_t) row0 * n_in;
-    float acc[kRows][1];
-    mmvf_multi_rows<BLOCK_SIZE, kRows, false, 1>(x + (size_t) (e / per_row) * n_in, W, n_in, 1, rows, acc);
-    if (threadIdx.x == 0)
-#pragma unroll
-        for (int r = 0; r < kRows; ++r)
-            if (r < rows) y[(size_t) e * n_out + row0 + r] = acc[r][0];
-}
-
 constexpr int64_t kMostInt = std::numeric_limits<int>::max();   // (the kernels' indices)
 
 /// A product's widths as the kernels take them: an even input width, outputs (of every matrix) within int
@@ -162,24 +146,6 @@ void bf16_gemv_fp32_mmvf(const float* x, const uint16_t* w, float* y, int64_t n_
 void bf16_gemv_fp32_mmvf_multi(const float* x, const uint16_t* w, float* y, int64_t n_in, int64_t n_out, int n_tok,
                                void* stream, const uint16_t* w2, float* y2, int64_t n_out2) {
     f32_mmvf_multi<false>("bf16_gemv_fp32_mmvf_multi", x, w, y, n_in, n_out, n_tok, stream, w2, y2, n_out2);
-}
-
-void bf16_expert_mmvf(const uint8_t* w, size_t stride, size_t off, const int32_t* ids, const float* x, int per_row,
-                      float* y, int64_t n_in, int64_t n_out, int n_ent, void* stream) {
-    constexpr const char* what = "bf16_expert_mmvf";
-    if (n_ent <= 0) return;
-    if (n_in <= 0 || (n_in & 1) != 0 || n_in > kMostInt || n_out <= 0 || n_out > kMostInt || per_row < 1 ||
-        stride % 4 != 0 || off % 4 != 0)
-        refuse("%s: positive even n_in, n_out, per_row and 4-byte strides", what);
-    if (w == nullptr || ids == nullptr || x == nullptr || y == nullptr || !aligned(w, 4))
-        refuse("%s: null or misaligned pointer", what);
-    const cudaStream_t st = (cudaStream_t) stream;
-    const dim3 grid((unsigned) ((n_out + kRows - 1) / kRows), (unsigned) n_ent);
-    with_count<1, kMmvfMostBlock / kWarpSize>(mmvf_block_size(n_in) / kWarpSize, [&](auto warps) {
-        constexpr int N = warps * kWarpSize;
-        bf16_expert_mmvf_kernel<N><<<grid, N, 0, st>>>(w, stride, off, ids, x, per_row, y, (int) n_in, (int) n_out);
-    });
-    check_launch(what);
 }
 
 void f16_gemv_fp32_mmvf_multi(const float* x, const uint16_t* w, float* y, int64_t n_in, int64_t n_out, int n_tok,

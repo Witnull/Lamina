@@ -175,7 +175,7 @@ struct Engine : Card,
     bool use_mmq = false;        // a prompt chunk's products on MMQ (every matrix's format and width takes it, on every
                                  // card), else the MMVQ's pieces
     bool float_mats = false;     // a matrix is F16 or BF16 (float_matrix): a prompt chunk's input rounded into pr.x16
-    bool bf16_experts = false;   // a layer's experts are BF16 (float activations: experts_rows, experts_gemm)
+    bool bf16_experts = false;   // a layer's experts are BF16 (float activations: their scratch, experts_gemm)
     int drafts = 0;              // drafts a window (0: none)
     lamina::core::RamOptions ram_opt;      // (set before init)
     lamina::core::RamExperts ram;          // the layers' experts in RAM (Layer::ex)
@@ -267,7 +267,6 @@ struct Engine : Card,
     void route_rows(const Layer& L, int li, int r0, int T);
     /// Their experts: grouped by expert on the native kernels
     void experts_rows(const Layer& L, int li, int r0, int T);
-    void bf16_rows(const Layer& L, int li, int r0, int T);
     /// A prompt chunk's router (its logits as one product), each row's picks, the entries sorted by expert (by its
     /// place where some are in RAM: RamExperts::plan_chunk); `to_host`: the bounds on the host, waited for
     struct Sorted {

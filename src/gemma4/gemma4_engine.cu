@@ -211,49 +211,27 @@ void Engine::experts_rows(const Layer& L, int li, int r0, int T) {
     const int N = (int) g.n_embd, Kp = (int) g.top_k, n_ent = T * Kp;
     const size_t at = (size_t) r0 * N;
     const bool split = ram.split(li);
-    if (L.gl.gu_type == lamina::GgmlType::BF16) bf16_rows(L, li, r0, T);
-    else {
-        quant(h2 + at, N, T);
-        const auto grouped = [&](const unsigned long long* blobs) {
-            K::native_expert_grouped(L.gl, blobs, grp_start, n_groups, ent_dst, ent_tok,
-                                     std::min<int64_t>(n_ent, g.n_expert), n_ent, pr.xq,
-                                     (int64_t) (N / 32) * lamina::kQ8_1Bytes, escr, erows, st);
-        };
-        if (split)
-            K::group_rank<true><<<1, K::kGroupRankEntries, 0, st>>>(
-                ids, n_ent, Kp, ram.slots(li), L.ex.card, L.ex.stride, grp_ptr, grp_start, n_groups, ent_dst, ent_tok);
-        else
-            K::group_rank<false><<<1, K::kGroupRankEntries, 0, st>>>(ids, n_ent, Kp, nullptr, L.ex.card, L.ex.stride,
-                                                                     grp_ptr, grp_start, n_groups, ent_dst, ent_tok);
-        grouped(grp_ptr);
-        if (split && !ram.cpu()) {   // those in RAM on the card too, their blobs into VRAM first
-            K::group_rank<true><<<1, K::kGroupRankEntries, 0, st>>>(ids, n_ent, Kp, ram.ram_cells(li), L.ex.ram,
-                                                                    L.ex.stride, grp_ptr, grp_start, n_groups, ent_dst,
-                                                                    ent_tok);
-            grouped(ram.stage(li, grp_ptr, n_groups));
-        }
+    const bool floats = L.gl.gu_act == lamina::GgmlType::F32;
+    if (!floats) quant(h2 + at, N, T);
+    const auto grouped = [&](const unsigned long long* blobs) {
+        K::native_expert_grouped(L.gl, blobs, grp_start, n_groups, ent_dst, ent_tok,
+                                 std::min<int64_t>(n_ent, g.n_expert), n_ent, floats ? (const void*) (h2 + at) : pr.xq,
+                                 K::native_expert_x_bytes(L.gl.gu_act, N), escr, erows, st);
+    };
+    if (split)
+        K::group_rank<true><<<1, K::kGroupRankEntries, 0, st>>>(ids, n_ent, Kp, ram.slots(li), L.ex.card, L.ex.stride,
+                                                                grp_ptr, grp_start, n_groups, ent_dst, ent_tok);
+    else
+        K::group_rank<false><<<1, K::kGroupRankEntries, 0, st>>>(ids, n_ent, Kp, nullptr, L.ex.card, L.ex.stride,
+                                                                 grp_ptr, grp_start, n_groups, ent_dst, ent_tok);
+    grouped(grp_ptr);
+    if (split && !ram.cpu()) {   // those in RAM on the card too, their blobs into VRAM first
+        K::group_rank<true><<<1, K::kGroupRankEntries, 0, st>>>(
+            ids, n_ent, Kp, ram.ram_cells(li), L.ex.ram, L.ex.stride, grp_ptr, grp_start, n_groups, ent_dst, ent_tok);
+        grouped(ram.stage(li, grp_ptr, n_groups));
     }
     if (split && ram.cpu()) ram.merge(li, ids, erows, T);
     g4k::k_combine<<<T, kRowThreads, 0, st>>>(erows, ewts, nullptr, Kp, moe + at, N);
-}
-
-void Engine::bf16_rows(const Layer& L, int li, int r0, int T) {   // float activations, as llama.cpp's MMVF reads them
-    const Geometry& g = m->g;
-    const int N = (int) g.n_embd, Kp = (int) g.top_k, FE = (int) g.n_ff_exp, n_ent = T * Kp;
-    const auto pass = [&](const uint8_t* blobs, const int32_t* cell) {   // (an entry's cell -1: another pass's)
-        K::bf16_expert_mmvf(blobs, L.ex.stride, 0, cell, h2 + (size_t) r0 * N, Kp, mq_gu, N, 2 * FE, n_ent, st);
-        g4k::k_geglu_rows<<<grid1((int64_t) n_ent * FE), kThreads, 0, st>>>(mq_gu, mq_h, n_ent, FE);
-        K::bf16_expert_mmvf(blobs, L.ex.stride, L.gl.down_off, cell, mq_h, 1, erows, FE, N, n_ent, st);
-    };
-    if (!ram.split(li)) {
-        pass(L.ex.card, ids);
-        return;
-    }
-    K::ram_lookup(ids, n_ent, ram.slots(li), ent_dst, st);
-    pass(L.ex.card, ent_dst);
-    if (ram.cpu()) return;
-    K::ram_lookup(ids, n_ent, ram.ram_cells(li), ent_dst, st);
-    pass(L.ex.ram, ent_dst);
 }
 
 Engine::Sorted Engine::route_sorted(const Layer& L, int li, int T, bool to_host) {

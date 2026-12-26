@@ -184,6 +184,11 @@ struct Model : MessageTokens {   // (the message tokens: inkling2_marks.hpp)
     }
 };
 
+/// Whether a layer's experts keep their hidden rows in floats (kernels::native_expert_floats)
+inline bool float_experts(const Model& m) {
+    return std::any_of(m.layers.begin(), m.layers.end(), [](const Layer& L) { return L.gl.d_act == GgmlType::F32; });
+}
+
 /// What a start asks of the loader beside the file
 struct LoadOpts {
     int threads = 8;

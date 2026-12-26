@@ -202,8 +202,10 @@ native_down_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t
 }
 
 // BF16 rows against float ones (NativeExpertLayout's F32 activations), each entry's sums the one-row MMVF's
-// (mmvf_multi.cuh), kFloatRows of h's columns or of the down rows a block
-constexpr int kFloatRows = 4;
+// (mmvf_multi.cuh), kFloatRows of h's columns or of the down rows a block, the weights read once for up to
+// kFloatEntries entries
+constexpr int kFloatRows = 4, kFloatEntries = 4;
+static_assert(kDownRows % kFloatRows == 0 && QK8_1 % kFloatRows == 0, "the layouts' rows in whole blocks");
 
 /// h in floats from BF16 gate and up rows: entry e's from row ent_tok[e] of xf [][n_embd]
 template <int BLOCK_SIZE>
@@ -212,18 +214,29 @@ __global__ void bf16_gus_kernel(const unsigned long long* __restrict__ grp_ptr, 
                                 const float* __restrict__ xf, NativeExpertLayout L, float* __restrict__ h) {
     const int g = blockIdx.y;
     if (g >= *n_groups) return;
-    const int col = (int) blockIdx.x * kFloatRows, n = (int) L.n_embd, rows = min(kFloatRows, (int) L.n_ff - col);
+    const int col = (int) blockIdx.x * kFloatRows, n = (int) L.n_embd;
     const uint8_t* wg = (const uint8_t*) grp_ptr[g] + (size_t) col * L.gu_row;
-    for (int e = grp_start[g]; e < grp_start[g + 1]; ++e) {
-        const float* x = xf + (size_t) ent_tok[e] * n;
-        float gate[kFloatRows][1], up[kFloatRows][1];
-        mmvf_multi_rows<BLOCK_SIZE, kFloatRows, false, 1>(x, (const uint16_t*) wg, n, 1, rows, gate);
-        mmvf_multi_rows<BLOCK_SIZE, kFloatRows, false, 1>(x, (const uint16_t*) (wg + L.up_off), n, 1, rows, up);
-        if (threadIdx.x == 0)
+    const float sc = blob_scale(grp_ptr[g], L, 0);
+    const int e1 = grp_start[g + 1];
+    for (int e = grp_start[g]; e < e1; e += kFloatEntries)
+        for_entries<kFloatEntries>(e1 - e, [&](auto n_entries) {
+            constexpr int NE = decltype(n_entries)::value;
+            constexpr int R = 2 * kFloatRows;   // the gate rows, then the up rows
+            float v[R][NE];
+            mmvf_rows_of<BLOCK_SIZE, R, false, NE>([&](int k) { return xf + (size_t) ent_tok[e + k] * n; },
+                                                   [&](int r) {
+                                                       const size_t part = r < kFloatRows ? 0 : L.up_off;
+                                                       return (const uint16_t*) (wg + part +
+                                                                                 (size_t) (r % kFloatRows) * L.gu_row);
+                                                   },
+                                                   n, NE, R, v);
+            if (threadIdx.x == 0)
 #pragma unroll
-            for (int r = 0; r < kFloatRows; ++r)
-                if (r < rows) h[(size_t) e * L.n_ff + col + r] = swiglu_clamped(gate[r][0], up[r][0], L.swiglu_limit);
-    }
+                for (int k = 0; k < NE; ++k)
+#pragma unroll
+                    for (int r = 0; r < kFloatRows; ++r)
+                        h[(size_t) (e + k) * L.n_ff + col + r] = expert_act(v[r][k] * sc, v[kFloatRows + r][k] * sc, L);
+        });
 }
 
 /// The BF16 down rows of h in floats
@@ -233,16 +246,22 @@ __global__ void bf16_down_kernel(const unsigned long long* __restrict__ grp_ptr,
                                  const float* __restrict__ h, NativeExpertLayout L, float* __restrict__ out) {
     const int g = blockIdx.y;
     if (g >= *n_groups) return;
-    const int row = (int) blockIdx.x * kFloatRows, rows = min(kFloatRows, (int) L.n_embd - row);
+    const int row = (int) blockIdx.x * kFloatRows;
     const uint16_t* w = (const uint16_t*) ((const uint8_t*) grp_ptr[g] + L.down_off + (size_t) row * L.d_row);
-    for (int e = grp_start[g]; e < grp_start[g + 1]; ++e) {
-        float v[kFloatRows][1];
-        mmvf_multi_rows<BLOCK_SIZE, kFloatRows, false, 1>(h + (size_t) e * L.n_ff, w, (int) L.n_ff, 1, rows, v);
-        if (threadIdx.x == 0)
+    const float sc = blob_scale(grp_ptr[g], L, 1);
+    const int e1 = grp_start[g + 1], n = (int) L.n_ff;
+    for (int e = grp_start[g]; e < e1; e += kFloatEntries)
+        for_entries<kFloatEntries>(e1 - e, [&](auto n_entries) {
+            constexpr int NE = decltype(n_entries)::value;
+            float v[kFloatRows][NE];
+            mmvf_multi_rows<BLOCK_SIZE, kFloatRows, false, NE>(h + (size_t) e * n, w, n, NE, kFloatRows, v);
+            if (threadIdx.x == 0)
 #pragma unroll
-            for (int r = 0; r < kFloatRows; ++r)
-                if (r < rows) out[(size_t) ent_dst[e] * L.n_embd + row + r] = v[r][0];
-    }
+                for (int k = 0; k < NE; ++k)
+#pragma unroll
+                    for (int r = 0; r < kFloatRows; ++r)
+                        out[(size_t) ent_dst[e + k] * L.n_embd + row + r] = v[r][k] * sc;
+        });
 }
 
 /// an RTX 50 or later
@@ -914,19 +933,16 @@ bool native_expert_floats(int gu_type, int d_type) noexcept {
     return d_type == GgmlType::BF16 && (gu_type == GgmlType::BF16 || gu_type == GgmlType::Q8_0);
 }
 
-NativeExpertLayout native_expert_float_layout(int gu_type, int d_type, int64_t n_embd, int64_t n_ff) {
-    return native_expert_layout(gu_type, d_type, n_embd, n_ff, float_act(gu_type), GgmlType::F32);
-}
-
 NativeExpertLayout native_expert_layout(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, int gu_act, int d_act) {
     NativeExpertLayout L;
     L.gu_type = gu_type;
     L.d_type = d_type;
-    // A negative activation type is q8_1, the GPU's own activations: Hy4-flash's, Inkling 2's, the qwen35 path's, the
-    // draft layer's and the file check's layouts. The Flash-Next paths pass the CPU pool's types (NativeFmt's gu_act,
-    // d_act), which --expert-math sets for the same weight types: not inferred from them here.
-    if (gu_act < 0) gu_act = GgmlType::Q8_1;
-    if (d_act < 0) d_act = GgmlType::Q8_1;
+    // A negative activation type is the GPU's own, q8_1 or floats (native_expert_floats): Hy4-flash's, Inkling 2's, the
+    // qwen35 path's, the draft layer's and the file check's layouts. The Flash-Next paths pass the CPU pool's types
+    // (NativeFmt's gu_act, d_act), which --expert-math sets for the same weight types: not inferred from them here.
+    const bool floats = d_act < 0 && native_expert_floats(gu_type, d_type);
+    if (gu_act < 0) gu_act = floats ? float_act(gu_type) : (int) GgmlType::Q8_1;
+    if (d_act < 0) d_act = floats ? GgmlType::F32 : GgmlType::Q8_1;
     L.gu_act = gu_act;
     L.d_act = d_act;
     L.n_embd = n_embd;
@@ -979,7 +995,8 @@ struct Grouped {
         // the activations: q8_1 throughout, or a pair of --expert-math exact's kernels (SwiGLU, no per-expert scales)
         const bool q8_1 = L.gu_act == GgmlType::Q8_1 && L.d_act == GgmlType::Q8_1;
         if (L.d_act == GgmlType::F32) {
-            if (!native_expert_floats(L.gu_type, L.d_type) || L.gu_act != float_act(L.gu_type) || !plain() || L.x_il)
+            if (!native_expert_floats(L.gu_type, L.d_type) || L.gu_act != float_act(L.gu_type) ||
+                L.act == ExpertAct::relu2 || L.x_il)
                 refuse("native_expert_grouped: float activations %d over types %d / %d (act %d) have no kernels",
                        L.gu_act, L.gu_type, L.d_type, (int) L.act);
         } else if (!q8_1 && (!native_expert_exact_supported(L.gu_type, L.d_type, L.gu_act, L.d_act) || !plain())) {
@@ -992,7 +1009,7 @@ struct Grouped {
         }
         // the Q8_1 kernels read their rows unpadded (n_embd / 32 blocks of 36 bytes); only the Q8_K ones take x_stride
         if (L.gu_act == GgmlType::F32) {
-            if (x_stride != L.n_embd * (int64_t) sizeof(float))
+            if (x_stride != native_expert_x_bytes(L.gu_act, L.n_embd))
                 refuse("native_expert_grouped: float rows of %lld bytes, the kernels read %lld", (long long) x_stride,
                        (long long) (L.n_embd * (int64_t) sizeof(float)));
         } else if (L.gu_act != GgmlType::Q8_K && x_stride != (L.n_embd / 32) * kQ8_1Bytes) {
@@ -1011,7 +1028,7 @@ struct Grouped {
     }
     /// The launch of a float kernel over `rows` rows of `width` values, kFloatRows a block: f(threads, grid)
     template <class F> void floats(int64_t width, int64_t rows, F&& f) const {
-        const dim3 grid((unsigned) ((rows + kFloatRows - 1) / kFloatRows), (unsigned) cap_groups);
+        const dim3 grid((unsigned) (rows / kFloatRows), (unsigned) cap_groups);
         with_count<1, kMmvfMostBlock / kWarpSize>(mmvf_block_size(width) / kWarpSize, [&](auto warps) {
             f(std::integral_constant<int, decltype(warps)::value * kWarpSize>{}, grid);
         });

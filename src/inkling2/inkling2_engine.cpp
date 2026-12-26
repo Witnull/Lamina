@@ -172,7 +172,7 @@ void Engine::make_rows(Rows& R, int cap, bool batch) {
         R.n_miss = dzero<int32_t>(1);
         R.ent_dst = dzero<int32_t>(n_ent);
         R.ent_tok = dzero<int32_t>(n_ent);
-        R.scratch = dzero<uint8_t>(K::native_expert_scratch_bytes((int64_t) n_ent, g.n_ff));
+        R.scratch = dzero<uint8_t>(K::native_expert_scratch_bytes((int64_t) n_ent, g.n_ff, float_experts(*m)));
         return;
     }
     for (int lay = 0; lay < 3; ++lay) {
@@ -696,8 +696,8 @@ void Engine::make_ram_experts() {
     for (const Layer& L : m->layers)
         for (size_t x = 0; x < L.blob_h.size(); ++x) xbytes += L.blob_h[x] != nullptr ? L.stride : 0;
     const size_t xneed = xbytes + kWeightPad + (size_t) n_ent * (N * 8 + 64) +
-                         K::native_expert_scratch_bytes((int64_t) n_ent, g.n_ff) + (size_t) kMaxT * N * 5 +
-                         (256ull << 20);
+                         K::native_expert_scratch_bytes((int64_t) n_ent, g.n_ff, float_experts(*m)) +
+                         (size_t) kMaxT * N * 5 + (256ull << 20);
     size_t xfree = 0, xtotal = 0;
     if (expert_gpu >= 0) {
         const OnDevice dv(expert_gpu);
@@ -748,8 +748,10 @@ void Engine::make_ram_experts() {
         CK(cudaHostGetDevicePointer((void**) &moe_d, moe_h, 0));
         xc->nrm_d = (const float*) (moe_d + n_ent);
         CK(cudaHostGetDevicePointer((void**) &xc->rows_d, rows_h, 0));
-        xc->xq_d = dzero<uint8_t>((size_t) kMaxT * (N / 32) * kQ8_1Bytes);
-        xc->scratch = dzero<uint8_t>(K::native_expert_scratch_bytes((int64_t) n_ent, g.n_ff));
+        const bool floats = float_experts(*m);
+        xc->x_d = dzero<uint8_t>((size_t) kMaxT *
+                                 (size_t) K::native_expert_x_bytes(floats ? GgmlType::F32 : GgmlType::Q8_1, N));
+        xc->scratch = dzero<uint8_t>(K::native_expert_scratch_bytes((int64_t) n_ent, g.n_ff, floats));
         std::fprintf(stderr,
                      "lamina: the RAM experts' copies on GPU %d too: %.2f GiB, a decode forward's entries without "
                      "a slot computed there\n",

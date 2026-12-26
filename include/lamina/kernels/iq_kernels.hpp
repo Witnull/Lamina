@@ -60,7 +60,7 @@ void iq_dequant_experts_f16(int gu_type, int d_type, const uint8_t* const* blobs
 struct NativeExpertLayout {
     int gu_type = -1, d_type = -1;
     int gu_act = GgmlType::Q8_1, d_act = GgmlType::Q8_1;   // ggml vec_dot activation types, or F32: float rows
-                                                           // against BF16 ones (native_expert_float_layout)
+                                                           // against BF16 ones (native_expert_floats)
     bool q5k_fma = true;   // exact Q5_K dots: the mins' sum as one FMA (cpu::NativeFmt::q5k_fma)
     uint8_t q5k_fma_pad[7] = {};
     int64_t n_embd = 0, n_ff = 0;
@@ -87,13 +87,19 @@ static_assert(sizeof(NativeExpertLayout) == 6 * sizeof(int) + 3 * sizeof(float) 
 /// at Inkling 2 Mini's shape): a caller sets `x_il` and writes its q8_1 blocks in that order; the rows are the same
 /// to the bit as with plain blocks.
 bool native_expert_il(const NativeExpertLayout& L);
+/// An expert's layout of these types.  The activations not given are the GPU's: floats where native_expert_floats, else
+/// q8_1
 NativeExpertLayout native_expert_layout(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, int gu_act = -1,
                                         int d_act = -1);
 /// Whether native_expert_grouped has kernels that keep the hidden rows in floats for BF16 down rows, as llama.cpp's
 /// CUDA products read them: behind gate and up rows in BF16, which read float inputs too, or in Q8_0, which read q8_1
 bool native_expert_floats(int gu_type, int d_type) noexcept;
-/// native_expert_layout with those activations
-NativeExpertLayout native_expert_float_layout(int gu_type, int d_type, int64_t n_embd, int64_t n_ff);
+/// Bytes of a token's input row in the activation type `gu_act` (Q8_K, F32, else q8_1)
+inline int64_t native_expert_x_bytes(int gu_act, int64_t n_embd) {
+    if (gu_act == GgmlType::F32) return n_embd * (int64_t) sizeof(float);
+    if (gu_act == GgmlType::Q8_K) return n_embd / kQ8KValues * (int64_t) kQ8KBytes;
+    return n_embd / kQ8Values * (int64_t) kQ8_1Bytes;
+}
 /// `L` for an expert without gate rows, its blob [up rows | down rows] (ExpertAct::relu2: the up rows where the
 /// gate's were, up_off 0, which the gate/up kernels read as one matrix)
 inline NativeExpertLayout ungated_layout(NativeExpertLayout L) {

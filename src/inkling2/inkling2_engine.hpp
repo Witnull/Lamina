@@ -556,10 +556,10 @@ struct Engine : CardState {
                                    // entries without a slot, a chunk's first routed id)
     float* rows_h = nullptr;       // pinned: the CPU's rows, packed
     // The card of the RAM experts (--expert-gpu N, a CUDA ordinal): every expert's RAM copy in its VRAM too, a decode
-    // forward's entries without a slot computed there - the routing's groups, the rows sent over and rounded to q8_1 -
-    // in place of the CPU's, that card reading the rows from moe_h and writing its rows into rows_h through the
-    // mapping; this card copies them behind that card's event.  Prompt chunks keep the CPU and the uploads.  A main RTX
-    // 3090 with 6 GiB of experts, the other RTX 3090 that card: 600 tokens along the thinking text with the
+    // forward's entries without a slot computed there - the routing's groups, the rows sent over, rounded to q8_1 but
+    // for BF16 experts - in place of the CPU's, that card reading the rows from moe_h and writing its rows into rows_h
+    // through the mapping; this card copies them behind that card's event.  Prompt chunks keep the CPU and the uploads.
+    // A main RTX 3090 with 6 GiB of experts, the other RTX 3090 that card: 600 tokens along the thinking text with the
     // drafter 95.7 / 96.1 -> 135.8 / 136.6 tok/s, a token at a time the same.
     struct XCard {
         int dev = -1;
@@ -569,8 +569,8 @@ struct Engine : CardState {
         unsigned long long *ptr_h = nullptr, *ptr_d = nullptr;
         int32_t *tab_h = nullptr, *tab_d = nullptr;   // the groups' starts, their count, the entries' rows and tokens
         const float* nrm_d = nullptr;                 // moe_h's rows on that card (a pinned buffer: the mapping)
-        void *xq_d = nullptr, *scratch = nullptr;
-        float* rows_d = nullptr;   // rows_h on that card
+        void *x_d = nullptr, *scratch = nullptr;      // the experts' input rows, q8_1 or floats
+        float* rows_d = nullptr;                      // rows_h on that card
     };
     std::unique_ptr<XCard> xc;
     int expert_gpu = -1;

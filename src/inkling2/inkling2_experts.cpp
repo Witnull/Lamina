@@ -2,6 +2,7 @@
 // card, the placement by heat and its moves, the CPU's entries, a chunk's uploads.
 #include "inkling2_engine.hpp"
 #include "lamina/core/device_memory.hpp"
+#include "lamina/kernels/mapped_copy.hpp"
 
 namespace lamina::inkling2 {
 
@@ -516,11 +517,13 @@ void Engine::moe_host(int v, int T) {
         const OnDevice dv(x.dev);
         CK(cudaMemcpyAsync(x.ptr_d, x.ptr_h, (size_t) ng * 8, cudaMemcpyHostToDevice, x.st));
         CK(cudaMemcpyAsync(x.tab_d, x.tab_h, (size_t) (ng + 2 + 2 * k) * 4, cudaMemcpyHostToDevice, x.st));
-        K::quantize_q8_1_rows(x.nrm_d, T, N, x.xq_d, x.st);
         K::NativeExpertLayout xl = L.gl;
         xl.x_il = false;
+        const int64_t x_bytes = K::native_expert_x_bytes(xl.gu_act, N);
+        if (xl.gu_act == GgmlType::F32) K::copy_from_mapped(x.x_d, x.nrm_d, (int64_t) T * N, x.st);
+        else K::quantize_q8_1_rows(x.nrm_d, T, N, x.x_d, x.st);
         K::native_expert_grouped(xl, x.ptr_d, x.tab_d, x.tab_d + ng + 1, x.tab_d + ng + 2, x.tab_d + ng + 2 + k, ng, k,
-                                 x.xq_d, (int64_t) (N / 32) * kQ8_1Bytes, x.scratch, x.rows_d, x.st);
+                                 x.x_d, x_bytes, x.scratch, x.rows_d, x.st);
         CK(cudaEventRecord(x.ev, x.st));
     } else {
         pool->run_native(L.fmt, jobs.data(), (int) jobs.size());

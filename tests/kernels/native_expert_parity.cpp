@@ -366,7 +366,8 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
         float* d_signs = f.had_d ? device_signs(f.d_signs, FF) : nullptr;
         auto run = [&](bool contract, std::vector<float>& out) {
             auto L = contract ? lamina::kernels::native_expert_layout(f.gu_type, f.d_type, H, FF, f.gu_act, f.d_act)
-                              : lamina::kernels::native_expert_layout(f.gu_type, f.d_type, H, FF);
+                              : lamina::kernels::native_expert_layout(f.gu_type, f.d_type, H, FF,
+                                                                      lamina::GgmlType::Q8_1, lamina::GgmlType::Q8_1);
             L.q5k_fma = f.q5k_fma;
             if (f.had_d) {
                 L.had_block = f.had_block;
@@ -437,10 +438,10 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
             cudaFree(dact);
         }
         if (floats) {
-            const auto L = lamina::kernels::native_expert_float_layout(f.gu_type, f.d_type, H, FF);
+            const auto L = lamina::kernels::native_expert_layout(f.gu_type, f.d_type, H, FF);
             const bool x_floats = L.gu_act == lamina::GgmlType::F32;
             lamina::kernels::quantize_q8_1_rows((const float*) dx, NT, H, dxq, s);
-            const int64_t xstride = x_floats ? H * 4 : (H / 32) * 36;
+            const int64_t xstride = lamina::kernels::native_expert_x_bytes(L.gu_act, H);
             const auto rows = [&](int first, int n) {   // the entries [first, first + n) as one group
                 const int32_t bounds[2] = {0, n};
                 cudaMemcpy(dstart, bounds, 8, cudaMemcpyHostToDevice);

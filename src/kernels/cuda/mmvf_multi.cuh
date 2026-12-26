@@ -46,9 +46,10 @@ template <bool F16> __device__ __forceinline__ float2 mmvf_pair(uint32_t w) {
 // has fewer) and R consecutive weight rows of one matrix (the first `rows` of them real; BF16, or F16 halves): each
 // pair's inputs are loaded once for the R rows, each thread walks the same pairs in the same order for every activation
 // row, and each row is reduced exactly as the single-row kernel reduces it; thread 0 ends with acc[r][0 .. n_tok).
-template <int BLOCK_SIZE, int R, bool F16 = false, int MT = kMmvfMaxRows>
-__device__ __forceinline__ void mmvf_multi_rows(const float* __restrict__ x, const uint16_t* __restrict__ row0,
-                                                int n_in, int n_tok, int rows, float (&acc)[R][MT]) {
+// `x_of(k)`: activation row k, `w_of(r)`: weight row r.
+template <int BLOCK_SIZE, int R, bool F16, int MT, class RowOf, class WeightOf>
+__device__ __forceinline__ void mmvf_rows_of(RowOf&& x_of, WeightOf&& w_of, int n_in, int n_tok, int rows,
+                                             float (&acc)[R][MT]) {
     const int t = threadIdx.x;
     __shared__ float partials[R][MT][32];
     if constexpr (BLOCK_SIZE > 32) {
@@ -67,7 +68,7 @@ __device__ __forceinline__ void mmvf_multi_rows(const float* __restrict__ x, con
         float w0[R], w1[R];
 #pragma unroll
         for (int r = 0; r < R; ++r) {
-            const uint32_t weight = r < rows ? reinterpret_cast<const uint32_t*>(row0 + (size_t) r * n_in)[pair] : 0u;
+            const uint32_t weight = r < rows ? reinterpret_cast<const uint32_t*>(w_of(r))[pair] : 0u;
             const float2 wv = mmvf_pair<F16>(weight);
             w0[r] = wv.x;
             w1[r] = wv.y;
@@ -75,7 +76,7 @@ __device__ __forceinline__ void mmvf_multi_rows(const float* __restrict__ x, con
 #pragma unroll
         for (int k = 0; k < MT; ++k) {
             if (k >= n_tok) break;
-            const float2 input = reinterpret_cast<const float2*>(x + (size_t) k * n_in)[pair];
+            const float2 input = reinterpret_cast<const float2*>(x_of(k))[pair];
 #pragma unroll
             for (int r = 0; r < R; ++r) {
                 acc[r][k] = __fmaf_rn(w0[r], input.x, acc[r][k]);
@@ -110,6 +111,13 @@ __device__ __forceinline__ void mmvf_multi_rows(const float* __restrict__ x, con
                 }
         }
     }
+}
+/// mmvf_rows_of for rows n_in floats apart
+template <int BLOCK_SIZE, int R, bool F16 = false, int MT = kMmvfMaxRows>
+__device__ __forceinline__ void mmvf_multi_rows(const float* __restrict__ x, const uint16_t* __restrict__ row0,
+                                                int n_in, int n_tok, int rows, float (&acc)[R][MT]) {
+    mmvf_rows_of<BLOCK_SIZE, R, F16, MT>([=](int k) { return x + (size_t) k * n_in; },
+                                         [=](int r) { return row0 + (size_t) r * n_in; }, n_in, n_tok, rows, acc);
 }
 
 }   // namespace

@@ -1082,8 +1082,9 @@ void Engine::visit(int v, int T, Rows& R, int64_t p0) {
             });
         }
         run("f: experts", [&] {
-            K::native_expert_grouped(L.gl, R.grp_ptr, R.grp_start, R.n_groups, R.ent_dst, R.ent_tok, n_ent, n_ent,
-                                     R.img, (int64_t) (N / 32) * kQ8_1Bytes, R.scratch, R.rows, st);
+            const void* const x = L.gl.gu_act == GgmlType::F32 ? (const void*) R.nrm : R.img;
+            K::native_expert_grouped(L.gl, R.grp_ptr, R.grp_start, R.n_groups, R.ent_dst, R.ent_tok, n_ent, n_ent, x,
+                                     K::native_expert_x_bytes(L.gl.gu_act, N), R.scratch, R.rows, st);
         });
         if (moe_cuts) {
             moe_cut(v, T);

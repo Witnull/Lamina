@@ -611,9 +611,7 @@ bool load(const std::string& path, Model& m, std::string& err, const std::vector
         const lamina::TensorInfo* tu = find(L(l, "ffn_up_exps.weight"), su);
         const lamina::TensorInfo* td = find(L(l, "ffn_down_exps.weight"), sd);
         // (gate and up of one type, a format the expert kernels take: qwen35_file_problem)
-        y.L = K::native_expert_floats((int) tg->type, (int) td->type)
-                  ? K::native_expert_float_layout((int) tg->type, (int) td->type, g.n_embd, g.n_ff)
-                  : K::native_expert_layout((int) tg->type, (int) td->type, g.n_embd, g.n_ff);
+        y.L = K::native_expert_layout((int) tg->type, (int) td->type, g.n_embd, g.n_ff);
         const size_t gsz = (size_t) g.n_ff * y.L.gu_row, dsz = (size_t) g.n_embd * y.L.d_row;
         // a stride in whole blocks of both parts' types (MMQ steps over the experts by blocks), 16-byte aligned
         y.ex.stride = lamina::core::expert_stride(y.L.gu_type, y.L.d_type, y.L.bytes, lamina::core::kExpertAlign);

@@ -172,7 +172,7 @@ void Engine::expert_rows(const Layer& L, int li, int r0, int T) {
     const int N = (int) m->g.n_embd, Kp = (int) m->top_k, n_ent = T * Kp;
     const int32_t* const picks = ids + (size_t) r0 * Kp;
     const bool floats = L.L.gu_act == GgmlType::F32;
-    const int64_t row = floats ? N * (int64_t) sizeof(float) : (int64_t) (N / 32) * kQ8_1Bytes;
+    const int64_t row = K::native_expert_x_bytes(L.L.gu_act, N);
     const auto* const x_rows = floats ? reinterpret_cast<const uint8_t*>(h) : static_cast<const uint8_t*>(xq);
     const auto run = [&](const unsigned long long* blobs) {
         K::native_expert_grouped(L.L, blobs, grp_start, n_groups, ent_dst, ent_tok,
