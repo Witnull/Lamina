@@ -4,14 +4,13 @@
 // answer.hpp's. Header-only: templates over the path's Engine, which provides
 //   kFamily, kWindow (a decode or verify window's rows), kRewind (cells its state goes back without a checkpoint),
 //   kDrafts (it verifies windows of drafts: window(), whose rows' logits stay, and keep_rows(); its drafter's chain
-//   draft(), none without one), kShares (a window's rows can be several sessions': window() of their SessionRows, where
-//   shares()), kOverlaps (such windows in two parts, window_ahead() and window_end(), where overlaps()),
-//   kPictures (it reads pictures: vision, img), kWholePictures (a picture's rows in one forward: they see each other);
-//   m (its Model: g.n_vocab, end_ids, image_pad), ctx, tmax, ram, pos, seq, st, logits, sampler, drafts, logits_held,
-//   held_logits, end_logits;
-//   reset(), feed(), host_logits(), pick_next(), step(), state_bytes(), state_out(), state_in(), states_copy() (the
-//   state's copy queued on the cards' streams, not waited for: the end of it), kv_bytes() and kv_range() (a card's
-//   share too: SplitCache's park in VRAM), kv_pack(); n_cards(), use_card() and free_vram()
+//   draft(), none without one), kShares (a window's rows can be several sessions': window() of their SessionRows),
+//   kOverlaps (such windows in two parts, window_ahead() and window_end(), where overlaps()), kPictures (it reads
+//   pictures: vision, img), kWholePictures (a picture's rows in one forward: they see each other); m (its Model:
+//   g.n_vocab, end_ids, image_pad), ctx, tmax, ram, pos, seq, st, logits, sampler, drafts, logits_held, held_logits,
+//   end_logits; reset(), feed(), host_logits(), pick_next(), step(), state_bytes(), state_out(), state_in(),
+//   states_copy() (the state's copy queued on the cards' streams, not waited for: the end of it), kv_bytes() and
+//   kv_range() (a card's share too: SplitCache's park in VRAM), kv_pack(); n_cards(), use_card() and free_vram()
 //   (lamina/core/split_cards.hpp); session, n_sessions(), select() and session_of() (lamina/core/sessions.hpp).
 #pragma once
 
@@ -752,7 +751,7 @@ template <class E> struct SplitServe {
         }
     }
     bool shares() const {
-        if constexpr (E::kShares) return shared_passes && e.shares();
+        if constexpr (E::kShares) return shared_passes;
         else return false;
     }
 

@@ -687,7 +687,7 @@ void Engine::keep_rows(const std::vector<int32_t>& win, int n, int first) {
     commit(n, first);   // (the last card current after)
     seq.insert(seq.end(), win.begin(), win.begin() + n);
     advance(n);
-    ram.kept(n);
+    ram.kept(shared_pass.kept({session, first, n, pos - n}));
     if (!mtp()) return;
     // the MTP block's rows of the kept drafts: their tokens, the trunk's outputs of the rows before them, and the
     // last kept row's (the next row's)

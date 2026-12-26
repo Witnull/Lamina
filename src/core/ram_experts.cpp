@@ -581,7 +581,7 @@ void RamExperts::last_uses() {
 }
 
 void RamExperts::kept(const std::vector<SessionRows>& rows) {
-    if (std::none_of(layers_.begin(), layers_.end(), [](const Layer& y) { return y.rows > 0; })) return;
+    if (rows.empty() || std::none_of(layers_.begin(), layers_.end(), [](const Layer& y) { return y.rows > 0; })) return;
     int n = 0;
     for (const SessionRows& of : rows) {
         n += of.rows;

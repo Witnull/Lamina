@@ -6,6 +6,7 @@
 #include "ggml.h"
 #include "lamina/core/ram_experts.hpp"
 #include "lamina/core/run_owned.hpp"
+#include "lamina/core/shared_pass.hpp"
 #include "lamina/kernels/cpu/native_expert.hpp"
 #include "lamina/kernels/ram_experts.hpp"
 
@@ -314,6 +315,24 @@ void drafts_move_alike() {
     check(one == written(text, 1, true), "... and so do a session's rows behind another's in a shared window");
 }
 
+/// A shared pass's kept rows come together, once each of its sessions has said its
+void kept_together() {
+    using lamina::core::SessionRows;
+    cudaStream_t st = nullptr;
+    ck(cudaStreamCreate(&st));
+    lamina::core::SharedPass pass;
+    pass.alloc(kWindow);
+    const SessionRows a{0, 0, 2, 5}, b{1, 2, 1, 9};
+    check(pass.kept(a).size() == 1, "a window of one session: its rows at once");
+    pass.begin({a, b}, st);
+    pass.end();
+    const bool waits = pass.kept(a).empty();
+    const std::vector<SessionRows> all = pass.kept(b);
+    check(waits && all.size() == 2 && all[0].session == 0 && all[1].first == 2, "a shared pass: with its last one's");
+    check(pass.kept(a).size() == 1, "... and the next window's at once again");
+    ck(cudaStreamSynchronize(st));
+}
+
 /// Another session's captured windows between a prompt's chunks, each of which moves experts
 void windows_between_chunks() {
     RamOptions o;
@@ -417,6 +436,7 @@ int main() {
     stays(false);
     stays(true);
     drafts_move_alike();
+    kept_together();
     windows_between_chunks();
     warms_up();
     no_stream();

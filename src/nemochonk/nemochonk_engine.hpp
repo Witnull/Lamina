@@ -356,12 +356,10 @@ struct Engine : Card,
     }
     /// ... of several sessions' rows (a shared pass), each over its session's cells and states
     void window(const std::vector<int32_t>& rows, const std::vector<lamina::core::SessionRows>& of);
-    /// (not with experts in RAM: the CPU's work grows with the rows)
-    bool shares() const { return !ram.on(); }
     /// A shared pass in two parts, so that a layer split's cards work on several at once (not a split by experts, whose
     /// cards all work on one): on every card but the last, behind the passes before, then on the last, the passes in
     /// their order.  The last card current after either; after window_end, keep_rows for that pass's sessions.
-    bool overlaps() const { return n_cards() > 1 && !expert_split() && shares(); }
+    bool overlaps() const { return n_cards() > 1 && !expert_split() && !ram.on(); }
     void window_ahead(const std::vector<int32_t>& rows, const std::vector<lamina::core::SessionRows>& of);
     void window_end(const std::vector<int32_t>& rows, const std::vector<lamina::core::SessionRows>& of);
     /// The current card's part of a pass: its rows in, then its layers

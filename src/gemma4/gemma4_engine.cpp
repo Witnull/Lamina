@@ -505,7 +505,7 @@ std::vector<int32_t> Engine::draft(int32_t tok_x, int n) {
 void Engine::keep_rows(const std::vector<int32_t>& win, int n, int first) {
     seq.insert(seq.end(), win.begin(), win.begin() + n);
     advance(n);
-    ram.kept(n);
+    ram.kept(shared_pass.kept({session, first, n, pos - n}));
     CK(cudaMemcpyAsync(hlast, hfin + (size_t) (first + n - 1) * m->g.n_embd, (size_t) m->g.n_embd * sizeof(float),
                        cudaMemcpyDeviceToDevice, st));
 }

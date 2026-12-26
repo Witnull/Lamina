@@ -1494,10 +1494,8 @@ struct Engine : CardState, Session, lamina::core::Sessions<Engine, Session, Card
     /// A window of several sessions' rows (a shared pass), each over its session's cells and states: keep() and
     /// queue() for each.  False, nothing run: a session finds no cells, or not without the cell cards.
     bool forward(const std::vector<int32_t>& rows, const std::vector<lamina::core::SessionRows>& of);
-    /// Whether the sessions (a bit each) can share passes: with every cell on the layers' cards, and no experts in RAM
-    /// (the CPU's work grows with the rows)
+    /// Whether the sessions (a bit each) can share passes: with every cell on the layers' cards
     bool shares(uint64_t sessions) const {
-        if (m->in_ram) return false;
         for (int s = 0; s < n_sessions(); ++s)
             if ((sessions >> s & 1) != 0 && session_of(s).lo > 0) return false;
         return true;

@@ -117,7 +117,7 @@ public:
     /// count one after another, so that drafted text moves the same experts as text written a token at a time where no
     /// window is kept past until_move()
     void kept(int n) { kept({{0, 0, n, 0}}); }
-    /// ... or, of a window that several sessions share, these rows of each
+    /// ... or, of a window that several sessions share, these rows of each (none: nothing counts yet)
     void kept(const std::vector<SessionRows>& rows);
     /// The text's tokens until the experts next move
     int until_move() const;

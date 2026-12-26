@@ -44,6 +44,7 @@ public:
             words.insert(words.end(), {(int32_t) r.pos, r.session});
             cells_ = std::max(cells_, r.pos + r.rows);
         }
+        to_keep_ = of.size();
         stage_.put((int64_t) of.size(), words.data(), (int) words.size(), st,
                    [&](const int32_t* from, size_t bytes) { send(words_, from, bytes); });
     }
@@ -52,6 +53,14 @@ public:
         cells_ = 0;
     }
     bool on() const { return !rows_.empty(); }
+    /// `of`: a session's rows of the last window, those its text keeps.  Every session's once the last of the pass's
+    /// has said its (none before; a window that is no pass has one).
+    std::vector<SessionRows> kept(const SessionRows& of) {
+        kept_.push_back(of);
+        if (kept_.size() < to_keep_) return {};
+        to_keep_ = 1;
+        return std::exchange(kept_, {});
+    }
     /// The most cells a row sees
     int64_t cells() const { return cells_; }
     /// The T rows of the forward under way by session; not a shared pass's: the selected session's, at *pos0
@@ -69,7 +78,9 @@ public:
 private:
     std::vector<int> rows_;   // each session's
     int64_t cells_ = 0;
-    int32_t* words_ = nullptr;   // the sessions' number, then each one's position and its number
+    size_t to_keep_ = 1;              // the sessions whose kept rows the last pass waits for
+    std::vector<SessionRows> kept_;   // ... those said
+    int32_t* words_ = nullptr;        // the sessions' number, then each one's position and its number
     TokenStage stage_;
     static constexpr size_t kGraphs = 24;   // (each takes up to some 10 MiB of VRAM)
     LastUsed<std::pair<int, std::vector<int>>, cudaGraphExec_t> graphs_{kGraphs};
