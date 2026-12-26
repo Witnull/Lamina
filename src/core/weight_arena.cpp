@@ -24,9 +24,7 @@ WeightArena::~WeightArena() {
     }
 }
 
-uint8_t* WeightArena::take(uint64_t bytes) {
-    int dev = 0;
-    LAMINA_CK(cudaGetDevice(&dev));
+WeightArena::Range& WeightArena::range(int dev) {
     std::unique_ptr<Range>& r = ranges_[dev];
     if (r == nullptr) {   // the device's whole memory in addresses: no weight load outgrows it
         r = std::make_unique<Range>();
@@ -34,6 +32,13 @@ uint8_t* WeightArena::take(uint64_t bytes) {
         if (vmm_available() && cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) r->on = r->r.reserve(total_b);
         (void) cudaGetLastError();
     }
+    return *r;
+}
+
+uint8_t* WeightArena::take(uint64_t bytes) {
+    int dev = 0;
+    LAMINA_CK(cudaGetDevice(&dev));
+    Range* const r = &range(dev);
     if (!r->on) return dalloc<uint8_t>(bytes);
     const uint64_t g = vmm_granularity();
     const uint64_t at = (r->used + kWeightAlign - 1) / kWeightAlign * kWeightAlign;
@@ -48,6 +53,19 @@ uint8_t* WeightArena::take(uint64_t bytes) {
     r->mapped = std::max(r->mapped, need);
     r->used = end;
     return r->r.base() + at;
+}
+
+void WeightArena::moving() {
+    int dev = 0;
+    LAMINA_CK(cudaGetDevice(&dev));
+    Range& r = range(dev);
+    r.moving = std::min(r.moving, r.used);
+}
+
+WeightArena::Still WeightArena::still(int dev) const {
+    const auto r = ranges_.find(dev);
+    if (r == ranges_.end() || !r->second->on) return {};
+    return {r->second->r.base(), std::min(r->second->used, r->second->moving)};
 }
 
 const uint8_t* WeightArena::next() const {

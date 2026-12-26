@@ -30,6 +30,15 @@ public:
     /// Where the current device's next weight goes: what take() gives until then lies in one span from here (null: the
     /// weights of this device are not in one range, or none was taken yet)
     const uint8_t* next() const;
+    /// What the current device takes from here on may change after the load (experts that trade places): still() ends
+    /// before it
+    void moving();
+    /// The weights of `dev` that stay as the load left them, in one piece (none: they are not in one range)
+    struct Still {
+        uint8_t* at = nullptr;
+        uint64_t bytes = 0;
+    };
+    Still still(int dev) const;
     /// `n` bytes from the host's `src` on the current device, `tail` zero bytes after them
     uint8_t* copy(const void* src, uint64_t n, uint64_t tail = 0);
     /// `h` on the current device
@@ -40,10 +49,12 @@ public:
 private:
     struct Range {
         VmmRange r;
-        bool on = false;      // its addresses reserved (else a cudaMalloc a weight)
-        uint64_t used = 0;    // the bytes taken
-        int64_t mapped = 0;   // the chunks mapped, from the range's start
+        bool on = false;                // its addresses reserved (else a cudaMalloc a weight)
+        uint64_t used = 0;              // the bytes taken
+        int64_t mapped = 0;             // the chunks mapped, from the range's start
+        uint64_t moving = UINT64_MAX;   // where the first weight lies that may change (moving())
     };
+    Range& range(int dev);                           // made at its first use, `dev` current
     std::map<int, std::unique_ptr<Range>> ranges_;   // by device
 };
 

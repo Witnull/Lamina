@@ -32,9 +32,7 @@ FamilyFacts gemma4_facts(const char* served_name) {
             .sampling_plain = card,
             .lends_main_only = "",
             .drafts = DraftSource::kAssistant,
-            .expert_tiers = false,
-            .lends_none = "Gemma 4's engine lends no VRAM: the encoder keeps its own, taken before the engine sizes "
-                          "its context"};
+            .expert_tiers = false};
 }
 
 }   // namespace
@@ -122,9 +120,7 @@ const FamilyFacts& family_facts(ModelFamily family) {
                                        .sampling_plain = mistral_card,
                                        .lends_main_only = "",
                                        .drafts = DraftSource::kMtpHead,
-                                       .expert_tiers = false,
-                                       .lends_none =
-                                           "Mistral 5 Nano's engine lends no VRAM: the encoder keeps its own"};
+                                       .expert_tiers = false};
     static const FamilyFacts unknown{.served_name = "qwen3.8-flash-next",
                                      .preset = "",
                                      .sampling_thinking = none,

@@ -4,6 +4,7 @@
 #include "q36_engine.hpp"
 #include "lamina/core/device_memory.hpp"
 #include "lamina/core/state_copy.hpp"
+#include "lamina/core/weight_loan.hpp"
 
 namespace lamina::qwen35 {
 
@@ -318,7 +319,7 @@ bool Engine::draft_copy() {
     if (vocab.n <= 0 || m->head.lora != nullptr) return false;
     size_t fr = 0, tot = 0;
     CK(lamina::core::device_mem_info(&fr, &tot));
-    const size_t keep = least_reserve(dev) + loan_keep(dev);
+    const size_t keep = least_reserve(dev) + (size_t) lamina::core::loan_keep(dev);
     return draft_head.make_subset(m->head, vocab, fr > keep ? fr - keep : 0, st) == lamina::core::DraftHead::Made::yes;
 }
 
@@ -1179,6 +1180,7 @@ constexpr size_t kMtpRoom = (size_t) 64 << 20;      // the stage of the MTP bloc
 bool lay_out(Model& m, Layer& L, int held, std::vector<lamina::core::Upload>& jobs, std::string& err) {
     lamina::core::ExpertStore& x = L.ex;
     x.on_card = held;
+    if (x.split()) m.weights.moving();   // (its experts trade places)
     if (held > 0) {
         const size_t bytes = (size_t) held * x.stride + kWeightPad;
         x.card = m.weights.take(bytes);
@@ -1267,10 +1269,8 @@ bool place_experts(Model& m, Engine& E, const ExpertOptions& o, std::string& err
     else if (!fits) divided = all;
     int held = ne;
     if (!divided.empty()) {
-        // A loan asked of this card (kVramReserve) never changes that every expert fits: an engine pushed out of that
-        // by the encoder's memory would write all its text slower for the pictures' sake.  With experts in RAM it is
-        // of VRAM the experts leave free past the reserve.
-        const size_t loan = o.vram_gib >= 0 || mtp_only ? 0 : loan_keep(E.dev);
+        // (what a loan asked of this card keeps free never changes that every expert fits)
+        const size_t loan = o.vram_gib >= 0 || mtp_only ? 0 : (size_t) lamina::core::loan_keep(E.dev);
         size_t room = budget > loan ? budget - loan : 0;
         if (room + kLeftFree > fr) room = fr > kTightFree ? fr - kTightFree : 0;
         size_t per = 0, widest = 0;

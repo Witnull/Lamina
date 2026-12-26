@@ -27,19 +27,11 @@ namespace lamina::qwen35 {
 
 namespace K = lamina::kernels;
 
-// The VRAM a card keeps free once its experts are placed, and a loan.  The server's image encoder, which runs in this
-// process, may hold no VRAM of its own between pictures and borrow for each new one (the serve protocol's LEND); it
-// says so before the engine loads (lamina::core::gpu_loan_ask).  This engine has no cache to lend from:
-// the loan is of the VRAM left free, and where the placement has a choice (a layer split's layers, the prompt chunk's
-// size, how many experts lie in RAM) the card keeps the loan and kLoanFree (what the encoder takes beside it: its
-// kernels' images, MMQ's buffers) free past the reserve: the reserve itself is not the loan's, as the engine's later
-// allocations come out of it (the 27B's split: 100 MiB in its first request).
+// The VRAM a card keeps free once its experts are placed: the engine's later allocations come out of it (the 27B's
+// split: 100 MiB in its first request).
 constexpr size_t kVramReserve = (size_t) 768 << 20;
-constexpr size_t kLoanFree = (size_t) 64 << 20;
 /// The context without a --max-context, and --max-context auto's steps (plan_stages)
 constexpr int kCtxDefault = 32768, kCtxStep = 4096;
-/// What `dev` keeps free for the loan asked of it (0: none asked).
-size_t loan_keep(int dev);
 /// The reserve `dev` keeps: its card's reserve= (--stage-reserve-mib), else kVramReserve and, on a card the desktop or
 /// another graphics program draws on (or where NVML cannot say), the desktop's share of the engine's default reserves
 /// (core::kReserveDesktop - kReserveHeadless: 836 MiB)

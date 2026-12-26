@@ -78,6 +78,7 @@ public:
             for (size_t e = 0; e < rest; ++e) fill(held + e, ram.h + e * x.stride);
             x.ram = ram.d;
             x.ram_h = ram.h;
+            arena.moving();   // (its experts trade places)
         }
         return held == 0 || (x.card = blobs_on_card(held, x.stride, fill, what, err)) != nullptr;
     }

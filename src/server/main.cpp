@@ -252,8 +252,8 @@ void settle_vision(json& cfg) {
 
 /// Why the image encoder cannot borrow the engine's VRAM for its pictures (the vision section's "lend"), "" when it
 /// can: the loan is memory of an engine in this process, on a card the engine works on (Flash-Next lends a card's
-/// expert cache, the main GPU's or a tier's; Hy4-flash its main GPU's slots; the qwen35 path VRAM it leaves
-/// free - with batch slots too, beside the requests that decode).  `arch`: the model's ("": not read).
+/// expert cache, the main GPU's or a tier's; Hy4-flash and Inkling 2 their main GPU's slots; the others VRAM they
+/// leave free or a part of their weights, EncoderLoan).  `arch`: the model's ("": not read).
 std::string no_lending(const json& cfg, const std::string& arch, std::vector<GpuInfo>& gpus) {
     const json& v = jget(cfg, "vision");
     if (!truthy(jget(v, "gpu"))) return "the encoder runs on the CPU";
@@ -271,7 +271,8 @@ std::string no_lending(const json& cfg, const std::string& arch, std::vector<Gpu
 /// a vision section that asks for a GPU and names none: the card pick_vision_gpu chooses, by its UUID, said in the
 /// window (the encoder would otherwise take CUDA's first); one that names its card by nvidia-smi's number: that
 /// card's UUID (the encoder finds its card among this process's CUDA devices, whose order is another).  With
-/// "lend", a section that names no card gets the engine's main GPU, where every engine lends; for one that names its
+/// "lend", a section that names no card gets the engine's main GPU, where every engine lends, and one without it does
+/// where the PC has no other card; for one that names its
 /// card `lend_no` is why the engine cannot lend there (no_lending; "": it can), and the encoder then keeps its VRAM
 /// on that card.  `tell`: the card picked said (not where check's pictures line names it).
 void settle_vision_gpu(json& cfg, std::vector<GpuInfo>& gpus, const std::string& arch, std::string& lend_no,
@@ -291,9 +292,7 @@ void settle_vision_gpu(json& cfg, std::vector<GpuInfo>& gpus, const std::string&
     const json& dev = jget(v, "cuda_device");
     const bool named = !dev.is_null() && !(dev.is_string() && strip(dev.get<std::string>()).empty());
     if (!v.is_object() || !truthy(jget(v, "gpu"))) return;
-    const char* lends_none = lamina::family_facts(arch).lends_none;
-    if (*lends_none != '\0' && truthy(jget(v, "lend"))) lend_no = lends_none;
-    const bool lend_asked = truthy(jget(v, "lend")) && *lends_none == '\0';
+    const bool lend_asked = truthy(jget(v, "lend"));
     if (named) {
         const std::string spec(strip(dev.is_string() ? dev.get<std::string>() : py_dumps(dev)));
         if (const std::optional<int> k = lamina::core::card_number(spec)) {
@@ -306,9 +305,12 @@ void settle_vision_gpu(json& cfg, std::vector<GpuInfo>& gpus, const std::string&
     }
     if (gpus.empty()) gpus = nvidia_gpus();
     const std::vector<int> engine = engine_gpus(cfg, gpus);
-    // "lend": the engine's main GPU, where every engine lends; without it a card beside that one
-    const bool lend = lend_asked && !engine.empty();
-    const int pick = lend ? engine.front() : pick_vision_gpu(gpus, engine.empty() ? -1 : engine.front());
+    // "lend": the engine's main GPU, where every engine lends; without it a card beside that one, or where there is
+    // none that GPU, which then lends unless the section says no
+    const int main_gpu = engine.empty() ? -1 : engine.front();
+    const int pick = lend_asked && main_gpu >= 0 ? main_gpu : pick_vision_gpu(gpus, main_gpu);
+    const bool lend = pick == main_gpu && (lend_asked || !v.contains("lend"));
+    if (lend) cfg["vision"]["lend"] = true;
     for (const GpuInfo& g : gpus)
         if (g.index == pick) {
             cfg["vision"]["cuda_device"] = g.uuid;

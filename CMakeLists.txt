@@ -329,7 +329,7 @@ if(LAMINA_ENABLE_CUDA)
   add_library(lamina_engine STATIC src/core/layer.cpp src/core/session.cpp src/core/expert_source.cpp
     src/core/expert_cache.cpp src/core/native_head.cpp src/core/native_dense.cpp src/core/verify.cpp src/core/mtp.cpp src/core/dflash.cpp
     src/core/ram_experts.cpp src/core/host_door.cpp src/core/expert_places.cpp src/core/expert_exchange.cpp src/core/stage_hand.cpp src/core/kv_spans.cpp src/core/prompt_cache.cpp src/core/adaptive_tier.cpp src/core/tier_gpu.cpp src/core/arena_place.cpp
-    src/core/split_head.cpp src/core/gpu_select.cpp src/core/peer_link.cpp src/core/poll_wait.cpp src/core/boot_cache.cpp
+    src/core/split_head.cpp src/core/gpu_select.cpp src/core/weight_loan.cpp src/core/peer_link.cpp src/core/poll_wait.cpp src/core/boot_cache.cpp
     src/core/peer_rules.cpp src/core/gpu_usable.cu src/core/warm_up.cu src/core/pack_image.cpp
     src/core/control_vector.cpp src/core/model_check.cpp src/core/ggml_floats.cpp
     ${CMAKE_CURRENT_BINARY_DIR}/embedded_profile.cpp)
@@ -352,9 +352,10 @@ if(LAMINA_ENABLE_CUDA)
 
   # the engine as a library: the lamina-engine binary's main (src/program/main.cpp) and lamina's engine thread,
   # which speaks the --serve protocol through in-process channels (serve_io.hpp)
-  add_library(lamina_serve_io STATIC src/program/serve_io.cpp)
+  add_library(lamina_serve_io STATIC src/program/serve_io.cpp src/program/encoder_loan.cpp)
   target_include_directories(lamina_serve_io PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-  target_link_libraries(lamina_serve_io PRIVATE lamina_core)   # Ctrl+C as a QUIT (platform/console_quit.cpp)
+  # Ctrl+C as a QUIT (platform/console_quit.cpp), the weights lent to the image encoder (core/weight_loan.cpp)
+  target_link_libraries(lamina_serve_io PRIVATE lamina_core lamina_engine)
   add_library(lamina_program STATIC src/program/generate.cpp src/program/flash_engine.cpp src/program/family_switch.cpp src/program/drive.cpp
               src/program/prompt_buffers.cpp src/program/draft_dump.cpp src/program/prompt_path.cpp
               src/program/kv_grow.cpp src/program/decode_round.cpp src/program/serve_loop.cpp
@@ -457,6 +458,9 @@ if(LAMINA_ENABLE_CUDA)
   # the dense weights' loader: the arena from the index, a skip compacting it, every index it refuses unwritten (a GPU)
   add_executable(weights_test tests/core/weights_test.cpp)
   target_link_libraries(weights_test PRIVATE lamina_core)
+  # the weights lent to the image encoder and brought back from their copy (a GPU)
+  add_executable(weight_loan_test tests/core/weight_loan_test.cpp)
+  target_link_libraries(weight_loan_test PRIVATE lamina_engine)
   # how the options name a GPU: ordinals, UUIDs, bus ids, names whole or in part, and why none is found (CPU only)
   add_executable(gpu_select_test tests/core/gpu_select_test.cpp)
   target_link_libraries(gpu_select_test PRIVATE lamina_engine)
@@ -530,6 +534,8 @@ if(LAMINA_ENABLE_CUDA)
     add_test(NAME layout_test COMMAND layout_test)
     add_test(NAME gguf_loader_test COMMAND gguf_loader_test)
     add_test(NAME weights_test COMMAND weights_test)
+    add_test(NAME weight_loan_test COMMAND weight_loan_test)
+    set_tests_properties(weight_loan_test PROPERTIES SKIP_RETURN_CODE 77)
     add_test(NAME gpu_select_test COMMAND gpu_select_test)
     add_test(NAME boot_cache_test COMMAND boot_cache_test)
     add_test(NAME session_test COMMAND session_test)

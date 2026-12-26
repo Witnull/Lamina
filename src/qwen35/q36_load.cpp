@@ -13,6 +13,7 @@
 #include "lamina/core/layer_split.hpp"
 #include "lamina/core/model_check.hpp"
 #include "lamina/core/run_owned.hpp"
+#include "lamina/core/weight_loan.hpp"
 #include "lamina/kernels/native_mmvq.hpp"
 #include "lamina/platform/units.hpp"
 
@@ -34,11 +35,6 @@ using lamina::core::Fatal;
 using lamina::core::ms_since;
 using Clock = std::chrono::steady_clock;
 #define CK(x) LAMINA_CK(x)
-
-size_t loan_keep(int dev) {
-    const size_t asked = (size_t) lamina::core::gpu_loan_asked(dev);
-    return asked == 0 ? 0 : asked + kLoanFree;
-}
 
 namespace {
 std::map<int, size_t>& reserves_set() {   // --stage-reserve-mib's, by device
@@ -153,20 +149,16 @@ bool plan_stages(Model& m, const lamina::GgufModel& gm, const std::vector<int>& 
     for (size_t l = 0; l < lora.size() && l <= nl + 1; ++l) (l <= nl ? cost[l] : tail) += lora[l];
     tail += cost[nl];
     const uint64_t overhead = ((uint64_t) 3 << 29) + (uint64_t) chunk * buffer_bytes_per_row(m);
-    // a loan asked of a card (kVramReserve): it stays free there past the 1.5 GiB, where the same number of GPUs
-    // still holds the model (room_loan; else the split is the one without the loan); the card's reserve past
-    // kVramReserve (the desktop's share, or its reserve=) stays free too
-    std::vector<uint64_t> room_plain(devs.size()), room_loan(devs.size());
-    bool any_loan = false;
+    // past the 1.5 GiB a card keeps free its reserve past kVramReserve (the desktop's share, or its reserve=) and what
+    // a loan asked of it takes (core::loan_keep)
+    std::vector<uint64_t> room(devs.size());
     for (size_t i = 0; i < devs.size(); ++i) {
         size_t fr = 0, tot = 0;
         CK(cudaSetDevice(devs[i]));
         CK(lamina::core::device_mem_info(&fr, &tot));
-        const uint64_t base = (uint64_t) std::max<int64_t>(0, (int64_t) overhead + reserve_past(devs[i]));
-        const uint64_t keep = base + loan_keep(devs[i]);
-        room_plain[i] = fr > base ? fr - base : 0;
-        room_loan[i] = fr > keep ? fr - keep : 0;
-        any_loan = any_loan || keep != base;
+        const uint64_t keep = (uint64_t) std::max<int64_t>(0, (int64_t) overhead + reserve_past(devs[i])) +
+                              lamina::core::loan_keep(devs[i]);
+        room[i] = fr > keep ? fr - keep : 0;
     }
     CK(cudaSetDevice(devs[0]));
     const auto take = [&](size_t n, const std::vector<size_t>& ends) {
@@ -180,60 +172,53 @@ bool plan_stages(Model& m, const lamina::GgufModel& gm, const std::vector<int>& 
     for (const int d : devs) speed.push_back(lamina::core::gpu_speed(d));
     // the first n GPUs' stages by their speeds at `c` cells, each within its `room`; none for one GPU, for speeds
     // unknown, or where they do not hold the layers so
-    const auto by_speed = [&](size_t n, std::vector<uint64_t> room, int64_t c) {
+    const auto by_speed = [&](size_t n, int64_t c) {
         std::vector<double> s(speed.begin(), speed.begin() + (std::ptrdiff_t) n);
         if (n < 2 || !lamina::core::speeds_known(s)) return std::vector<size_t>{};
         std::vector<uint64_t> layer(cost.begin(), cost.begin() + (std::ptrdiff_t) nl);
         for (size_t l = 0; l < nl; ++l) layer[l] += kv[l] * (uint64_t) c;
-        room.resize(n);
-        room[0] = room[0] > embd ? room[0] - embd : 0;
+        std::vector<uint64_t> r(room.begin(), room.begin() + (std::ptrdiff_t) n);
+        r[0] = r[0] > embd ? r[0] - embd : 0;
         const std::vector<int> ends =
-            lamina::core::timed_stages(layer, room, s, tail + kv[nl] * (uint64_t) c, (int) nl - 1);
+            lamina::core::timed_stages(layer, r, s, tail + kv[nl] * (uint64_t) c, (int) nl - 1);
         return std::vector<size_t>(ends.begin(), ends.end());
     };
-    // the split at `c` cells: the fewest GPUs that hold the model (with a card's loan where as many still do), each
+    // the split at `c` cells: the fewest GPUs that hold the model, each
     // stage's end; false where none do (said in err)
     const auto split_at = [&](int64_t c, size_t& n_out, std::vector<size_t>& ends_out) {
         const auto at = [&](size_t l) { return cost[l] + kv[l] * (uint64_t) c; };
         const uint64_t last_fixed = tail + kv[nl] * (uint64_t) c;
-        for (size_t n = 1; n <= devs.size(); ++n)
-            for (const bool with_loan : {true, false}) {
-                if (with_loan && !any_loan) continue;
-                const std::vector<uint64_t>& room = with_loan ? room_loan : room_plain;
-                std::vector<size_t> ends;
-                size_t l = 0;
-                bool stuck = false;   // a GPU before the last holds no layer: more GPUs do not help
-                for (size_t i = 0; i < n; ++i) {
-                    const uint64_t fixed = (i == 0 ? embd : 0) + (i + 1 == n ? last_fixed : 0);
-                    const uint64_t r = room[i] > fixed ? room[i] - fixed : 0;
-                    const size_t first = l;
-                    if (i + 1 == n) {
-                        uint64_t need = 0;
-                        for (; l < nl; ++l) need += at(l);
-                        if (need > r) {
-                            err = "the GPUs do not hold the model at a context of " + std::to_string(c) +
-                                  ", the last needing " + std::to_string(need >> 20) + " MiB of its " +
-                                  std::to_string(r >> 20) + " MiB of room";
-                            break;
-                        }
-                    } else {
-                        for (uint64_t used = 0; l + (n - 1 - i) < nl && used + at(l) <= r; ++l) used += at(l);
-                        if (l == first) {
-                            err = "GPU " + std::to_string(devs[i]) + " holds no layer";
-                            stuck = true;
-                            break;
-                        }
+        for (size_t n = 1; n <= devs.size(); ++n) {
+            std::vector<size_t> ends;
+            size_t l = 0;
+            for (size_t i = 0; i < n; ++i) {
+                const uint64_t fixed = (i == 0 ? embd : 0) + (i + 1 == n ? last_fixed : 0);
+                const uint64_t r = room[i] > fixed ? room[i] - fixed : 0;
+                const size_t first = l;
+                if (i + 1 == n) {
+                    uint64_t need = 0;
+                    for (; l < nl; ++l) need += at(l);
+                    if (need > r) {
+                        err = "the GPUs do not hold the model at a context of " + std::to_string(c) +
+                              ", the last needing " + std::to_string(need >> 20) + " MiB of its " +
+                              std::to_string(r >> 20) + " MiB of room";
+                        break;
                     }
-                    ends.push_back(l);
+                } else {
+                    for (uint64_t used = 0; l + (n - 1 - i) < nl && used + at(l) <= r; ++l) used += at(l);
+                    if (l == first) {   // (more GPUs do not help)
+                        err = "GPU " + std::to_string(devs[i]) + " holds no layer";
+                        return false;
+                    }
                 }
-                if (ends.size() == n) {
-                    if (const std::vector<size_t> timed = by_speed(n, room, c); !timed.empty()) ends = timed;
-                    n_out = n;
-                    ends_out = std::move(ends);
-                    return true;
-                }
-                if (stuck && !with_loan) return false;
+                ends.push_back(l);
             }
+            if (ends.size() < n) continue;
+            if (const std::vector<size_t> timed = by_speed(n, c); !timed.empty()) ends = timed;
+            n_out = n;
+            ends_out = std::move(ends);
+            return true;
+        }
         return false;
     };
     size_t n = 0;

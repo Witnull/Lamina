@@ -38,7 +38,7 @@ which takes the model file, the GPU, the draft layer, the projector and the file
   Pictures through the repository's `mmproj-F16.gguf`, 280 tokens a picture as the model's processor sizes them (a
   token a 48 x 48 px patch; `"max_tokens"` in `"vision"` up to the 1,120 the model was trained with: one over 1,024
   needs `"prefill"` in `"args"` at least as large, a picture's rows going in one prompt chunk). The encoder keeps VRAM
-  of its own (the engine lends none): on the main GPU the 31B's context is ~15,000 tokens shorter.
+  of its own on a second card and borrows it from the engine where the PC has one.
 - `nemochonk-mxfp4.json`: Mistral 5 Nano Preview (NemoChonk-Nano-95B-A7B), lmstudio-community's MXFP4_MOE (its
   experts MXFP4, the rest Q8_0; the preset of the model's other quants too), on the engine's nemochonk path: its experts
   split over the fewest GPUs that hold the whole model (~49 GiB: two 24 GB cards and a 16 GB one; ISTA-DASLab's GSQ-RCO

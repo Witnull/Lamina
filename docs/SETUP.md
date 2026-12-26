@@ -110,18 +110,18 @@ The server builds a config for the file and says in its window what it took:
   from the projector, the picture encoded: 0.3-0.6 s on an RTX 3090; Hy4-flash's pictures of up to ~4,100 rows 1-3 s)
   where the CPU takes 8-10 s. What the engine lends: Qwen3.8-Flash-Next the last slots of a card's expert cache, as a
   prompt's buffers take them (their experts are copied back after, ~0.1 s); Hy4-flash a part of its main GPU's expert
-  slots; Qwen3.6-35B-A3B and Qwen3.8-27B VRAM they leave free (the encoder's ~1 GB on the main GPU); Inkling
-  2 Mini VRAM its context leaves free for the loan from the start, or what its experts give up where they are in
-  RAM; Gemma 4 and Mistral 5 Nano none (the encoder keeps VRAM of its own: [Gemma 4](#gemma-4),
-  [Mistral 5 Nano](#mistral-5-nano)). A picture
+  slots; Inkling 2 Mini VRAM its context leaves free for the loan from the start, or what its experts give up where
+  they are in RAM; Qwen3.6-35B-A3B, Qwen3.8-27B, Gemma 4 and Mistral 5 Nano VRAM that happens to be free, else a part of
+  their weights, which a copy in pinned RAM (the loan's size) brings back in 0.15 s a GB over a PCIe 4.0 x4 link, faster
+  over a wider one. A picture
   whose loan finds no memory is encoded on the CPU, on its logical cores (the log says so once). With batch slots
   (`--parallel`) the engine lends beside the requests that are generating, and after a prompt one of them is still
-  reading. `--no-vision-lend`: the encoder keeps its VRAM (the
+  reading; they stand still while its weights are out. `--no-vision-lend`: the encoder keeps its VRAM (the
   projector's size and 0.1-0.3 GB of buffers: 0.7 GB with Lamina's Q8_0 projector, 1.0 GB with an F16 one, 1.2 GB
   with Hy4-flash's) and encodes such a picture in 0.2 s, on a card besides the main one: the one with the least VRAM
   that drives no display, else any, else the main one; `--vision-cuda-device <UUID>` names another (`nvidia-smi -L`
-  lists the UUIDs). On one RTX 3090 Qwen3.6-35B-A3B holds 216 of its 256 experts a layer either way, 231 without
-  pictures. `--no-vision-gpu`: the encoder on the CPU alone. `--mmproj
+  lists the UUIDs). On one RTX 3090 Qwen3.6-35B-A3B holds 229 of its 256 experts a layer beside a borrowing encoder.
+  `--no-vision-gpu`: the encoder on the CPU alone. `--mmproj
   FILE` names a projector, `--no-mmproj` leaves pictures out; without a projector or the encoder the window says why
   there are none. For Qwen3.8-Flash-Next, download Lamina's Q8_0 projector into the model's folder:
   `mmproj-Qwen3.8-Flash-Next-Q8_0.gguf` (0.6 GB, ISTA-DASLab's BF16 one in Q8_0), in
@@ -642,9 +642,10 @@ The model's processor sizes a picture: 70 to 280 tokens of 48 x 48 px (the secti
 was trained with; a picture's rows go in one prompt chunk, so more than the chunk's rows need `--prefill` as large),
 the picture resized to fit. Its rows see each other in the window layers (E2B's and E4B's: causal), as llama.cpp runs
 them; E2B's and E4B's encoders clamp their products' inputs and outputs to the file's limits, as mtmd does. The
-encoder's rows equal mtmd's on the CPU and stand within 1% of them on a GPU (0.15 s for 260 tokens on an RTX 3090). The engine
-lends the encoder no VRAM: the encoder keeps its own (~1.1 GiB), which on the main GPU leaves the 31B ~15,000 tokens
-less context (`--vision-cuda-device` puts it on another card). Videos are not read.
+encoder's rows equal mtmd's on the CPU and stand within 1% of them on a GPU (0.15 s for 260 tokens on an RTX 3090). The encoder
+keeps ~1.1 GiB on a card beside the main one; on a PC with one card it borrows them for each new picture. Kept there
+(`--no-vision-lend`) it answers a new picture ~0.5 s sooner and leaves the 31B ~14,000 tokens less context. Videos are
+not read.
 
 ## Mistral 5 Nano
 
@@ -734,10 +735,11 @@ with min-p 0.005 (the model card).
 Pictures: the repositories' projectors (`mmproj-*.gguf`, Pixtral's tower: BF16 and F16 in unsloth's and
 lmstudio-community's, Q8_0 in ggml-org's) on the GPU or the CPU, the preset naming none (`--mmproj FILE` names one). A
 picture's rows go into the prompt's chunks like its text, `[IMG]` a row and `[IMG_END]` after them, at up to 1,540
-pixels on its longer side (3,025 tokens). The engine lends the encoder no VRAM: it keeps its own on its card, taken
-before the engine plans (the BF16 projector 3.6 GB, Q8_0 2.2 GB), so where the cards are full the encoder moves some of
-each layer's experts to RAM, the Q8_0 projector fewer; on the CPU it takes none, and a picture of 1,800-2,000 tokens takes 45-55 s there
-against 0.6 s on a GPU. The GPU encoder keeps the tower's matrices in BF16 (an F16 file's turned back to BF16,
+pixels on its longer side (3,025 tokens). The encoder takes 3.6 GB with the BF16
+projector, 2.2 GB with Q8_0. `--vision-gpu --vision-lend` borrows them on the main GPU for each new picture; without
+`--vision-lend` it keeps them, taken before the engine plans, and where the cards are full some of each layer's experts
+move to RAM. On the CPU (the default) a picture of 1,800-2,000 tokens takes 45-55 s against 0.6 s on a GPU, and 1.3 s
+more where it borrows. The GPU encoder keeps the tower's matrices in BF16 (an F16 file's turned back to BF16,
 which holds its values) and rounds their inputs to BF16: its activations pass FP16's range.
 
 ## Updating

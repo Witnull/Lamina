@@ -22,6 +22,7 @@
 #include "lamina/core/run_owned.hpp"
 #include "lamina/core/state_copy.hpp"
 #include "lamina/core/warm_up.hpp"
+#include "lamina/program/encoder_loan.hpp"
 #include "lamina/program/gpu_cards.hpp"
 #include "lamina/program/head_sampler.hpp"
 #include "lamina/program/ram_flags.hpp"
@@ -122,7 +123,8 @@ struct SplitArgs {
             const std::optional<uint64_t> r = i == 0 && reserve          ? reserve
                                               : i < stage_reserve.size() ? stage_reserve[i]
                                                                          : std::nullopt;
-            where.reserve.push_back(r ? *r : lamina::core::gpu_default_reserve(where.devs[i]));
+            where.reserve.push_back((r ? *r : lamina::core::gpu_default_reserve(where.devs[i])) +
+                                    lamina::core::loan_keep(where.devs[i]));
             where.speed.push_back(lamina::core::gpu_speed(where.devs[i]));
         }
         where.split = layer_split;
@@ -542,6 +544,7 @@ template <class E> struct SplitServe {
     std::vector<std::unique_ptr<BiasRow>> biases;   // a slot each, the last a request's without one
     std::vector<int32_t> prev_prompt;   // the request before's, for the marks of where the next parts from it
     ReadShare share;                    // a prompt's read beside the slots
+    EncoderLoan loan;
 
     struct Request {
         bool geni = false;
@@ -565,8 +568,9 @@ template <class E> struct SplitServe {
     std::vector<std::unique_ptr<Request>> slots;   // the answers in the batch slots (null: a free slot)
     size_t last_slot = 0;                          // the one that decoded last
 
-    SplitServe(E& engine, const lamina::core::CacheOptions& co, const DraftArgs& da)
-        : e(engine), copt(co), share(engine.m->g.n_expert > 0, engine.ram.on()), slots((size_t) engine.n_sessions()) {
+    SplitServe(E& engine, const lamina::core::CacheOptions& co, const DraftArgs& da, lamina::core::WarmUp* w)
+        : e(engine), copt(co), warm(w), share(engine.m->g.n_expert > 0, engine.ram.on()),
+          loan(engine.m->weights, engine.m->devs(), w), slots((size_t) engine.n_sessions()) {
         for (int s = 0; s < e.n_sessions(); ++s) lookups.emplace_back(da.lookup, e.ctx);
         for (size_t b = 0; b <= slots.size(); ++b) biases.push_back(std::make_unique<BiasRow>());
         if (copt.chain <= 0) {
@@ -605,6 +609,7 @@ template <class E> struct SplitServe {
             }
         } held(*this);
         auto r = std::make_unique<Request>();
+        loan.await(*in, [this] { return slot_turn(); });
         if (!parse(line, *r) || !resume(*r) || !read(*r)) return;
         begin(*r);
         if (r->slot >= 0) {
@@ -855,6 +860,7 @@ template <class E> struct SplitServe {
 
     /// A window of the next decoding slot, the slots in turn: false, none decodes
     bool slot_turn() {
+        if (decoding()) loan.await_weights(*in);
         in->take_slot_stops([this](int b) { stop_slot(b); });
         for (size_t k = 1; k <= slots.size(); ++k) {
             const size_t b = (last_slot + k) % slots.size();
@@ -943,10 +949,10 @@ template <class E> struct SplitServe {
         print_cache();
         ServeInput input(true);
         in = &input;
-        const std::string no_loan = std::string(lamina::model_family_title(E::kFamily)) + "'s engine lends no VRAM";
         ServeLines lines;
         lines.request = [this](const std::string& line, bool) { request(line); };
-        lines.lend = [no_loan](const std::string&) { print_no_loan(no_loan); };
+        lines.lend = [this](const std::string& line) { loan.lend(line); };
+        lines.unlend = [this] { loan.back(); };
         lines.idle = [this] { return cache && cache->write_ahead(); };
         if (batch) {
             lines.turn = [this] { return slot_turn(); };

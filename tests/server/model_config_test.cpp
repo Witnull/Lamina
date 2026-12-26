@@ -243,8 +243,8 @@ int main() {
         CHECK(std::find(a.begin(), a.end(), "--native") != a.end() &&
               std::find(a.begin(), a.end(), "--gpu") != a.end());
         CHECK(p["port"].is_number_integer());
-        // its pictures: on a GPU, in VRAM borrowed from the engine (Gemma 4's lends none: its own), on the card the
-        // PC's choice gives it (none named), the CPU path's threads the encoder's default (none named)
+        // its pictures: on a GPU, in VRAM borrowed from the engine (Gemma 4's preset leaves that to the server), on the
+        // card the PC's choice gives it (none named), the CPU path's threads the encoder's default (none named)
         const json v = p.value("vision", json::object());
         const bool lends = std::string(name) != "gemma4-qat";
         CHECK(v.value("gpu", json()) == true && v.contains("lend") == lends &&

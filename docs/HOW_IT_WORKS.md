@@ -218,11 +218,10 @@ weights there or, as the presets have it (`lend`), holds nothing between picture
 from the engine, which runs in the same process, so the GPUs keep their VRAM for the model: between two requests the
 engine hands it memory on that card. Flash-Next lends its expert cache's last slots there, the memory a prompt's
 buffers borrow too, and copies the experts that were in them back afterwards; Hy4-flash lends chunks of its main
-GPU's expert slots; the qwen35 path, which has no such cache, lends the two buffers a long prompt's experts are
-streamed through (it runs so where the experts do not all fit the GPU; the buffers hold nothing between prompts),
-else VRAM it leaves free, which its layer split keeps on the encoder's card. With batch slots, where requests run at
-once, that engine lends beside the requests that are generating, which leave those buffers alone, and holds a prompt
-that arrives meanwhile until the loan is back. The server
+GPU's expert slots; the paths without such a cache (Qwen3.6, Qwen3.8-27B, Gemma 4, Mistral 5 Nano) lend VRAM that is
+free, else the start of their weights on that card, which a copy in pinned RAM brings back. No request generates while
+weights are out; a loan of free VRAM leaves the batch slots generating, and a prompt that arrives meanwhile waits until
+it is back. The server
 encodes each picture once, keeps its rows in a file and names a request's files to the engine, which reads them in
 place and puts the rows in the prompt at their positions in the picture's grid.
 

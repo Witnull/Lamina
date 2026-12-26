@@ -124,8 +124,8 @@ void gpu_reset_unused(int device);
 
 /// What another part of this process will borrow of `device` between requests (lamina's image encoder, where
 /// its section says "lend": the serve protocol's LEND), in bytes; 0 takes the word back.  Said before the engine
-/// loads: an engine that sizes itself by the card's free VRAM and has no cache to lend from (the qwen35 path) then
-/// has that much to lend - its prompt path's staging buffers made that large, or the VRAM left free past its reserve.
+/// loads: an engine that has no cache to lend from leaves what the encoder takes beside the loan free (loan_keep,
+/// weight_loan.hpp), Inkling 2's the loan.
 void gpu_loan_ask(int device, uint64_t bytes);
 /// The bytes asked of `device` (0: none).
 uint64_t gpu_loan_asked(int device);

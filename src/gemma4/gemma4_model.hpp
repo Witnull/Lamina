@@ -96,6 +96,7 @@ struct Model {
     double gib = 0;                   // the weights' GiB on the GPUs
     // the layer split: each stage's GPU and the layer after its last, in order (one GPU: one stage); the last holds
     // the embedding (the head's too), the final norm and the drafter
+    const std::vector<int>& devs() const { return stage_dev; }
     std::vector<int> stage_dev;
     std::vector<int> stage_end;
     int chunk = 0;   // the prompt chunk's rows the plan kept room for

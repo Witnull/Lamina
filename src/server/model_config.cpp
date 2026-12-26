@@ -747,7 +747,7 @@ private:
     void layered();
     bool qwen_room();
     void read_kept();
-    void read_encoder(bool lends);
+    void read_encoder();
     void hy4_drafts();
     void mtp_drafts();
     void pictures();
@@ -950,7 +950,7 @@ void ModelReport::inkling() {
     if (!drafter_named.empty()) say(!line.empty() ? "  " + bare(line) : "  drafter: " + drafter_named);
     else if (!line.empty()) say("  " + bare(line));
     read_kept();
-    read_encoder(true);
+    read_encoder();
     if (main != nullptr)
         room = (double) main->memory_mib * kMiB - (double) m.bytes - drafter - kInkBesideModelGiB * kGiB -
                beside_it(*main) - keeps(*main);
@@ -1141,12 +1141,10 @@ void ModelReport::read_kept() {
     }
 }
 
-void ModelReport::read_encoder(bool lends) {
-    // the pictures' encoder on a GPU: its projector and buffers on its card, where the engine does not lend it its own
-    // (`lends`: the config's "lend" asks it)
+void ModelReport::read_encoder() {
+    // the pictures' encoder on a GPU: its projector and buffers on its card, where it does not borrow them
     const json& v = jget(c, "vision");
-    if (!v.is_object() || !truthy(jget(v, "gpu")) || (lends && truthy(jget(v, "lend"))) ||
-        jget(v, "cuda_device").is_null())
+    if (!v.is_object() || !truthy(jget(v, "gpu")) || truthy(jget(v, "lend")) || jget(v, "cuda_device").is_null())
         return;
     std::error_code ec;
     const auto size = std::filesystem::file_size(u8_path(config_path(c, jstr(v, "mmproj"))), ec);
@@ -1176,7 +1174,7 @@ void ModelReport::gemma4() {
     p.last_what = p.drafter.empty() ? "the embedding" : "the embedding and the drafter";
     p.split.last_from = p.drafter.empty() ? (int) m.layer_bytes.size() - 1 : (int) m.draft_from;   // (last_card_from)
     read_kept();   // (the cards' reserves and the encoder's VRAM before the RAM plan, as the split's after it)
-    read_encoder(false);
+    read_encoder();
     split_ram(p, (double) gemma4::kPlanCells);
     if (p.host_extra > 0) p.host_what = ram_what(p);
     split_ends(p);
@@ -1224,7 +1222,7 @@ void ModelReport::nemochonk() {
         p.split.last_cell = *std::max_element(cells.begin(), cells.end());   // (the MTP block's)
     }
     read_kept();   // (the cards' reserves and the encoder's VRAM before the RAM plan, as the split's after it)
-    read_encoder(false);
+    read_encoder();
     if (split_what() == core::SplitBy::Experts) split_experts(p);
     else {
         split_ram(p, (double) nemochonk::kRamPlanCells);

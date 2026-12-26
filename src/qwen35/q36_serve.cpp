@@ -5,6 +5,8 @@
 #include "lamina/core/peer_link.hpp"
 #include "lamina/core/prompt_cache.hpp"
 #include "lamina/core/warm_up.hpp"
+#include "lamina/core/weight_loan.hpp"
+#include "lamina/program/encoder_loan.hpp"
 #include "lamina/program/gpu_cards.hpp"
 #include "lamina/program/ram_flags.hpp"
 #include "lamina/program/read_share.hpp"
@@ -161,6 +163,13 @@ struct Slot {
 /// prompt cache's choice: the one
 /// that holds the request's conversation, else one for a new conversation (Serve::request); without the cache
 /// (--prompt-cache 0) slot b decodes in session b.
+/// The GPUs of the engine's stages
+std::vector<int> stage_cards(const Engine& e) {
+    std::vector<int> devs;
+    for (const Engine* s = &e; s != nullptr; s = s->nxt) devs.push_back(s->dev);
+    return devs;
+}
+
 struct Serve {
     Engine& E;
     bool is_eos(int t) const {
@@ -202,14 +211,12 @@ struct Serve {
     // the layer split's cards kept running from a request's start after a pause (--warm-ms): each works a part of
     // every token, too little to bring its clocks up again (an RTX 3090 at half its memory clock for whole answers)
     lamina::core::WarmUp warm;
+    lamina::program::EncoderLoan loan;
 
     Serve(Engine& e, const CacheOpts& co, int warm_ms)
-        : E(e), slots((size_t) e.n_sess), share(e.m->g.n_expert > 0, e.ram.on()), copt(co) {
-        if (E.split) {
-            std::vector<int> devs;
-            for (const Engine* s = &E; s != nullptr; s = s->nxt) devs.push_back(s->dev);
-            warm.init(devs, warm_ms);
-        }
+        : E(e), slots((size_t) e.n_sess), share(e.m->g.n_expert > 0, e.ram.on()), copt(co),
+          loan(e.m->weights, stage_cards(e), &warm) {
+        if (E.split) warm.init(stage_cards(e), warm_ms);
         if (copt.chain <= 0) {
             if (E.n_sess > 1)
                 std::fprintf(stderr,
@@ -510,6 +517,7 @@ struct Serve {
     }
     /// One decode window over every active slot: one token each.
     void window() {
+        loan.await_weights(*in);
         warm.end();   // (the slots decoding keep the cards busy: no pause to warm them after)
         poll_control();
         if (E.bmtp && E.mtp_d > 0) {   // proposals need a row to spare
@@ -614,125 +622,6 @@ struct Serve {
         return best >= 0 ? best : free_empty >= 0 ? free_empty : lru;
     }
 
-    // The server's image encoder, which runs in this process, holds no VRAM of its own between pictures where the
-    // server has it borrow (its "vision" section's "lend"): for a new picture it asks for memory on its card, loads
-    // its weights there, encodes and gives it back, all between two requests.  This engine has no expert cache to
-    // lend from: it lends VRAM allocated of what the card has free, which the planner left that large where the model
-    // let it (kVramReserve).
-    // LEND <device> <bytes> -> LENT <address> <bytes> 0 0 <what it is> or ERR; UNLEND -> UNLENT.
-    // A loan is made between requests, between the batch slots' decode windows (run), and between the decode steps of
-    // the request on the control lines (poll_loan) - the encoder works beside the requests that decode.  A request that
-    // comes while a loan is out waits for it (await_unlend).
-    void* enc_at = nullptr;                           // the loan that is out
-    Engine* enc_on = nullptr;                         // the stage whose GPU it is on
-    bool in_process = false;                          // the server and the engine in one
-                                                      // process (run): the only loan there is
-    static constexpr double kLoanWaitMs = 300000.0;   // how long a request waits for a loan to come back
-    enum : int { kLoanPollMs = 20 };                  // that wait's step with no slot decoding
-    void enc_back() {
-        if (enc_at == nullptr) return;
-        enc_on->on();
-        const lamina::core::WarmUp::Pause wp(&warm);   // (the device's syncs and cudaFree would wait for its rest)
-        CK(cudaDeviceSynchronize());                   // the encoder's last kernels
-        CK(dfree(enc_at));
-        enc_at = nullptr;
-        enc_on = nullptr;
-        E.on();
-    }
-    void lend(const std::string& line) {
-        long long dev = -1;
-        unsigned long long bytes = 0;
-        std::string what;
-        std::string why = lamina::program::lend_refusal(line, in_process, enc_at != nullptr, dev, bytes);
-        if (why.empty()) {
-            Engine* S = nullptr;
-            for (Engine* e = &E; e != nullptr && S == nullptr; e = e->nxt)
-                if (e->dev == (int) dev) S = e;
-            if (S == nullptr) {
-                why = "the engine has no layers on GPU " + std::to_string(dev);
-            } else {
-                S->on();
-                // asked of the driver first: an allocation past the free memory does not fail under WDDM, it pages
-                size_t fr = 0, tot = 0;
-                CK(lamina::core::device_mem_info(&fr, &tot));
-                void* at = nullptr;
-                if (fr < bytes + kLoanFree) {
-                    why = "GPU " + std::to_string(dev) + " has " + std::to_string(fr >> 20) +
-                          " MiB of VRAM free beside the model, " + std::to_string((bytes + kLoanFree) >> 20) +
-                          " needed";
-                } else if (dmalloc(&at, (size_t) bytes) != cudaSuccess) {
-                    (void) cudaGetLastError();
-                    why = "GPU " + std::to_string(dev) + " gave no " + std::to_string(bytes >> 20) + " MiB";
-                } else {
-                    enc_at = at;
-                    what = "VRAM the engine leaves free (" + std::to_string(fr >> 20) + " MiB now)";
-                }
-                if (enc_at != nullptr) enc_on = S;
-                E.on();
-            }
-        }
-        if (why.empty()) lamina::program::print_lent(enc_at, bytes, 0, 0, what);
-        else lamina::program::print_no_loan(why);
-    }
-    void loan_line(const std::string& line) {   // LEND <device> <bytes>, or UNLEND
-        if (line == proto::kUnlend) {
-            enc_back();
-            serve_print("UNLENT\n");
-        } else {
-            lend(line);
-        }
-    }
-    /// The encoder's lines that are next among the queued ones (a slot's BSTOP apart), answered now: called
-    /// between a request's decode steps, where no prompt is being read.
-    void poll_loan() {
-        for (;;) {
-            std::string l;
-            const bool got = in->locked([&](auto& q) {
-                auto it = q.lines.begin();
-                while (it != q.lines.end() && proto::has_fields(it->text, proto::kBStop)) ++it;
-                if (it == q.lines.end() || !(it->text == proto::kUnlend || proto::has_fields(it->text, proto::kLend)))
-                    return false;
-                l = std::move(it->text);
-                q.lines.erase(it);
-                return true;
-            });
-            if (!got) return;
-            loan_line(l);
-        }
-    }
-    /// A request's line with a loan out: the loan comes back first (its UNLEND is a picture's encoding away), the
-    /// slots decoding meanwhile.  One that does not come in kLoanWaitMs is taken back.
-    void await_unlend() {
-        if (enc_at == nullptr) return;
-        const auto t0 = Clock::now();
-        bool taken = false;
-        while (enc_at != nullptr) {
-            bool got = false, give_up = false;
-            in->locked([&](auto& q) {
-                const auto it = std::find_if(q.lines.begin(), q.lines.end(),
-                                             [](const auto& x) { return x.text == proto::kUnlend; });
-                if (it != q.lines.end()) {
-                    q.lines.erase(it);
-                    got = true;
-                } else if (q.eof || ms_since(t0) > kLoanWaitMs) {
-                    give_up = true;
-                } else if (n_active == 0) {
-                    q.wait_for(std::chrono::milliseconds(kLoanPollMs));
-                }
-            });
-            if (got) {
-                loan_line("UNLEND");
-            } else if (give_up) {
-                enc_back();
-                taken = true;
-            } else if (n_active > 0) {
-                window();
-            }
-        }
-        std::fprintf(stderr, "lamina serve: a request waited %.0f ms for the image encoder's loan%s\n", ms_since(t0),
-                     taken ? ", which did not come back: taken back" : "");
-    }
-
     /// A GEN, GENI or BGEN request through its steps (request()): its line parsed (BGEN's slot, the adapters'
     /// scales, the pictures), its session and where its state continues from, what the read and the first pick
     /// leave for the steps after them, the decode's counts
@@ -782,7 +671,7 @@ struct Serve {
     /// request does not run
     bool parse(const std::string& line, Request& r) {
         in->start_request();   // a STOP that came between requests is stale; one after the line is this request's
-        await_unlend();        // (a loan that is out)
+        loan.await(*in, [this] { return slots_window(); });
         const lamina::program::GenHead head = *lamina::program::gen_head(line);   // (serve_lines sends no other line)
         r.adm = head.batch;
         r.geni = head.geni;
@@ -1157,7 +1046,8 @@ struct Serve {
         std::vector<int32_t> fix, drafts, look;
         int32_t picks[16];
         for (;;) {
-            poll_loan();               // (the encoder's loan beside this request's decoding: its prompt is read)
+            loan.poll(*in);   // (the encoder's loan beside this request's decoding: its prompt is read)
+            loan.await_weights(*in);
             auto emit = [&](int t) {   // false: the answer ends here
                 if (t < 0) {
                     r.finish = proto::kFinishNonfinite;
@@ -1252,13 +1142,12 @@ struct Serve {
         std::string eos;
         for (const int64_t id : E.m->end_ids) eos += (eos.empty() ? "" : ",") + std::to_string(id);
         serve_print("READY %d stop eos=%s turn=%lld\n", E.ctx, eos.c_str(), (long long) E.m->chat.im_start);
-        in_process = lamina::program::serve_io().in_process;
         lamina::program::ServeInput input(false);   // (no exit work: Ctrl+C ends the process)
         in = &input;
         lamina::program::ServeLines lines;
         lines.request = [this](const std::string& line, bool) { request(line); };
-        lines.lend = [this](const std::string& line) { lend(line); };
-        lines.unlend = [this] { enc_back(); };
+        lines.lend = [this](const std::string& line) { loan.lend(line); };
+        lines.unlend = [this] { loan.back(); };
         lines.idle = [this] { return cache && cache->write_ahead(); };   // (between requests)
         if (E.n_sess > 1) {
             lines.turn = [this] { return slots_window(); };
@@ -1530,10 +1419,9 @@ int setup(Args& o, Model& m, std::vector<std::unique_ptr<Engine>>& stages) {
             // by 50 KB per cell and session.  With several slots a long prompt would hold the other slots' windows for
             // a whole chunk: 1024 at most there. (measured on a 32 GB R9700 at 8192 cells, 512 chunk: 1.77 GiB of
             // buffers + K / V; the free room after init must still hold every expert and the 0.77 GiB reserve, or
-            // place_experts leaves some in RAM) (a loan asked of the card, kVramReserve: the chunk leaves it free as
-            // well)
+            // place_experts leaves some in RAM) (what a loan asked of the card takes stays free as well)
             const int cap = ns > 1 ? 1024 : 4096;
-            const double loan_room = (double) loan_keep(E.dev);
+            const double loan_room = (double) lamina::core::loan_keep(E.dev);
             for (int c : {4096, 2048, 1024})
                 if (c <= cap &&
                     (double) experts + 2.75 * GiB + (double) (c - 512) * 0.5 * kMiB + sess_extra + loan_room + past <=
@@ -1566,20 +1454,6 @@ int setup(Args& o, Model& m, std::vector<std::unique_ptr<Engine>>& stages) {
             return 1;
         }
     }
-    for (auto& S : stages)   // a loan the server's image encoder asked of a
-                             // stage's card (kVramReserve): what it will be
-        if (const size_t loan = (size_t) lamina::core::gpu_loan_asked(S->dev); loan > 0) {
-            size_t fr = 0, tot = 0;
-            S->on();
-            CK(lamina::core::device_mem_info(&fr, &tot));
-            std::fprintf(stderr,
-                         "lamina: the image encoder borrows %zu MiB of GPU %d's free VRAM for a picture: %zu "
-                         "MiB are free now%s\n",
-                         (loan + kLoanFree) >> 20, S->dev, fr >> 20,
-                         fr >= loan + kLoanFree ? ""
-                                                : ", too little (the model's placement comes first): the server "
-                                                  "encodes elsewhere");
-        }
     // each stage's hand-off to the next (its x, by cudaMemcpyPeerAsync): the pair's peer access (core::PeerLinks)
     std::vector<std::pair<int, int>> crossings;
     for (size_t i = 0; i + 1 < stages.size(); ++i) crossings.emplace_back(stages[i]->dev, stages[i + 1]->dev);
