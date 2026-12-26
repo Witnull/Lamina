@@ -414,12 +414,6 @@ __global__ void k_geglu_rows(const float* gu, float* out, int64_t rows, int nf) 
     out[i] = gu[r * 2 * nf + nf + j] * gelu_tanh(gu[r * 2 * nf + j]);
 }
 
-/// y[i] = x row rows[i] rounded to BF16 as ggml rounds it, n values a row: entries' rows gathered for the tensor cores
-__global__ void k_gather_bf16(const float* x, const int32_t* rows, uint16_t* y, int64_t n_rows, int n) {
-    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n_rows * n) y[i] = lamina::kernels::bf16_from_f32(x[(size_t) rows[i / n] * n + i % n]);
-}
-
 /// out[t] = the sum over k of entry t K + k's row times wts[t K + k], in pick order: the entry's row of `rows` (map:
 /// map[entry], the prompt's rows sorted by expert): one block a row
 __global__ void k_combine(const float* rows, const float* wts, const int32_t* map, int K, float* out, int n) {

@@ -7,8 +7,10 @@
 // (ggml-cpu vec_dot with its quantized activations), (c) the GPU path (`native_expert_grouped`, q8_1
 // activations: --expert-math fast).  (b) and (c) each differ from (a) by their activation rounding only (about 1e-2
 // relative).  (c2) where --expert-math exact has kernels (the K-quant formats): the GPU in the CPU's activation formats
-// against the CPU with its exact SwiGLU, bit for bit, the hidden rows' bytes too.  (d) the GPU dequantizers of the
-// prompt path and the embedding, against `to_float`: exact.
+// against the CPU with its exact SwiGLU, bit for bit, the hidden rows' bytes too.  (c3) where the GPU has float rows
+// for BF16 (native_expert_floats): BF16 throughout differs from (a) by the sums' order alone, and an entry's row is the
+// same to the bit alone and beside others.  (d) the GPU dequantizers of the prompt path and the embedding, against
+// `to_float`: exact.
 #include "ggml-cpu.h"
 #include "lamina/artifact/gguf_reader.hpp"
 #include "lamina/core/pack_image.hpp"
@@ -336,7 +338,8 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
         cudaMalloc(&dblob, blob.size());
         cudaMalloc(&dx, x.size() * 4);
         cudaMalloc(&dxq, (size_t) NT * std::max(H / 32 * 36, H / 256 * 292));
-        cudaMalloc(&dscr, lamina::kernels::native_expert_scratch_bytes(NT, FF, f.had_d));
+        const bool floats = lamina::kernels::native_expert_floats(f.gu_type, f.d_type);
+        cudaMalloc(&dscr, lamina::kernels::native_expert_scratch_bytes(NT, FF, f.had_d || floats));
         cudaMalloc((void**) &dout, (size_t) NT * H * 4);
         cudaMalloc((void**) &dptr, 8);
         cudaMalloc((void**) &dstart, 8);
@@ -432,6 +435,32 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
             if (ddiff != 0) ++failures;
             cudaFree(drow);
             cudaFree(dact);
+        }
+        if (floats) {
+            const auto L = lamina::kernels::native_expert_float_layout(f.gu_type, f.d_type, H, FF);
+            const bool x_floats = L.gu_act == lamina::GgmlType::F32;
+            lamina::kernels::quantize_q8_1_rows((const float*) dx, NT, H, dxq, s);
+            const int64_t xstride = x_floats ? H * 4 : (H / 32) * 36;
+            const auto rows = [&](int first, int n) {   // the entries [first, first + n) as one group
+                const int32_t bounds[2] = {0, n};
+                cudaMemcpy(dstart, bounds, 8, cudaMemcpyHostToDevice);
+                std::vector<float> out((size_t) n * H);
+                lamina::kernels::native_expert_grouped(L, dptr, dstart, dn, ddst, dtok, 1, n,
+                                                       (const uint8_t*) (x_floats ? dx : dxq) + first * xstride,
+                                                       xstride, dscr, dout, s);
+                cudaStreamSynchronize(s);
+                cudaMemcpy(out.data(), dout, out.size() * 4, cudaMemcpyDeviceToHost);
+                return out;
+            };
+            const std::vector<float> all = rows(0, NT);
+            size_t alone = 0;
+            for (int k = 0; k < NT; ++k)
+                alone += std::memcmp(rows(k, 1).data(), all.data() + (size_t) k * H, (size_t) H * 4) != 0;
+            const double ef = rel(all, ref);
+            const bool good = ef < (x_floats ? 1e-5 : 3e-2) && alone == 0;
+            std::printf("          float rows: gpu rel %.2e, %zu of %d entries differ alone  %s\n", ef, alone, NT,
+                        good ? "ok" : "FAIL");
+            if (!good) ++failures;
         }
         float* dq = nullptr;
         cudaMalloc((void**) &dq, (size_t) FF * H * 4);

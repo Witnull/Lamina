@@ -444,9 +444,9 @@ The vector holds for every request of the process: Strata's per-request switch i
 The engine runs Qwen3.6-35B-A3B (GGUF architecture `qwen35moe`) and Qwen3.8-27B (`qwen35`, a dense model of the same
 family) on a path of its own (`src/qwen35`): the engine switches to it from the model file's header, so their configs
 name the file with `"model"` like the others. It reads the GGUF as it is (no expert profile; the drafts come from the
-file's own MTP block): the 27B in every quant unsloth publishes, BF16 (54.7 GB) among them, Qwen3.6 in all but BF16,
-UD-Q8_K_XL and MXFP4_MOE, for their experts' formats. K and V are fp16 (~22 KB a cell for Qwen3.6, ~68 KB for the 27B), or with `--kv q8_0` 8 bits
-in llama.cpp's q8_0 rounding, about half: the 27B's full 262,144 cells then take ~9 GiB.
+file's own MTP block): both in every quant unsloth publishes, BF16 (54.7 and 71.1 GB) among them. K and V are fp16 (~22
+KB a cell for Qwen3.6, ~68 KB for the 27B), or with `--kv q8_0` 8 bits in llama.cpp's q8_0 rounding, about half: the
+27B's full 262,144 cells then take ~9 GiB.
 
 The drafts: `--drafts-per-step N` at most a step (an earlier config's `--mtp N`, a number, is taken as it, with a
 warning; a drafter file, `--drafter FILE`, is ignored: these models draft with their files' own MTP block);

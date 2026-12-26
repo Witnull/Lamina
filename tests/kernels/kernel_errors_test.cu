@@ -168,6 +168,12 @@ int main() {
              L.act = K::ExpertAct::inkling;
              K::native_expert_grouped(L, nullptr, ids, ids, ids, ids, 1, 1, bytes, 2048, bytes, buf, s);
          }},
+        {"native_expert_grouped, float rows behind Q4_K gate/up",
+         [&] {
+             const K::NativeExpertLayout L =
+                 K::native_expert_float_layout(lamina::GgmlType::Q4_K, lamina::GgmlType::BF16, 2048, 512);
+             K::native_expert_grouped(L, nullptr, ids, ids, ids, ids, 1, 1, bytes, 2048 / 32 * 36, bytes, buf, s);
+         }},
         {"native_expert_grouped, folded with Inkling 2's activation",
          [&] {
              K::NativeExpertLayout L = K::native_expert_layout(lamina::GgmlType::TQP5, lamina::GgmlType::TQP5, 2560,

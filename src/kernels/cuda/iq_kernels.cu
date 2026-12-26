@@ -17,6 +17,7 @@
 #include "lamina/kernels/per_device.cuh"
 #include "lamina/kernels/q8_1_finite.hpp"
 #include "lamina/kernels/q8_1_il16.hpp"
+#include "mmvf_multi.cuh"
 #include "q8_1_il.cuh"
 
 #include <algorithm>
@@ -118,8 +119,8 @@ __device__ __forceinline__ void gus_pass(const uint8_t* wg, const NativeExpertLa
 }
 
 // G lanes take C columns of h, a block of 32 G / C threads one q8_1 block of it, up to P entries a pass, at MINB blocks
-// an SM (0: no bound).  A compiled width (NS) is a gated expert's.
-template <int TG, int G, int NS, int C, int P, int MINB, bool LATE, bool IL>
+// an SM (0: no bound).  A compiled width (NS) is a gated expert's.  HF: h in floats, for BF16 down rows.
+template <int TG, int G, int NS, int C, int P, int MINB, bool LATE, bool IL, bool HF>
 __global__ void __launch_bounds__(32 * G / C, MINB)
 native_gus_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
                   const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_tok,
@@ -152,9 +153,12 @@ native_gus_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t*
                     gus_pass<S, TG, G, NS, C, LATE, false, NE>(wg, L, xq, ent_tok + e, t, lut, sh + (e - b0), col, sc);
             });
         __syncthreads();
-        for (int e = b0 + warp; e < b1; e += G / C)   // an entry's block of h, a warp each
-            q8_1_warp_block(
-                sh[e - b0][lane], [&] { return hq + (size_t) e * hb + c; }, IL ? q8_1_il16(lane) : lane, lane == 0);
+        for (int e = b0 + warp; e < b1; e += G / C) {   // an entry's block of h, a warp each
+            if constexpr (HF) reinterpret_cast<float*>(hq)[((size_t) e * hb + c) * 32 + lane] = sh[e - b0][lane];
+            else
+                q8_1_warp_block(
+                    sh[e - b0][lane], [&] { return hq + (size_t) e * hb + c; }, IL ? q8_1_il16(lane) : lane, lane == 0);
+        }
         __syncthreads();
     }
 }
@@ -195,6 +199,50 @@ native_down_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t
                     for (int i = 0; i < R; ++i) o[i] = kPlainWidth<TD, NS> ? v[i][c] : v[i][c] * sc;
                 }
         });
+}
+
+// BF16 rows against float ones (NativeExpertLayout's F32 activations), each entry's sums the one-row MMVF's
+// (mmvf_multi.cuh), kFloatRows of h's columns or of the down rows a block
+constexpr int kFloatRows = 4;
+
+/// h in floats from BF16 gate and up rows: entry e's from row ent_tok[e] of xf [][n_embd]
+template <int BLOCK_SIZE>
+__global__ void bf16_gus_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
+                                const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_tok,
+                                const float* __restrict__ xf, NativeExpertLayout L, float* __restrict__ h) {
+    const int g = blockIdx.y;
+    if (g >= *n_groups) return;
+    const int col = (int) blockIdx.x * kFloatRows, n = (int) L.n_embd, rows = min(kFloatRows, (int) L.n_ff - col);
+    const uint8_t* wg = (const uint8_t*) grp_ptr[g] + (size_t) col * L.gu_row;
+    for (int e = grp_start[g]; e < grp_start[g + 1]; ++e) {
+        const float* x = xf + (size_t) ent_tok[e] * n;
+        float gate[kFloatRows][1], up[kFloatRows][1];
+        mmvf_multi_rows<BLOCK_SIZE, kFloatRows, false, 1>(x, (const uint16_t*) wg, n, 1, rows, gate);
+        mmvf_multi_rows<BLOCK_SIZE, kFloatRows, false, 1>(x, (const uint16_t*) (wg + L.up_off), n, 1, rows, up);
+        if (threadIdx.x == 0)
+#pragma unroll
+            for (int r = 0; r < kFloatRows; ++r)
+                if (r < rows) h[(size_t) e * L.n_ff + col + r] = swiglu_clamped(gate[r][0], up[r][0], L.swiglu_limit);
+    }
+}
+
+/// The BF16 down rows of h in floats
+template <int BLOCK_SIZE>
+__global__ void bf16_down_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
+                                 const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_dst,
+                                 const float* __restrict__ h, NativeExpertLayout L, float* __restrict__ out) {
+    const int g = blockIdx.y;
+    if (g >= *n_groups) return;
+    const int row = (int) blockIdx.x * kFloatRows, rows = min(kFloatRows, (int) L.n_embd - row);
+    const uint16_t* w = (const uint16_t*) ((const uint8_t*) grp_ptr[g] + L.down_off + (size_t) row * L.d_row);
+    for (int e = grp_start[g]; e < grp_start[g + 1]; ++e) {
+        float v[kFloatRows][1];
+        mmvf_multi_rows<BLOCK_SIZE, kFloatRows, false, 1>(h + (size_t) e * L.n_ff, w, (int) L.n_ff, 1, rows, v);
+        if (threadIdx.x == 0)
+#pragma unroll
+            for (int r = 0; r < kFloatRows; ++r)
+                if (r < rows) out[(size_t) ent_dst[e] * L.n_embd + row + r] = v[r][0];
+    }
 }
 
 /// an RTX 50 or later
@@ -857,6 +905,19 @@ bool native_expert_exact_supported(int gu_type, int d_type, int gu_act, int d_ac
 
 bool native_expert_il(const NativeExpertLayout& L) { return il_fits(L); }
 
+namespace {
+/// What a gate/up product reads where the hidden rows stay floats (native_expert_floats)
+int float_act(int gu_type) { return gu_type == GgmlType::BF16 ? GgmlType::F32 : GgmlType::Q8_1; }
+}   // namespace
+
+bool native_expert_floats(int gu_type, int d_type) noexcept {
+    return d_type == GgmlType::BF16 && (gu_type == GgmlType::BF16 || gu_type == GgmlType::Q8_0);
+}
+
+NativeExpertLayout native_expert_float_layout(int gu_type, int d_type, int64_t n_embd, int64_t n_ff) {
+    return native_expert_layout(gu_type, d_type, n_embd, n_ff, float_act(gu_type), GgmlType::F32);
+}
+
 NativeExpertLayout native_expert_layout(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, int gu_act, int d_act) {
     NativeExpertLayout L;
     L.gu_type = gu_type;
@@ -878,12 +939,11 @@ NativeExpertLayout native_expert_layout(int gu_type, int d_type, int64_t n_embd,
     return L;
 }
 
-size_t native_expert_scratch_bytes(int64_t cap, int64_t n_ff, bool rotated) {
+size_t native_expert_scratch_bytes(int64_t cap, int64_t n_ff, bool floats) {
     const size_t q81 = (size_t) (n_ff / 32) * sizeof(block_q8_1);
     const size_t q80 = (size_t) (n_ff / 32) * kQ8_0Bytes;
     const size_t quant = ((size_t) cap * std::max(q81, q80) + 255) & ~(size_t) 255;
-    return rotated ? quant + (size_t) cap * (size_t) n_ff * sizeof(float) : quant;   // the rotated layers' h
-                                                                                     // in floats, after it
+    return floats ? quant + (size_t) cap * (size_t) n_ff * sizeof(float) : quant;   // (the rotated layers' after it)
 }
 
 void hadamard_rows_f16(uint16_t* x, int64_t rows, int64_t width, const float* signs, void* stream) {
@@ -918,7 +978,11 @@ struct Grouped {
     void validate() const {
         // the activations: q8_1 throughout, or a pair of --expert-math exact's kernels (SwiGLU, no per-expert scales)
         const bool q8_1 = L.gu_act == GgmlType::Q8_1 && L.d_act == GgmlType::Q8_1;
-        if (!q8_1 && (!native_expert_exact_supported(L.gu_type, L.d_type, L.gu_act, L.d_act) || !plain())) {
+        if (L.d_act == GgmlType::F32) {
+            if (!native_expert_floats(L.gu_type, L.d_type) || L.gu_act != float_act(L.gu_type) || !plain() || L.x_il)
+                refuse("native_expert_grouped: float activations %d over types %d / %d (act %d) have no kernels",
+                       L.gu_act, L.gu_type, L.d_type, (int) L.act);
+        } else if (!q8_1 && (!native_expert_exact_supported(L.gu_type, L.d_type, L.gu_act, L.d_act) || !plain())) {
             refuse("native_expert_grouped: activations %d / %d over types %d / %d (act %d) have no kernels", L.gu_act,
                    L.d_act, L.gu_type, L.d_type, (int) L.act);
         }
@@ -927,14 +991,44 @@ struct Grouped {
                    (long long) L.n_ff, (long long) L.n_embd);
         }
         // the Q8_1 kernels read their rows unpadded (n_embd / 32 blocks of 36 bytes); only the Q8_K ones take x_stride
-        if (L.gu_act != GgmlType::Q8_K && x_stride != (L.n_embd / 32) * kQ8_1Bytes) {
+        if (L.gu_act == GgmlType::F32) {
+            if (x_stride != L.n_embd * (int64_t) sizeof(float))
+                refuse("native_expert_grouped: float rows of %lld bytes, the kernels read %lld", (long long) x_stride,
+                       (long long) (L.n_embd * (int64_t) sizeof(float)));
+        } else if (L.gu_act != GgmlType::Q8_K && x_stride != (L.n_embd / 32) * kQ8_1Bytes) {
             refuse("native_expert_grouped: q8_1 rows of %lld bytes, the kernels read %lld", (long long) x_stride,
                    (long long) (L.n_embd / 32) * kQ8_1Bytes);
         }
     }
     template <int TG, int G, int NS, int C, int P, int MINB, bool LATE = (NS > 0), bool IL = false> void gus() const {
-        native_gus_kernel<TG, G, NS, C, P, MINB, LATE, IL>
-            <<<ggu, 32 * G / C, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
+        const auto launch = [&](auto floats) {
+            native_gus_kernel<TG, G, NS, C, P, MINB, LATE, IL, decltype(floats)::value>
+                <<<ggu, 32 * G / C, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
+        };
+        if constexpr (TG == GgmlType::Q8_0 && !IL)   // (native_expert_floats)
+            if (L.d_act == GgmlType::F32) return launch(std::true_type{});
+        launch(std::false_type{});
+    }
+    /// The launch of a float kernel over `rows` rows of `width` values, kFloatRows a block: f(threads, grid)
+    template <class F> void floats(int64_t width, int64_t rows, F&& f) const {
+        const dim3 grid((unsigned) ((rows + kFloatRows - 1) / kFloatRows), (unsigned) cap_groups);
+        with_count<1, kMmvfMostBlock / kWarpSize>(mmvf_block_size(width) / kWarpSize, [&](auto warps) {
+            f(std::integral_constant<int, decltype(warps)::value * kWarpSize>{}, grid);
+        });
+    }
+    void bf16_gate_up() const {
+        floats(L.n_embd, L.n_ff, [&](auto threads, const dim3& grid) {
+            constexpr int N = decltype(threads)::value;
+            bf16_gus_kernel<N>
+                <<<grid, N, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, (const float*) x_q8_1, L, (float*) scratch);
+        });
+    }
+    void bf16_down() const {
+        floats(L.n_ff, L.n_embd, [&](auto threads, const dim3& grid) {
+            constexpr int N = decltype(threads)::value;
+            bf16_down_kernel<N>
+                <<<grid, N, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, (const float*) scratch, L, out);
+        });
     }
     template <int TD, int G, int NS, int R, int P, bool IL = false> void downs() const {
         const dim3 gd((unsigned) (L.n_embd / (DOWN_WARPS * 32 / G * R)), (unsigned) cap_groups);
@@ -1016,6 +1110,7 @@ struct Grouped {
         else gus<TG, 32, 0, 2, 2, Fmt<TG>::qk == 256 ? 1 : 0>();
     }
     void gate_up() const {
+        if (L.gu_act == GgmlType::F32) return bf16_gate_up();
         if (L.gu_act == GgmlType::Q8_K) {
             switch (L.gu_type) {
                 case GgmlType::Q4_K:
@@ -1057,6 +1152,7 @@ struct Grouped {
         else downs<TD, 32, 0, 4, 2>();
     }
     void down() const {
+        if (L.d_act == GgmlType::F32) return bf16_down();
         const dim3 gd((unsigned) (L.n_embd / (DOWN_WARPS * DOWN_ROWS)), (unsigned) cap_groups);
         if (L.d_act == GgmlType::Q8_0 && L.d_type == GgmlType::Q8_0) {
             native_down_contract_kernel<GgmlType::Q8_0>

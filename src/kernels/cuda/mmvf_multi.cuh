@@ -1,7 +1,7 @@
 // src/kernels/cuda/mmvf_multi.cuh - one block's row, or rows, of the FP32-activation BF16 or F16 MMVF for up to
-// kMmvfMaxRows activation rows, for bf16_gemv_fp32_mmvf_multi (native_bf16.cu) and the verify window's router
-// (native_router.cu);
-// both translation units compile with --use_fast_math, the pinned contract's arithmetic.
+// kMmvfMaxRows activation rows, for bf16_gemv_fp32_mmvf_multi (native_bf16.cu), the verify window's router
+// (native_router.cu), both compiled with --use_fast_math, the pinned contract's arithmetic, and the routed experts'
+// BF16 rows (iq_kernels.cu, without the flag: its subnormals are not flushed).
 //
 // Adapted from llama.cpp 3cf03257f219afbe7334045ff7c6a06ac68c627d, ggml/src/ggml-cuda/{mmvf.cu,common.cuh}.
 // MIT License, Copyright (c) 2023-2026 The ggml authors (see native_bf16.cu for the full notice).

@@ -31,6 +31,20 @@ void float_window(const lamina::core::Mat& w, const float* x, float* out, int T,
 void float_chunk(const lamina::core::Mat& w, const float* x, const uint16_t* x16, float* out, int T,
                  const lamina::kernels::GemmScratch& scratch, cudaStream_t st);
 
+/// y[i] = row rows[i] of x [][n] rounded to BF16: a prompt chunk's entries, sorted by expert, for bf16_experts
+void gather_bf16(const float* x, const int32_t* rows, uint16_t* y, int64_t n_rows, int n, cudaStream_t st);
+/// A chunk's BF16 experts on the tensor cores, a product each over its rows, the sums FP32: expert e of `n` has the
+/// rows [bounds[e], bounds[e + 1]) (on the host), its matrix [n_out][n_in] at w + e * stride + off; `x` [][n_in] and
+/// `y` [][n_out] begin at row bounds[0]
+struct Bf16Experts {
+    const uint8_t* w = nullptr;
+    size_t stride = 0;
+    const int32_t* bounds = nullptr;
+    int n = 0;
+};
+void bf16_experts(const Bf16Experts& e, size_t off, const uint16_t* x, int n_in, float* y, int n_out,
+                  const lamina::kernels::GemmScratch& scratch, cudaStream_t st);
+
 struct Products {
     static constexpr int kNoImage = -1;     ///< pimg, p16: no image of the input yet
     static constexpr int kQ81Image = -2;    ///< the MMVQ's q8_1 image in xq (MMQ's: its format's mmq::ds_layout)

@@ -215,10 +215,13 @@ void Engine::setup_mmq() {
     const int64_t FW = m->moe ? g.n_ff_shexp : g.n_ff;   // the shared expert's width, or the dense FFN's
     const int max_in = (int) std::max<int64_t>({2 * g.n_embd, g.ssm_value_dim, g.n_head * g.head_dim, FW});
     const bool mmq_built = MMQ::built() && std::getenv("LAMINA_Q36_NO_MMQ") == nullptr;
-    use_mmq = mmq_built && m->moe;   // the prompt's experts on MMQ
+    use_mmq = mmq_built && m->moe;                    // the prompt's experts on MMQ
+    const auto takes = [](int type, int64_t rows) {   // (BF16: a product an expert on the tensor cores)
+        return type == GgmlType::BF16 || (MMQ::supported(type) && MMQ::fits(type, rows));
+    };
     auto mmq_ok = [&](const Layer& L) {
-        return MMQ::supported(L.L.gu_type) && MMQ::supported(L.L.d_type) && MMQ::fits(L.L.gu_type, 2 * g.n_ff) &&
-               MMQ::fits(L.L.d_type, g.n_embd);
+        bf16_experts = bf16_experts || L.L.d_type == GgmlType::BF16;
+        return takes(L.L.gu_type, 2 * g.n_ff) && takes(L.L.d_type, g.n_embd);
     };
     for (const Layer& L : m->layers) use_mmq = use_mmq && mmq_ok(L);
     if (m->has_mtp) use_mmq = use_mmq && mmq_ok(m->mtp);
@@ -243,9 +246,16 @@ void Engine::setup_mmq() {
         CK(dmalloc(&mq_hq, MMQ::q8_bytes(ne, g.n_ff)));
         mq_gu = dzero<float>((size_t) ne * 2 * FF);
         mq_h = dzero<float>((size_t) ne * FF);
+        if (bf16_experts) {
+            CK(dmalloc(&ex16, (size_t) ne * std::max((size_t) g.n_embd, FF) * sizeof(uint16_t)));
+            CK(hmalloc((void**) &h_bounds, ((size_t) g.n_expert + 1) * sizeof(int32_t), cudaHostAllocDefault));
+        }
     }
     if (m->moe)
-        std::fprintf(stderr, "lamina: prompt experts on %s\n", use_mmq ? "MMQ (int8)" : "the native grouped kernels");
+        std::fprintf(stderr, "lamina: prompt experts on %s\n",
+                     !use_mmq       ? "the native grouped kernels"
+                     : bf16_experts ? "MMQ (int8), the BF16 ones on the tensor cores"
+                                    : "MMQ (int8)");
 }
 
 void Engine::make_gemm() {
@@ -271,7 +281,10 @@ void Engine::make_gemm() {
 void Engine::make_grouping() {
     const auto& g = m->g;
     const size_t T = (size_t) tmax, Kp = (size_t) std::max<int64_t>(1, m->top_k), FF = (size_t) g.n_ff;
-    CK(dmalloc(&escr, K::native_expert_scratch_bytes((int64_t) (T * Kp), (int64_t) FF)));
+    const auto floats = [](const Layer& L) { return L.L.d_act == GgmlType::F32; };
+    CK(dmalloc(&escr, K::native_expert_scratch_bytes((int64_t) (T * Kp), (int64_t) FF,
+                                                     std::any_of(m->layers.begin(), m->layers.end(), floats) ||
+                                                         (m->has_mtp && floats(m->mtp)))));
     ids = dzero<int32_t>(T * Kp);
     grp_ptr = dzero<unsigned long long>(std::min<size_t>(T * Kp, (size_t) g.n_expert) + 1);
     grp_start = dzero<int32_t>(std::min<size_t>(T * Kp, (size_t) g.n_expert) + 1);
@@ -1314,7 +1327,9 @@ bool place_experts(Model& m, Engine& E, const ExpertOptions& o, std::string& err
     for (size_t l = E.l0; l < E.l1; ++l)
         if (m.layers[l].ex.split()) E.ram.add((int) l, 0, m.layers[l].ex, m.layers[l].L);
     if (E.lst == &E && m.has_mtp && m.mtp.ex.split()) E.ram.add((int) m.layers.size(), 0, m.mtp.ex, m.mtp.L, true);
-    E.ram.start(o.ram, {E.dev}, {E.st}, (int) m.g.n_embd, (int) m.top_k, Engine::kVerify);
+    lamina::core::RamOptions ram = o.ram;
+    ram.stream = ram.stream && !E.bf16_experts;   // (experts_bf16 reads the bounds on the host)
+    E.ram.start(ram, {E.dev}, {E.st}, (int) m.g.n_embd, (int) m.top_k, Engine::kVerify);
     return true;
 }
 

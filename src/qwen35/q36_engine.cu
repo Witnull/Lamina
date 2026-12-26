@@ -171,11 +171,13 @@ void Engine::group_entries(const Layer& L, const uint8_t* blobs, const int32_t* 
 void Engine::expert_rows(const Layer& L, int li, int r0, int T) {
     const int N = (int) m->g.n_embd, Kp = (int) m->top_k, n_ent = T * Kp;
     const int32_t* const picks = ids + (size_t) r0 * Kp;
-    const int64_t row = (int64_t) (N / 32) * kQ8_1Bytes;
+    const bool floats = L.L.gu_act == GgmlType::F32;
+    const int64_t row = floats ? N * (int64_t) sizeof(float) : (int64_t) (N / 32) * kQ8_1Bytes;
+    const auto* const x_rows = floats ? reinterpret_cast<const uint8_t*>(h) : static_cast<const uint8_t*>(xq);
     const auto run = [&](const unsigned long long* blobs) {
-        K::native_expert_grouped(
-            L.L, blobs, grp_start, n_groups, ent_dst, ent_tok, std::min<int64_t>(n_ent, m->g.n_expert), n_ent,
-            static_cast<const uint8_t*>(xq) + (size_t) r0 * row, row, escr, eparts + (size_t) r0 * Kp * N, st);
+        K::native_expert_grouped(L.L, blobs, grp_start, n_groups, ent_dst, ent_tok,
+                                 std::min<int64_t>(n_ent, m->g.n_expert), n_ent, x_rows + (size_t) r0 * row, row, escr,
+                                 eparts + (size_t) r0 * Kp * N, st);
     };
     const bool divided = ram.split(li);
     group_entries(L, L.ex.card, divided ? ram.slots(li) : nullptr, picks, T);
@@ -189,6 +191,7 @@ void Engine::expert_rows(const Layer& L, int li, int r0, int T) {
 void Engine::experts_mmq(const Layer& L, int li, int T) {
     const int N = (int) m->g.n_embd, Kp = (int) m->top_k, FF = (int) m->g.n_ff, E = (int) m->g.n_expert, n_ent = T * Kp;
     const bool divided = ram.split(li);
+    const bool bf16 = L.L.d_type == GgmlType::BF16;
     const lamina::core::ChunkOrder* const c = divided ? ram.plan_chunk(li, ids, n_ent) : nullptr;
     // the entries sorted by expert on the device, gate+up as one [2 FF] product per expert, SwiGLU, down into rows the
     // combine reads through entry -> sorted row
@@ -200,12 +203,18 @@ void Engine::experts_mmq(const Layer& L, int li, int T) {
         gu.bounds_h = c->bounds.data();
     } else if (divided) {   // (streamed: the host waits for no layer)
         gu.opt_rows = (n_ent + E - 1) / E;
+    } else if (bf16) {
+        CK(cudaMemcpyAsync(h_bounds, rbounds, (size_t) (E + 1) * 4, cudaMemcpyDeviceToHost, st));
+        CK(lamina::core::wait_stream(st));
+        gu.bounds_h = h_bounds;
+        for (int e = 0; e < E; ++e)
+            gu.max_rows = std::max<int64_t>(e == 0 ? 0 : gu.max_rows, h_bounds[e + 1] - h_bounds[e]);
     } else {
         CK(cudaMemcpyAsync(hpin + 10, rmax, 4, cudaMemcpyDeviceToHost, st));
         CK(lamina::core::wait_stream(st));
         gu.max_rows = hpin[10];
     }
-    MMQ::quantize(h, ent_tok, mq_x, L.L.gu_type, N, N, n_ent, st);
+    if (L.L.gu_type != GgmlType::BF16) MMQ::quantize(h, ent_tok, mq_x, L.L.gu_type, N, N, n_ent, st);
     gu.w = L.ex.card;
     gu.type = L.L.gu_type;
     gu.w_rows = 2 * FF;
@@ -222,6 +231,12 @@ void Engine::experts_mmq(const Layer& L, int li, int T) {
     const auto act = [&](int64_t row, int64_t rows) {
         MMQ::swiglu(mq_gu + row * 2 * FF, mq_h + row * FF, rows, FF, false, st);
     };
+    if (bf16) {
+        const auto part = [&](const uint8_t* w, int first, int n) { experts_bf16(L, w, first, n, gu, act); };
+        if (divided) ram.run_chunk(li, h, ent_tok, eparts, part);
+        else part(L.ex.card, 0, E);
+        return;
+    }
     const MMQ::Context::Down down{L.L.down_off, L.L.d_type, mq_h, mq_hq, eparts};
     if (!divided) mctx->run_all(gu, E, nullptr, down, act, st);
     else if (c == nullptr)
@@ -230,6 +245,28 @@ void Engine::experts_mmq(const Layer& L, int li, int T) {
         ram.run_chunk(li, h, ent_tok, eparts, [&](const uint8_t* w, int first, int n) {
             mctx->run_part(gu, w, first, n, down, rrel, act, st);
         });
+}
+
+void Engine::experts_bf16(const Layer& L, const uint8_t* w, int first, int n, const MMQ::Product& gu,
+                          const MMQ::Context::Act& act) {
+    const int N = (int) m->g.n_embd, FF = (int) m->g.n_ff;
+    const lamina::prefill::Bf16Experts there{w, L.ex.stride, gu.bounds_h + first, n};
+    const int64_t row = there.bounds[0], rows = there.bounds[n] - row;
+    if (rows == 0) return;
+    if (L.L.gu_type == GgmlType::BF16) {
+        lamina::prefill::gather_bf16(h, ent_tok + row, ex16, rows, N, st);
+        lamina::prefill::bf16_experts(there, 0, ex16, N, mq_gu + row * 2 * FF, 2 * FF, gscratch, st);
+    } else {
+        MMQ::Product p = gu;
+        p.w = w;
+        p.n = n;
+        p.bounds += first;
+        p.bounds_h += first;
+        mctx->run(p, st);
+    }
+    act(row, rows);
+    lamina::prefill::round16(mq_h + row * FF, ex16, rows * FF, true, st);
+    lamina::prefill::bf16_experts(there, L.L.down_off, ex16, FF, eparts + row * N, N, gscratch, st);
 }
 
 void Engine::moe_end(int T, const int32_t* prow, const float* shared, const float* sgate_in, const float* wn,

@@ -59,7 +59,8 @@ void iq_dequant_experts_f16(int gu_type, int d_type, const uint8_t* const* blobs
 /// host's stack left there (the static_assert below holds it to that).
 struct NativeExpertLayout {
     int gu_type = -1, d_type = -1;
-    int gu_act = GgmlType::Q8_1, d_act = GgmlType::Q8_1;   // ggml vec_dot activation types
+    int gu_act = GgmlType::Q8_1, d_act = GgmlType::Q8_1;   // ggml vec_dot activation types, or F32: float rows
+                                                           // against BF16 ones (native_expert_float_layout)
     bool q5k_fma = true;   // exact Q5_K dots: the mins' sum as one FMA (cpu::NativeFmt::q5k_fma)
     uint8_t q5k_fma_pad[7] = {};
     int64_t n_embd = 0, n_ff = 0;
@@ -88,6 +89,11 @@ static_assert(sizeof(NativeExpertLayout) == 6 * sizeof(int) + 3 * sizeof(float) 
 bool native_expert_il(const NativeExpertLayout& L);
 NativeExpertLayout native_expert_layout(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, int gu_act = -1,
                                         int d_act = -1);
+/// Whether native_expert_grouped has kernels that keep the hidden rows in floats for BF16 down rows, as llama.cpp's
+/// CUDA products read them: behind gate and up rows in BF16, which read float inputs too, or in Q8_0, which read q8_1
+bool native_expert_floats(int gu_type, int d_type) noexcept;
+/// native_expert_layout with those activations
+NativeExpertLayout native_expert_float_layout(int gu_type, int d_type, int64_t n_embd, int64_t n_ff);
 /// `L` for an expert without gate rows, its blob [up rows | down rows] (ExpertAct::relu2: the up rows where the
 /// gate's were, up_off 0, which the gate/up kernels read as one matrix)
 inline NativeExpertLayout ungated_layout(NativeExpertLayout L) {
@@ -104,8 +110,8 @@ bool native_expert_exact_supported(int gu_type, int d_type, int gu_act, int d_ac
 /// Whether the GPU has the dot products (native_expert_grouped) and the dequantizers (the prompt path) for a layer's
 /// gate/up and down formats at this geometry (the trellis formats': Flash-Next's alone).  `fp_rows`: BF16, MXFP4 and
 /// NVFP4 too - for a path whose loader reads their per-expert scales (NativeExpertLayout::scale_off) where a file has
-/// them and whose prompts give the FP4 tensor cores their own activations (Inkling 2's; Gemma 4's MXFP4, through
-/// MMQ::quantize); the other paths do neither.
+/// them and whose prompts give the FP4 tensor cores their own activations (Inkling 2's; the MXFP4 of Gemma 4, Mistral 5
+/// Nano and Qwen3.6, through MMQ::quantize); the other paths do neither.
 bool native_expert_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, bool fp_rows = false) noexcept;
 /// Exact's dot products alone, for their test: `n_rows` rows of `type` (Q4_K, Q5_K, Q5_1, Q8_0; `row_bytes` apart,
 /// device) against one activation row in the CPU's vec_dot type (`n` values, device) -> out[r] (device); `q5k_fma`:
@@ -116,8 +122,8 @@ void native_exact_dot_rows(int type, const void* rows, size_t row_bytes, int n_r
 void native_q8_0_contract_probe(const float* x, int64_t n, void* y, void* stream);
 
 /// Bytes of scratch `native_expert_grouped` needs for `cap_entries` entries: the hidden activations in the larger of
-/// its formats (Q8_0 or Q8_1).
-size_t native_expert_scratch_bytes(int64_t cap_entries, int64_t n_ff, bool rotated = false);
+/// its formats (Q8_0 or Q8_1), and with `floats` them in FP32 too (the rotated layers', the F32 activations').
+size_t native_expert_scratch_bytes(int64_t cap_entries, int64_t n_ff, bool floats = false);
 /// x = H_128 (signs * x), the Hadamard-folded experts' rotation (hadamard.hpp), per 128 values of each of `rows` rows
 /// of `width` FP16 values (a multiple of 128): FP32 arithmetic, rounded once on the store.  `signs`: `width` floats on
 /// this device, or null.  (The verify windows' router and down products rotate what they quantize themselves.)
@@ -127,8 +133,8 @@ void hadamard_rows_f16(uint16_t* x, int64_t rows, int64_t width, const float* si
 /// [grp_start[g], grp_start[g+1]) read token ent_tok[e]'s activation in `L.gu_act` format and write row ent_dst[e]
 /// of `out` (n_embd floats).  The hidden activation between GU and DOWN is quantized in `L.d_act`.  Counts are
 /// read on the device.  The input and scratch pointers are byte-addressed because Q8_K and Q8_0 have different
-/// block sizes from q8_1. `x_stride` is the byte distance between token rows: q8_1 rows are read unpadded (n_embd / 32
-/// blocks, another stride refused), Q8_K rows `x_stride` apart.
+/// block sizes from q8_1. `x_stride` is the byte distance between token rows: q8_1 and F32 rows are read unpadded
+/// (n_embd / 32 blocks or n_embd floats, another stride refused), Q8_K rows `x_stride` apart.
 void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
                            const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                            int64_t cap_entries, const void* x_q8_1, int64_t x_stride, void* scratch, float* out,

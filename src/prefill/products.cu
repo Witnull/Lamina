@@ -28,6 +28,11 @@ __global__ void k_round16(const float* x, uint16_t* y, int64_t n, bool bf16) {
     if (i < n) y[i] = bf16 ? K::bf16_from_f32(x[i]) : __half_as_ushort(__float2half_rn(x[i]));
 }
 
+__global__ void k_gather_bf16(const float* x, const int32_t* rows, uint16_t* y, int64_t n_rows, int n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n_rows * n) y[i] = K::bf16_from_f32(x[(size_t) rows[i / n] * n + i % n]);
+}
+
 }   // namespace
 
 bool float_matrix(const Mat& w) {
@@ -38,6 +43,30 @@ void round16(const float* x, uint16_t* y, int64_t n, bool bf16, cudaStream_t st)
     if (n <= 0) return;
     k_round16<<<(unsigned) ((n + kRoundThreads - 1) / kRoundThreads), kRoundThreads, 0, st>>>(x, y, n, bf16);
     LAMINA_CK(cudaGetLastError());
+}
+
+void gather_bf16(const float* x, const int32_t* rows, uint16_t* y, int64_t n_rows, int n, cudaStream_t st) {
+    if (n_rows <= 0) return;
+    k_gather_bf16<<<(unsigned) ((n_rows * n + kRoundThreads - 1) / kRoundThreads), kRoundThreads, 0, st>>>(x, rows, y,
+                                                                                                           n_rows, n);
+    LAMINA_CK(cudaGetLastError());
+}
+
+void bf16_experts(const Bf16Experts& e, size_t off, const uint16_t* x, int n_in, float* y, int n_out,
+                  const K::GemmScratch& scratch, cudaStream_t st) {
+    for (int i = 0; i < e.n; ++i) {
+        const size_t row = (size_t) (e.bounds[i] - e.bounds[0]);
+        K::Gemm16 p;
+        p.T = e.bounds[i + 1] - e.bounds[i];
+        if (p.T == 0) continue;
+        p.x = x + row * n_in;
+        p.w = reinterpret_cast<const uint16_t*>(e.w + (size_t) i * e.stride + off);
+        p.y = y + row * n_out;
+        p.N = n_out;
+        p.K = n_in;
+        p.bf16 = true;
+        K::gemm16(p, scratch, st);
+    }
 }
 
 void float_window(const Mat& w, const float* x, float* out, int T, cudaStream_t st) {

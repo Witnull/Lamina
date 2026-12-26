@@ -344,6 +344,14 @@ bool card_matrix_type(int type) {
     return K::native_mmvq_supported(type) || type == GgmlType::F16 || type == GgmlType::BF16 || type == GgmlType::F32;
 }
 
+/// Whether those that round an expert's rows to q8_1 or FP4 (native_expert_grouped, MMQ) take its formats: MXFP4 too,
+/// whose FP4 tensor-core activations need no row scales, not NVFP4, which needs them, nor BF16
+bool expert_rows_type(int gu_type, int d_type, int64_t n_embd, int64_t n_ff) {
+    for (const int t : {gu_type, d_type})
+        if (t == GgmlType::NVFP4 || t == GgmlType::BF16) return false;
+    return K::native_expert_supported(gu_type, d_type, n_embd, n_ff, true);
+}
+
 constexpr uint64_t kF32RowAlign = 4;   // an F32 matrix's row: whole float4s (k_gemv_f32's reads)
 constexpr uint64_t kF16RowAlign = 2;   // an F16 or BF16 one's: whole pairs (MMVF's)
 
@@ -419,7 +427,11 @@ std::string qwen35_file_problem(const GgufModel& m, ModelGeometry* g_out, int64_
                                               : !tu ? "ffn_up_exps.weight"
                                                     : "ffn_down_exps.weight");
         if (tg->type != tu->type) return block_name(l, "ffn_gate_exps / ffn_up_exps differ in type");
-        if (!K::native_expert_supported((int) tg->type, (int) td->type, g.n_embd, g.n_ff))
+        // (BF16 down rows: on float activations)
+        const int gate_up = (int) tg->type, down = (int) td->type;
+        const bool floats =
+            K::native_expert_floats(gate_up, down) && K::native_expert_supported(gate_up, down, g.n_embd, g.n_ff, true);
+        if (!floats && !expert_rows_type(gate_up, down, g.n_embd, g.n_ff))
             return block_name(l, "experts are ") + tg->type_name() + "/" + td->type_name() +
                    ", which the native expert kernels do not take";
     }
@@ -583,13 +595,9 @@ std::string gemma4_file_problem(const GgufModel& m) {
         const TensorInfo* tg = fp.find(p + "ffn_gate_up_exps.weight");
         const TensorInfo* td = fp.find(p + "ffn_down_exps.weight");
         if (!tg || !td) break;
-        // (MXFP4 too, whose FP4 tensor-core activations need no row scales, not NVFP4, which needs them; BF16 gate/up
-        // and down both, on float activations)
-        const bool nvfp4 = tg->type == GgmlType::NVFP4 || td->type == GgmlType::NVFP4,
-                   bf16 = tg->type == GgmlType::BF16 && td->type == GgmlType::BF16,
-                   some_bf16 = tg->type == GgmlType::BF16 || td->type == GgmlType::BF16;
-        if (!bf16 && (nvfp4 || some_bf16 ||
-                      !K::native_expert_supported((int) tg->type, (int) td->type, g.n_embd, g.n_ff_exp, true)))
+        // (BF16 gate/up and down both: on float activations)
+        const bool bf16 = tg->type == GgmlType::BF16 && td->type == GgmlType::BF16;
+        if (!bf16 && !expert_rows_type((int) tg->type, (int) td->type, g.n_embd, g.n_ff_exp))
             return at + ": experts of " + tg->type_name() + " gate/up and " + td->type_name() +
                    " down rows, which the expert kernels do not read at this geometry";
     }
@@ -821,10 +829,7 @@ std::string nemochonk_blocks_problem(const GgufModel& m, const nemochonk::Geomet
         const TensorInfo* tu = fp.find(p + "ffn_up_exps.weight");
         const TensorInfo* td = fp.find(p + "ffn_down_exps.weight");
         if (!tu || !td) break;
-        // (MXFP4 too, whose FP4 tensor-core activations need no row scales; not NVFP4, which needs them, nor BF16)
-        if (tu->type == GgmlType::NVFP4 || td->type == GgmlType::NVFP4 ||
-            !K::native_expert_supported((int) tu->type, (int) td->type, g.n_latent, g.n_ff_exp[(size_t) l], true) ||
-            tu->type == GgmlType::BF16 || td->type == GgmlType::BF16)
+        if (!expert_rows_type((int) tu->type, (int) td->type, g.n_latent, g.n_ff_exp[(size_t) l]))
             return at + ": experts of " + tu->type_name() + " up and " + td->type_name() +
                    " down rows, which the expert kernels do not read at this geometry";
     }

@@ -3,7 +3,6 @@
 #include "gemma4_engine.hpp"
 
 #include "lamina/kernels/activation.cuh"
-#include "lamina/kernels/bf16_bits.hpp"
 #include "lamina/kernels/bf16_gemv.hpp"
 #include "lamina/kernels/expert_groups.cuh"
 #include "lamina/kernels/f16_bits.hpp"
@@ -335,27 +334,13 @@ void Engine::experts_gemm(const Layer& L, int li, int T) {
     const auto part = [&](const uint8_t* w, int first, int n) {
         const int row = bounds[first], rows = bounds[first + n] - row;
         if (rows == 0) return;
-        const auto each = [&](int n_in, size_t off, float* y, int n_out) {   // (ex16: these rows)
-            for (int e = first; e < first + n; ++e) {
-                K::Gemm16 p;
-                p.T = bounds[e + 1] - bounds[e];
-                if (p.T == 0) continue;
-                p.x = ex16 + (size_t) (bounds[e] - row) * n_in;
-                p.w = reinterpret_cast<const uint16_t*>(w + (size_t) (e - first) * L.ex.stride + off);
-                p.y = y + (size_t) bounds[e] * n_out;
-                p.N = n_out;
-                p.K = n_in;
-                p.bf16 = true;
-                K::gemm16(p, pr.gscr, st);
-            }
-        };
-        g4k::k_gather_bf16<<<grid1((int64_t) rows * N), kThreads, 0, st>>>(h2, ent_tok + row, ex16, rows, N);
-        each(N, 0, mq_gu, 2 * FE);
-        float* const hidden = mq_h + (size_t) row * FE;
-        g4k::k_geglu_rows<<<grid1((int64_t) rows * FE), kThreads, 0, st>>>(mq_gu + (size_t) row * 2 * FE, hidden, rows,
-                                                                           FE);
+        const lamina::prefill::Bf16Experts there{w, L.ex.stride, bounds + first, n};
+        float *const gu = mq_gu + (size_t) row * 2 * FE, *const hidden = mq_h + (size_t) row * FE;
+        lamina::prefill::gather_bf16(h2, ent_tok + row, ex16, rows, N, st);
+        lamina::prefill::bf16_experts(there, 0, ex16, N, gu, 2 * FE, pr.gscr, st);
+        g4k::k_geglu_rows<<<grid1((int64_t) rows * FE), kThreads, 0, st>>>(gu, hidden, rows, FE);
         lamina::prefill::round16(hidden, ex16, (int64_t) rows * FE, true, st);
-        each(FE, L.gl.down_off, erows, N);
+        lamina::prefill::bf16_experts(there, L.gl.down_off, ex16, FE, erows + (size_t) row * N, N, pr.gscr, st);
     };
     if (ram.split(li)) ram.run_chunk(li, h2, ent_tok, erows, part);
     else part(L.ex.card, 0, E);

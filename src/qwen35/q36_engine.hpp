@@ -204,6 +204,10 @@ struct Engine {
     int pn = 0, pq = -1, p16 = -1;
     void* mq_dx = nullptr;
     float *mq_gu = nullptr, *mq_h = nullptr;
+    // a chunk's BF16 experts (experts_bf16): their rows' halves, the sorted entries' bounds on the host
+    bool bf16_experts = false;
+    uint16_t* ex16 = nullptr;
+    int32_t* h_bounds = nullptr;
     __half* x16 = nullptr;
     bool use_graph = true;
     // ---- the layer split (--second-gpu): this stage runs layers [l0, l1) on GPU `dev`; nxt is the next stage (null:
@@ -452,6 +456,10 @@ struct Engine {
     void expert_rows(const Layer& L, int li, int r0, int T);
     /// ... of a prompt chunk's T rows on MMQ, into eparts by sorted entry (rinv: entry -> its row)
     void experts_mmq(const Layer& L, int li, int T);
+    /// ... its products of a layer with BF16 down rows, the experts [first, first + n) with the first one's blob at
+    /// `w`: `gu`'s on MMQ or, in BF16 too, on the tensor cores as down's are
+    void experts_bf16(const Layer& L, const uint8_t* w, int first, int n, const MMQ::Product& gu,
+                      const MMQ::Context::Act& act);
     /// The MoE block's end (k_moe_out) for T rows, with the layer's control vector `cv` (null: none).
     void moe_end(int T, const int32_t* prow, const float* shared, const float* sgate_in, const float* wn, float* hout,
                  int sgs, const float* cv);
