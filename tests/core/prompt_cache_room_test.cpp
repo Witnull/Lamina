@@ -124,6 +124,15 @@ int main() {
           "beside B's answer there is no room for A: B's cells stay");
     check(c.ask(d, decodes(busy)) == 0 && c.fits && c.dev[(size_t) busy] == cells, "a shorter request has it");
     check(c.ask(longer(b, 60)) == 1440 && c.same, "B continues whole after its answer");
+    // an answer that goes on past its cells
+    const int grows = c.session;
+    c.ask(d);
+    const int idle = c.session;
+    check(idle != grows && !c.make_room_for(grows, 2000, decodes(idle)) && !c.dev[(size_t) idle].empty(),
+          "B's answer grows beside another that decodes: no room, and both keep their cells");
+    check(c.make_room_for(grows, 2000, 0) && c.dev[(size_t) idle].empty() && c.dev[(size_t) grows].size() == 2000,
+          "beside an idle session: its cells go for B's");
+    check(c.ask(longer(d, 20)) == 600 && c.fits && c.same, "and its conversation comes back whole");
     std::printf(g_fail == 0 ? "all ok\n" : "%d failed\n", g_fail);
     return g_fail == 0 ? 0 : 1;
 }

@@ -139,6 +139,12 @@ public:
     bool empty_idle(uint64_t kept);
     /// Room for `cells` cells in the selected session after begin(): ensure_kv, idle sessions emptied until it has it
     bool make_room(int64_t cells) { return make_room(cells, busy_); }
+    /// The same for session `s`, whose answer goes on past its cells while the sessions in `busy` decode: between
+    /// windows, not while a prompt is read (its session is selected after)
+    bool make_room_for(int s, int64_t cells, uint64_t busy) {
+        use(s);
+        return make_room(cells, busy | (uint64_t) 1 << s);
+    }
     /// Session `s` was used now (a request that decoded in it ended): of sessions that hold as much, a new
     /// conversation takes the one used longest ago.
     void touch(int s);

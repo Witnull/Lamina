@@ -506,7 +506,12 @@ struct Serve {
 
     /// The answer's next window, in its session: the last token sent and its drafts
     void turn(Request& r) {
+        // (this window's cells and the next one's, which emit looks for: an idle session's where the others' have
+        // taken the room)
+        const int64_t cells = E.session_of(r.session).seq.size() + 2 * (kMaxT + 1);
         E.select(r.session);
+        if (slots.on() && cache && !reading && !E.room(cells))
+            (void) cache->make_room_for(r.session, cells, slots.sessions());
         const int64_t hits = E.hits, lookups = E.lookups;
         const long long before = r.produced;
         bool stopped = false;
