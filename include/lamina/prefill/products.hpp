@@ -25,6 +25,12 @@ bool float_matrix(const lamina::core::Mat& w);
 /// x's n floats rounded to nearest-even F16, or (bf16) BF16, as ggml rounds them (llama.cpp's cuBLAS path's input)
 void round16(const float* x, uint16_t* y, int64_t n, bool bf16, cudaStream_t st);
 
+/// out [T][w.n_out] = w . x for a float matrix, sums in floats: a window's rows (8 at most), each weight read once ...
+void float_window(const lamina::core::Mat& w, const float* x, float* out, int T, cudaStream_t st);
+/// ... a prompt chunk's on the tensor cores, `x16` the rows in the matrix's 16-bit form (round16; unread for F32)
+void float_chunk(const lamina::core::Mat& w, const float* x, const uint16_t* x16, float* out, int T,
+                 const lamina::kernels::GemmScratch& scratch, cudaStream_t st);
+
 struct Products {
     static constexpr int kNoImage = -1;     ///< pimg, p16: no image of the input yet
     static constexpr int kQ81Image = -2;    ///< the MMVQ's q8_1 image in xq (MMQ's: its format's mmq::ds_layout)

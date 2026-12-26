@@ -445,8 +445,8 @@ void Engine::reset_own() {
 }
 
 void Engine::mm(const Mat& w, const float* xin, float* out, int T) {
-    prep(xin, w.n_in, T, q8);
-    apply(w, q8, out, T);
+    if (T > kGemmT || !lamina::prefill::float_matrix(w)) prep(xin, w.n_in, T, q8);
+    apply(w, xin, q8, out, T);
 }
 
 void Engine::prep(const float* xin, int n, int T, void* xq81) {
@@ -454,7 +454,7 @@ void Engine::prep(const float* xin, int n, int T, void* xq81) {
         px = xin;
         pn = n;
         pq = -1;
-        p16 = false;
+        p16 = -1;
     } else {
         quant(xin, n, T, xq81);
     }
@@ -512,12 +512,12 @@ void Engine::il_ready(const void* xq81, std::initializer_list<const Mat*> ws, in
     }
 }
 
-void Engine::products(const void* xq81, int T, std::initializer_list<Product> ps) {
+void Engine::products(const float* xin, const void* xq81, int T, std::initializer_list<Product> ps) {
     for (const Product& p : ps) il_ready(xq81, {&p.w}, T);
     branches.each(st, (int) ps.size(), [&](int i, cudaStream_t on) {
         const lamina::core::OnStream part(st, on);
         const Product& p = ps.begin()[i];
-        apply(p.w, xq81, p.out, T);
+        apply(p.w, xin, xq81, p.out, T);
     });
 }
 

@@ -90,9 +90,14 @@ void Engine::f32mm(const float* W, const float* xin, float* out, int n_in, int n
     lamina::kernels::gemm32(g, gscratch, st);
 }
 
-void Engine::apply(const Mat& w, const void* xq81, float* out, int T) {
+void Engine::apply(const Mat& w, const float* xin, const void* xq81, float* out, int T) {
+    const bool floats = lamina::prefill::float_matrix(w);
     if (T <= kGemmT) {
-        mmq(w, xq81, out, T);
+        if (floats) lamina::prefill::float_window(w, xin, out, T, st);
+        else mmq(w, xq81, out, T);
+    } else if (floats) {
+        if (w.type != GgmlType::F32) image16(w.type == GgmlType::BF16, T);
+        lamina::prefill::float_chunk(w, px, reinterpret_cast<const uint16_t*>(x16), out, T, gscratch, st);
     } else if (mq_dx != nullptr && MMQ::fits(w.type, w.n_out)) {
         if (pq != w.type) {
             MMQ::quantize(px, nullptr, mq_dx, w.type, pn, pn, T, st);
@@ -100,12 +105,16 @@ void Engine::apply(const Mat& w, const void* xq81, float* out, int T) {
         }
         mctx->run_dense(w.d, w.type, w.n_out, w.n_in, mq_dx, T, out, w.n_out, st);
     } else {
-        if (!p16) {
-            k_to_f16<<<grid1((int64_t) pn * T), kThreads, 0, st>>>(px, x16, (int64_t) pn * T);
-            p16 = true;
-        }
+        image16(false, T);
         gemm.native((const uint16_t*) x16, w.type, w.d, out, T, w.n_out, w.n_in);
     }
+}
+
+void Engine::image16(bool bf16, int T) {
+    const int type = bf16 ? GgmlType::BF16 : GgmlType::F16;
+    if (p16 == type) return;
+    lamina::prefill::round16(px, reinterpret_cast<uint16_t*>(x16), (int64_t) pn * T, bf16, st);
+    p16 = type;
 }
 
 void Engine::add_rms_post(const Layer& L, int T) { xq_post = row_end(y, nullptr, L.post_norm, h, T); }
@@ -346,11 +355,12 @@ void Engine::lora_gemms(const float* xin, int ldx, int n_in, int T, std::initial
                 continue;
             }
             if (!f16_ready) {   // the input in FP16 once for the site's F16 pairs (x16: the prompt GEMMs' buffer)
-                if (!(xin == px && p16 && pn == n_in)) {
+                if (!(xin == px && p16 == GgmlType::F16 && pn == n_in)) {
                     const int64_t total = (int64_t) T * n_in;
                     q36lora::k_lora_f16<<<(unsigned) ((total + 255) / 256), 256, 0, st>>>(xin, ldx, x16, n_in, total);
-                    p16 = xin == px && pn == n_in && ldx == n_in;   // x16 holds the projections'
-                                                                    // input again, or not
+                    p16 = xin == px && pn == n_in && ldx == n_in ? (int) GgmlType::F16 : -1;   // x16 holds the
+                                                                                               // projections' input
+                                                                                               // again, or not
                 }
                 f16_ready = true;
             }
@@ -423,9 +433,9 @@ void Engine::mixer_gdn(const Layer& L, size_t li, int T, bool verify) {
     constexpr int kInputs = 3;
     branches.each(st, kInputs, [&](int i, cudaStream_t on) {
         const lamina::core::OnStream part(st, on);
-        if (i == 0) apply(L.zg, xq, z, T);
+        if (i == 0) apply(L.zg, h, xq, z, T);
         else if (i == 1) gdn_rates(L, T, al_b, be_b);
-        else apply(L.qkv, xq, qkv_b, T);
+        else apply(L.qkv, h, xq, qkv_b, T);
     });
     lora_site(h, nullptr, N, N, T,
               {{L.qkv.lora, qkv_b, L.qkv.n_out, L.qkv.n_out}, {L.zg.lora, z, L.zg.n_out, L.zg.n_out}});
@@ -504,7 +514,7 @@ void Engine::mixer_attention(const Layer& L, size_t li, int T, int64_t p0, const
     const int N = (int) g.n_embd;
     const int H = (int) g.n_head, HKV = (int) g.n_head_kv, HD = (int) g.head_dim;
     prep_in(T);
-    products(xq, T, {{L.wk, kx}, {L.wv, vx}, {L.wq, qg}});
+    products(h, xq, T, {{L.wk, kx}, {L.wv, vx}, {L.wq, qg}});
     lora_site(h, nullptr, N, N, T,
               {{L.wq.lora, qg, L.wq.n_out, L.wq.n_out},
                {L.wk.lora, kx, L.wk.n_out, L.wk.n_out},
@@ -605,9 +615,9 @@ void Engine::glu(const Mat& wg, const Mat& wu, const Mat& wd, int width, int T) 
     const bool window = T <= kGemmT;
     if (window) prep_post(T);
     else prep(h, N, T, xq);
-    products(xq, T, {{wg, sg}, {wu, su}});
+    products(h, xq, T, {{wg, sg}, {wu, su}});
     lora_site(h, nullptr, N, N, T, {{wg.lora, sg, width, width}, {wu.lora, su, width, width}});
-    if (window) {
+    if (window && !lamina::prefill::float_matrix(wd)) {
         K::native_swiglu_quantize_q8_1(sg, su, q8, width, T, st);   // SwiGLU and its q8_1 image in one launch
         il_stale(q8);
         mmq(wd, q8, sy, T);
@@ -669,11 +679,11 @@ void Engine::head_draft(const float* hn) {
     }
     Mat sub = hd;   // the head's first vocab.n rows: the matrix is row-major, so they are its first bytes
     sub.n_out = vocab.n;
-    mmq(sub, q8, logits_m, 1);
+    apply(sub, hn, q8, logits_m, 1);
     lora_site(hn, nullptr, N, N, 1, {{hd.lora, logits_m, vocab.n, vocab.n}});   // (B's first vocab.n rows)
     // the special tokens' rows after them (no adapter pairs), a pick there to its token's id
     const int n = vocab.n + (dtail.d != nullptr ? dtail.n_out : 0);
-    if (dtail.d != nullptr) mmq(dtail, q8, logits_m + vocab.n, 1);
+    if (dtail.d != nullptr) apply(dtail, hn, q8, logits_m + vocab.n, 1);
     k_argmax<<<dim3(kArgBlocks, 1), kThreads, 0, st>>>(logits_m, n, pick_m, amv, ami, false);
     k_argmax<<<dim3(1, 1), kThreads, 0, st>>>(logits_m, kArgBlocks, pick_m, amv, ami, true);
     if (dtail.d != nullptr) lamina::kernels::pick_tail(pick_m, vocab.n, draft_ids, st);

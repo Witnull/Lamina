@@ -118,12 +118,6 @@ private:
 std::string floats_problem(const std::string& name, const TensorInfo& t) {
     return tensor_floats_reads(t) ? std::string() : name + " is " + t.type_name() + ", expected F32, BF16, F16 or Q8_0";
 }
-/// the native MMVQ's types
-std::string mmvq_problem(const std::string& name, const TensorInfo& t) {
-    return K::native_mmvq_supported((int) t.type)
-               ? std::string()
-               : name + " is " + t.type_name() + ", which the native MMVQ does not take";
-}
 /// a type the engine dequantizes
 std::string dequant_problem(const std::string& name, const TensorInfo& t) {
     return floats_readable(t.type) ? std::string() : name + " is " + t.type_name() + ", which has no dequantizer here";
@@ -343,6 +337,28 @@ std::string flash_file_problem(const std::vector<std::string>& shards, const Fil
     return {};
 }
 
+namespace {
+/// Whether the paths on prefill/products.hpp's products (qwen35, Gemma 4, NemoChonk) multiply by a dense matrix of
+/// `type`: the native MMVQ's formats (q8_1 activations), F16, BF16 and F32 (float activations)
+bool card_matrix_type(int type) {
+    return K::native_mmvq_supported(type) || type == GgmlType::F16 || type == GgmlType::BF16 || type == GgmlType::F32;
+}
+
+constexpr uint64_t kF32RowAlign = 4;   // an F32 matrix's row: whole float4s (k_gemv_f32's reads)
+constexpr uint64_t kF16RowAlign = 2;   // an F16 or BF16 one's: whole pairs (MMVF's)
+
+/// Their dense matrices (card_matrix_type)
+std::string card_matrix_problem(const std::string& name, const TensorInfo& t) {
+    if (!card_matrix_type((int) t.type))
+        return name + " is " + t.type_name() + ", which the engine's products do not take";
+    if (t.type == GgmlType::F32 && t.shape[0] % kF32RowAlign != 0)
+        return name + " is F32 with rows of " + std::to_string(t.shape[0]) + " values, not a multiple of 4";
+    if ((t.type == GgmlType::F16 || t.type == GgmlType::BF16) && t.shape[0] % kF16RowAlign != 0)
+        return name + " is " + t.type_name() + " with rows of " + std::to_string(t.shape[0]) + " values, an odd number";
+    return {};
+}
+}   // namespace
+
 std::string qwen35_file_problem(const GgufModel& m, ModelGeometry* g_out, int64_t* top_k_out, size_t* checked) {
     if (std::string e = fold_problem(m); !e.empty()) return e;
     ModelGeometry g;
@@ -364,10 +380,10 @@ std::string qwen35_file_problem(const GgufModel& m, ModelGeometry* g_out, int64_
                std::to_string(lamina::kernels::kRoutePicks) + " and " +
                std::to_string(lamina::kernels::kRouteA3BExperts) + " at " +
                std::to_string(lamina::kernels::kRouteA3BPicks);
-    // each tensor's type as load() reads it (q36_load.cpp): f32 (upload_f32), mat (the native MMVQ), the experts
+    // each tensor's type as load() reads it (q36_load.cpp): f32 (upload_f32), mat (the dense products), the experts
     FirstProblem fp(m);
     auto f32 = [&](const std::string& name) { fp.need(name, floats_problem); };
-    auto mat = [&](const std::string& name) { fp.need(name, mmvq_problem); };
+    auto mat = [&](const std::string& name) { fp.need(name, card_matrix_problem); };
     const bool has_mtp = g.n_mtp_layers > 0;
     for (int64_t l = 0; l < g.n_layers + (has_mtp ? 1 : 0) && fp.ok(); ++l) {
         const bool attn = l == g.n_layers || is_qsa_layer(g, l);
@@ -513,25 +529,6 @@ std::string hy4_file_problem(const GgufModel& m, const FileCheckOptions& o) {
         return "the model's vocabulary has no image pad token, so --vision has no cells to fill";
     return {};
 }
-
-namespace {
-/// Whether the paths that hold every weight in VRAM (Gemma 4, NemoChonk: prefill/products.hpp) multiply by a dense
-/// matrix of `type`: the native MMVQ's formats (q8_1 activations), F16, BF16 and F32 (float activations)
-bool card_matrix_type(int type) {
-    return K::native_mmvq_supported(type) || type == GgmlType::F16 || type == GgmlType::BF16 || type == GgmlType::F32;
-}
-
-constexpr uint64_t kF32RowAlign = 4;   // an F32 matrix's row: whole float4s (k_gemv_f32's reads)
-
-/// Their dense matrices (card_matrix_type)
-std::string card_matrix_problem(const std::string& name, const TensorInfo& t) {
-    if (!card_matrix_type((int) t.type))
-        return name + " is " + t.type_name() + ", which the engine's products do not take";
-    if (t.type == GgmlType::F32 && t.shape[0] % kF32RowAlign != 0)
-        return name + " is F32 with rows of " + std::to_string(t.shape[0]) + " values, not a multiple of 4";
-    return {};
-}
-}   // namespace
 
 std::string gemma4_file_problem(const GgufModel& m) {
     if (std::string e = fold_problem(m); !e.empty()) return e;

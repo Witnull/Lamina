@@ -40,6 +40,43 @@ void round16(const float* x, uint16_t* y, int64_t n, bool bf16, cudaStream_t st)
     LAMINA_CK(cudaGetLastError());
 }
 
+void float_window(const Mat& w, const float* x, float* out, int T, cudaStream_t st) {
+    if (w.type == lamina::GgmlType::F32) {
+        constexpr int kRows = K::kGemvF32Block / 32;
+        K::k_gemv_f32<<<dim3((unsigned) ((w.n_out + kRows - 1) / kRows), (unsigned) T), K::kGemvF32Block, 0, st>>>(
+            reinterpret_cast<const float*>(w.d), x, out, (int) w.n_in, (int) w.n_out, 1.f);
+        LAMINA_CK(cudaGetLastError());
+        return;
+    }
+    const auto* wd = reinterpret_cast<const uint16_t*>(w.d);
+    if (w.type == lamina::GgmlType::F16) K::f16_gemv_fp32_mmvf_multi(x, wd, out, w.n_in, w.n_out, T, st);
+    else K::bf16_gemv_fp32_mmvf_multi(x, wd, out, w.n_in, w.n_out, T, st);
+}
+
+void float_chunk(const Mat& w, const float* x, const uint16_t* x16, float* out, int T, const K::GemmScratch& scratch,
+                 cudaStream_t st) {
+    if (w.type == lamina::GgmlType::F32) {
+        K::Gemm32 p;
+        p.x = x;
+        p.w = reinterpret_cast<const float*>(w.d);
+        p.y = out;
+        p.T = T;
+        p.N = w.n_out;
+        p.K = w.n_in;
+        K::gemm32(p, scratch, st);
+        return;
+    }
+    K::Gemm16 p;   // (the rows rounded as llama.cpp's cuBLAS path rounds them)
+    p.x = x16;
+    p.w = reinterpret_cast<const uint16_t*>(w.d);
+    p.y = out;
+    p.T = T;
+    p.N = w.n_out;
+    p.K = w.n_in;
+    p.bf16 = w.type == lamina::GgmlType::BF16;
+    K::gemm16(p, scratch, st);
+}
+
 namespace {
 /// A window's q8_1 image, from two rows interleaved too
 void window_image(const float* in, void* xq, void* xil, int n, int T, cudaStream_t st) {
@@ -121,48 +158,16 @@ void Products::mm_group(std::initializer_list<Out> outs, int T, cudaStream_t st)
 }
 
 void Products::mm_float(const Mat& w, float* out, int T, cudaStream_t st) {
-    if (w.type == lamina::GgmlType::F32) {
-        const auto* wd = reinterpret_cast<const float*>(w.d);
-        if (T <= window) {
-            constexpr int kRows = K::kGemvF32Block / 32;
-            K::k_gemv_f32<<<dim3((unsigned) ((w.n_out + kRows - 1) / kRows), (unsigned) T), K::kGemvF32Block, 0, st>>>(
-                wd, px, out, (int) w.n_in, (int) w.n_out, 1.f);
-            LAMINA_CK(cudaGetLastError());
-            return;
-        }
-        K::Gemm32 p;
-        p.x = px;
-        p.w = wd;
-        p.y = out;
-        p.T = T;
-        p.N = w.n_out;
-        p.K = w.n_in;
-        K::gemm32(p, gscr, st);
+    if (T <= window) {
+        float_window(w, px, out, T, st);
         return;
     }
-    const bool f16 = w.type == lamina::GgmlType::F16;
-    const auto* wd = reinterpret_cast<const uint16_t*>(w.d);
-    if (T <= window) {   // the rows' floats, each weight read once for them
-        if (f16) K::f16_gemv_fp32_mmvf_multi(px, wd, out, w.n_in, w.n_out, T, st);
-        else K::bf16_gemv_fp32_mmvf_multi(px, wd, out, w.n_in, w.n_out, T, st);
-        return;
-    }
-    // a prompt chunk: its rows rounded to the weight's form once an input (as llama.cpp's cuBLAS path rounds them),
-    // the sums FP32 on the tensor cores
-    const int image = f16 ? kF16Image : kBF16Image;
-    if (p16 != image) {
-        round16(px, x16, (int64_t) T * pn, !f16, st);
+    const int image = w.type == lamina::GgmlType::F16 ? kF16Image : kBF16Image;
+    if (w.type != lamina::GgmlType::F32 && p16 != image) {   // the rows' image once an input
+        round16(px, x16, (int64_t) T * pn, image == kBF16Image, st);
         p16 = image;
     }
-    K::Gemm16 p;
-    p.x = x16;
-    p.w = wd;
-    p.y = out;
-    p.T = T;
-    p.N = w.n_out;
-    p.K = w.n_in;
-    p.bf16 = !f16;
-    K::gemm16(p, gscr, st);
+    float_chunk(w, px, x16, out, T, gscr, st);
 }
 
 }   // namespace lamina::prefill

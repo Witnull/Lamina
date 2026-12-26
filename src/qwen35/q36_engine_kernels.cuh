@@ -380,12 +380,6 @@ __global__ void k_sum_splits(const float* part, float* out, int64_t n, int split
     out[i] = a;
 }
 
-/// x f32 -> FP16 bits (the prompt GEMMs' activations).
-__global__ void k_to_f16(const float* x, __half* y, int64_t n) {
-    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) y[i] = __float2half(x[i]);
-}
-
 /// The GDN conv for T tokens in ONE launch (the prompt): one block per 128-channel head, thread = channel, the
 /// 3-entry history carried in registers across the tokens and written back at the end; SiLU, then the L2 norm of the
 /// q/k heads (block < qk_heads) per token - gdn_conv_l2_multi's arithmetic, token after token.  History [channel][3].

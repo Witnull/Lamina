@@ -55,6 +55,7 @@
 #include "lamina/platform/units.hpp"
 #include "lamina/prefill/gemm.hpp"
 #include "lamina/prefill/moe_mmq.hpp"
+#include "lamina/prefill/products.hpp"
 #include "lamina/program/head_sampler.hpp"
 #include "lamina/program/sampling.hpp"
 #include "lamina/program/serve_io.hpp"
@@ -198,10 +199,9 @@ struct Engine {
     int64_t ident_rows = 0;    // ident's entries: a chunk's rows and what a launch reads past them
     void *mq_x = nullptr, *mq_hq = nullptr;
     // a prompt chunk's projection input (prep), converted on first use (apply): to q8_1 for MMQ (mq_dx, for the weight
-    // type pq; -1: not yet) or to FP16 for the GEMMs (x16, p16)
+    // type pq; -1: not yet) or to the GEMMs' halves (x16, in the type p16: F16, BF16; -1: not yet)
     const float* px = nullptr;
-    int pn = 0, pq = -1;
-    bool p16 = false;
+    int pn = 0, pq = -1, p16 = -1;
     void* mq_dx = nullptr;
     float *mq_gu = nullptr, *mq_h = nullptr;
     __half* x16 = nullptr;
@@ -398,7 +398,7 @@ struct Engine {
     void reset();
     void reset_own();
 
-    /// y [T][n_out] = W x [T][n_in] on the native MMVQ, 8 columns per launch.
+    /// y [T][n_out] = W x [T][n_in]
     void mm(const Mat& w, const float* xin, float* out, int T);
     /// y [T][n_out] = W [n_out][n_in] (f32) x [T][n_in]: a decode batch on the warp-per-row kernel, a prompt chunk on
     /// an FP32 GEMM (the router and the GDN alpha / beta stay in FP32, as llama.cpp keeps them).
@@ -407,10 +407,13 @@ struct Engine {
     /// A batch above kGemmT tokens (a prompt chunk) runs its projections on llama.cpp's MMQ where it has the weight
     /// type (int8 tensor cores, the activations rounded to q8_1, as llama.cpp's prompt path does: the Q8_0 matrices of
     /// unsloth's files), else as GEMMs (prefill::Gemm::native: the GGUF blocks dequantized to FP16, the activations
-    /// FP16); a decode batch on the native MMVQ (q8_1 activations).
+    /// FP16); a decode batch on the native MMVQ (q8_1 activations).  F16, BF16 and F32 matrices read the activations'
+    /// floats in a batch and halves of their type in a chunk (prefill::float_window, float_chunk).
     static constexpr int kGemmT = 8;
     void prep(const float* xin, int n, int T, void* xq81);
-    void apply(const Mat& w, const void* xq81, float* out, int T);
+    /// `xin`: a batch's floats, `xq81` their q8_1 image; a chunk's are prep's
+    void apply(const Mat& w, const float* xin, const void* xq81, float* out, int T);
+    void image16(bool bf16, int T);
     /// x [T][n] -> its q8_1 image (T contiguous columns: one vector of T * n), for every matrix that reads x; xq's and
     /// q8's with their interleaved copy for 2-8 rows where il_quant.
     void quant(const float* xin, int n, int T, void* xq81);
@@ -463,7 +466,7 @@ struct Engine {
         float* out;
     };
     /// apply() for each of `ps` over one input, at once in a captured window
-    void products(const void* xq81, int T, std::initializer_list<Product> ps);
+    void products(const float* xin, const void* xq81, int T, std::initializer_list<Product> ps);
     lamina::core::GraphBranches branches;   // a captured window's independent products
 
     // ---- LoRA adapters
