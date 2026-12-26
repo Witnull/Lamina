@@ -741,12 +741,10 @@ void LaminaEngine::generate(const std::vector<int32_t>& ids, int64_t max_new, co
                 drain();
                 return;
             }
-        } else if (proto::has_fields(l, proto::kResume)) {   // the reused tokens: the first chunk starts after them
+        } else if (proto::has_fields(l, proto::kResume)) {   // the reused tokens: PP counts from there
             const std::vector<std::string> f = split_ws(l);
-            if (f.size() > 1 && digits(f[1])) {
-                read_to = std::atoll(f[1].c_str());
-                update_progress([&](Progress& p) { p.reused = read_to; });
-            }
+            if (f.size() > 1 && digits(f[1]))
+                update_progress([&](Progress& p) { p.reused = std::atoll(f[1].c_str()); });
         } else if (proto::has_fields(l, proto::kCache)) {   // the prompt cache's state: the Monitor's Conversation
                                                             // cache card
             cache_line(l);

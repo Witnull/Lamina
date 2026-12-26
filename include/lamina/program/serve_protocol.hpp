@@ -32,7 +32,7 @@ inline constexpr std::string_view kDone = "DONE";         // DONE <fields, DoneF
 inline constexpr std::string_view kBDone = "BDONE";       // BDONE <slot> <produced> <finish> <ms> ... (BdoneField)
 inline constexpr std::string_view kBAdmit = "BADM";       // BADM <slot> <1: admitted to its slot, 0: refused>
 inline constexpr std::string_view kPrompt = "PP";         // PP <read> <of> <ms> <tok/s>: the prompt's progress
-inline constexpr std::string_view kResume = "RESUME";     // RESUME <tokens>: reused, the first chunk starts after them
+inline constexpr std::string_view kResume = "RESUME";     // RESUME <tokens>: reused, PP counts from there
 inline constexpr std::string_view kLogprobs = "LP";       // LP [<id>:<logprob> ...]: score='s candidates, before T
 inline constexpr std::string_view kCache = "CACHE";       // CACHE key=value ...: the prompt cache's state
 inline constexpr std::string_view kTiers = "TIERS";       // TIERS key=value ...: the expert tiers' counters
