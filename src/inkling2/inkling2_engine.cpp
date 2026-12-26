@@ -18,7 +18,7 @@ bool env_on(const char* name) {
 void Engine::seg_cut(Seg sg) {
     sg.exec = graph_end(st);
     cur_segs->push_back(sg);
-    CK(cudaGraphLaunch(sg.exec, st));
+    if (!capture_only) CK(cudaGraphLaunch(sg.exec, st));
 }
 
 void Engine::card_lock(const Card& c) {
@@ -560,6 +560,7 @@ void Engine::init(const Model& model, int64_t max_ctx, bool q8, bool grow_cells,
     const int64_t fits = size_context(max_ctx, grow_cells);
     make_lots();
     if (!cards.empty()) make_card_bufs();
+    if (sat && n_sessions() > 1 && use_graphs && chain_cross && !m->in_ram) make_other_set();
     mapped = grow ? 0 : ctx;
     if (!ensure(std::min<int64_t>(ctx, kGrow))) {
         std::fprintf(stderr, "lamina: no VRAM for the first cells\n");
@@ -1786,6 +1787,46 @@ void Engine::use_card(bool there) {
     CK(cudaSetDevice(there ? sat->dev : main_dev));
 }
 
+void Engine::make_other_set() {
+    const Geometry& g = m->g;
+    const size_t T = kMaxT, N = (size_t) g.n_embd, raw = visits.size() * win_raw_floats(),
+                 carried = (size_t) ik::kCarry * T * N;
+    PassSet& o = other_set;
+    o.D = D;   // (the rest is a part's alone, which runs before the other pass's on the stream)
+    o.D.x = dzero<float>(T * N);
+    o.D.prelude = dzero<float>(T * N);
+    o.D.pass_out = dzero<float>(T * N);
+    o.D.sblk = dzero<float>(ik::kBlk * T * N);
+    o.D.vblk = dzero<float>((size_t) g.n_pass * ik::kBlk * T * N);
+    o.D.emb_h = hzero<float>(T * N);
+    o.D.step_h = hzero<int32_t>((size_t) D.step_words());
+    o.D.step_d = dzero<int32_t>((size_t) D.step_words());
+    o.D.pos_d = o.D.step_d;
+    if (sp != nullptr) {
+        o.D.f_fused = dzero<float>(((size_t) sp->n_layer + 1) * T * N);
+        o.D.f_cs = dzero<float>(T * (size_t) sp->D);
+        o.D.f_cs_h = hzero<float>(T * (size_t) sp->D);
+    }
+    o.win_raw = dzero<float>(raw);
+    o.pack_main = dzero<float>(carried);
+    o.pin = hzero<float>(carried);
+    const OnDevice there(sat->dev);
+    o.sat_win_raw = dzero<float>(raw);
+    o.pack = dzero<float>(carried);
+}
+
+void Engine::use_set(int k) {
+    if (k == set) return;
+    PassSet& o = other_set;
+    std::swap(D, o.D);
+    std::swap(win_raw, o.win_raw);
+    std::swap(sat->win_raw, o.sat_win_raw);
+    std::swap(sat->pack, o.pack);
+    std::swap(sat->pack_main, o.pack_main);
+    std::swap(sat->pin, o.pin);
+    set = k;
+}
+
 int Engine::carry_list(const Rows& R, int v, float** buf) const {
     const Geometry& g = m->g;
     const int l = (int) g.visit_layer(v), pass = (int) g.visit_pass(v), res = (int) g.res_block;
@@ -2131,6 +2172,7 @@ bool Engine::forward(const int32_t* tok, int T, int n_head, bool window) {
     if (p0 + T > ctx || !ensure(std::min<int64_t>(p0 + kMaxT, ctx))) return false;
     const bool waits = window && T > 1;   // (a window of one row: its states as any forward's)
     CK(cudaStreamSynchronize(st));        // the last forward has read the pinned rows
+    use_set(0);
     prof_start();
     embed(D, tok, T, p0);
     steps(D, p0, T);
@@ -2148,7 +2190,6 @@ bool Engine::forward(const int32_t* tok, int T, int n_head, bool window) {
 }
 
 bool Engine::forward(const std::vector<int32_t>& rows, const std::vector<lamina::core::SessionRows>& of) {
-    const int T = (int) rows.size();
     for (const lamina::core::SessionRows& r : of) {   // (one's cells may take another's room: all of them, then a look)
         select(r.session);
         if (r.pos + r.rows > ctx || !ensure(std::min<int64_t>(r.pos + kMaxT, ctx))) return false;
@@ -2156,8 +2197,16 @@ bool Engine::forward(const std::vector<int32_t>& rows, const std::vector<lamina:
     for (const lamina::core::SessionRows& r : of)
         if (session_of(r.session).lo > 0 || session_of(r.session).mapped < r.pos + r.rows) return false;
     CK(cudaStreamSynchronize(st));   // the last forward has read the pinned rows
+    use_set(0);
     prof_start();
-    GraphKey key{T, T, true, false, false, -1, {}};
+    put_shared(rows, of);
+    run_window(shared_key(of));
+    parts.clear();
+    contexts_out(of);
+    return true;
+}
+
+void Engine::put_shared(const std::vector<int32_t>& rows, const std::vector<lamina::core::SessionRows>& of) {
     parts.clear();
     for (const lamina::core::SessionRows& r : of) {
         select(r.session);
@@ -2165,17 +2214,89 @@ bool Engine::forward(const std::vector<int32_t>& rows, const std::vector<lamina:
         steps(D, r.pos, r.rows, (int) parts.size(), r.first);
         if (sp != nullptr) rope_rows(D.f_cs_h + (size_t) r.first * (size_t) sp->D, r.pos, r.rows);
         parts.push_back({r.first, r.rows});
-        key.shared.push_back(r.rows);
     }
     far_mode = moe_cuts = false;
-    run_window(key);
-    parts.clear();
+}
+
+Engine::GraphKey Engine::shared_key(const std::vector<lamina::core::SessionRows>& of) const {
+    const int T = of.back().first + of.back().rows;
+    GraphKey key{T, T, true, false, false, -1, {}, set};
+    for (const lamina::core::SessionRows& r : of) key.shared.push_back(r.rows);
+    return key;
+}
+
+void Engine::contexts_out(const std::vector<lamina::core::SessionRows>& of) {
     if (sp != nullptr)
         for (const lamina::core::SessionRows& r : of)
             copy(session_of(r.session).frnn, D.f_rnn + (size_t) r.first * (size_t) sp->N,
                  (size_t) r.rows * (size_t) sp->N);
     win_p0 = -1;
+}
+
+void Engine::window_ahead(const std::vector<int32_t>& rows, const std::vector<lamina::core::SessionRows>& of) {
+    use_set((int) (passes_begun++ % 2));   // (its last pass has landed: the pinned rows are read)
+    put_shared(rows, of);
+    const GraphKey key = shared_key(of);
+    std::vector<Seg>& segs = seg_graphs[key];
+    if (segs.empty())
+        capture_segs(segs, key, false);   // (whole before any of it runs: its end waits for the pass before)
+    parts.clear();
+    for (const Seg& sg : segs) {
+        CK(cudaGraphLaunch(sg.exec, st));
+        if (sg.cross < 0) continue;
+        const cudaEvent_t ev = sg.cross == 1 ? ev_out[set] : ev_back[set];
+        CK(cudaEventRecord(ev, st));
+        (void) cudaStreamQuery(st);
+        use_card(sg.cross == 1);
+        if (sg.cross == 0) break;
+        CK(cudaStreamWaitEvent(st, ev, 0));
+    }
+}
+
+void Engine::window_end(const std::vector<lamina::core::SessionRows>& of) {
+    use_set((int) (passes_ended++ % 2));
+    CK(cudaStreamWaitEvent(st, ev_back[set], 0));
+    const std::vector<Seg>& segs = seg_graphs[shared_key(of)];
+    const auto back = std::find_if(segs.begin(), segs.end(), [](const Seg& sg) { return sg.cross == 0; });
+    for (auto sg = back + 1; sg != segs.end(); ++sg) CK(cudaGraphLaunch(sg->exec, st));
+    lg_rows = &D;
+    contexts_out(of);
+}
+
+bool Engine::passes_fit(uint64_t sessions) const {
+    for (int s = 0; s < n_sessions(); ++s) {
+        const Session& on = session_of(s);
+        if ((sessions >> s & 1) != 0 && (on.lo > 0 || on.mapped < std::min<int64_t>(on.n_pos + 2 * kMaxT, ctx)))
+            return false;
+    }
     return true;
+}
+
+bool Engine::fit_passes(uint64_t sessions) {
+    for (int s = 0; s < n_sessions(); ++s) {
+        if ((sessions >> s & 1) == 0) continue;
+        select(s);
+        if (!ensure(std::min<int64_t>(n_pos + 2 * kMaxT, ctx))) return false;
+    }
+    return passes_fit(sessions);   // (one's cells may have taken another's room)
+}
+
+void Engine::capture_segs(std::vector<Seg>& segs, const GraphKey& key, bool run) {
+    cur_segs = &segs;
+    capture_only = !run;
+    capturing = true;
+    try {
+        capture_begin(st);
+        launches(D, key.T, key.n_head, pos(), !key.waits);
+        seg_cut(Seg{});   // (the last)
+    } catch (...) {       // a recording that throws: the segment it records ended, the ones made dropped
+        capture_abandon(st);
+        capturing = false;
+        for (const Seg& sg : segs) graph_drop(sg.exec);
+        segs.clear();
+        throw;
+    }
+    capturing = false;
 }
 
 void Engine::run_window(const GraphKey& key) {
@@ -2189,20 +2310,7 @@ void Engine::run_window(const GraphKey& key) {
                                                 // layer split: the graph in segments
         std::vector<Seg>& segs = seg_graphs[key];
         if (segs.empty()) {
-            cur_segs = &segs;
-            capturing = true;
-            try {
-                capture_begin(st);
-                launches(D, T, n_head, p0, !waits);
-                seg_cut(Seg{});   // (the last)
-            } catch (...) {       // a recording that throws: the segment it records ended, the ones made dropped
-                capture_abandon(st);
-                capturing = false;
-                for (const Seg& sg : segs) graph_drop(sg.exec);
-                segs.clear();
-                throw;
-            }
-            capturing = false;
+            capture_segs(segs, key, true);
         } else {
             for (Seg& sg : segs) {
                 if (sg.moe >= 0) *bell_h = -1;

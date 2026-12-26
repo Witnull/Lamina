@@ -7,6 +7,7 @@
 #include "lamina/core/prompt_cache.hpp"
 #include "lamina/program/batch_slots.hpp"
 #include "lamina/program/encoder_loan.hpp"
+#include "lamina/program/passes.hpp"
 #include "lamina/program/read_share.hpp"
 #include "lamina/spec/accept_drafts.hpp"
 
@@ -338,7 +339,9 @@ struct Serve {
     Drafts& dr;
     struct Request;
     lamina::program::TurnSlots<Request> slots;
-    lamina::program::ReadShare share;                                // a prompt's read beside the slots
+    using SharedPass = lamina::program::Pass<Request>;
+    std::optional<lamina::program::OverlappedPasses<Request>> overlapped;   // (on a layer split)
+    lamina::program::ReadShare share;                                       // a prompt's read beside the slots
     std::vector<std::unique_ptr<lamina::program::BiasRow>> biases;   // a slot each, the last a request's without one
     bool running = false;                                            // a request runs that is in no slot (yet)
     const bool shared_passes = lamina::program::shared_passes_on();
@@ -475,6 +478,7 @@ struct Serve {
             enc_back();
             if (came) lamina::program::print_unlent();
         }
+        end_passes();
         warm.begin();    // a request after a pause: the cards brought up beside its first work
         struct Ended {   // the request's end, for the next one's pause
             lamina::core::WarmUp& w;
@@ -499,6 +503,7 @@ struct Serve {
         while (r->going) {
             turn(*r);
             (void) slot_turn();
+            end_passes();
         }
         end_answer(*r);
     }
@@ -694,6 +699,7 @@ struct Serve {
                 if (E.beside_rows > 0 && r.done < r.fresh) {
                     E.img = nullptr;
                     share.beside(ms_since(from), [this] { return slot_turn(); });
+                    end_passes();
                     E.select(r.session);
                     E.img = pictures;
                     E.beside_rows = rows_beside();
@@ -769,34 +775,64 @@ struct Serve {
         settle(r);
     }
     /// The proposed windows of several answers in one pass; one after another where the engine cannot
-    void run_shared(std::vector<Request*>& pass) {
-        // (the longest first: fewer orders to capture graphs for)
-        std::stable_sort(pass.begin(), pass.end(), [](const Request* a, const Request* b) {
-            return a->answer->rows().size() > b->answer->rows().size();
-        });
-        std::vector<lamina::core::SessionRows> of;
-        std::vector<int32_t> rows;
-        for (const Request* r : pass) {
-            const std::vector<int32_t>& w = r->answer->rows();
-            of.push_back({r->session, (int) rows.size(), (int) w.size(), E.session_of(r->session).n_pos});
-            rows.insert(rows.end(), w.begin(), w.end());
-        }
-        if (!E.forward(rows, of)) {
-            for (Request* const r : pass) run(*r);
+    void run_shared(const std::vector<Request*>& answers) {
+        const SharedPass p = lamina::program::joined_pass(answers, [this](int s) { return E.session_of(s).n_pos; });
+        if (!E.forward(p.rows, p.of)) {
+            for (Request* const r : answers) run(*r);
             return;
         }
-        for (size_t i = 0; i < pass.size(); ++i) {
-            E.select(pass[i]->session);
-            pass[i]->answer->queue(of[i].first);
+        queue_picks(p);
+        settle(p);
+    }
+    /// A pass's picks queued behind its forward
+    void queue_picks(const SharedPass& p) {
+        for (size_t i = 0; i < p.answers.size(); ++i) {
+            E.select(p.answers[i]->session);
+            p.answers[i]->answer->queue(p.of[i].first);
         }
+    }
+    /// ... waited for: each answer's rows kept and emitted
+    void settle(const SharedPass& p) {
         int32_t picks[kMaxT];
-        E.sampler.take((int) rows.size(), picks, E.st);
-        for (size_t i = 0; i < pass.size(); ++i) {
-            Request& r = *pass[i];
+        E.sampler.take((int) p.rows.size(), picks, E.st);
+        for (size_t i = 0; i < p.answers.size(); ++i) {
+            Request& r = *p.answers[i];
             E.select(r.session);
-            r.going = r.answer->settle(picks + of[i].first, [&](int a) { E.keep(a, of[i]); });
+            r.going = r.answer->settle(picks + p.of[i].first, [&](int a) { E.keep(a, p.of[i]); });
             settle(r);
         }
+    }
+    int propose(Request& r, int most, int chain) {
+        E.select(r.session);
+        return (int) r.answer->propose(most, chain).size();
+    }
+    void overlap_passes() {
+        if (!slots.on() || !shared_passes || !E.overlaps() || !lamina::program::overlapped_passes_on()) return;
+        lamina::program::OverlappedPasses<Request>::Steps steps;
+        steps.propose = [this](Request& r, int most, int chain) { return propose(r, most, chain); };
+        steps.pos = [this](int s) { return E.session_of(s).n_pos; };
+        steps.begin = [this](const SharedPass& p) { E.window_ahead(p.rows, p.of); };
+        steps.end = [this](const SharedPass& p) {
+            E.window_end(p.of);
+            queue_picks(p);
+        };
+        steps.land = [this](const SharedPass& p) { settle(p); };
+        overlapped.emplace(slots, kMaxT, 2, std::move(steps));
+    }
+    /// The passes under way to their ends, before the cards serve anything else
+    void end_passes() {
+        while (overlapped && overlapped->under_way()) end_answers(overlapped->wind_down());
+    }
+    /// The next of several passes under way landed; false, none run: an answer alone, or cells that are not all on the
+    /// layers' cards
+    bool overlapped_turn() {
+        if (!overlapped || (!overlapped->under_way() && slots.busy() < 2)) return false;
+        if (!E.passes_fit(slots.sessions())) {
+            end_passes();
+            if (slots.busy() < 2 || !E.fit_passes(slots.sessions())) return false;
+        }
+        end_answers(overlapped->turn());
+        return true;
     }
 
     /// After a window: an end the engine made (a non-finite row, the context's end, no VRAM for more cells)
@@ -812,24 +848,27 @@ struct Serve {
 
     /// A window of the slot whose turn it is, in a shared pass those after it too: false, none decodes
     bool slot_turn() {
+        if (!slots.decoding()) return false;
         in->take_slot_stops([this](int b) { slots.stop(b); });
-        std::vector<Request*> pass =
+        if (!overlapped_turn()) one_pass();
+        warm.end();   // (no pause while a slot decodes)
+        return true;
+    }
+    void one_pass() {
+        const std::vector<Request*> pass =
             slots.next_pass(kMaxT, shared_passes && E.shares(slots.sessions()) ? slots.count() : 1,
-                            [this](Request& r, int most, int chain) {
-                                E.select(r.session);
-                                return (int) r.answer->propose(most, chain).size();
-                            });
-        if (pass.empty()) return false;
+                            [this](Request& r, int most, int chain) { return propose(r, most, chain); });
         if (pass.size() > 1) run_shared(pass);
-        else run(*pass.front());
-        for (const Request* r : pass) {
+        else if (!pass.empty()) run(*pass.front());
+        end_answers(pass);
+    }
+    void end_answers(const std::vector<Request*>& answers) {
+        for (const Request* r : answers) {
             if (r->going) continue;
             const DraftCount& c = r->answer->count;
             lamina::program::print_slot_done(r->slot, r->produced, r->finish, r->decode_ms, c.kept, c.offered);
             slot_ended(r->slot);
         }
-        warm.end();   // (no pause while a slot decodes)
-        return true;
     }
 
     /// A BGEN request's prompt is read and its first token out: it goes on in its slot, unless that token ended it
@@ -895,6 +934,7 @@ struct Serve {
     }
 
     int run() {
+        overlap_passes();
         print_cache();
         if (slots.on()) lamina::program::print_turn_slots(slots.count(), cache != nullptr);
         const std::string words = slots.on() ? lamina::program::slot_words({eos}, -1) : std::string();
@@ -906,7 +946,10 @@ struct Serve {
         in = &input;
         lamina::program::ServeLines on;
         on.request = [this](const std::string& line, bool) { request(line); };
-        on.lend = [&](const std::string& line) { lend(line, io.in_process); };
+        on.lend = [&](const std::string& line) {
+            end_passes();
+            lend(line, io.in_process);
+        };
         on.unlend = [this] { enc_back(); };
         on.idle = [this] { return cache && cache->write_ahead(); };
         if (slots.on()) {

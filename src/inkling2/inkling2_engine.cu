@@ -600,9 +600,10 @@ void Engine::visit(int v, int T, Rows& R, int64_t p0) {
     const bool msgs = pass > 0;
     float *ck = V.conv, *cv = ck + (size_t) (C - 1) * KV, *ca = cv + (size_t) (C - 1) * KV,
           *cf = ca + (size_t) (C - 1) * N;
-    // the convolutions' inputs: a decode forward of several rows leaves them a visit, and the states are taken
-    // from them once it is known how many rows stay (conv_commit)
-    float* const wr = !batch && T > 1 ? win_raw + (size_t) v * win_raw_floats() : nullptr;
+    // the convolutions' inputs: a decode forward of several rows leaves them a visit, a shared pass of any number, and
+    // the states are taken from them once it is known how many rows stay (conv_commit)
+    const bool one_row = !batch && T == 1 && parts.empty();
+    float* const wr = !batch && !one_row ? win_raw + (size_t) v * win_raw_floats() : nullptr;
     float* const kraw = wr ? wr : R.kraw;
     float* const vraw = wr ? wr + (size_t) kMaxT * KV : R.vraw;
     float* const oraw = wr ? wr + (size_t) kMaxT * 2 * KV : R.oraw;
@@ -819,7 +820,7 @@ void Engine::visit(int v, int T, Rows& R, int64_t p0) {
             run("a: k, v convolved",
                 [&] { ik::kv_conv_kernel<<<dim3((unsigned) HK, 2, (unsigned) T), (unsigned) D_, 0, st>>>(a); });
         } else if (qkv) {   // with the cells' store, and a forward of one row its states
-            const ik::KvCellsIn b{a, {T == 1 ? ck : nullptr, T == 1 ? cv : nullptr}, cells, R.pos_d};
+            const ik::KvCellsIn b{a, {one_row ? ck : nullptr, one_row ? cv : nullptr}, cells, R.pos_d};
             run("a: q, bias, k, v convolved, stored", [&] {
                 const dim3 grid((unsigned) T, (unsigned) (H + 2 * HK));
                 if (Rr == 16) ik::qkv_cells_kernel<4><<<grid, ik::kWide, 0, st>>>(qb, b);
@@ -827,7 +828,7 @@ void Engine::visit(int v, int T, Rows& R, int64_t p0) {
             });
         } else {
             each_part(T, [&](int p, int first, int rows) {
-                ik::KvCellsIn b{a, {T == 1 ? ck : nullptr, T == 1 ? cv : nullptr}, cells, R.pos_d + first};
+                ik::KvCellsIn b{a, {one_row ? ck : nullptr, one_row ? cv : nullptr}, cells, R.pos_d + first};
                 const size_t at_kv = (size_t) first * KV, at_dyn = (size_t) first * HK * C;
                 for (int side = 0; side < 2; ++side) {
                     b.kv.raw[side] += at_kv;
@@ -1023,7 +1024,6 @@ void Engine::visit(int v, int T, Rows& R, int64_t p0) {
     if (batch) mmb(R, L.wo, 3, R.aout, oraw, T);
     else run("a: the output's product", [&] { mm(L.wo, R.aimg, R.aout, oraw, T); });
     const dim3 gN((unsigned) ((N + ik::kTB - 1) / ik::kTB), (unsigned) T);
-    const bool one = !batch && T == 1;   // a forward of one row: a sublayer's end is one launch (post_one_kernel)
     // a sublayer's output into the stream, over the rows before (`state`: the selected session's in V.conv)
     const auto convolve = [&](const char* what, const float* raw, const float* state, const float* taps, int fresh) {
         each_part(T, [&](int p, int first, int rows) {
@@ -1037,7 +1037,7 @@ void Engine::visit(int v, int T, Rows& R, int64_t p0) {
             });
         });
     };
-    if (one) {
+    if (one_row) {   // (a sublayer's end is one launch)
         run("a: convolved into the stream", [&] {
             ik::post_one_kernel<<<gN.x, ik::kTB, 0, st>>>(nullptr, nullptr, oraw, ca, L.a_conv, R.x, N, C, top_k,
                                                           L.first ? 1 : 0);
@@ -1147,11 +1147,11 @@ void Engine::visit(int v, int T, Rows& R, int64_t p0) {
             });
         }
         tick("experts");
-        if (!one)
+        if (!one_row)
             run("f: experts' rows summed",
                 [&] { ik::expert_sum_kernel<<<gN, ik::kTB, 0, st>>>(R.rows, R.w, fraw, N, top_k, nullptr, nullptr); });
     }
-    if (one) {
+    if (one_row) {
         run("f: summed, convolved into the stream", [&] {
             ik::post_one_kernel<<<gN.x, ik::kTB, 0, st>>>(R.rows, R.w, fraw, cf, L.f_conv, R.x, N, C, top_k, 0);
         });

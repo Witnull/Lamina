@@ -281,9 +281,10 @@ struct Engine : CardState, Session, lamina::core::Sessions<Engine, Session, Card
         bool waits = false, far_mode = false, moe_cuts = false;   // (not `far`: a macro of the Windows headers)
         int lot = 0;
         std::vector<int> shared;   // a shared pass's rows of each session (any sessions': lot -1)
+        int set = 0;               // the buffers it works in (PassSet)
         bool operator<(const GraphKey& o) const {
-            return std::tie(lot, moe_cuts, far_mode, waits, T, n_head, shared) <
-                   std::tie(o.lot, o.moe_cuts, o.far_mode, o.waits, o.T, o.n_head, o.shared);
+            return std::tie(lot, moe_cuts, far_mode, waits, T, n_head, shared, set) <
+                   std::tie(o.lot, o.moe_cuts, o.far_mode, o.waits, o.T, o.n_head, o.shared, o.set);
         }
     };
     std::map<GraphKey, cudaGraphExec_t> graphs;
@@ -458,8 +459,11 @@ struct Engine : CardState, Session, lamina::core::Sessions<Engine, Session, Card
     std::map<GraphKey, std::vector<Seg>> seg_graphs;   // by the forward's key (graphs', far_mode and moe_cuts too)
     std::vector<Seg>* cur_segs = nullptr;              // the one being captured
     bool capturing = false;
+    bool capture_only = false;   // ... its segments run later
     /// The launches captured so far as a segment of their own (`sg`: what follows it), run
     void seg_cut(Seg sg);
+    /// The segments of the forward `key` asks for, each run as it is captured (`run`) or none yet
+    void capture_segs(std::vector<Seg>& segs, const GraphKey& key, bool run);
     // ---- a layer split (Model::sat_dev): the visits [v0, v1) run on another card, which has their layers' weights,
     // their cells, rings and convolution states, and rows of its own.  The engine works on one card at a time
     // (use_card): its stream and the buffers its helpers take are that card's, so a visit runs there as it does
@@ -510,6 +514,16 @@ struct Engine : CardState, Session, lamina::core::Sessions<Engine, Session, Card
     bool cross_peer = false, cross_pull[2] = {};
     std::unique_ptr<Sat> sat;
     bool at_sat = false;
+    // Two passes under way at once (window_ahead, window_end): what one leaves for its later part, on the first card
+    // after the split's, and for keep(), in a set each.  The engine works in the one that is selected (use_set).
+    struct PassSet {
+        Rows D;
+        float *win_raw = nullptr, *sat_win_raw = nullptr, *pack = nullptr, *pack_main = nullptr, *pin = nullptr;
+    } other_set;
+    int set = 0;
+    size_t passes_begun = 0, passes_ended = 0;
+    void make_other_set();
+    void use_set(int k);
     int carry_n = 0;                    // the rows a crossing carries at most, a token's (carry_most)
     std::string sat_clocks;             // --layer-split-clocks: its lock while a request runs
     std::string main_clocks;            // --main-gpu-clocks: the first card's
@@ -1488,6 +1502,19 @@ struct Engine : CardState, Session, lamina::core::Sessions<Engine, Session, Card
             if ((sessions >> s & 1) != 0 && session_of(s).lo > 0) return false;
         return true;
     }
+    /// A shared pass in two parts, so that a layer split's cards work on two at once: up to its rows' return from the
+    /// split's card, then the rest behind the pass before.  keep() for its sessions before the next one's window_end.
+    bool overlaps() const { return other_set.D.cap > 0; }
+    void window_ahead(const std::vector<int32_t>& rows, const std::vector<lamina::core::SessionRows>& of);
+    void window_end(const std::vector<lamina::core::SessionRows>& of);
+    /// The sessions (a bit each) have the cells of their windows under way and next ones on the layers' cards;
+    /// fit_passes: made so where they can be, with no pass under way
+    bool passes_fit(uint64_t sessions) const;
+    bool fit_passes(uint64_t sessions);
+    /// A shared pass's rows and step records in pinned memory, its key, its rows of the drafter's context after it
+    void put_shared(const std::vector<int32_t>& rows, const std::vector<lamina::core::SessionRows>& of);
+    GraphKey shared_key(const std::vector<lamina::core::SessionRows>& of) const;
+    void contexts_out(const std::vector<lamina::core::SessionRows>& of);
     /// The queued launches of a decode forward: its graph, captured where `key` has none yet
     void run_window(const GraphKey& key);
     /// T tokens of a prompt as one chunk (T <= chunk_cap); the last one's logits with `logits`.  False: no cells left.
