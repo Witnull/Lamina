@@ -23,8 +23,7 @@ endif()
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/lamina_jobs.cmake)
 lamina_job_pool()
 
-# x86-64 or arm64.  The CPU expert kernels (AVX-512, AVX2, AVX: expert.cpp and the *_avx*.cpp files) exist on x86-64
-# only; on arm64 the experts run on ggml-cpu's dot products (include/lamina/platform/cpu_arch.hpp).
+# x86-64 or arm64.  The CPU expert kernels (AVX-512, AVX2: the *_avx*.cpp files) exist on x86-64 only; on arm64 the experts run on ggml-cpu's dot products (include/lamina/platform/cpu_arch.hpp).
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|x64)$")
   set(LAMINA_CPU_X86 ON)
 elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
@@ -836,20 +835,16 @@ add_library(lamina_kernels_cpu STATIC src/kernels/cpu/pool.cpp src/kernels/cpu/e
             src/kernels/cpu/hadamard.cpp src/kernels/cpu/q8_0_rows.cpp src/platform/cpu_wait.cpp)
 target_include_directories(lamina_kernels_cpu PUBLIC include)
 if(LAMINA_CPU_X86)
-  target_sources(lamina_kernels_cpu PRIVATE src/kernels/cpu/expert.cpp src/kernels/cpu/q2_avx2.cpp)
+  target_sources(lamina_kernels_cpu PRIVATE src/kernels/cpu/q2_avx2.cpp)
   # Only the kernel files get the AVX-512 / AVX2 flags; the pool and the probe run on any x86-64,
   # and the engine picks the kernels at run time (cpu_avx512_ok).
   if(MSVC)
-    set_source_files_properties(src/kernels/cpu/expert.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
     set_source_files_properties(src/kernels/cpu/q2_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
   else()
-    # GCC/Clang spell it differently, and `-mavx512vnni` alone is not enough: VBMI is a separate feature bit.
-    set_source_files_properties(src/kernels/cpu/expert.cpp
-                                PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mf16c;-mfma")
     set_source_files_properties(src/kernels/cpu/q2_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
   endif()
-  # AVX-VNNI (Alder Lake, Zen 5 and later): the AVX-2 i-quant kernels' vpdpwssd / vpdpbusd copies (iq_avx2.cpp;
-  # iq_avx2_rows.inl), taken at run time where cpu_avxvnni_ok(); the same integer sums.  GCC and Clang compile
+  # AVX-VNNI (Alder Lake, Zen 5 and later): the AVX-2 i-quant and Q2_0 kernels' vpdpwssd / vpdpbusd copies
+  # (iq_avx2.cpp, iq_avx2_rows.inl; q2_avx2.cpp, q2_rows.inl), taken at run time where cpu_avxvnni_ok(); the same integer sums.  GCC and Clang compile
   # only those functions with target("avxvnni"), MSVC takes the intrinsics under /arch:AVX2.  A compiler without them
   # (GCC < 11, Clang < 12) builds the files without the copies.  (Upstream's, b211ba17.)
   include(CheckCXXSourceCompiles)
@@ -972,12 +967,13 @@ if(LAMINA_CPU_X86)
     set_source_files_properties(src/kernels/cpu/iq_avx2.cpp src/kernels/cpu/tq_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
     set_source_files_properties(src/kernels/cpu/nvfp4_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
   else()
+    # (GCC and Clang: VBMI is a feature bit apart from VNNI's)
     set_source_files_properties(src/kernels/cpu/iq_avx512.cpp src/kernels/cpu/tq_avx512.cpp PROPERTIES COMPILE_OPTIONS
                                 "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mf16c;-mfma")
     set_source_files_properties(src/kernels/cpu/iq_avx2.cpp src/kernels/cpu/tq_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
     set_source_files_properties(src/kernels/cpu/nvfp4_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
   endif()
-  set_property(SOURCE src/kernels/cpu/iq_avx2.cpp APPEND PROPERTY COMPILE_DEFINITIONS ${_lamina_avxvnni})
+  set_property(SOURCE src/kernels/cpu/iq_avx2.cpp src/kernels/cpu/q2_avx2.cpp APPEND PROPERTY COMPILE_DEFINITIONS ${_lamina_avxvnni})
 endif()
 target_link_libraries(lamina_kernels_cpu PUBLIC ggml-cpu ggml-base)
 if(TARGET ple_reader_test)   # the PLE table's rows against ggml's to_float

@@ -10,7 +10,7 @@
 //         (NativeFmt::gu_mt_min 1), each token's rows the same alone and in a group.
 //     iq_avx2_parity --bench [--cpu N] [--nt 1,2,3,4] [--mb 256] [--reps 5] [--pairs iq3_s/iq4_nl,...] [--dispatch]
 //         ms per expert on one thread: each variant, ggml-cpu's per-token dot, and the engine's dispatch
-//         (native_gu_rows, native_down_rows / q2_rows_any) over --mb MB of expert blobs - far more than an L3 holds, so
+//         (native_gu_rows, native_down_rows / q2_rows) over --mb MB of expert blobs - far more than an L3 holds, so
 //         the weights stream from DRAM as they do in decode.  --dispatch: only the kernels' own dispatch, ggml and the
 //         engine's (the env decides: LAMINA_IQ256_GATHER, LAMINA_NO_AVXVNNI, LAMINA_IQ_MT_MIN), for A/B runs against
 //         another build.  --cpu pins the thread to that logical CPU.
@@ -76,9 +76,8 @@ void iq4nl_rows_v(int, const uint8_t* w, size_t row_bytes, const void* const* hq
     cpu::iq4nl256_down_rows(w, row_bytes, (int) kFF, hq, nt, out, 0, (int) kH);
 }
 void q2_rows_v(int, const uint8_t* w, size_t row_bytes, const cpu::ActQ* const* a, int nt, float* const* out) {
-    cpu::q2_rows_any(w, row_bytes, (int) (kFF / 64), a, nt, out, 0, (int) kH);
+    cpu::q2_rows(w, row_bytes, (int) (kFF / 64), a, nt, out, 0, (int) kH);
 }
-void q2_act(const float* h, cpu::ActQ& a) { cpu::act_quant_any(h, (int) kFF, a); }
 std::string variant_name(int) { return "dispatch"; }
 #else
 constexpr bool kVariants = true;
@@ -95,10 +94,9 @@ void gate_rows_v(int v, int type, const uint8_t* w, size_t row_bytes, const void
 void iq4nl_rows_v(int v, const uint8_t* w, size_t row_bytes, const void* const* hq, int nt, float* const* out) {
     cpu::iq4nl256_down_rows_v(v, w, row_bytes, (int) kFF, hq, nt, out, 0, (int) kH);
 }
-void q2_rows_v(int, const uint8_t* w, size_t row_bytes, const cpu::ActQ* const* a, int nt, float* const* out) {
-    cpu::q2_0_gguf_rows_multi_avx2(w, row_bytes, (int) (kFF / 64), a, nt, out, 0, (int) kH);
+void q2_rows_v(int v, const uint8_t* w, size_t row_bytes, const cpu::ActQ* const* a, int nt, float* const* out) {
+    cpu::q2_rows_v((v & cpu::kIq256Vnni) != 0, w, row_bytes, (int) (kFF / 64), a, nt, out, 0, (int) kH);
 }
-void q2_act(const float* h, cpu::ActQ& a) { cpu::act_quant_avx2(h, (int) kFF, a); }   // with the rows' image
 std::string variant_name(int v) {
     if (v == 0) return "scalar";
     std::string s;
@@ -163,7 +161,7 @@ struct Acts {
             for (auto& v : h) v = 0.05f * nd(rng);
             cpu::native_quant_act(f, x.data(), gu[(size_t) t].data());
             cpu::native_quant_h(f, h.data(), dn[(size_t) t].data());
-            if (cpu::cpu_avx2_ok()) q2_act(h.data(), q2[(size_t) t]);
+            if (cpu::cpu_avx2_ok()) cpu::act_quant(h.data(), (int) kFF, q2[(size_t) t]);
             gup[t] = gu[(size_t) t].data();
             dnp[t] = dn[(size_t) t].data();
             q2p[t] = &q2[(size_t) t];
@@ -331,7 +329,7 @@ int check_down(int d_type) {
         std::printf("  %-8s MISMATCH against the reference\n", type_name(d_type));
         ++failures;
     }
-    for (int v : subsets(d_type == 20 ? down_variants() : 0)) {   // Q2_0: one kernel
+    for (int v : subsets(down_variants())) {
         size_t differ = 0;
         std::vector<float> o(kMaxT * R);
         for (int nt = 1; nt <= kMaxT; ++nt) {
@@ -340,16 +338,68 @@ int check_down(int d_type) {
             run(v, nt, op);
             for (int t = 0; t < nt; ++t) differ += rows_differ(op[t], &one[t * R], R);
         }
-        const std::string name = d_type == 20 ? variant_name(v) : "bit-plane",
-                          one_name = d_type == 20 ? variant_name(0) : name;
         std::printf("  %-8s %-12s 1..8 tokens: %zu down rows differ from the %s one-token rows\n", type_name(d_type),
-                    name.c_str(), differ, one_name.c_str());
+                    variant_name(v).c_str(), differ, variant_name(0).c_str());
         if (differ) ++failures;
     }
     return failures;
 }
 
 #if !defined(LAMINA_IQ_PARITY_DISPATCH_ONLY)
+/// The Q2_0 rows at other widths, an odd count of 64-value blocks among them (Gemma 4's 704 values): against a double
+/// reference, and every variant's rows at every token count bit for bit the scalar variant's of the token alone.  The
+/// matrix ends with its last row.
+int check_q2_widths() {
+    int failures = 0;
+    for (const int n_in : {64, 512, 704, 2560}) {
+        constexpr int kRows = 37;
+        const int nblocks = n_in / 64;
+        const size_t row_bytes = (size_t) nblocks * 18;
+        std::vector<uint8_t> w(row_bytes * kRows);
+        uint64_t seed = 0x92000000ull + (uint64_t) n_in;
+        fill_blocks(w.data(), w.size(), 42, seed);
+        std::mt19937 rng((unsigned) n_in);
+        std::normal_distribution<float> nd(0.f, 1.f);
+        std::vector<cpu::ActQ> a(kMaxT);
+        const cpu::ActQ* ap[kMaxT];
+        std::vector<float> x((size_t) n_in), one((size_t) kMaxT * kRows), ref(one.size()), got(one.size());
+        for (int t = 0; t < kMaxT; ++t) {
+            for (float& v : x) v = nd(rng);
+            cpu::act_quant(x.data(), n_in, a[(size_t) t]);
+            ap[t] = &a[(size_t) t];
+            for (int r = 0; r < kRows; ++r) {
+                double s = 0;
+                for (int k = 0; k < n_in; ++k) {
+                    const uint8_t* b = w.data() + (size_t) r * row_bytes + (size_t) (k / 64) * 18;
+                    ggml_fp16_t d;
+                    std::memcpy(&d, b, 2);
+                    const int code = (b[2 + k % 64 / 4] >> (2 * (k % 4))) & 3;
+                    s += (double) ggml_fp16_to_fp32(d) * (code - 1) * ap[t]->scale[k / cpu::QKA] * ap[t]->q[k];
+                }
+                ref[(size_t) t * kRows + r] = (float) s;
+            }
+            float* o = &one[(size_t) t * kRows];
+            cpu::q2_rows_v(false, w.data(), row_bytes, nblocks, &ap[t], 1, &o, 0, kRows);
+        }
+        size_t differ = 0;
+        for (const bool vnni : {false, true}) {
+            if (vnni && !cpu::q2_rows_vnni()) continue;
+            for (int nt = 1; nt <= kMaxT; ++nt) {
+                float* op[kMaxT];
+                for (int t = 0; t < nt; ++t) op[t] = &got[(size_t) t * kRows];
+                cpu::q2_rows_v(vnni, w.data(), row_bytes, nblocks, ap, nt, op, 0, kRows);
+                for (int t = 0; t < nt; ++t) differ += rows_differ(op[t], &one[(size_t) t * kRows], kRows);
+            }
+        }
+        const double r = rel(one.data(), ref.data(), one.size());
+        const bool ok = differ == 0 && r <= 1e-5;
+        std::printf("  q2_0 rows of %4d values: rel %.2e, %zu rows differ%s  %s\n", n_in, r, differ,
+                    cpu::q2_rows_vnni() ? ", AVX-VNNI too" : "", ok ? "ok" : "FAIL");
+        failures += !ok;
+    }
+    return failures;
+}
+
 // #152 through the engine's dispatch: where native_gu_rows takes one kernel for every group (NativeFmt::gu_mt_min 1:
 // ggml's dot where no multi-token kernel runs the format, IQ3_S where its grid is gathered, or every format under
 // LAMINA_IQ_MT_MIN=1), each token's gate/up rows must be the same alone and in any group.
@@ -447,18 +497,16 @@ int bench(const std::vector<std::string>& pairs, const std::vector<int>& nts, in
                               },
                               down_v(v)});
         } else {
-            ms.push_back({"kernels",
-                          [&, gt](const uint8_t* blob, int nt) {
-                              cpu::iq256_gu_rows(gt, blob, f.gu_row, f.up_off, (int) kH, a.gup, nt, ff, 0, (int) kFF);
-                          },
-                          [&, dt](const uint8_t* blob, int nt) {
-                              if (dt == 20)
-                                  cpu::iq4nl256_down_rows(blob + f.down_off, f.d_row, (int) kFF, a.dnp, nt, out, 0,
-                                                          (int) kH);
-                              else
-                                  cpu::q2_0_gguf_rows_multi_avx2(blob + f.down_off, f.d_row, (int) (kFF / 64), a.q2p,
-                                                                 nt, out, 0, (int) kH);
-                          }});
+            ms.push_back(
+                {"kernels",
+                 [&, gt](const uint8_t* blob, int nt) {
+                     cpu::iq256_gu_rows(gt, blob, f.gu_row, f.up_off, (int) kH, a.gup, nt, ff, 0, (int) kFF);
+                 },
+                 [&, dt](const uint8_t* blob, int nt) {
+                     if (dt == 20)
+                         cpu::iq4nl256_down_rows(blob + f.down_off, f.d_row, (int) kFF, a.dnp, nt, out, 0, (int) kH);
+                     else cpu::q2_rows(blob + f.down_off, f.d_row, (int) (kFF / 64), a.q2p, nt, out, 0, (int) kH);
+                 }});
         }
         ms.push_back({"ggml",   // ggml-cpu's dot, token by token: the engine's one-token path (#152's rule)
                       [&](const uint8_t* blob, int nt) {
@@ -476,12 +524,11 @@ int bench(const std::vector<std::string>& pairs, const std::vector<int>& nts, in
                                   ddot((int) kFF, &out[t][r], 0, blob + f.down_off + (size_t) r * f.d_row, 0, a.dnp[t],
                                        0, 1);
                       }});
-        ms.push_back({"engine",   // what the pool calls: native_gu_rows, native_down_rows or (Q2_0) q2_rows_any
+        ms.push_back({"engine",   // what the pool calls: native_gu_rows, native_down_rows or (Q2_0) q2_rows
                       [&](const uint8_t* blob, int nt) { cpu::native_gu_rows(f, blob, a.gup, nt, ff, 0, (int) kFF); },
                       [&, dt](const uint8_t* blob, int nt) {
                           if (dt == 42)
-                              cpu::q2_rows_any(blob + f.down_off, f.d_row, (int) (kFF / 64), a.q2p, nt, out, 0,
-                                               (int) kH);
+                              cpu::q2_rows(blob + f.down_off, f.d_row, (int) (kFF / 64), a.q2p, nt, out, 0, (int) kH);
                           else cpu::native_down_rows(f, blob, a.dnp, nt, out, 0, (int) kH);
                       }});
 
@@ -580,6 +627,9 @@ int main(int argc, char** argv) {
     int failures = 0;
     for (int type : {16, 17, 22, 18, 21, 23}) failures += check_gate_up(type);
     for (int type : {20, 42}) failures += check_down(type);
+#if !defined(LAMINA_IQ_PARITY_DISPATCH_ONLY)
+    failures += check_q2_widths();
+#endif
 #if !defined(LAMINA_IQ_PARITY_DISPATCH_ONLY)
     for (int type : {16, 17, 22, 18, 21, 23}) failures += check_engine_width(type);
 #endif

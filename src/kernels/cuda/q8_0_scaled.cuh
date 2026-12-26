@@ -12,7 +12,7 @@ namespace lamina::kernels {
 
 /// A warp's 32 values (lane i: value i) as ggml's 34-byte Q8_0 block { fp16 d ; int8 qs[32] } at `out`, and its scale
 /// unrounded at `*scale`, which the experts multiply by instead of the block's fp16 d (2^-11 apart, relatively).  The
-/// arithmetic is cpu/expert.cpp's act_quant's, so the scale is bit for bit the CPU Q2_0 kernels' and so are the codes:
+/// arithmetic is cpu/q2_avx2.cpp's act_quant's, so the scale is bit for bit the CPU Q2_0 kernels' and so are the codes:
 /// the block's |max| (a max over the same values in any order), s = amax / 127 with its `amax > 0` guard, the codes by
 /// the reciprocal, rounded half away from zero (`t + copysign(0.5, t)` in float, truncated) - not ggml's Q8_0
 /// quantizer's (a division, `rint`).  The division, reciprocal and product are rounded as written in a file of either

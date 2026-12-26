@@ -314,7 +314,7 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
         }
 #if LAMINA_X86
         if (f.d_type == 42) {
-            // (b2) the AVX-512 GGUF-layout Q2_0 kernel the pool uses for Q2_0 down projections
+            // (b2) the Q2_0 rows the pool uses for Q2_0 down projections
             std::vector<cpu::ActQ> a2(NT);
             const cpu::ActQ* ap[NT];
             std::vector<float> alt((size_t) NT * H);
@@ -324,8 +324,8 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
                 ap[k] = &a2[k];
                 altp[k] = alt.data() + k * H;
             }
-            cpu::q2_0_gguf_rows_multi(blob.data() + f.down_off, f.d_row, (int) (FF / 64), ap, NT, altp, 0, (int) H);
-            std::printf("          q2_0 AVX-512 down vs ggml down: rel %.2e\n", rel(alt, got_c));
+            cpu::q2_rows(blob.data() + f.down_off, f.d_row, (int) (FF / 64), ap, NT, altp, 0, (int) H);
+            std::printf("          q2_0 rows' down vs ggml down: rel %.2e\n", rel(alt, got_c));
         }
 #endif
     }

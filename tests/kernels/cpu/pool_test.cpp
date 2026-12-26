@@ -117,7 +117,7 @@ bool make_layer(const Shape& sh, int n_blobs, std::mt19937& rng, Layer& L, std::
     for (size_t t = 0; t < L.acts.size(); ++t) {
         const std::vector<float> x = gauss_vec(rng, (size_t) n_embd, 1.0f);
         cpu::native_quant_act(L.f, x.data(), L.acts[t].data());
-        if (q2) cpu::act_quant_any(x.data(), n_embd, L.q2acts[t]);
+        if (q2) cpu::act_quant(x.data(), n_embd, L.q2acts[t]);
     }
     return true;
 }
@@ -166,9 +166,9 @@ void serial_expert(const cpu::NativeFmt& f, const cpu::ExpertJobMulti& j, float*
     cpu::native_gu_rows(f, j.blob, j.nact, j.nt, ffp, 0, (int) f.n_ff);
     const bool q2 = cpu::q2_native_kernels(f.d_type, f.n_ff);
     for (int t = 0; t < j.nt; ++t)
-        if (q2) cpu::act_quant_any(ffp[t], (int) f.n_ff, a2[(size_t) t]);
+        if (q2) cpu::act_quant(ffp[t], (int) f.n_ff, a2[(size_t) t]);
         else cpu::native_quant_h(f, ffp[t], hq.data() + (size_t) t * cpu::kNativeHBytes);
-    if (q2) cpu::q2_rows_any(j.blob + f.down_off, f.d_row, (int) (f.n_ff / cpu::QK), a2p, j.nt, rp, 0, (int) f.n_embd);
+    if (q2) cpu::q2_rows(j.blob + f.down_off, f.d_row, (int) (f.n_ff / cpu::QK), a2p, j.nt, rp, 0, (int) f.n_embd);
     else cpu::native_down_rows(f, j.blob, hqp, j.nt, rp, 0, (int) f.n_embd);
 }
 

@@ -1,8 +1,8 @@
 // lamina/platform/cpu_arch.hpp - the CPU architecture the build is for, and what spin loops and the GPU's flags need
 // from it.
 //
-// LAMINA_X86 is 1 on x86-64, 0 on arm64.  The x86 expert kernels (AVX-512, AVX2, AVX: the *_avx*.cpp files and
-// expert.cpp) exist on x86-64 only (CMakeLists.txt, LAMINA_CPU_X86); on arm64 the dispatch that would choose them is
+// LAMINA_X86 is 1 on x86-64, 0 on arm64.  The x86 expert kernels (AVX-512, AVX2: the *_avx*.cpp files) exist on
+// x86-64 only (CMakeLists.txt, LAMINA_CPU_X86); on arm64 the dispatch that would choose them is
 // compiled out and the experts run on ggml-cpu's dot products or the scalar references.
 #pragma once
 

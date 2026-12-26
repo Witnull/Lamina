@@ -251,7 +251,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     };
     const int64_t W = lay.fmt[(size_t) d.layer].n_embd;            // a row's width: the experts' input and output
     if (q2_native_kernels(lay.fmt[(size_t) d.layer].gu_type, W))   // a Q2_0 pack: the Q2_0 kernels' activations
-        for (int64_t t = 0; t < n_tok; ++t) act_quant_any(x_f + (size_t) t * W, (int) W, d.act_multi[(size_t) t]);
+        for (int64_t t = 0; t < n_tok; ++t) act_quant(x_f + (size_t) t * W, (int) W, d.act_multi[(size_t) t]);
     else if (xk == nullptr)
         for (int64_t t = 0; t < n_tok; ++t)
             native_quant_act(lay.fmt[(size_t) d.layer], x_f + (size_t) t * W,

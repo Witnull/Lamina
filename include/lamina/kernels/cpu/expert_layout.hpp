@@ -75,19 +75,13 @@ bool cpu_gather_fast_here();
 /// later, P- and E-cores alike; the same integer sums): cpu_avx2_ok() and CPUID 7.1:EAX[4].  LAMINA_NO_AVXVNNI=1 and
 /// LAMINA_FORCE_ISA=avx2 answer no.
 bool cpu_avxvnni_ok();
-/// Whether a native pack's matrices of this ggml type and input width `n_in` run on Lamina's own Q2_0 kernels
-/// (q2_rows_any's AVX-512 and AVX2 rows; the AVX2 rows pair 64-value blocks, so a width that is not a multiple of 128
-/// takes ggml-cpu's dot there), up to the H values an ActQ holds.  On arm64 a Q2_0 layer takes ggml-cpu's own Q2_0
-/// vec_dot like every other native type.
+/// Whether matrices of this ggml type and input width `n_in` run on Lamina's Q2_0 kernels (q2_rows), up to the H values
+/// an ActQ holds.  On arm64 a Q2_0 layer takes ggml-cpu's Q2_0 vec_dot like every other native type.
 inline bool q2_native_kernels(int type, int64_t n_in) {
-    return type == GgmlType::Q2_0 && n_in <= H && cpu_avx2_ok() && (cpu_avx512_ok() || n_in % (2 * QK) == 0);
+    return type == GgmlType::Q2_0 && n_in <= H && n_in % QK == 0 && cpu_avx2_ok();
 }
 /// The CPU's brand string (CPUID 0x80000002..4), for messages; "unknown" when it has none.
 std::string cpu_name();
-/// Q2_0 GGUF rows (`nt` tokens, 1 .. MAXT: check_group) / activation quantizer on the kernels this CPU has.
-void q2_rows_any(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* const* a, int nt, float* const* out,
-                 int r0, int r1);
-void act_quant_any(const float* x, int n, ActQ& a);
 
 /// The model's routed experts as its GGUF holds them (core::PackImage reads them off the tensor directory): their count
 /// and widths, each layer's gate/up and down GGML types and an expert's blob (its three matrices' bytes).

@@ -92,7 +92,7 @@ const IsaLevels& isa_levels() {
 
 // ---- the AVX-512 probe (#795) ----
 //
-// expert.cpp and iq_avx512.cpp are compiled for AVX-512, and a TU compiled that way may use AVX-512 in ANY of its
+// iq_avx512.cpp and tq_avx512.cpp are compiled for AVX-512, and a TU compiled that way may use AVX-512 in ANY of its
 // code.  The code that decides whether this CPU has AVX-512 therefore lives here, in a file compiled for the
 // x86-64 baseline.
 bool cpu_avx512_ok() {
@@ -182,18 +182,6 @@ std::string cpu_name() {
     const size_t b0 = name.find_first_not_of(' '), b1 = name.find_last_not_of(' ');
     return b0 == std::string::npos ? std::string("unknown") : name.substr(b0, b1 - b0 + 1);
 }
-
-void q2_rows_any(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* const* a, int nt, float* const* out,
-                 int r0, int r1) {
-    check_group(nt, "q2_rows_any");
-    if (cpu_avx512_ok()) q2_0_gguf_rows_multi(w, row_bytes, nblocks, a, nt, out, r0, r1);
-    else q2_0_gguf_rows_multi_avx2(w, row_bytes, nblocks, a, nt, out, r0, r1);
-}
-
-void act_quant_any(const float* x, int n, ActQ& a) {
-    if (cpu_avx512_ok()) act_quant(x, n, a);
-    else act_quant_avx2(x, n, a);
-}
 #else
 // arm64: none of the x86 kernels exist, so every probe answers no and the experts run on ggml-cpu's dot products
 // (native_expert.cpp) or the scalar references (tq_cpu.cpp)
@@ -205,8 +193,8 @@ bool cpu_gather_fast_here() { return false; }
 bool cpu_avxvnni_ok() { return false; }
 std::string cpu_name() { return "unknown"; }
 // q2_native_kernels() is false here: a Q2_0 layer runs on ggml-cpu's Q2_0 dot
-void q2_rows_any(const uint8_t*, size_t, int, const ActQ* const*, int, float* const*, int, int) { std::abort(); }
-void act_quant_any(const float*, int, ActQ&) { std::abort(); }
+void q2_rows(const uint8_t*, size_t, int, const ActQ* const*, int, float* const*, int, int) { std::abort(); }
+void act_quant(const float*, int, ActQ&) { std::abort(); }
 #endif
 
 bool expert_layout_of(const ExpertTable& table, int64_t n_layers, const HadamardSpec& h, ExpertLayout& L,

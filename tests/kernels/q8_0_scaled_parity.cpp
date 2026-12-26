@@ -1,8 +1,7 @@
 // tests/kernels/q8_0_scaled_parity.cpp - the Q2_0 blob experts' activation quantizer on the GPU
-// (quantize_q8_0_scaled, q8_0_scaled.cuh) against the CPU's (cpu::act_quant_avx2, and cpu::act_quant where the CPU has
-// AVX-512), byte for byte: a block's codes and its fp32 scale the CPU's, its fp16 d the scale's f16_from_f32.  The
-// experts run on the GPU or on the CPU pool by where their weights are, so a code or a scale apart would make the same
-// expert's product depend on its place.
+// (quantize_q8_0_scaled, q8_0_scaled.cuh) against the CPU's (cpu::act_quant), byte for byte: a block's codes and its
+// fp32 scale the CPU's, its fp16 d the scale's f16_from_f32.  The experts run on the GPU or on the CPU pool by where
+// their weights are, so a code or a scale apart would make the same expert's product depend on its place.
 #include "lamina/kernels/cpu/expert.hpp"
 #include "lamina/kernels/cpu/expert_layout.hpp"
 #include "lamina/kernels/f16_bits.hpp"
@@ -30,21 +29,19 @@ constexpr int kRow = cpu::H;              // the widest activation ActQ holds
 constexpr int kChunks = kRow / kBlock;
 constexpr int kRows = 64;
 
-using CpuQuant = void (*)(const float*, int, cpu::ActQ&);
-
 uint32_t bits(float f) {
     uint32_t u;
     std::memcpy(&u, &f, sizeof u);
     return u;
 }
 
-// The GPU's blocks and scales for `x` against one CPU quantizer's, row by row; the bytes apart (codes, d, scale bits)
-int compare(const char* name, const char* cpu_name, CpuQuant quant, const std::vector<float>& x,
-            const std::vector<uint8_t>& blocks, const std::vector<float>& scales) {
+// The GPU's blocks and scales for `x` against the CPU's, row by row; the bytes apart (codes, d, scale bits)
+int compare(const char* name, const std::vector<float>& x, const std::vector<uint8_t>& blocks,
+            const std::vector<float>& scales) {
     auto a = std::make_unique<cpu::ActQ>();
     long long bad = 0, first = -1;
     for (int r = 0; r < kRows; ++r) {
-        quant(x.data() + (size_t) r * kRow, kRow, *a);
+        cpu::act_quant(x.data() + (size_t) r * kRow, kRow, *a);
         for (int k = 0; k < kChunks; ++k) {
             const size_t b = (size_t) r * kChunks + (size_t) k;
             const uint8_t* g = blocks.data() + b * kBlockBytes;
@@ -56,10 +53,9 @@ int compare(const char* name, const char* cpu_name, CpuQuant quant, const std::v
             bad += here;
         }
     }
-    std::printf("  %-28s against %-15s %s (%lld bytes apart)\n", name, cpu_name, bad ? "*** WRONG ***" : "byte-exact",
-                bad);
+    std::printf("  %-28s %s (%lld bytes apart)\n", name, bad ? "*** WRONG ***" : "byte-exact", bad);
     if (first >= 0) {
-        quant(x.data() + (size_t) (first / kChunks) * kRow, kRow, *a);
+        cpu::act_quant(x.data() + (size_t) (first / kChunks) * kRow, kRow, *a);
         const int k = (int) (first % kChunks);
         std::printf("      first: block %lld, scale GPU %.9g CPU %.9g, code 0 GPU %d CPU %d\n", first,
                     (double) scales[(size_t) first], (double) a->scale[k],
@@ -84,9 +80,7 @@ int run_case(const char* name, const std::vector<float>& x) {
     cudaFree(d_x);
     cudaFree(d_b);
     cudaFree(d_s);
-    int bad = compare(name, "act_quant_avx2", cpu::act_quant_avx2, x, blocks, scales);
-    if (cpu::cpu_avx512_ok()) bad += compare(name, "act_quant", cpu::act_quant, x, blocks, scales);
-    return bad;
+    return compare(name, x, blocks, scales);
 }
 
 // kRows rows of values from `gen(i)`, i the value's index
@@ -126,7 +120,6 @@ int main() {
                             default: return nd(rng);
                         }
                     }));
-    std::printf("\nq8_0_scaled_parity: %d failures over 4 distributions (%s)\n", bad,
-                cpu::cpu_avx512_ok() ? "AVX2 and AVX-512" : "AVX2 alone: this CPU has no AVX-512");
+    std::printf("\nq8_0_scaled_parity: %d failures over 4 distributions\n", bad);
     return bad ? 1 : 0;
 }
