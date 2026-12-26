@@ -1149,32 +1149,37 @@ void Engine::head_logits(Rows& R, const K::BlockQ8_1* q8rows, const float* nrm, 
     lg_rows = &R;
 }
 
-void Engine::spark_init() {
+void Engine::make_spark_state() {
     const Spark& s = *sp;
-    const size_t N = (size_t) s.N, Q = (size_t) s.H * s.D, KV = (size_t) s.HK * s.D, F = (size_t) s.F, T = kMaxT,
-                 V = (size_t) s.V, R_ = (size_t) s.R;
-    for (int k = 0; k < s.D / 2; ++k) sp_theta.push_back(std::pow(s.rope_base, -2.0 * k / (double) s.D));
     // the rings: a layer's cells, the block's after them, and the slack; whole stretches of whole tiles
     sp_ring.resize((size_t) s.n_layer);
-    int max_ch = 1;
-    // (its cells in the model's format: q8_0 halves their VRAM - 590 -> 314 MiB at a reach of 131,072 cells)
-    sp_q8 = kv_q8;
-    if (const char* e = std::getenv("LAMINA_INK_SPARK_KV")) sp_q8 = std::string(e) == "q8_0";
-    const size_t sp_cell = sp_q8 ? (size_t) s.HK * (size_t) (s.D / 32) * kQ8_0Bytes : KV * 2;
     for (int l = 0; l < s.n_layer; ++l) {
         SparkRing& r = sp_ring[(size_t) l];
         r.see = s.layers[(size_t) l].window ? s.n_swa : std::max<int64_t>(sp_reach, s.n_swa);
         const lamina::inkling2::DrafterRing shape = lamina::inkling2::drafter_ring(r.see);
         r.chunk = shape.chunk;
-        r.n_chunks = (int) ((r.see + T + r.chunk - 1) / r.chunk);
+        r.n_chunks = (int) ((r.see + kMaxT + r.chunk - 1) / r.chunk);
         r.cells.ring = 1;
         r.cells.q8 = sp_q8 ? 1 : 0;
         r.cells.cap = shape.cap;
         r.cells.k = dzero<uint8_t>((size_t) r.cells.cap * sp_cell);
         r.cells.v = dzero<uint8_t>((size_t) r.cells.cap * sp_cell);
-        max_ch = std::max(max_ch, r.n_chunks);
     }
-    frnn = dzero<float>(T * N);
+    frnn = dzero<float>((size_t) kMaxT * (size_t) s.N);
+}
+
+void Engine::spark_init() {
+    const Spark& s = *sp;
+    const size_t N = (size_t) s.N, Q = (size_t) s.H * s.D, KV = (size_t) s.HK * s.D, F = (size_t) s.F, T = kMaxT,
+                 V = (size_t) s.V, R_ = (size_t) s.R;
+    for (int k = 0; k < s.D / 2; ++k) sp_theta.push_back(std::pow(s.rope_base, -2.0 * k / (double) s.D));
+    // (its cells in the model's format: q8_0 halves their VRAM - 590 -> 314 MiB at a reach of 131,072 cells)
+    sp_q8 = kv_q8;
+    if (const char* e = std::getenv("LAMINA_INK_SPARK_KV")) sp_q8 = std::string(e) == "q8_0";
+    sp_cell = sp_q8 ? (size_t) s.HK * (size_t) (s.D / 32) * kQ8_0Bytes : KV * 2;
+    make_spark_state();
+    int max_ch = 1;
+    for (const SparkRing& r : sp_ring) max_ch = std::max(max_ch, r.n_chunks);
     for (const SparkLayer& y : s.layers)
         if ((y.wk_ctx.type == GgmlType::BF16 || y.wv_ctx.type == GgmlType::BF16) && sp_wf == nullptr)
             sp_wf = dzero<float>(KV * N);

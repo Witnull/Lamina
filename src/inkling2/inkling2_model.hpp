@@ -198,6 +198,7 @@ struct LoadOpts {
     std::string profile;        // --expert-profile: the ranking (empty: the one built into the programs)
     int64_t max_ctx = 0;        // --max-context
     bool q8 = false, cache = false, cell_cards = false;
+    int sessions = 1;   // --batch: their window rings, a set each
     int prefill = 1024;
     uint64_t ram_reserve = 0;                    // the experts take no RAM below this much available to the system
     int sat_dev = -1, sat_lo = 0, sat_hi = -1;   // --layer-split: the layers [sat_lo, sat_hi] on card sat_dev

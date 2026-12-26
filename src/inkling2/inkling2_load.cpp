@@ -269,8 +269,8 @@ bool load(const std::string& path, Model& m, const LoadOpts& o, std::string& err
         const uint64_t per_pos = (uint64_t) g.n_full_visits() * 2 * cell;
         const int64_t trained = m.trained_ctx;
         const uint64_t ring = (uint64_t) (g.n_visits() - g.n_full_visits()) * 2 * cell * (uint64_t) ring_cells(g);
-        const uint64_t beside =
-            (o.cache ? 2 * ring + mark_bytes(g, o.q8) : ring) + (o.prefill > 0 ? 230ull << 20 : 0) + (96ull << 20);
+        const uint64_t beside = (uint64_t) o.sessions * ring + (o.cache ? ring + mark_bytes(g, o.q8) : 0) +
+                                (o.prefill > 0 ? 230ull << 20 : 0) + (96ull << 20);
         auto least_with = [&](bool cards) {   // (the fewest cells a card holds: with cards after it a few units)
             return cards ? 4 * kGrow : o.max_ctx > 0 ? std::min(o.max_ctx, kContextFloor) : kContextFloor;
         };

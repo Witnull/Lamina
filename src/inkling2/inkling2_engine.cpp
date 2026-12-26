@@ -531,6 +531,13 @@ void Engine::init(const Model& model, int64_t max_ctx, bool q8, bool grow_cells,
         make_rows(sat->D, kMaxT, false);
         use_card(false);
     }
+    if (sessions_asked > 1 && !(grow_cells && lamina::core::vmm_available())) {
+        std::fprintf(stderr, "lamina: one session: several need cells that are mapped as the context grows (--kv-grow, "
+                             "CUDA virtual memory)\n");
+        sessions_asked = 1;
+    }
+    make_sessions(sessions_asked);
+    if (n_sessions() > 1) park_here = false;   // (each session keeps its conversation in its own lot)
     if (sp != nullptr) spark_init();
     if (const char* f = std::getenv("LAMINA_INK_ROUTE")) {
         route_f = std::fopen(f, "wb");
@@ -575,9 +582,10 @@ void Engine::init(const Model& model, int64_t max_ctx, bool q8, bool grow_cells,
     std::fprintf(
         stderr,
         "lamina: a context of %lld tokens (%s cells: %.1f KiB a token over %lld full-attention "
-        "applications, %.0f MiB of window cells), %s%s%s; prompts %d rows a chunk%s\n",
+        "applications, %.0f MiB of window cells)%s, %s%s%s; prompts %d rows a chunk%s\n",
         (long long) ctx, kv_q8 ? "q8_0" : "FP16", (double) per_all / 1024.0, (long long) g.n_full_visits(),
-        (double) ring_bytes / kMiB, grow ? "mapped as it grows" : "allocated whole",
+        (double) ring_bytes / kMiB, lamina::core::sessions_note(n_sessions()).c_str(),
+        grow ? "mapped as it grows" : "allocated whole",
         cards.empty()
             ? ""
             : (": " + std::to_string(fits) + (sat ? " on the two cards with the layers" : " on this GPU")).c_str(),
@@ -785,7 +793,8 @@ void Engine::make_chunks(int64_t max_ctx) {
             // beside them, as measured: 896 MiB at 1,024 rows)
             const uint64_t ring =
                 (uint64_t) (g.n_visits() - g.n_full_visits()) * 2 * cell_bytes * (uint64_t) ring_cells(g);
-            const uint64_t rest = (cache_on ? 2 * ring + mark_bytes(g, kv_q8) : ring) + (32ull << 20);
+            const uint64_t rest = (cache_on ? 2 * ring + mark_bytes(g, kv_q8) : ring) + (32ull << 20) +
+                                  (uint64_t) (n_sessions() - 1) * (ring + spark_bytes());
             size_t fr = 0, fs = 0, tot = 0;
             CK(lamina::core::device_mem_info(&fr, &tot));
             if (sat) {
@@ -873,18 +882,14 @@ void Engine::make_visits() {
     const size_t C = (size_t) g.n_conv;
     conv_floats = (C - 1) * (size_t) g.conv_channels();
     const int64_t nv = g.n_visits();
-    conv_all = dzero<float>((size_t) nv * conv_floats);
     win_raw = dzero<float>((size_t) nv * win_raw_floats());
     ring_cap = ring_cells(g);
     int n_win = 0;
     for (int64_t v = 0; v < nv; ++v) n_win += !g.full(g.visit_layer(v));
     ring_bytes = (size_t) n_win * 2 * (size_t) ring_cap * cell_bytes;
-    rings = dzero<uint8_t>(ring_bytes);
     if (sat) {   // (a visit's place in the three arrays is the same on either card)
         const OnDevice dv(sat->dev);
-        sat->conv_all = dzero<float>((size_t) nv * conv_floats);
         sat->win_raw = dzero<float>((size_t) nv * win_raw_floats());
-        sat->rings = dzero<uint8_t>(ring_bytes);
         sat->v0 = (int) nv;
         for (int64_t v = 0; v < nv; ++v)
             if (m->sat_visit(v)) {
@@ -904,18 +909,61 @@ void Engine::make_visits() {
         Visit& V = visits[(size_t) v];
         V.layer = (int) g.visit_layer(v);
         V.pass = (int) g.visit_pass(v);
-        V.conv = (on_sat((int) v) ? sat->conv_all : conv_all) + (size_t) v * conv_floats;
         V.cells.q8 = kv_q8 ? 1 : 0;
         if (!g.full(V.layer)) {
-            uint8_t* const of = on_sat((int) v) ? sat->rings : rings;
-            V.ring_at = wi;
+            V.ring_at = wi++;
             V.cells.ring = 1;
             V.cells.cap = ring_cap;
-            V.cells.k = of + (size_t) (2 * wi) * (size_t) ring_cap * cell_bytes;
-            V.cells.v = of + (size_t) (2 * wi + 1) * (size_t) ring_cap * cell_bytes;
-            ++wi;
         }
     }
+    make_state();
+}
+
+void Engine::make_state() {
+    const size_t conv = visits.size() * conv_floats;
+    conv_all = dzero<float>(conv);
+    rings = dzero<uint8_t>(ring_bytes);
+    if (sat) {
+        const OnDevice dv(sat->dev);
+        sat->conv_all = dzero<float>(conv);
+        sat->rings = dzero<uint8_t>(ring_bytes);
+    }
+    bind_state();
+}
+
+void Engine::bind_state() {
+    for (size_t v = 0; v < visits.size(); ++v) {
+        Visit& V = visits[v];
+        const CardSession& on = on_sat((int) v) ? static_cast<const CardSession&>(*sat) : *this;
+        V.conv = on.conv_all + v * conv_floats;
+        if (V.ring_at < 0) continue;
+        V.cells.k = on.rings + (size_t) (2 * V.ring_at) * (size_t) ring_cap * cell_bytes;
+        V.cells.v = on.rings + (size_t) (2 * V.ring_at + 1) * (size_t) ring_cap * cell_bytes;
+    }
+}
+
+uint64_t Engine::spark_bytes() const {
+    uint64_t n = 0;
+    for (const SparkRing& r : sp_ring) n += 2 * (uint64_t) r.cells.cap * sp_cell;
+    return n;
+}
+
+void Engine::select(int s) {
+    if (s == session) return;
+    Sessions::select(s);
+    bind_state();
+    lot_use(s);
+    logits_held = false;   // (the decode rows hold the other one's)
+    snap_dst = nullptr;    // (and the image its checkpoint)
+    snap_pos = -1;
+}
+
+void Engine::empty_session() {
+    seq.clear();
+    reset();
+    homes_sync();
+    lot_release(lot, 0);
+    mapped = 0;
 }
 
 void Engine::make_cache_bufs() {
@@ -962,18 +1010,20 @@ int64_t Engine::size_context(int64_t max_ctx, bool grow_cells) {
     // (with experts in RAM what is free now is the cells' once every expert has given way: but a chunk's scratch
     // then holds a layer's)
     size_t x_most = 0;
-    if (m->in_ram && prefill > 0) {
+    if (m->in_ram && prefill > 0)
         for (const Layer& L : m->layers)
             x_most = std::max(x_most, (size_t) (g.n_expert - L.n_slots) * L.stride + kWeightPad);
-        fr -= std::min(fr, x_most);
-    }
+    // (the other sessions' states come after the lots: make_lots)
+    const uint64_t states = (uint64_t) (n_sessions() - 1) * (ring_bytes + conv_bytes());
+    const size_t later = x_most + (size_t) (states + (uint64_t) (n_sessions() - 1) * spark_bytes());
+    fr -= std::min(fr, later);
     {   // (first the decode rows' partial sums, a stretch each of the cells this card may hold: VRAM too)
         const int64_t want = max_ctx > 0 ? max_ctx : m->trained_ctx;
         const int64_t cells = std::min<int64_t>(want, held_by(fr, reserve, per_pos));
         D.n_part = stretches(cells + 2 * 32768) + 2;
         D.part = dzero<float>((size_t) kMaxT * (size_t) g.n_head * (size_t) D.n_part * (D_ + 2));
         CK(lamina::core::device_mem_info(&fr, &tot));
-        fr -= std::min(fr, x_most);
+        fr -= std::min(fr, later);
     }
     int64_t fits = held_by(fr, reserve, per_pos) / kGrow * kGrow;
     const uint64_t per_all = (uint64_t) g.n_full_visits() * 2 * cell_bytes, per_sat = per_all - per_pos;
@@ -984,6 +1034,7 @@ int64_t Engine::size_context(int64_t max_ctx, bool grow_cells) {
         sat->D.part = dzero<float>((size_t) kMaxT * (size_t) g.n_head * (size_t) D.n_part * (D_ + 2));
         size_t ts = 0;
         CK(lamina::core::device_mem_info(&sat_free, &ts));
+        sat_free -= std::min<size_t>(sat_free, (size_t) states);
         fits = std::min(fits, held_by(sat_free, sat_keep, per_sat) / kGrow * kGrow);
     }
     grow = grow_cells && lamina::core::vmm_available();
@@ -1113,15 +1164,18 @@ void Engine::make_lots() {
             V.cells.v = dalloc<uint8_t>(bytes);
         }
     }
-    // The lots after the first (the conversations parked on the cards): addresses alone, of which a card has a
-    // bound - an RTX 3090 under Windows reports its free VRAM less by what a process reserves past ~130 GiB with
-    // its pinned host memory.  A lot stays where each card's free VRAM is what it was with kLotSpare of addresses
-    // to spare (the pinned buffers made later: checkpoints).
+    // The lots after the first (the other sessions', or one session's conversations parked on the cards): addresses
+    // alone, of which a card has a bound - an RTX 3090 under Windows reports its free VRAM less by what a process
+    // reserves past ~130 GiB with its pinned host memory.  A lot stays where each card's free VRAM is what it was with
+    // kLotSpare of addresses to spare (the pinned buffers made later: checkpoints).
     lots = 1;
-    int lots_most = kLots;   // (LAMINA_INK_LOTS: a test's - 1: no conversation
-                             // stays on the cards; 2: one beside the live)
-    if (const char* e = std::getenv("LAMINA_INK_LOTS")) lots_most = std::max(1, std::min(kLots, std::atoi(e)));
-    for (int l = 1; grow && cache_on && park_here && !m->in_ram && l < lots_most; ++l) {
+    int lots_most = n_sessions();
+    if (grow && cache_on && park_here && !m->in_ram) {   // (LAMINA_INK_LOTS: a test's - 1: no conversation stays on the
+                                                         // cards; 2: one beside the live)
+        const char* const e = std::getenv("LAMINA_INK_LOTS");
+        lots_most = e != nullptr ? std::clamp(std::atoi(e), 1, kParkLots) : kParkLots;
+    }
+    for (int l = 1; l < lots_most; ++l) {
         auto free_on = [&](bool there) {
             const OnDevice dv(there ? sat->dev : -1);
             size_t fr = 0, tot = 0;
@@ -1157,6 +1211,18 @@ void Engine::make_lots() {
         lots = l + 1;
     }
     if (stage_log) std::fprintf(stderr, "lamina: parked: %d lots of the cells' addresses\n", lots);
+    if (lots < n_sessions()) {
+        std::fprintf(stderr,
+                     "lamina: %d sessions, not %d: this GPU's addresses hold the cells of no more at %lld tokens "
+                     "(--max-context)\n",
+                     lots, n_sessions(), (long long) ctx);
+        limit_sessions(lots);
+    }
+    each_session([this](int s) {   // (the first has its state: make_visits, spark_init)
+        if (s == 0) return;
+        make_state();
+        if (sp != nullptr) make_spark_state();
+    });
 }
 
 void Engine::make_card_bufs() {
@@ -1251,6 +1317,7 @@ bool Engine::ensure(int64_t n) {
                 break;                                                      // (the test's limit alone:
                                                                             // the cards have the VRAM)
             if (room_sat && m->in_ram && give_way(need - have)) continue;   // (the experts the ranking puts last)
+            if (give_session && give_session()) continue;
             return false;
         }
     }
@@ -2170,7 +2237,8 @@ int Engine::feed(const int32_t* tok, int64_t n, const std::function<bool(int64_t
             explicit Hold(bool& h) : held(h) { held = true; }
             ~Hold() { held = false; }
         };
-        if (const int64_t staged = prefill > 0 && left >= chunk_min ? stage_span(left) : 0; staged > 0) {
+        const bool stages = prefill > 0 && left >= chunk_min && beside_rows == 0;
+        if (const int64_t staged = stages ? stage_span(left) : 0; staged > 0) {
             chunk_fit(staged, true);   // (the rows that fit beside the stretch's cells: those are mapped first)
             const Hold hold(chunk_held);
             // (whole chunks where the segment goes on past them, and as far as the cells are mapped ahead)
@@ -2197,7 +2265,7 @@ int Engine::feed(const int32_t* tok, int64_t n, const std::function<bool(int64_t
         if (prefill > 0 && left >= chunk_min) {
             chunk_fit(left);
             const Hold hold(chunk_held);
-            T = (int) std::min<int64_t>(chunk_rows, left);
+            T = (int) std::min<int64_t>(beside_rows > 0 ? std::min(beside_rows, chunk_rows) : chunk_rows, left);
             P.marks = marks_in(inside, at, at + T);
             if (sat) sat->P.marks = P.marks;
             ahead_next = ahead_across && at + T < n;   // (more of the part follows: a chunk mostly)

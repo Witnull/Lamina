@@ -1669,7 +1669,9 @@ namespace {
 /// states of its own (another path: 1, its report counts one)
 int turn_sessions(const json& cfg, const ModelFacts& m) {
     const ModelFamily f = model_family_from_arch(m.arch);
-    if (f != ModelFamily::Gemma4 && f != ModelFamily::NemoChonk && f != ModelFamily::HyV4Flash) return 1;
+    if (f != ModelFamily::Gemma4 && f != ModelFamily::NemoChonk && f != ModelFamily::HyV4Flash &&
+        f != ModelFamily::Inkling2)
+        return 1;
     const std::optional<std::string> n = EngineArgs(engine_args(cfg)).value_of({"--batch", "--slots"});
     return n ? core::session_count(*n) : 1;
 }

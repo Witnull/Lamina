@@ -343,10 +343,12 @@ inline constexpr int64_t kTrainedContext = 1048576;
 
 /// The drafter's reach over the context: --dspark-reach where given (`set` >= 0), else 131,072 cells (a conversation of
 /// 86K tokens keeps 3.54 tokens a block's window there where 32,768 keep 3.20; 4.5 KiB a cell: 590 MiB against 148),
-/// 32,768 with the experts in RAM (the VRAM is theirs), and no more than a context set lower (`max_ctx` > 0)
-inline int64_t drafter_reach(int64_t set, bool experts_in_ram, int64_t max_ctx) {
+/// 32,768 with the experts in RAM (the VRAM is theirs), and no more than a context set lower (`max_ctx` > 0).  Several
+/// `sessions` share the 131,072, 32,768 each at least.
+inline int64_t drafter_reach(int64_t set, bool experts_in_ram, int64_t max_ctx, int sessions = 1) {
     if (set >= 0) return set;
-    const int64_t reach = experts_in_ram ? 32768 : 131072;
+    constexpr int64_t kMost = 131072, kLeast = 32768;
+    const int64_t reach = experts_in_ram ? kLeast : std::max(kLeast, kMost / sessions);
     return max_ctx > 0 ? std::min(reach, max_ctx) : reach;
 }
 

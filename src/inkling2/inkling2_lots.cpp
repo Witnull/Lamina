@@ -124,7 +124,7 @@ uint64_t Engine::array_bytes(int64_t n, bool there) const {
 }
 
 bool Engine::lot_idle(int l) const {
-    if (l == lot) return false;
+    if (l == lot || n_sessions() > 1) return false;
     for (const Parked& r : parked)
         if (r.lot == l) return false;
     return true;
@@ -645,9 +645,9 @@ bool Engine::cells_map(int64_t a, int64_t b) {
         }
         if (room) break;
         // (as ensure's: the lots' images, a grown chunk's buffers, an idle lot, the parked conversations' cells;
-        // with experts in RAM, then the experts the ranking puts last)
+        // with experts in RAM, then the experts the ranking puts last; then another session's conversation)
         if (!(image_give() || chunk_give() || lot_give() || parked_room() || parked_room(true) ||
-              (m->in_ram && h * ranges > have && give_way(h * ranges - have))))
+              (m->in_ram && h * ranges > have && give_way(h * ranges - have)) || (give_session && give_session())))
             return false;
     }
     homes_sync();

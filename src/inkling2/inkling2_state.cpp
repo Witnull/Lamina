@@ -3,6 +3,8 @@
 #include "inkling2_engine.hpp"
 #include "lamina/core/device_memory.hpp"
 
+#include <algorithm>
+
 namespace lamina::inkling2 {
 
 void Engine::reset() {
@@ -223,35 +225,8 @@ bool Engine::kv_copy(int64_t cells, int64_t held, uint8_t* host, bool to_host) {
         if (lo > 0) cards_clear();
         if (cells_map(0, cells)) {
             r = parked_of(host);
-            bool ok = true;
-            if (r == nullptr) {   // (every cell of the lender reached its buffer for the room)
-                ok = lot_copy(lot, 0, cells, host, held, true);
-            } else {
-                const int64_t carded = std::min(cells, r->ncard);
-                for (int64_t c0 = 0; ok && c0 < carded; c0 += unit) {
-                    const size_t u = (size_t) (c0 / unit), bytes = (size_t) std::min(unit, carded - c0) * cell_bytes;
-                    Card& c = cards[(size_t) r->units[u]];
-                    int64_t slot = 0;
-                    for (size_t i = 0; i < u; ++i) slot += r->units[i] == r->units[u];
-                    for (size_t vi = 0; vi < visits.size(); ++vi) {
-                        const Visit& V = visits[vi];
-                        if (V.cells.ring) continue;
-                        for (int side = 0; side < 2; ++side) {
-                            Card::Park& q = c.park[r->lot];
-                            card_copy(c, *(side ? q.v_vm : q.k_vm)[(size_t) full_of[vi]], slot * unit, stage_h[0],
-                                      bytes, true);
-                            const OnDevice dv(home_dev(vi));
-                            ok = ok && soft(cudaMemcpyAsync((side ? V.cells.v : V.cells.k) + (size_t) c0 * cell_bytes,
-                                                            stage_h[0], bytes, cudaMemcpyHostToDevice, home_st(vi)));
-                            ok = soft(cudaStreamSynchronize(home_st(vi))) && ok;
-                        }
-                    }
-                }
-                const int64_t n0 = std::min(cells, r->from), a1 = std::min(cells, r->upto);
-                ok = ok && lot_copy(lot, carded, n0 - carded, host, held, true);
-                ok = ok && lot_copy(r->lot, n0, a1 - n0, nullptr, held, false, lot);
-                ok = ok && lot_copy(lot, a1, cells - a1, host, held, true);
-            }
+            // (null: every cell of the lender reached its buffer for the room)
+            const bool ok = r == nullptr ? lot_copy(lot, 0, cells, host, held, true) : start_copy(*r, cells, host);
             if (ok) mapped = std::max(mapped, cells);
             lots_say("a start copied from a parked conversation's lot", cells);
             return ok;
@@ -270,6 +245,67 @@ bool Engine::kv_copy(int64_t cells, int64_t held, uint8_t* host, bool to_host) {
     }
     lots_say("a conversation through its buffer", cells);
     return kv_plain(cells, held, host, false);
+}
+
+bool Engine::start_copy(const Parked& r, int64_t cells, uint8_t* host) {
+    bool ok = true;
+    const int64_t carded = std::min(cells, r.ncard);
+    for (int64_t c0 = 0; ok && c0 < carded; c0 += unit) {
+        const size_t u = (size_t) (c0 / unit), bytes = (size_t) std::min(unit, carded - c0) * cell_bytes;
+        Card& c = cards[(size_t) r.units[u]];
+        int64_t slot = 0;
+        for (size_t i = 0; i < u; ++i) slot += r.units[i] == r.units[u];
+        for (size_t vi = 0; vi < visits.size(); ++vi) {
+            const Visit& V = visits[vi];
+            if (V.cells.ring) continue;
+            for (int side = 0; side < 2; ++side) {
+                Card::Park& q = c.park[r.lot];
+                card_copy(c, *(side ? q.v_vm : q.k_vm)[(size_t) full_of[vi]], slot * unit, stage_h[0], bytes, true);
+                const OnDevice dv(home_dev(vi));
+                ok = ok && soft(cudaMemcpyAsync((side ? V.cells.v : V.cells.k) + (size_t) c0 * cell_bytes, stage_h[0],
+                                                bytes, cudaMemcpyHostToDevice, home_st(vi)));
+                ok = soft(cudaStreamSynchronize(home_st(vi))) && ok;
+            }
+        }
+    }
+    const int64_t n0 = std::min(cells, r.from), a1 = std::min(cells, r.upto);
+    ok = ok && lot_copy(lot, carded, n0 - carded, host, r.held, true);
+    ok = ok && lot_copy(r.lot, n0, a1 - n0, nullptr, r.held, false, lot);
+    return ok && lot_copy(lot, a1, cells - a1, host, r.held, true);
+}
+
+bool Engine::start_from(int from, int64_t cells) {
+    const Session& s = session_of(from);
+    homes_sync();
+    if (lo > 0) cards_clear();
+    const std::function<bool()> give = std::exchange(give_session, nullptr);   // (the lender's cells stay)
+    const bool room = cells_map(0, cells);
+    give_session = give;
+    if (!room) return false;
+    const Parked its{nullptr, s.n_pos, from, s.lo, s.lo, s.n_pos, s.mapped, s.unit_card, 0, 0, false};   // (all there)
+    if (!start_copy(its, cells, nullptr)) return false;
+    mapped = std::max(mapped, cells);
+    // the tokens' record and the drafter's context with them (its rings are the lender's in shape)
+    const size_t same =
+        (size_t) (std::mismatch(seq.begin(), seq.end(), s.seq.begin(), s.seq.end()).first - seq.begin());
+    sfx_ok = std::min({sfx_ok, same, (size_t) cells});
+    seq.assign(s.seq.begin(), s.seq.begin() + cells);
+    return sp == nullptr || spark_from(s, cells);
+}
+
+bool Engine::spark_from(const Session& s, int64_t cells) {
+    bool ok = true;
+    for (size_t l = 0; l < sp_ring.size(); ++l) {
+        const ik::Cells &to = sp_ring[l].cells, &of = s.sp_ring[l].cells;
+        const size_t n = (size_t) std::min<int64_t>(of.cap, s.sp_whi) * sp_cell;   // (the slots written so far)
+        ok = ok && soft(cudaMemcpyAsync(to.k, of.k, n, cudaMemcpyDeviceToDevice, st)) &&
+             soft(cudaMemcpyAsync(to.v, of.v, n, cudaMemcpyDeviceToDevice, st));
+    }
+    sp_vlo = std::min(s.sp_vlo, cells);
+    sp_vhi = std::min(s.sp_vhi, cells);
+    sp_whi = s.sp_whi;
+    frnn_n = 0;   // (the rows of the session's last forward)
+    return ok;
 }
 
 bool Engine::kv_range(int64_t from, int64_t to, int64_t held, uint8_t* host, bool to_host) {

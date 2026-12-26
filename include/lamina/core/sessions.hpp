@@ -33,6 +33,10 @@ template <class Self, class Session, class CardSession> struct Sessions {
         slots_.resize((size_t) n);
         for (Slot& s : slots_) s.on.resize((size_t) self().n_cards());
     }
+    /// `n` of them at most, the first selected: for an engine that finds room for fewer
+    void limit_sessions(int n) {
+        if (n < (int) slots_.size()) slots_.resize(n > 1 ? (size_t) n : 0);
+    }
     /// Session `s` into the engine, the selected one's back in its slot (the last card current after).  An engine that
     /// keeps some of it elsewhere hides this with a select of its own.
     void select(int s) {

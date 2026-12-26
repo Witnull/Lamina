@@ -33,6 +33,7 @@
 #include "lamina/core/prompt_marks.hpp"
 #include "lamina/core/run_owned.hpp"
 #include "lamina/core/safetensors.hpp"
+#include "lamina/core/sessions.hpp"
 #include "lamina/core/vmm.hpp"
 #include "lamina/core/warm_up.hpp"
 #include "lamina/inkling2/engine.hpp"
@@ -205,13 +206,47 @@ struct Rows {
     int head_rows() const { return batch ? 1 : cap; }
 };
 
+/// What a conversation keeps on a card that runs layers, besides its cells of the full visits (the arrays have every
+/// visit's place on either card)
+struct CardSession {
+    uint8_t* rings = nullptr;    // the window visits' cells
+    float* conv_all = nullptr;   // every visit's convolution state
+};
+
+/// What a conversation keeps outside those (lamina/core/sessions.hpp).  With several sessions, session s's full visits'
+/// cells are in lot s, and the captured graphs of a lot hold its session's addresses.
+struct Session {
+    std::vector<int32_t> seq;     // the tokens the state holds (the serve loop's record)
+    int64_t n_pos = 0;            // the positions whose cells the state holds
+    int64_t mapped = 0;           // cells the full visits have memory for
+    int64_t lo = 0;               // the first position on the layers' cards
+    std::vector<int> unit_card;   // unit u of the positions before `lo` -> its card
+    // the drafter's context cells, a ring a layer
+    struct SparkRing {
+        ik::Cells cells{};
+        int64_t see = 0;               // context cells its layer's rows see
+        int chunk = 0, n_chunks = 0;   // a scan's stretches: cells each, how many at most
+    };
+    std::vector<SparkRing> sp_ring;
+    // the context the rings hold of the state's text: positions [sp_vlo, sp_vhi), written since without a break, the
+    // highest written since then one before sp_whi (a ring of `cap` slots has lost what is `cap` below that)
+    int64_t sp_vlo = 0, sp_vhi = 0, sp_whi = 0;
+    float* frnn = nullptr;   // [kMaxT][N]: the head's context of the last forward's rows (a chunk: its last row's)
+    int64_t frnn_p0 = -1;    // the first row's position
+    int frnn_n = 0;          // rows of it that are the state's
+    cudaGraphExec_t sp_graph = nullptr;         // a block's layers and its first draft
+    std::map<int, cudaGraphExec_t> sp_graphs;   // the drafts after the first: by their count
+    std::map<int, cudaGraphExec_t> sp_whole;    // a block's layers and every draft, the head read once: by their count
+    std::unique_ptr<lamina::spec::SuffixDrafter> sfx;   // prompt lookup's
+    size_t sfx_ok = 0;   // its history is the state's tokens, its first sfx_ok of them right
+};
+
 /// What a card's driver works with, swapped between the engine and the split's card (Engine::use_card): the engine's
 /// fields are the current card's
-struct CardState {
+struct CardState : CardSession {
     cudaStream_t st = nullptr;
     void* il_buf = nullptr;                          // a decode forward's rows interleaved (native_mmvq_il)
     void* il_att[3] = {nullptr, nullptr, nullptr};   // the attention's inputs interleaved (il_proj_min rows and more)
-    float* conv_all = nullptr;                       // every visit's convolution state
     float* win_raw = nullptr;   // a decode forward of several rows: every visit's convolution inputs [kMaxT] rows
     int main_sms_ = 0, main_arch_ = 0;   // the card's multiprocessors and arch (main_sms(): read at the first use)
     int il_proj_min = 0;                 // (0: by the card)
@@ -220,7 +255,7 @@ struct CardState {
     long long* nan_at = nullptr;   // LAMINA_INK_NAN: the first non-finite value's place
 };
 
-struct Engine : CardState {
+struct Engine : CardState, Session, lamina::core::Sessions<Engine, Session, CardSession> {
     const Model* m = nullptr;
     int64_t ctx = 0;   // positions a sequence may take
     bool kv_q8 = false;
@@ -281,8 +316,8 @@ struct Engine : CardState {
     int feed_rows = kMaxT;   // rows a decode forward of a prompt part takes (LAMINA_INK_ROWS: fewer, a test's)
 
     // a visit: one application of a layer
-    static constexpr int kLots = 4;                     // the lots a full visit's arrays have at most:
-                                                        // the live sequence's, three parked ones'
+    static constexpr int kLots = lamina::core::kMostSessions;   // the lots a full visit's arrays have at most
+    static constexpr int kParkLots = 4;                 // one session's: the live sequence's, three parked ones'
     static constexpr uint64_t kLotSpare = 6ull << 30;   // addresses a card keeps to spare beside its lots
     struct Visit {
         int layer = 0, pass = 0;
@@ -360,7 +395,6 @@ struct Engine : CardState {
     double clocks_hold = 1.0;               // seconds a lock outlasts a request
     int main_dev = 0;
     int64_t unit = kGrow;   // positions a move takes: whole mapping chunks, of K and V alike
-    int64_t lo = 0;         // the main card's first cell
     int64_t near_cap = 0;   // the cells the layers' cards hold themselves (the context without cell cards)
     // (cells mapped ahead of the sequence, ensure_ahead: its real end, which keeps the cells within reach of it off the
     // cards; and whether a unit stayed for that)
@@ -372,7 +406,6 @@ struct Engine : CardState {
     int64_t spread = 0;                             // --cell-spread: tokens past which the cards
                                                     // share the cells (0: when it is full)
     static constexpr int kBalance = 6;              // units a growth step moves to even the cards out
-    std::vector<int> unit_card;                     // unit u -> its card
     std::vector<int> full_of;                       // a visit -> its index among the full visits, or -1
     float *xq_h = nullptr, *xs_h = nullptr;         // pinned: a forward's q and -sink on their way to the cards
     float *pq_h = nullptr, *ps_h = nullptr;         // a chunk's
@@ -423,7 +456,6 @@ struct Engine : CardState {
         float* cpin = nullptr;               // pinned: a chunk's rows on their way between the cards [carry_n][rows][N]
         float* cpin_back = nullptr;          // and on their way back, where chunks run in stages
         int carry_rows = 0, back_rows = 0;   // the rows those two hold: the largest chunk's so far (kept across sizes)
-        uint8_t* rings = nullptr;
         // (a checkpoint's image of its visits' rings and states, its stream and events, the buffers of the checkpoints
         // inside a chunk: as the engine's own)
         uint8_t* snap = nullptr;
@@ -470,23 +502,12 @@ struct Engine : CardState {
     // ran, made from the target's states in that forward: positions as slots, so a block's own rows at the sequence's
     // end go in after them and are written over by the rows that stay), the block's buffers, the head's product.
     const Spark* sp = nullptr;
-    int64_t sp_reach = 32768;   // context cells a layer without a window keeps (--dspark-reach)
-    struct SparkRing {
-        ik::Cells cells{};
-        int64_t see = 0;               // context cells its layer's rows see
-        int chunk = 0, n_chunks = 0;   // a scan's stretches: cells each, how many at most
-    };
-    std::vector<SparkRing> sp_ring;
+    int64_t sp_reach = 32768;       // context cells a layer without a window keeps (--dspark-reach)
     bool sp_q8 = false;             // its cells in q8_0 (the model's format, or LAMINA_INK_SPARK_KV's)
+    size_t sp_cell = 0;             // a cell's K (and its V)
     std::vector<double> sp_theta;   // a pair's angle a position
     float* sp_wf = nullptr;         // a BF16 context projection widened to floats (a chunk's GEMM)
-    // the context the rings hold of the state's text: positions [sp_vlo, sp_vhi), written since without a break, the
-    // highest written since then one before sp_whi (a ring of `cap` slots has lost what is `cap` below that)
-    int64_t sp_vlo = 0, sp_vhi = 0, sp_whi = 0;
-    float* frnn = nullptr;   // [kMaxT][N]: the head's context of the last forward's rows (a chunk: its last row's)
-    int64_t frnn_p0 = -1;    // the first row's position
-    int frnn_n = 0;          // rows of it that are the state's
-    struct SparkBlock {      // a block's rows
+    struct SparkBlock {             // a block's rows
         float *x = nullptr, *x0 = nullptr, *xn = nullptr, *qr = nullptr, *q = nullptr, *kr = nullptr, *vr = nullptr,
               *kn = nullptr, *cs = nullptr, *zero = nullptr, *part = nullptr, *sum = nullptr, *ao = nullptr,
               *o = nullptr, *g = nullptr, *u = nullptr, *h = nullptr, *d = nullptr, *hn = nullptr, *base = nullptr,
@@ -503,10 +524,7 @@ struct Engine : CardState {
         int32_t *step_h = nullptr, *out_h = nullptr;
         int n_step = 0;
     } sb;
-    cudaGraphExec_t sp_graph = nullptr;         // a block's layers and its first draft
-    std::map<int, cudaGraphExec_t> sp_graphs;   // the drafts after the first: by their count
-    std::map<int, cudaGraphExec_t> sp_whole;    // a block's layers and every draft, the head read once: by their count
-    float sp_on = 0.5f;                         // how often a block's first draft went on, of late (kSparkWhole)
+    float sp_on = 0.5f;   // how often a block's first draft went on, of late (kSparkWhole)
     long long sp_blocks = 0;
     float sp_q[kMaxT] = {};   // the last block's drafts' probabilities under the drafter's head, each at its step
     // A sampled request's drafter chain: by the drafts' joint chance to pass under their positions' draws, at this
@@ -634,17 +652,42 @@ struct Engine : CardState {
     FILE* route_f = nullptr;
     void route_dump(int kind, int layer, int n, const int32_t* ids);
 
-    // ---- the cells and the sequence: the window visits' rings, the full visits' mapped cells, the positions the
-    // state holds, the decode's rows and a chunk's
-    uint8_t* rings = nullptr;   // the window visits' cells
-    size_t ring_bytes = 0;      // all of them
+    // ---- the cells and the sequence (Session, CardSession): the window visits' rings, the full visits' mapped cells;
+    // the decode's rows and a chunk's
+    size_t ring_bytes = 0;   // all of a session's window visits' cells
     int64_t ring_cap = 0;
     size_t cell_bytes = 0;   // a cell's K (and its V)
-    int64_t mapped = 0;      // cells the full visits have memory for
-
-    // the sequence: the positions whose cells the state holds
-    int64_t n_pos = 0;
     int64_t pos() const { return n_pos; }
+
+    // ---- several sessions (--batch)
+    int beside_rows = 0;      // a chunk's rows at most while answers decode beside the read in other sessions, their
+                              // windows between the chunks (0: none do)
+    int sessions_asked = 1;   // (make_lots: as many as the GPUs have addresses for)
+    /// Session `s`'s sequence is the live one from here, in its lot
+    void select(int s);
+    /// A split's cards, for Sessions
+    int n_cards() const { return sat ? 2 : 1; }
+    template <class F> void each_card(F f) {
+        f(0);
+        if (!sat) return;
+        use_card(true);
+        f(1);
+        use_card(false);
+    }
+    /// The selected session's rings and convolution states, and with the drafter its context cells
+    void make_state();
+    void make_spark_state();
+    /// The visits read the selected session's rings and convolution states
+    void bind_state();
+    /// The VRAM of a session's drafter rings
+    uint64_t spark_bytes() const;
+    /// Another session's conversation gives way to the live sequence's cells (the server's: parked, its lot's memory
+    /// back).  False: every other session is empty, or an answer decodes there
+    std::function<bool()> give_session;
+    /// The selected session holds no conversation, its lot no memory
+    void empty_session();
+    /// The first `cells` cells of session `from`'s conversation into the live lot, on the cards
+    bool start_from(int from, int64_t cells);
 
     Rows D, P;   // the decode's rows, a prompt chunk's
     // ---- a split's chunks in stages.  The two cards work one after the other on a chunk; in stages the first card
@@ -823,9 +866,12 @@ struct Engine : CardState {
     bool image_give();
     bool park_here = true;
     Parked* parked_of(const uint8_t* host);
+    /// The first `cells` cells of `r`'s conversation into the live lot, which has the memory: from its lot on the
+    /// cards, from the cell cards' units, from its buffer `host` what had given way
+    bool start_copy(const Parked& r, int64_t cells, uint8_t* host);
     /// The bytes of `n` cells of every full visit on this card (`there`: on a split's card)
     uint64_t array_bytes(int64_t n, bool there) const;
-    /// No conversation is in lot l
+    /// No conversation is in lot l (several sessions: each has its own)
     bool lot_idle(int l) const;
     int lot_free() const;
     static constexpr int64_t kCardSlots = 65536;   // cells a lot's ranges on a cell card start with addresses for
@@ -1295,7 +1341,8 @@ struct Engine : CardState {
     /// A pair's cosine and sine for rows at positions p0, p0 + 1, ..: cs_h [T][D / 2][2] (in doubles: a position past
     /// a million leaves a float no angle)
     void rope_rows(float* cs_h, int64_t p0, int T);
-    /// The drafter's buffers, its rings and the head's product (before the context is sized: VRAM the cells do not get)
+    /// The drafter's buffers, session 0's rings and the head's product (before the context is sized: VRAM the cells do
+    /// not get)
     void spark_init();
     /// A tapped state of T rows into the mixes of R
     void spark_tap(Rows& R, int k, int T, const float* x);
@@ -1306,6 +1353,8 @@ struct Engine : CardState {
     void spark_wrote(int64_t p0, int T, bool is_chunk);
     /// The state's text is another one from position `at` on
     void spark_cut(int64_t at);
+    /// The drafter's context of session `s`'s first `cells` positions, copied into the selected session's rings
+    bool spark_from(const Session& s, int64_t cells);
     /// The head's steps for the block's rows [i0, i1]: the target's head over them, then a draft a row while the
     /// drafts' joint probability stays at the floor (out: a token and its probability's bits a step, -1 from where
     /// they ended)
@@ -1408,21 +1457,11 @@ struct Engine : CardState {
 
     void host_logits(int row, std::vector<float>& lg);
 
-    // ---- the request's sampler: the device's chain (lamina/program/head_sampler.hpp), a token from each head row.  A
-    // row's draw is Philox(seed, the position its token takes), so a window's rows draw what a row at a time would.
+    // ---- the answer's sampler, the one whose window is next: the device's chain (lamina/program/head_sampler.hpp), a
+    // token from each head row.  A row's draw is Philox(seed, the position its token takes), so a window's rows draw
+    // what a row at a time would.
     lamina::kernels::SamplerParams smp;
     lamina::program::HeadSampler sampler{kMaxT};
-    lamina::program::BiasRow logit_bias;   // a request's logit_bias, the row sampler's picks add
-    /// A request's chain from now on, its logit_bias a row on the head's GPU (the first card's, current from then on):
-    /// false where that GPU refuses it (why in err)
-    bool sampling(const lamina::program::Sampling& q, std::string& err) {
-        smp = lamina::program::sampler_params(q);
-        if (const cudaError_t e = cudaSetDevice(main_dev); e != cudaSuccess) {
-            err = std::string("logit_bias: cudaSetDevice failed: ") + cudaGetErrorString(e);
-            return false;
-        }
-        return logit_bias.set(q.bias, m->g.n_vocab, smp.logit_bias, err);
-    }
     /// A token from each of the last head's first `rows` rows, into out: row t's is the one at position `at + t` (its
     /// draw's number) and follows tail[0..n_tail), then win[0..t] (the penalties' history; `win` null: the tail alone,
     /// one row).  -1 where a row's logits hold a non-finite one.
