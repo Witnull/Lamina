@@ -1665,11 +1665,8 @@ ModelCheck check_model(const json& c, const std::vector<GpuInfo>& gpus) {
 }
 
 namespace {
-/// The sessions the config's "parallel" or --batch has a path keep whose slots decode in turns, each with cells and
-/// states of its own (qwen35, whose slots share a pass: 1, its report counts one)
-int turn_sessions(const json& cfg, const ModelFacts& m) {
-    const ModelFamily f = model_family_from_arch(m.arch);
-    if (f == ModelFamily::Qwen35 || f == ModelFamily::Qwen35Moe) return 1;
+/// The sessions the config's "parallel" or --batch has the engine keep, each with cells and states of its own
+int config_sessions(const json& cfg) {
     const std::optional<std::string> n = EngineArgs(engine_args(cfg)).value_of({"--batch", "--slots"});
     return n ? core::session_count(*n) : 1;
 }
@@ -1685,7 +1682,7 @@ ModelFacts with_sessions(ModelFacts m, uint64_t n) {
 
 void report_model(const json& cfg, const std::vector<GpuInfo>& gpus, const ModelFacts& m,
                   std::vector<std::string>& stops, std::optional<uint64_t> ram_free) {
-    const int n = turn_sessions(cfg, m);
+    const int n = config_sessions(cfg);
     const ModelFacts facts = with_sessions(m, (uint64_t) n);
     if (n > 1) say("  parallel: " + std::to_string(n) + " requests at once, each with a context of its own");
     ModelReport(cfg, gpus, facts, stops, ram_free).say_all();
