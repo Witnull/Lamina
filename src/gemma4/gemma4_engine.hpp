@@ -31,6 +31,7 @@
 #include "lamina/core/ram_experts.hpp"
 #include "lamina/core/run_owned.hpp"
 #include "lamina/core/sessions.hpp"
+#include "lamina/core/shared_pass.hpp"
 #include "lamina/core/split_cards.hpp"
 #include "lamina/core/token_stage.hpp"
 #include "lamina/gemma4/engine.hpp"
@@ -42,7 +43,6 @@
 #include "lamina/program/head_sampler.hpp"
 #include "lamina/program/sampling.hpp"
 #include "lamina/program/serve_io.hpp"
-#include "lamina/spec/accept_drafts.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -68,9 +68,10 @@ using lamina::core::ms_since;
 struct LayerCells {
     __half* k = nullptr;
     __half* v = nullptr;
-    int cap = 0;       // cells a KV head
-    int ring = 0;      // > 0: a ring of that many cells (a window layer)
-    bool q8 = false;   // q8_0 rows (lamina/kernels/q8_rows.hpp: a full layer's with --kv q8_0), else FP16
+    int cap = 0;         // cells a KV head
+    int ring = 0;        // > 0: a ring of that many cells (a window layer)
+    bool q8 = false;     // q8_0 rows (lamina/kernels/q8_rows.hpp: a full layer's with --kv q8_0), else FP16
+    size_t stride = 0;   // from a session's cells to the next one's, in k's values
     /// a KV head's cell's bytes for `hd` values
     size_t row(int64_t hd) const {
         return q8 ? (size_t) lamina::kernels::q8_rows::row_bytes(hd) : (size_t) hd * sizeof(__half);
@@ -111,6 +112,7 @@ struct Card : CardSession {
     float* ple_in = nullptr;
     int32_t* ple_tok = nullptr;
     lamina::core::TokenStage tok_stage;   // pos0's pinned staging: [0] the position, [1..] the tokens
+    lamina::core::SharedPass shared_pass;
     unsigned long long* grp_ptr = nullptr;
     int32_t *grp_start = nullptr, *n_groups = nullptr, *ent_dst = nullptr, *ent_tok = nullptr;
     void* argmax_scratch = nullptr;
@@ -166,7 +168,7 @@ struct Engine : Card,
     static constexpr ModelFamily kFamily = ModelFamily::Gemma4;
     static constexpr int kWindow = kMaxT;
     static constexpr int64_t kRewind = kMaxT;
-    static constexpr bool kDrafts = true, kPictures = true, kWholePictures = true;
+    static constexpr bool kDrafts = true, kPictures = true, kWholePictures = true, kShares = true;
     const Model* m = nullptr;
     int64_t ctx = 0;    // the full layers' cells
     int64_t ring = 0;   // a window layer's ring: the window and a window's rows
@@ -228,6 +230,13 @@ struct Engine : Card,
     /// Layer li has cells of its own (not a shared layer's, which reads an earlier layer's)
     bool own_cells(size_t li) const { return m->layers[li].kv_layer == (int) li; }
 
+    /// A window: `rows` at the position through the model, every row's logits.  The position does not move (keep_rows).
+    void window(const std::vector<int32_t>& rows);
+    /// ... of several sessions' rows (a shared pass), each over its session's cells
+    void window(const std::vector<int32_t>& rows, const std::vector<lamina::core::SessionRows>& of);
+    /// (not with experts in RAM: the CPU's work grows with the rows)
+    bool shares() const { return !ram.on(); }
+
     /// The rows' tokens and position on the device (pinned staging)
     void put_tokens(const int32_t* toks, int T);
     /// The rows of a prompt chunk from position `at`, `left` rows to read: at most tmax, fewer where a picture of img
@@ -288,36 +297,9 @@ struct Engine : Card,
     // normed hidden of the row before it (hlast); up to n, the greedy picks
     std::vector<int32_t> draft(int32_t tok, int n);
     void draft_step();   // one step: d_pick's token and the state d_h -> the next d_pick and d_h
-    /// A window after x, the token at `pos` (decided, not processed): [x, drafts] through the model, row k's token by
-    /// the request's chain `sp` at position pos + 1 + k (after tail[0..n_tail), the text before x, and the window's
-    /// tokens before it) while it matches draft k, each kept one passed to `keep` (false: stop there).  The state then
-    /// ends after x and the kept drafts; `next` is the token after them (the first pick that is no draft, -1 for a
-    /// non-finite row, -2 where `keep` stopped).
-    struct Window {
-        int kept = 0;
-        int32_t next = -1;
-    };
-    template <class Keep>
-    Window verify(int32_t x_tok, const std::vector<int32_t>& drafts, const lamina::kernels::SamplerParams& sp,
-                  const int32_t* tail, int64_t n_tail, Keep keep) {
-        Window w;
-        const int64_t P = pos;
-        std::vector<int32_t> win{x_tok};
-        win.insert(win.end(), drafts.begin(), drafts.end());
-        const int T = (int) win.size();
-        put_tokens(win.data(), T);
-        forward(T, T);
-        int32_t picks[kMaxT];
-        sampler.pick(sp, logits, T, (int) m->g.n_vocab, P + 1, tail, n_tail, win.data(), st, picks);
-        const lamina::spec::Accepted a = lamina::spec::accept_drafts(picks, drafts, keep);
-        w.kept = a.kept;
-        w.next = a.stopped ? -2 : a.next;
-        keep_rows(win, w.kept + 1);
-        return w;
-    }
     /// After a window: the state takes its first n rows (the rest stay past the position, never read), the drafter's
-    /// seed the last one's normed hidden
-    void keep_rows(const std::vector<int32_t>& win, int n);
+    /// seed the last one's normed hidden; `first`: the pass's row `win` began at
+    void keep_rows(const std::vector<int32_t>& win, int n, int first = 0);
 
     // ---- the state the conversation cache keeps: the window layers' rings, the last row's normed hidden
     uint64_t state_bytes() const;

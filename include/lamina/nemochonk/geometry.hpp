@@ -80,6 +80,9 @@ struct Geometry {
     int64_t ssm_qk() const { return ssm_heads * ssm_state; }                  ///< the q (and one step's k) width
     /// the GDP's conv channels: q, then kHouseholder steps' k, then their v
     int64_t ssm_channels() const { return ssm_qk() + kHouseholder * (ssm_qk() + ssm_inner); }
+    /// A GDP layer's state: the recurrence [heads][state][values] and the conv's last rows [ssm_conv - 1][channels]
+    int64_t ssm_recurrence() const { return ssm_heads * ssm_state * ssm_v(); }
+    int64_t ssm_conv_rows() const { return (ssm_conv - 1) * ssm_channels(); }
     int64_t q_width() const { return n_head * head_dim; }
 };
 

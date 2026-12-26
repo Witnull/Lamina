@@ -34,16 +34,43 @@ void check(const char* what) {
     if (e != cudaSuccess) lamina::kernels::cuda_failed("%s: %s", what, cudaGetErrorString(e));
 }
 
+/// k_attn's shared memory on the current device
+template <class Half> void attention_setup() {
+    CK(cudaFuncSetAttribute(nck::k_attn<false, Half>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                            (int) sizeof(nck::FaSmem<false>)));
+    CK(cudaFuncSetAttribute(nck::k_attn<true, Half>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                            (int) sizeof(nck::FaSmem<true>)));
+}
+
+/// f(the cells of the rows `s`), c the selected session's
+template <class F> void at_cells(const Engine& e, const AttnCells& c, const lamina::core::RowSpan& s, F f) {
+    const bool q8 = e.m->kv_q8;
+    if (s.session == nullptr) {
+        f(nck::Cells{c.k, c.v, c.ik, q8});
+        return;
+    }
+    const size_t kv = cells_stride(*e.m, e.ctx), ik = (size_t) (e.ctx * e.m->g.idx_dim);
+    f(nck::SharedCells{K::session_ref(c.k, kv, e.session, s.session), K::session_ref(c.v, kv, e.session, s.session),
+                       K::session_ref(c.ik, ik, e.session, s.session), q8});
+}
+/// f(the recurrence, the conv's rows before) of the rows `s`, `at` the selected session's
+template <class F> void at_state(const Engine& e, const GdpState& at, const lamina::core::RowSpan& s, F f) {
+    if (s.session == nullptr) {
+        f(at.s, at.conv);
+        return;
+    }
+    f(K::session_ref(at.s, (size_t) e.m->g.ssm_recurrence(), e.session, s.session),
+      K::session_ref(at.conv, (size_t) e.m->g.ssm_conv_rows(), e.session, s.session));
+}
+
 }   // namespace
 
 void Engine::kernels_setup(int n_embd) {
     CK(cudaFuncSetAttribute(nck::k_hc, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) nck::hc_smem(n_embd, 2)));
     CK(cudaFuncSetAttribute(nck::k_layer_norm, cudaFuncAttributeMaxDynamicSharedMemorySize,
                             (int) nck::layer_norm_smem(n_embd)));
-    CK(cudaFuncSetAttribute(nck::k_attn<false>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                            (int) sizeof(nck::FaSmem<false>)));
-    CK(cudaFuncSetAttribute(nck::k_attn<true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                            (int) sizeof(nck::FaSmem<true>)));
+    attention_setup<__half*>();
+    attention_setup<K::SessionRef<__half>>();
     CK(cudaFuncSetAttribute(nck::k_gdp_chunk, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(nck::GcSmem)));
 }
 
@@ -51,8 +78,8 @@ int Engine::score_grid(int64_t cells) {
     int dev = 0, sms = 0, per_sm = 0;
     CK(cudaGetDevice(&dev));
     CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
-    CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, nck::k_scores<nck::kScoreMTiles, nck::kNanoHeads>,
-                                                     nck::kThreads, 0));
+    CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+        &per_sm, nck::k_scores<nck::kScoreMTiles, nck::kNanoHeads, __half*>, nck::kThreads, 0));
     return (int) std::clamp<int64_t>(nck::blocks(cells, nck::kScoreCells), 1, (int64_t) sms * std::max(1, per_sm));
 }
 
@@ -61,6 +88,19 @@ void Engine::put_tokens(const int32_t* toks, int T) {
         if (expert_split()) put_rows(toks, pos, T);
         else tok_stage.put(pos0, pos, toks, T, st);
     });
+}
+
+void Engine::window(const std::vector<int32_t>& rows, const std::vector<lamina::core::SessionRows>& of) {
+    const int T = (int) rows.size();
+    put_tokens(rows.data(), T);
+    each_card([&](int) {
+        if (!expert_split()) shared_pass.begin(of, st);
+        else   // (by kernels, as put_rows)
+            shared_pass.begin(of, st,
+                              [&](int32_t* to, const int32_t* from, size_t n) { K::exchange_copy(to, from, n, st); });
+    });
+    forward(T, T, true);
+    each_card([&](int) { shared_pass.end(); });
 }
 
 void Engine::put_rows(const int32_t* toks, int64_t at, int T) {
@@ -73,11 +113,40 @@ void Engine::put_rows(const int32_t* toks, int64_t at, int T) {
     if (const int first = first_half(T); first < T) put(half_stage, half_pos0, first, T - first);
 }
 
-void Engine::attention(const Layer& L, const AttnCells& c, const int32_t* p0, int64_t at, int T) {
+void Engine::pick_cells(const AttnCells& c, const int32_t* p0, int T) {
+    using lamina::core::RowSpan;
+    const int64_t IH = m->g.idx_heads, W = m->g.idx_dim;
+    const int K = (int) m->g.idx_top_k;
+    const float wscale = 1.0f / std::sqrt((float) (W * IH));
+    // rows r0 .. r0 + n - 1 of `s` over their keys, into the rows of `to` (`rec`: their records, null: none)
+    const auto score = [&](const RowSpan& s, const auto& keys, int r0, int n, float* to, int32_t* rec) {
+        nck::with_score_tiles(n, (int) IH, [&](auto tiles, auto places) {
+            constexpr int M = decltype(tiles)::value, P = decltype(places)::value;
+            nck::k_scores<M, P><<<dim3(score_blocks, nck::blocks(n, nck::kScoreRows<M, P>)), nck::kThreads, 0, st>>>(
+                iq + s.first * IH * W, iw + s.first * IH, (int) IH, keys, s.pos0, K, r0, n, wscale, to, (size_t) ctx,
+                rec);
+        });
+    };
+    if (T <= kMaxT) {
+        each_span(p0, T, [&](const RowSpan& s) {
+            at_cells(*this, c, s, [&](const auto& cells_) {
+                score(s, cells_.ik, 0, s.rows, scores + s.first * ctx, steps + s.first * lamina::kernels::kStepCount);
+            });
+        });
+        K::topk_cells(scores, steps, T, ctx, K, 1, sel, st, true);
+    } else
+        for (int r0 = 0; r0 < T; r0 += score_rows) {
+            const int n = std::min(score_rows, T - r0);
+            score({0, T, p0}, c.ik, r0, n, scores, nullptr);
+            nck::k_select<<<n, nck::kSelectThreads, 0, st>>>(scores, (size_t) ctx, p0, K, r0, sel);
+        }
+    check("the cells' selection");
+}
+
+void Engine::attention(const Layer& L, const AttnCells& c, const int32_t* p0, bool picked, int T) {
+    using lamina::core::RowSpan;
     const Geometry& g = m->g;
-    const int N = (int) g.n_embd, H = (int) g.n_head, IH = (int) g.idx_heads, K = (int) g.idx_top_k;
-    const nck::Cells nc{c.k, c.v, c.ik, m->kv_q8};
-    const bool picked = picks_at(at, T);
+    const int N = (int) g.n_embd, H = (int) g.n_head, HD = (int) g.head_dim, K = (int) g.idx_top_k;
     const auto query = [&] {   // the indexer's
         const lamina::prefill::Products::SecondImage image(pr, T);
         nck::k_layer_norm<<<T, nck::layer_norm_threads(T), nck::layer_norm_smem(N), st>>>(x, L.iq_norm, L.iq_norm_b,
@@ -88,40 +157,39 @@ void Engine::attention(const Layer& L, const AttnCells& c, const int32_t* p0, in
     const auto heads = [&] {
         quant(x, N, T);
         mm_group({{L.wq, aq}, {L.wk, ak}, {L.wv, av}, {L.ik, ikr}, {L.iw, iw}}, T);
-        nck::k_put_cells<<<T, nck::kIdxDim, 0, st>>>(ak, av, ikr, L.ik_norm, L.ik_norm_b, g.eps_ln, nc, p0);
+        each_span(p0, T, [&](const RowSpan& s) {
+            const size_t kv = (size_t) s.first * HD, ik = (size_t) (s.first * g.idx_dim);
+            at_cells(*this, c, s, [&](const auto& to) {
+                nck::k_put_cells<<<s.rows, nck::kIdxDim, 0, st>>>(ak + kv, av + kv, ikr + ik, L.ik_norm, L.ik_norm_b,
+                                                                  g.eps_ln, to, s.pos0);
+            });
+        });
         check("k_put_cells");
     };
-    if (picked) beside(query, heads);
-    else heads();
     if (picked) {
-        const float wscale = 1.0f / std::sqrt((float) (g.idx_dim * IH));
-        const bool window = T <= kMaxT;
-        for (int r0 = 0; r0 < T; r0 += score_rows) {
-            const int nr = std::min(score_rows, T - r0);
-            nck::with_score_tiles(nr, IH, [&](auto tiles, auto places) {
-                constexpr int M = decltype(tiles)::value, P = decltype(places)::value;
-                nck::k_scores<M, P>
-                    <<<dim3(score_blocks, nck::blocks(nr, nck::kScoreRows<M, P>)), nck::kThreads, 0, st>>>(
-                        iq, iw, IH, c.ik, p0, K, r0, nr, wscale, scores, (size_t) ctx, window ? steps : nullptr);
-            });
-            if (window) K::topk_cells(scores, steps, nr, ctx, K, 1, sel, st, true);
-            else nck::k_select<<<nr, nck::kSelectThreads, 0, st>>>(scores, (size_t) ctx, p0, K, r0, sel);
-        }
-        check("the cells' selection");
-    }
+        beside(query, heads);
+        pick_cells(c, p0, T);
+    } else heads();
     // a window's rows split over blocks of kAttnPer cells (their partials combined), as many as the most cells a row
     // attends take (the position's own: empty); a short chunk's over the blocks a full window has, a long one's a
     // block a row
     const int parts = T <= kMaxT ? attn_parts : std::max(1, kMaxT * attn_parts / T);
     const int tiles = (attn_parts * kAttnPer / nck::kFaBc + parts - 1) / parts, per = tiles * nck::kFaBc;
     const float scale = 1.0f / std::sqrt((float) g.head_dim);
-    const auto attend = [&](auto q8) {
+    const auto attend = [&](const RowSpan& s, const auto& over, auto q8) {
         constexpr bool Q8 = decltype(q8)::value;
-        nck::k_attn<Q8><<<dim3(parts, T, nck::blocks(H, nck::kFaRows)), nck::kFaThreads, sizeof(nck::FaSmem<Q8>), st>>>(
-            aq, c.k, c.v, picked ? sel : nullptr, K, p0, H, scale, per, att, pm, pl, pacc);
+        const size_t q = (size_t) s.first * H * HD, part = (size_t) s.first * parts * H;
+        nck::k_attn<Q8>
+            <<<dim3(parts, s.rows, nck::blocks(H, nck::kFaRows)), nck::kFaThreads, sizeof(nck::FaSmem<Q8>), st>>>(
+                aq + q, over.k, over.v, picked ? sel + (size_t) s.first * K : nullptr, K, s.pos0, H, scale, per,
+                att + q, pm + part, pl + part, pacc + part * HD);
     };
-    if (nc.q8) attend(std::true_type{});
-    else attend(std::false_type{});
+    each_span(p0, T, [&](const RowSpan& s) {
+        at_cells(*this, c, s, [&](const auto& over) {
+            if (over.q8) attend(s, over, std::true_type{});
+            else attend(s, over, std::false_type{});
+        });
+    });
     check("k_attn");
     if (parts > 1) {
         nck::k_attn_combine<<<dim3(H, T), nck::kHeadDim, 0, st>>>(pm, pl, pacc, parts, H, att);
@@ -134,29 +202,33 @@ void Engine::attention(const Layer& L, const AttnCells& c, const int32_t* p0, in
 void Engine::deltaproduct(size_t li, int T) {
     const Geometry& g = m->g;
     const Layer& L = m->layers[li];
-    const int N = (int) g.n_embd, H = (int) g.ssm_heads;
+    const int N = (int) g.n_embd, H = (int) g.ssm_heads, C = (int) g.ssm_channels();
     // (a verify window's inputs into the layer's own buffers, its kept rows replayed from them: commit_part)
-    const GdpWindow w = verifying ? wins[li] : GdpWindow{gq, gk, gv, gmix, ga, gb};
+    const GdpWindow all = verifying ? wins[li] : GdpWindow{gq, gk, gv, gmix, ga, gb};
     quant(x, N, T);
-    mm_group({{L.wq, w.q}, {L.wk, w.k}, {L.wv, w.v}, {L.wg, gz}, {L.alpha, w.a}, {L.beta, w.b}}, T);
-    const GdpState& s = states[li];
-    const nck::ConvIn in{w.q, w.k, w.v, L.wq.n_out, L.wk.n_out, L.wv.n_out};
-    const int C = (int) g.ssm_channels();
-    const auto convolve = [&](auto rows) {
-        constexpr int R = decltype(rows)::value;
-        nck::k_gdp_conv<R><<<dim3(nck::blocks(C, nck::kSsmState), nck::blocks(T, R)), nck::kSsmState, 0, st>>>(
-            in, L.conv, s.conv, w.mix, lamina::nemochonk::kL2Eps, T);
-    };
-    if (T <= kMaxT) convolve(std::integral_constant<int, 1>{});
-    else convolve(std::integral_constant<int, nck::kConvRows>{});
-    if (!verifying) nck::k_gdp_conv_state<<<nck::blocks(C), nck::kThreads, 0, st>>>(in, s.conv, T);
-    const nck::GdpGates gates{w.a, w.b, L.dt_b, L.ssm_a, g.decay_min};
-    if (T <= kMaxT)
-        nck::k_gdp_scan<<<dim3(H, nck::kSsmV / nck::kGdpCols), nck::kGdpScanThreads, 0, st>>>(s.s, w.mix, C, gates, H,
-                                                                                              gy, T, !verifying);
-    else
-        nck::k_gdp_chunk<<<dim3(H, nck::kSsmV / nck::kGcCols), nck::kGcThreads, sizeof(nck::GcSmem), st>>>(
-            s.s, w.mix, C, gates, H, gy, T);
+    mm_group({{L.wq, all.q}, {L.wk, all.k}, {L.wv, all.v}, {L.wg, gz}, {L.alpha, all.a}, {L.beta, all.b}}, T);
+    each_span(pos0, T, [&](const lamina::core::RowSpan& s) {
+        const GdpWindow w = gdp_rows(g, all, s.first);
+        const nck::ConvIn in{w.q, w.k, w.v, L.wq.n_out, L.wk.n_out, L.wv.n_out};
+        const nck::GdpGates gates{w.a, w.b, L.dt_b, L.ssm_a, g.decay_min};
+        float* const y = gy + s.first * g.ssm_inner;
+        at_state(*this, states[li], s, [&](const auto& recurrence, const auto& before) {
+            const auto convolve = [&](auto rows) {
+                constexpr int R = decltype(rows)::value;
+                nck::k_gdp_conv<R>
+                    <<<dim3(nck::blocks(C, nck::kSsmState), nck::blocks(s.rows, R)), nck::kSsmState, 0, st>>>(
+                        in, L.conv, before, w.mix, lamina::nemochonk::kL2Eps, s.rows);
+            };
+            if (T > kMaxT) return convolve(std::integral_constant<int, nck::kConvRows>{});
+            convolve(std::integral_constant<int, 1>{});
+            nck::k_gdp_scan<<<dim3(H, nck::kSsmV / nck::kGdpCols), nck::kGdpScanThreads, 0, st>>>(
+                recurrence, w.mix, C, gates, H, y, s.rows, !verifying);
+        });
+        if (!verifying) nck::k_gdp_conv_state<<<nck::blocks(C), nck::kThreads, 0, st>>>(in, states[li].conv, T);
+        if (T > kMaxT)
+            nck::k_gdp_chunk<<<dim3(H, nck::kSsmV / nck::kGcCols), nck::kGcThreads, sizeof(nck::GcSmem), st>>>(
+                states[li].s, w.mix, C, gates, H, y, T);
+    });
     nck::k_gdp_norm<<<dim3(H, T), nck::kSsmV, 0, st>>>(gy, gz, L.ssm_norm, g.eps, H);
     check("deltaproduct");
     quant(gy, (int) g.ssm_inner, T);
@@ -429,13 +501,13 @@ void Engine::head(const float* rows, int n) {
     K::argmax_rows(logits, n, (int) g.n_vocab, argmax_scratch, pick, st);
 }
 
-void Engine::commit_part(int n) {
+void Engine::commit_part(int n, int first) {
     const Geometry& g = m->g;
     const int H = (int) g.ssm_heads, C = (int) g.ssm_channels();
     const auto layer = [&](int li, cudaStream_t on) {
         const Layer& L = m->layers[(size_t) li];
         if (L.attn) return;
-        const GdpWindow& w = wins[(size_t) li];
+        const GdpWindow w = gdp_rows(g, wins[(size_t) li], first);
         const GdpState& s = states[(size_t) li];
         const nck::ConvIn in{w.q, w.k, w.v, L.wq.n_out, L.wk.n_out, L.wv.n_out};
         nck::k_gdp_conv_state<<<nck::blocks(C), nck::kThreads, 0, on>>>(in, s.conv, n);
@@ -444,9 +516,9 @@ void Engine::commit_part(int n) {
                                                                                               nullptr, n, true);
     };
     // (the layers' states are apart: as many at once as there are branches)
-    const int first = m->stages.begin(cur), end = m->stages.end[(size_t) cur];
-    pr.branches.each(st, std::min(lamina::core::GraphBranches::kMost, end - first), [&](int i, cudaStream_t on) {
-        for (int li = first + i; li < end; li += lamina::core::GraphBranches::kMost) layer(li, on);
+    const int begin = m->stages.begin(cur), end = m->stages.end[(size_t) cur];
+    pr.branches.each(st, std::min(lamina::core::GraphBranches::kMost, end - begin), [&](int i, cudaStream_t on) {
+        for (int li = begin + i; li < end; li += lamina::core::GraphBranches::kMost) layer(li, on);
     });
     check("commit");
 }
@@ -465,7 +537,7 @@ void Engine::mtp_body(const int32_t* p0, int64_t at, int R, const float* h0, int
     mm(M.eh_proj, mx, R);
     nck::k_rms<<<R, nck::kThreads, 0, st>>>(mx, L.attn_norm, x, N, g.eps);
     if (L.pre_exp_norm) nck::k_rms<<<R, nck::kThreads, 0, st>>>(mx, L.pre_exp_norm, xr, N, g.eps);
-    attention(L, cells.back(), p0, at, R);
+    attention(L, cells.back(), p0, picks_at(at, R), R);
     // r = x + attention; out = r + moe(rms(r) ffn_norm, the routed input), into mx
     nck::k_add<<<nck::blocks(n), nck::kThreads, 0, st>>>(mx, o, nullptr, n);
     nck::k_rms<<<R, nck::kThreads, 0, st>>>(mx, L.ffn_norm, x, N, g.eps);
@@ -570,7 +642,7 @@ bool Engine::advance(Pass& p, int T, int heads, bool pause) {
         const Layer& L = m->layers[(size_t) li];
         if (!p.away) {
             hc({L.hc_attn.read, L.attn_norm, x}, g.moe(li) ? nck::HcRead{L.hc_moe, L.pre_exp_norm, xr} : nck::HcRead{});
-            if (L.attn) attention(L, cells[(size_t) li], pos0, pos, T);
+            if (L.attn) attention(L, cells[(size_t) li], pos0, picks(T), T);
             else deltaproduct((size_t) li, T);
             p.pend = {L.hc_attn.mix, L.hc_attn.write, o};
             if (!g.has_ffn(li)) continue;
@@ -775,10 +847,14 @@ void Engine::picture_rows(float* rows, int T) {
 
 bool Engine::graphed(int T, int heads) const { return use_graphs && T <= kMaxT && heads == T && !map_on; }
 
+cudaGraphExec_t& Engine::window_graph(int T) {   // (one each: the rows, whether the indexer picks)
+    const int picked = picks(T) ? 1 : 0;
+    return shared_pass.on() ? shared_pass.graph(picked) : gx[verifying ? 1 : 0][picked][T];
+}
+
 void Engine::forward_part(int T, int heads) {
-    if (graphed(T, heads)) {   // (a graph each: the rows, whether the indexer picks)
-        cudaGraphExec_t& g = gx[verifying ? 1 : 0][picks(T) ? 1 : 0][T];
-        ram.window(cur, T, [&] { lamina::core::graph_launch(st, g, [&] { part_body(T, heads); }); });
+    if (graphed(T, heads)) {
+        ram.window(cur, T, [&] { lamina::core::graph_launch(st, window_graph(T), [&] { part_body(T, heads); }); });
         return;
     }
     part_body(T, heads);
@@ -786,7 +862,6 @@ void Engine::forward_part(int T, int heads) {
 
 void Engine::forward_graphs(int T) {
     by_flags = true;
-    const auto own = [&]() -> cudaGraphExec_t& { return gx[verifying ? 1 : 0][picks(T) ? 1 : 0][T]; };
     // every graph captured before any runs: a kernel's load waits for the card's running ones, and one of those that
     // waits for another card would never end
     each_card([&](int) {
@@ -795,7 +870,8 @@ void Engine::forward_graphs(int T) {
             const lamina::core::OnDevice on(c.on->dev);
             if (c.gx[T] == nullptr) c.gx[T] = lamina::core::graph_capture(c.on->st, [&] { peer_window(p, T); });
         }
-        if (own() == nullptr) own() = lamina::core::graph_capture(st, [&] { part_body(T, T); });
+        cudaGraphExec_t& own = window_graph(T);
+        if (own == nullptr) own = lamina::core::graph_capture(st, [&] { part_body(T, T); });
     });
     each_card([&](int) {
         for (const Peer& c : home().peers) {   // (first: the stage's part waits for them)
@@ -803,7 +879,7 @@ void Engine::forward_graphs(int T) {
             CK(cudaGraphLaunch(c.gx[T], c.on->st));
             (void) cudaStreamQuery(c.on->st);   // (submitted now)
         }
-        CK(cudaGraphLaunch(own(), st));
+        CK(cudaGraphLaunch(window_graph(T), st));
         (void) cudaStreamQuery(st);
     });
 }

@@ -51,11 +51,12 @@ struct RowCells {
 /// (none past them: its partials empty), block z the next kFaRows heads.  One block x a row: the output
 /// [t][heads][256]; more: each one's partials (its max, its sum of exponentials, its unnormalized output) for
 /// k_attn_combine.  Grid (blocks, rows, ceil(heads / kFaRows)), block kFaThreads, dynamic shared sizeof(FaSmem<Q8>).
-template <bool Q8>
+template <bool Q8, class Half>
 __global__ void __launch_bounds__(kFaThreads)
-k_attn(const float* __restrict__ q, const __half* __restrict__ kc, const __half* __restrict__ vc,
-       const int32_t* __restrict__ sel, int k, const int32_t* __restrict__ pos0, int heads, float scale, int per,
-       float* __restrict__ out, float* __restrict__ pm, float* __restrict__ pl, float* __restrict__ pacc) {
+k_attn(const float* __restrict__ q, Half ks, Half vs, const int32_t* __restrict__ sel, int k,
+       const int32_t* __restrict__ pos0, int heads, float scale, int per, float* __restrict__ out,
+       float* __restrict__ pm, float* __restrict__ pl, float* __restrict__ pacc) {
+    const __half* const __restrict__ kc = here(ks), * const __restrict__ vc = here(vs);
     extern __shared__ __align__(16) unsigned char fa_raw[];
     FaSmem<Q8>& sm = *reinterpret_cast<FaSmem<Q8>*>(fa_raw);
     constexpr int kStageV = Q8 ? 0 : 1;

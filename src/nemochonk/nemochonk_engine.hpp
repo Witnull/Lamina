@@ -36,6 +36,7 @@
 #include "lamina/core/ram_experts.hpp"
 #include "lamina/core/run_owned.hpp"
 #include "lamina/core/sessions.hpp"
+#include "lamina/core/shared_pass.hpp"
 #include "lamina/core/split_cards.hpp"
 #include "lamina/core/stage_hand.hpp"
 #include "lamina/core/token_stage.hpp"
@@ -47,7 +48,6 @@
 #include "lamina/prefill/products.hpp"
 #include "lamina/program/head_sampler.hpp"
 #include "lamina/program/serve_io.hpp"
-#include "lamina/spec/accept_drafts.hpp"
 #include "lamina/spec/draft_vocab.hpp"
 
 #include <cuda_fp16.h>
@@ -78,6 +78,11 @@ struct GdpState {
     float *s = nullptr, *conv = nullptr;
 };
 
+/// From a session's K (V) to the next one's, in halves
+inline size_t cells_stride(const Model& m, int64_t ctx) {
+    return (size_t) ctx * kv_row_bytes(m.g, m.kv_q8) / sizeof(__half);
+}
+
 constexpr int kHalves = lamina::core::ExpertExchange::kHalves;
 constexpr int kAttnPer = 64;   // a decode block's cells of a row's (k_attn's split)
 static_assert(kAttnPer % sizes::kFaBc == 0, "a block's cells in whole tiles");
@@ -87,8 +92,9 @@ static_assert(kAttnPer % sizes::kFaBc == 0, "a block's cells in whole tiles");
 struct CardSession {
     float* hpend = nullptr;   // the trunk's normed output of the rows the MTP block has yet to read and of the last
                               // kept row
-    cudaGraphExec_t gx[2][2][kMaxT + 1] = {};   // a window's part: [verify][the indexer picks][rows]
-    cudaGraphExec_t gc[kMaxT + 1] = {};         // a verify window's kept rows into its DeltaProduct states: [rows]
+    cudaGraphExec_t gx[2][2][kMaxT + 1] = {};    // a window's part: [verify][the indexer picks][rows]
+    cudaGraphExec_t gc[kMaxT][kMaxT + 1] = {};   // a verify window's kept rows into its DeltaProduct states: [the
+                                                 // first's place in the pass][rows]
     // the MTP block's rows: [chained][the indexer picks][the draft head over the whole vocabulary][the floor's
     // probability][rows]
     cudaGraphExec_t gm[2][2][2][2][kMaxT + 1] = {};
@@ -124,6 +130,7 @@ struct Card : CardSession {
     int score_blocks = 1;      // k_scores' blocks a row: the context's tiles, a full wave of the card at most
     int32_t* pos0 = nullptr;   // [0] the position, [1..] the tokens
     lamina::core::TokenStage tok_stage;   // their pinned staging
+    lamina::core::SharedPass shared_pass;
     // the head (the last card's)
     float* logits = nullptr;
     int32_t* pick = nullptr;
@@ -213,7 +220,7 @@ struct Engine : Card,
     static constexpr int64_t kRewind = 0;
     // (pictures: a picture's rows read in as many chunks as the text's, the attention causal over them, as mtmd
     // decodes Pixtral's)
-    static constexpr bool kDrafts = true, kPictures = true, kWholePictures = false;
+    static constexpr bool kDrafts = true, kPictures = true, kWholePictures = false, kShares = true;
     bool vision = false;                                // --vision: GENI requests' pictures
     const lamina::program::ImageCells* img = nullptr;   // the request's pictures (null: none)
     int drafts = 0;                                     // drafts a step (the MTP block's: 0 without it)
@@ -282,12 +289,13 @@ struct Engine : Card,
     void forward_part(int T, int heads);
     /// The forward runs as a graph: a window's, every row's logits read (a picture's rows run eagerly)
     bool graphed(int T, int heads) const;
+    cudaGraphExec_t& window_graph(int T);   // ... the current card's part's
     void part_body(int T, int heads);
     /// `p`'s T rows through the current card's layers, to the end (true), or with `pause` to the next layer whose
     /// experts other cards compute (false: under way there, the next call takes their sums)
     bool advance(Pass& p, int T, int heads, bool pause);
     /// A forward of T rows at the position (at `at`) picks cells by the indexer: a row sees more than its top-k
-    bool picks(int T) const { return picks_at(pos, T); }
+    bool picks(int T) const { return shared_pass.on() ? shared_pass.cells() > m->g.idx_top_k : picks_at(pos, T); }
     bool picks_at(int64_t at, int T) const { return at + T > m->g.idx_top_k; }
     void advance(int T) { pos += T; }
     /// The tokens at the position, in forwards of up to tmax rows; the last row's logits stay.  on_chunk(done) after
@@ -331,39 +339,24 @@ struct Engine : Card,
     void picture_map(int64_t at, int T);   // ... the current card's, for rows at `at`
     /// T rows of embeddings that take a picture's row instead where the chunk's map says (map_on: it has one)
     void picture_rows(float* rows, int T);
-    /// A verify window's first n rows into the DeltaProduct states (each card's layers: commit_part)
-    void commit(int n);
-    void commit_part(int n);
-    /// A window after `tok`, the token at `pos` (decided, not processed; draft(tok, n) called for it): [tok, drafts]
-    /// through the model, row k's token by the request's chain `sp` at position pos + 1 + k (after tail[0..n_tail),
-    /// the text before tok, and the window's tokens before it) while it matches draft k, each kept one passed to
-    /// `keep` (false: stop there).  The state then ends after tok and the kept drafts; `next` is the token after them
-    /// (the first pick that is no draft, -1 for a non-finite row, -2 where `keep` stopped).
-    struct Window {
-        int kept = 0;
-        int32_t next = -1;
-    };
-    template <class Keep>
-    Window verify(int32_t tok, const std::vector<int32_t>& drafts, const lamina::kernels::SamplerParams& sp,
-                  const int32_t* tail, int64_t n_tail, Keep keep) {
-        Window w;
-        const int64_t P = pos;
-        std::vector<int32_t> win{tok};
-        win.insert(win.end(), drafts.begin(), drafts.end());
-        const int T = (int) win.size();
-        put_tokens(win.data(), T);
-        forward(T, T, true);
-        int32_t picks[kMaxT];
-        sampler.pick(sp, logits, T, (int) m->g.n_vocab, P + 1, tail, n_tail, win.data(), st, picks);
-        const lamina::spec::Accepted a = lamina::spec::accept_drafts(picks, drafts, keep);
-        w.kept = a.kept;
-        w.next = a.stopped ? -2 : a.next;
-        keep_rows(win, w.kept + 1);
-        return w;
+    /// The rows `first` .. first + n - 1 of a verify window into the DeltaProduct states (each card's layers:
+    /// commit_part)
+    void commit(int n, int first);
+    void commit_part(int n, int first);
+    /// A window: `rows` at the position through the model (draft() called before for the first's drafts), every row's
+    /// logits.  Neither the position nor the DeltaProduct states move (keep_rows).
+    void window(const std::vector<int32_t>& rows) {
+        put_tokens(rows.data(), (int) rows.size());
+        forward((int) rows.size(), (int) rows.size(), true);
     }
+    /// ... of several sessions' rows (a shared pass), each over its session's cells and states
+    void window(const std::vector<int32_t>& rows, const std::vector<lamina::core::SessionRows>& of);
+    /// (not with experts in RAM: the CPU's work grows with the rows)
+    bool shares() const { return !ram.on(); }
     /// After a window: its first n rows kept (the DeltaProduct states take them, the position moves past them), the
-    /// MTP block's rows of them pending where it drafts (mtp_settle, or the next draft's first forward)
-    void keep_rows(const std::vector<int32_t>& win, int n);
+    /// MTP block's rows of them pending where it drafts (mtp_settle, or the next draft's first forward); `first`: the
+    /// pass's row `win` began at
+    void keep_rows(const std::vector<int32_t>& win, int n, int first = 0);
 
     // ---- sampling (the last card's)
     lamina::program::HeadSampler sampler{kMaxT};
@@ -389,8 +382,18 @@ struct Engine : Card,
     const std::vector<float>* end_logits = nullptr;   // a prompt's end's logits, which its checkpoint keeps
 
     // ---- the forward's parts (the current card's rows)
-    /// Attention layer L over cells c: T rows at the position `at` (p0: [0] the position, [1..] the tokens)
-    void attention(const Layer& L, const AttnCells& c, const int32_t* p0, int64_t at, int T);
+    /// Attention layer L over cells c: T rows at *p0, over the indexer's picks where `picked`
+    void attention(const Layer& L, const AttnCells& c, const int32_t* p0, bool picked, int T);
+    /// ... the indexer's picks of each row
+    void pick_cells(const AttnCells& c, const int32_t* p0, int T);
+    /// f(rows) for each session's of the forward's T rows (RowSpan), beside each other in a graph
+    template <class F> void each_span(const int32_t* p0, int T, F f) {
+        const std::vector<lamina::core::RowSpan> spans = shared_pass.spans(p0, T);
+        pr.branches.each(st, (int) spans.size(), [&](int i, cudaStream_t s) {
+            const lamina::core::OnStream on(st, s);
+            f(spans[(size_t) i]);
+        });
+    }
     void deltaproduct(size_t li, int T);
     /// The dense FFN of x's rows into o, a shared expert too: down . relu^2(up . x)
     void mlp(const Layer& L, int T);

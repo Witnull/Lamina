@@ -39,8 +39,7 @@ inline uint64_t cell_bytes(const Geometry& g, bool q8) {
 
 /// A DeltaProduct layer's state: its recurrence and its convolution's rows, in FP32
 inline uint64_t layer_state_bytes(const Geometry& g) {
-    return ((uint64_t) g.ssm_heads * g.ssm_state * g.ssm_v() + (uint64_t) (g.ssm_conv - 1) * g.ssm_channels()) *
-           sizeof(float);
+    return (uint64_t) (g.ssm_recurrence() + g.ssm_conv_rows()) * sizeof(float);
 }
 
 /// Layer l's bytes beside its weights at a context of `cells`: an attention layer's cells, a DeltaProduct layer's
@@ -65,6 +64,16 @@ inline GdpWindow gdp_window(const Geometry& g, float* base) {
     w.a = w.mix + rows * g.ssm_channels();
     w.b = w.a + rows * g.ssm_heads;
     return w;
+}
+
+/// `w` from its row `first` on
+inline GdpWindow gdp_rows(const Geometry& g, const GdpWindow& w, int64_t first) {
+    return {w.q + first * g.ssm_qk(),
+            w.k + first * kHouseholder * g.ssm_qk(),
+            w.v + first * kHouseholder * g.ssm_inner,
+            w.mix + first * g.ssm_channels(),
+            w.a + first * g.ssm_heads,
+            w.b + first * kHouseholder * g.ssm_heads};
 }
 
 inline uint64_t gdp_window_bytes(const Geometry& g) {

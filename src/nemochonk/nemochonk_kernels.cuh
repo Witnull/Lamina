@@ -9,6 +9,7 @@
 #include "lamina/kernels/order_key.cuh"
 #include "lamina/kernels/q8_rows.hpp"
 #include "lamina/kernels/qsa.hpp"
+#include "lamina/kernels/session_ref.cuh"
 #include "lamina/kernels/warp.cuh"
 #include "lamina/nemochonk/geometry.hpp"
 #include "lamina/nemochonk/kernel_sizes.hpp"
@@ -24,9 +25,11 @@ namespace nck {
 using namespace lamina::nemochonk::sizes;
 using lamina::kernels::canonical_order_key;
 using lamina::kernels::h2;
+using lamina::kernels::here;
 using lamina::kernels::ldsm4;
 using lamina::kernels::mma16816;
 using lamina::kernels::relu2_soft;
+using lamina::kernels::SessionRef;
 using lamina::kernels::sigmoid_fast;
 using lamina::kernels::silu_fast;
 using lamina::kernels::warp_max;
@@ -258,9 +261,10 @@ constexpr float kSoftplusLinear = 20.f;            // softplus(x) = x from here 
 /// q's and the k's vectors (the first nq + nk channels, kSsmState each) L2-normed (llama.cpp's build_gdn_l2_norm: an
 /// RMS norm of eps / 128, then 1 / sqrt(128)).  A block takes R rows of kSsmState channels, loaded together: grid
 /// (blocks(C, kSsmState), ceil(T / R)).
-template <int R>
-__global__ void __launch_bounds__(kSsmState) k_gdp_conv(ConvIn in, const float* taps, const float* state, float* y,
-                                                        float eps, int T) {
+template <int R, class State>
+__global__ void __launch_bounds__(kSsmState) k_gdp_conv(ConvIn in, const float* taps, State before, float* y, float eps,
+                                                        int T) {
+    const float* const state = here(before);
     constexpr int kWarps = kSsmState / 32;
     __shared__ float part[kWarps][R];
     const int C = in.channels(), c = blockIdx.x * kSsmState + threadIdx.x, t0 = blockIdx.y * R;
@@ -355,13 +359,14 @@ struct GdpGates {
 /// delta = (v - g kv) beta, S = g S + k delta^T (ggml's order; g at the first step alone); after the last,
 /// o = S^T q / sqrt(128) into o [T][H v] (k_gdp_norm gates and norms it; null: none).  S is written back with `keep`
 /// (a verify window's rows leave it, its kept ones replayed after).
-__global__ void __launch_bounds__(kGdpScanThreads) k_gdp_scan(float* S, const float* mixed, int channels, GdpGates gt,
+template <class State>
+__global__ void __launch_bounds__(kGdpScanThreads) k_gdp_scan(State S, const float* mixed, int channels, GdpGates gt,
                                                               int H, float* o, int T, bool keep) {
     __shared__ float vec[2][kGdpVecs][kSsmState];
     const int h = blockIdx.x, tid = threadIdx.x, lane = tid & 31, rg = lane & (kGdpRowGroups - 1);
     const int col = blockIdx.y * kGdpCols + (tid >> 5) * 2 + (lane >> 4);
     const int nq = H * kSsmState, nk = kSteps * nq;
-    float* Sh = S + (size_t) h * kSsmState * kSsmV + col;
+    float* Sh = here(S) + (size_t) h * kSsmState * kSsmV + col;
     float s[kGdpLaneRows];
 #pragma unroll
     for (int i = 0; i < kGdpLaneRows; ++i) s[i] = Sh[(size_t) (i * kGdpRowGroups + rg) * kSsmV];
@@ -434,6 +439,13 @@ struct Cells {
     __half *k = nullptr, *v = nullptr, *ik = nullptr;
     bool q8 = false;
 };
+/// A shared pass's, by the rows' session
+struct SharedCells {
+    SessionRef<__half> k, v, ik;
+    bool q8 = false;
+};
+__device__ __forceinline__ const Cells& here(const Cells& c) { return c; }
+__device__ __forceinline__ Cells here(const SharedCells& c) { return {here(c.k), here(c.v), here(c.ik), c.q8}; }
 constexpr int kQ8Row = (int) q8_rows::row_bytes(kHeadDim);   // a q8_0 cell's K (V) bytes
 
 /// a q8_0 cell's row
@@ -442,9 +454,11 @@ __device__ __forceinline__ uint8_t* q8_row(__half* cells, size_t cell) {
 }
 /// Row t's K, V (F16, or q8_0 rows: a warp a block of 32 values) and the indexer's key (layer-normed by w, b) into the
 /// cells at position pos0 + t (a row a block of kIdxDim threads)
+template <class AnyCells>
 __global__ void __launch_bounds__(kIdxDim) k_put_cells(const float* k, const float* v, const float* ik,
-                                                       const float* ikw, const float* ikb, float eps, Cells c,
+                                                       const float* ikw, const float* ikb, float eps, AnyCells cells,
                                                        const int32_t* pos0) {
+    const Cells c = here(cells);
     __shared__ float sh[32];
     const size_t t = blockIdx.x, cell = (size_t) *pos0 + t;
     for (int d = threadIdx.x; d < kHeadDim; d += blockDim.x) {
@@ -480,10 +494,11 @@ template <int M, int H> constexpr int kScoreRows = M * (kScoreSlots / H);
 /// M / kScoreMTiles of a tile's cells; the tile after is loaded into registers meanwhile.  One whose rows see no more
 /// than `top_k` cells ends (they attend every cell).  Grid (blocks a row, ceil(nr / rows)): its size the context's, not
 /// the position's (a graph's launch).  `steps` (null: none): each row's record for lamina::kernels::topk_cells.
-template <int M, int H>
-__global__ void __launch_bounds__(kThreads) k_scores(const float* q, const float* w, int heads, const __half* keys,
+template <int M, int H, class Keys>
+__global__ void __launch_bounds__(kThreads) k_scores(const float* q, const float* w, int heads, Keys cells,
                                                      const int32_t* pos0, int top_k, int r0, int nr, float wscale,
                                                      float* scores, size_t ld, int32_t* steps) {
+    const __half* const keys = here(cells);
     static_assert(H == kNanoHeads || H == kIdxHeadsMax, "the heads' sum: two or three exchanges");
     constexpr int kPad = kIdxDim + 8;   // a key's row in shared memory: ldmatrix's eight rows on distinct banks
     constexpr int kPieces = kIdxDim / 8, kPer = kScoreCells * kPieces / kThreads;   // 16-byte pieces a key; a thread's

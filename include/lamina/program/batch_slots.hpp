@@ -1,6 +1,6 @@
 // include/lamina/program/batch_slots.hpp - the answers in an engine's batch slots that decode in turns, a window each:
-// the window the request alone would run, in its own session (every serve loop's with slots but the qwen35 path's,
-// whose slots share a pass).  CPU only.
+// the window the request alone would run, in its own session, or several slots' in one pass (every serve loop's with
+// slots but the qwen35 path's).  CPU only.
 #pragma once
 
 #include "lamina/program/serve_io.hpp"
@@ -44,6 +44,10 @@ public:
     }
     /// The slot's answer out of it: the slot is free
     std::unique_ptr<Request> take(int slot) { return std::move(at_[(size_t) slot]); }
+    /// The slots that decode
+    int busy() const {
+        return (int) std::count_if(at_.begin(), at_.end(), [](const auto& r) { return r != nullptr; });
+    }
     /// The answer whose turn it is, the slots one after another (null: none decodes)
     Request* next() {
         for (size_t k = 1; k <= at_.size(); ++k) {

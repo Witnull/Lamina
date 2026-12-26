@@ -252,7 +252,7 @@ int64_t fitting_context(Engine& e, const ContextBytes& cb, const std::vector<uin
 }
 
 /// The selected session's cells on each layer's card: a full layer's over the context, a window layer's ring; a shared
-/// layer's those of the layer it reads
+/// layer's those of the layer it reads.  The sessions' lie one after another (a shared pass finds them by number).
 void layer_cells(Engine& e) {
     const Model& m = *e.m;
     e.cells.resize(m.layers.size());
@@ -268,8 +268,15 @@ void layer_cells(Engine& e) {
         c.ring = L.full ? 0 : (int) e.ring;
         c.q8 = q8_cells(m.g, (int64_t) li, m.kv_q8);
         const size_t n = (size_t) L.n_kv * c.cap * c.row(L.hd);   // (bytes)
-        c.k = reinterpret_cast<__half*>(dzero<uint8_t>(n));
-        c.v = reinterpret_cast<__half*>(dzero<uint8_t>(n));
+        c.stride = n / sizeof(__half);
+        if (e.session > 0) {
+            const LayerCells& first = e.session_of(0).cells[li];
+            c.k = first.k + (size_t) e.session * c.stride;
+            c.v = first.v + (size_t) e.session * c.stride;
+            continue;
+        }
+        c.k = reinterpret_cast<__half*>(dzero<uint8_t>(n * (size_t) e.n_sessions()));
+        c.v = reinterpret_cast<__half*>(dzero<uint8_t>(n * (size_t) e.n_sessions()));
     }
 }
 
@@ -341,6 +348,7 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, int prefill_max, c
         pos0 = tok_pos;
         tok = tok_pos + 1;
         tok_stage.alloc(tmax);
+        if (n_sessions() > 1) shared_pass.alloc(kMaxT);
         if (use_mmq && g.moe()) MMQ::iota(ident, ident_rows, st);   // (after ident's zeros: dzero's landed)
     });
     if (S > 1) {   // (the last card current: each_card's end)
@@ -489,11 +497,11 @@ std::vector<int32_t> Engine::draft(int32_t tok_x, int n) {
     return out;
 }
 
-void Engine::keep_rows(const std::vector<int32_t>& win, int n) {
+void Engine::keep_rows(const std::vector<int32_t>& win, int n, int first) {
     seq.insert(seq.end(), win.begin(), win.begin() + n);
     advance(n);
     ram.kept(n);
-    CK(cudaMemcpyAsync(hlast, hfin + (size_t) (n - 1) * m->g.n_embd, (size_t) m->g.n_embd * sizeof(float),
+    CK(cudaMemcpyAsync(hlast, hfin + (size_t) (first + n - 1) * m->g.n_embd, (size_t) m->g.n_embd * sizeof(float),
                        cudaMemcpyDeviceToDevice, st));
 }
 

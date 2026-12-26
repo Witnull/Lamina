@@ -154,14 +154,25 @@ struct Cells {
     }
 };
 
+/// A shared pass's: k and v by the rows' session
+struct SharedCells {
+    lamina::kernels::SessionRef<__half> k, v;
+    int cap = 0, ring = 0;
+    bool q8 = false;
+};
+__device__ __forceinline__ const Cells& here(const Cells& c) { return c; }
+__device__ __forceinline__ Cells here(const SharedCells& c) { return {here(c.k), here(c.v), c.cap, c.ring, c.q8}; }
+
 /// q, k and v of T rows at positions *pos0 + t: each head RMS-normed (q and k with their weights, v without), q and k
 /// rotated (NEOX over n_rot dims; ff: the frequencies' divisors, or null), q to q_out [T][H][hd], k and v to their
 /// cells in FP16 or q8_0 (c.q8: a warp a block of 32 values), or to sk / sv [T][HKV][hd] in FP16 where given (a window
 /// layer's prompt chunk: gemma4_fa.cuh).  v_in null: v is k's projection.  grid (H + 2 HKV, T), block hd (256 or
 /// 512).
+template <class AnyCells>
 __global__ void k_qkv(const float* q_in, const float* k_in, const float* v_in, const float* qw, const float* kw,
-                      float* q_out, Cells c, __half* sk, __half* sv, int H, int HKV, int hd, int n_rot,
+                      float* q_out, AnyCells cells, __half* sk, __half* sv, int H, int HKV, int hd, int n_rot,
                       float theta_scale, const float* ff, const int32_t* pos0, float eps) {
+    const Cells c = here(cells);
     __shared__ float buf[512];
     const int head = blockIdx.x, t = blockIdx.y, i = threadIdx.x;
     const int pos = *pos0 + t;
@@ -217,10 +228,11 @@ template <int HD> __host__ __device__ constexpr size_t attn_smem(int pairs) {
     return 2 * attn_stage<HD>() + (size_t) pairs * HD * sizeof(float);
 }
 constexpr int kDecWarps = 4, kDecMaxWarps = 16;   // (the most: one a pair)
-template <int HD>
-__global__ void __launch_bounds__(32 * kDecMaxWarps) k_attn_dec(const float* q, Cells c, const int32_t* pos0, int T,
-                                                                int H, int np, int window, int chunk, int n_chunk,
-                                                                float* pacc, float* pm, float* pl) {
+template <int HD, class AnyCells>
+__global__ void __launch_bounds__(32 * kDecMaxWarps) k_attn_dec(const float* q, AnyCells cells, const int32_t* pos0,
+                                                                int T, int H, int np, int window, int chunk,
+                                                                int n_chunk, float* pacc, float* pm, float* pl) {
+    const Cells c = here(cells);
     constexpr int TILE = attn_tile<HD>(), LPC = 32 / TILE, SPAN = HD / 2 / LPC, PER = HD / 32, PIECES = HD / 8;
     extern __shared__ __align__(16) uint8_t smem_raw[];
     float* qs = reinterpret_cast<float*>(smem_raw + 2 * attn_stage<HD>());

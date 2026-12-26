@@ -97,14 +97,14 @@ int64_t fitting_context(Engine& e, const std::vector<uint64_t>& reserve) {
     throw lamina::core::Fatal{1};
 }
 
-/// A DeltaProduct layer's state on the current card
-GdpState new_state(const Geometry& g) {
-    return GdpState{dzero<float>((size_t) g.ssm_heads * g.ssm_state * g.ssm_v()),
-                    dzero<float>((size_t) (g.ssm_conv - 1) * g.ssm_channels())};
+/// A DeltaProduct layer's state on the current card, `n` of them one after another
+GdpState new_state(const Geometry& g, int n = 1) {
+    return GdpState{dzero<float>((size_t) (n * g.ssm_recurrence())), dzero<float>((size_t) (n * g.ssm_conv_rows()))};
 }
 
 /// The selected session's cells of each attention block (the MTP block's last) and each DeltaProduct layer's state on
-/// its card, the MTP block's rows to come on the last
+/// its card, the MTP block's rows to come on the last.  The sessions' cells and states lie one after another (a shared
+/// pass finds them by number).
 void session_buffers(Engine& e) {
     const Model& m = *e.m;
     const Geometry& g = m.g;
@@ -113,15 +113,16 @@ void session_buffers(Engine& e) {
     e.states.resize(nl);
     for (size_t li = 0; li < e.cells.size(); ++li) {
         e.use_card(e.cells_card(li));
+        const size_t s = (size_t) e.session, n = (size_t) e.n_sessions();
         if (li < nl && !m.layers[li].attn) {
-            e.states[li] = new_state(g);
+            const GdpState all = s == 0 ? new_state(g, (int) n) : e.session_of(0).states[li];
+            e.states[li] = {all.s + s * g.ssm_recurrence(), all.conv + s * g.ssm_conv_rows()};
             continue;
         }
-        AttnCells& c = e.cells[li];
-        const size_t kv = (size_t) e.ctx * kv_row_bytes(g, m.kv_q8);   // (bytes)
-        c.k = reinterpret_cast<__half*>(dzero<uint8_t>(kv));
-        c.v = reinterpret_cast<__half*>(dzero<uint8_t>(kv));
-        c.ik = dzero<__half>((size_t) e.ctx * g.idx_dim);
+        const size_t kv = cells_stride(m, e.ctx), ik = (size_t) e.ctx * g.idx_dim;
+        const AttnCells all = s == 0 ? AttnCells{dzero<__half>(n * kv), dzero<__half>(n * kv), dzero<__half>(n * ik)}
+                                     : e.session_of(0).cells[li];
+        e.cells[li] = {all.k + s * kv, all.v + s * kv, all.ik + s * ik};
     }
     e.use_card(e.n_cards() - 1);
     if (e.mtp()) e.hpend = dzero<float>((size_t) (kMaxT + 1) * g.n_embd);
@@ -413,6 +414,7 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, const std::vector<
         score_blocks = score_grid(ctx);
         lamina::core::AllocZero alloc;
         row_buffers(tmax, ctx, alloc, expert_split());
+        if (n_sessions() > 1) shared_pass.alloc(kMaxT);
         if (use_mmq) MMQ::iota(ident, ident_rows, st);   // (after ident's zeros: dzero's landed)
     });
     each_session([&](int) { session_buffers(*this); });
@@ -480,8 +482,8 @@ void Engine::reset() {
     for (size_t li = 0; li < states.size(); ++li) {
         if (states[li].s == nullptr) continue;
         use_card(m->stages.of((int64_t) li));
-        CK(cudaMemsetAsync(states[li].s, 0, (size_t) g.ssm_heads * g.ssm_state * g.ssm_v() * sizeof(float), st));
-        CK(cudaMemsetAsync(states[li].conv, 0, (size_t) (g.ssm_conv - 1) * g.ssm_channels() * sizeof(float), st));
+        CK(cudaMemsetAsync(states[li].s, 0, (size_t) g.ssm_recurrence() * sizeof(float), st));
+        CK(cudaMemsetAsync(states[li].conv, 0, (size_t) g.ssm_conv_rows() * sizeof(float), st));
     }
     use_card(n_cards() - 1);
     if (mtp()) CK(cudaMemsetAsync(hpend, 0, (size_t) g.n_embd * sizeof(float), st));   // (row 0 reads zeros)
@@ -513,8 +515,7 @@ void Engine::stage_pictures(int T) {
 
 void Engine::keep_states(int slot_, bool back) {
     const Geometry& g = m->g;
-    const size_t rec = (size_t) g.ssm_heads * g.ssm_state * g.ssm_v() * sizeof(float),
-                 conv = (size_t) (g.ssm_conv - 1) * g.ssm_channels() * sizeof(float);
+    const size_t rec = (size_t) g.ssm_recurrence() * sizeof(float), conv = (size_t) g.ssm_conv_rows() * sizeof(float);
     for (int li = m->stages.begin(cur); li < m->stages.end[(size_t) cur]; ++li) {
         const GdpState &now = states[(size_t) li], &then = home().kept[(size_t) slot_][(size_t) li];
         if (now.s == nullptr) continue;
@@ -652,16 +653,16 @@ int32_t Engine::next_draft(double& joint) {
     return t < 0 || (joint *= p) < draft_min_p ? -1 : t;
 }
 
-void Engine::commit(int n) {
+void Engine::commit(int n, int first) {
     for (int s = 0; s < n_cards(); ++s) {
         use_card(s);
-        if (use_graphs) lamina::core::graph_launch(st, gc[n], [&] { commit_part(n); });
-        else commit_part(n);
+        if (use_graphs) lamina::core::graph_launch(st, gc[first][n], [&] { commit_part(n, first); });
+        else commit_part(n, first);
     }
 }
 
-void Engine::keep_rows(const std::vector<int32_t>& win, int n) {
-    commit(n);   // (the last card current after)
+void Engine::keep_rows(const std::vector<int32_t>& win, int n, int first) {
+    commit(n, first);   // (the last card current after)
     seq.insert(seq.end(), win.begin(), win.begin() + n);
     advance(n);
     ram.kept(n);
@@ -669,7 +670,8 @@ void Engine::keep_rows(const std::vector<int32_t>& win, int n) {
     // the MTP block's rows of the kept drafts: their tokens, the trunk's outputs of the rows before them, and the
     // last kept row's (the next row's)
     unread.assign(win.begin() + 1, win.begin() + n);
-    CK(cudaMemcpyAsync(hpend, hfin, (size_t) n * m->g.n_embd * sizeof(float), cudaMemcpyDeviceToDevice, st));
+    CK(cudaMemcpyAsync(hpend, hfin + (size_t) first * m->g.n_embd, (size_t) n * m->g.n_embd * sizeof(float),
+                       cudaMemcpyDeviceToDevice, st));
 }
 
 int32_t Engine::pick_next(const lamina::kernels::SamplerParams& sp, int r, const std::vector<int32_t>& hist) {
@@ -698,8 +700,7 @@ uint8_t* Engine::states_copy(uint8_t* host, bool to_host) {
                    : cudaMemcpyAsync(at, host, n, cudaMemcpyHostToDevice, st));
         host += n;
     };
-    const size_t rec = (size_t) g.ssm_heads * g.ssm_state * g.ssm_v() * sizeof(float),
-                 conv = (size_t) (g.ssm_conv - 1) * g.ssm_channels() * sizeof(float);
+    const size_t rec = (size_t) g.ssm_recurrence() * sizeof(float), conv = (size_t) g.ssm_conv_rows() * sizeof(float);
     for (size_t li = 0; li < states.size(); ++li) {
         if (states[li].s == nullptr) continue;
         use_card(m->stages.of((int64_t) li));

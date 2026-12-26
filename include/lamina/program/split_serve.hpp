@@ -3,9 +3,11 @@
 // conversation cache over the engine's sessions (SplitCache) and the engine protocol's loop with its batch slots
 // (SplitServe). Header-only: templates over the path's Engine, which provides
 //   kFamily, kWindow (a decode or verify window's rows), kRewind (cells its state goes back without a checkpoint),
-//   kDrafts (it verifies windows of drafts: verify() and Window; its drafter's chain draft(), none without one),
+//   kDrafts (it verifies windows of drafts: window(), whose rows' logits stay, and keep_rows(); its drafter's chain
+//   draft(), none without one), kShares (a window's rows can be several sessions': window() of their SessionRows, where
+//   shares()),
 //   kPictures (it reads pictures: vision, img), kWholePictures (a picture's rows in one forward: they see each other);
-//   m (its Model: g.n_vocab, end_ids, image_pad), ctx, tmax, ram, pos, seq, st, logits, drafts, logits_held,
+//   m (its Model: g.n_vocab, end_ids, image_pad), ctx, tmax, ram, pos, seq, st, logits, sampler, drafts, logits_held,
 //   held_logits, end_logits;
 //   reset(), feed(), host_logits(), pick_next(), step(), state_bytes(), state_out(), state_in(), states_copy() (the
 //   state's copy queued on the cards' streams, not waited for: the end of it), kv_bytes() and kv_range() (a card's
@@ -21,6 +23,7 @@
 #include "lamina/core/ram_experts.hpp"
 #include "lamina/core/run_owned.hpp"
 #include "lamina/core/sessions.hpp"
+#include "lamina/core/shared_pass.hpp"
 #include "lamina/core/state_copy.hpp"
 #include "lamina/core/warm_up.hpp"
 #include "lamina/program/batch_slots.hpp"
@@ -32,6 +35,7 @@
 #include "lamina/program/sampling.hpp"
 #include "lamina/program/serve_io.hpp"
 #include "lamina/program/serve_protocol.hpp"
+#include "lamina/spec/accept_drafts.hpp"
 #include "lamina/spec/suffix_drafter.hpp"
 
 #include <cuda_runtime.h>
@@ -181,10 +185,9 @@ inline std::string looked_tail(long long looked) {
     return looked > 0 ? " (" + std::to_string(looked) + " windows from the prompt lookup)" : std::string();
 }
 /// A window's drafts after x, `room` at most: the lookup's where it has at least as many as the drafter's chain may
-/// give (the drafter reads x alone then: draft(x, 0)), else the chain's
+/// give, `chain` (the drafter reads x alone then: draft(x, 0)), else the chain's
 template <class E>
-std::vector<int32_t> window_drafts(E& e, int32_t x, int room, int n_drafts, Lookup* lookup, Answered& a) {
-    const int chain = std::min(n_drafts, room);
+std::vector<int32_t> window_drafts(E& e, int32_t x, int room, int chain, int n_drafts, Lookup* lookup, Answered& a) {
     if (lookup != nullptr && room > 0) {
         std::vector<int32_t> d = lookup->propose(e.seq, x, room);
         if (!d.empty() && (int) d.size() >= chain) {
@@ -199,7 +202,8 @@ std::vector<int32_t> window_drafts(E& e, int32_t x, int room, int n_drafts, Look
 /// drafts' tail too) and passed to emit(t, row), its logits' row (false: the answer ends after it).  A turn is a window
 /// of drafts (window_drafts) by the chain `sp` where the engine drafts (n_drafts > 0) or the lookup (null: none) has
 /// drafts, else a forward of a token (forced[i] through the model in the i-th token's place where given), the next
-/// token pick(history); a non-finite pick ends it.
+/// token pick(history); a non-finite pick ends it.  A window whose rows share a forward with other answers': propose(),
+/// queue() after the forward, then settle().
 template <class E> class Answer {
 public:
     Answer(E& e, long long max_new, int n_drafts, Lookup* lookup, const lamina::kernels::SamplerParams& sp,
@@ -208,6 +212,8 @@ public:
           forced_(std::move(forced)) {}
 
     const Answered& tally() const { return a_; }
+    /// The proposed window's rows
+    const std::vector<int32_t>& rows() const { return rows_; }
     const lamina::kernels::SamplerParams& chain() const { return sp_; }
     const std::vector<int32_t>& history() const { return hist_; }
 
@@ -215,32 +221,62 @@ public:
     template <class Emit> bool start(int32_t x, Emit emit) { return take(x, 0, emit); }
     /// The next window: false, the answer over
     template <class Emit, class Pick> bool turn(Emit emit, Pick pick) {
+        propose();
+        return run(emit, pick);
+    }
+    /// The next window's rows, `most` at most: x and its drafts, the drafter's `chain` at most
+    const std::vector<int32_t>& propose(int most = E::kWindow, int chain = E::kWindow) {
+        rows_.assign(1, x_);
         if constexpr (E::kDrafts) {
+            const int room = (int) std::min<long long>(most - 1, max_new_ - emitted_);
             if (n_drafts_ > 0 || lookup_ != nullptr) {
-                const int room = (int) std::min<long long>(E::kWindow - 1, max_new_ - emitted_);
-                const std::vector<int32_t> drafts = window_drafts(e_, x_, room, n_drafts_, lookup_, a_);
-                if (n_drafts_ > 0 || !drafts.empty()) return window(drafts, emit);
+                const std::vector<int32_t> drafts = window_drafts(
+                    e_, x_, room, std::clamp(chain, 0, std::min(n_drafts_, room)), n_drafts_, lookup_, a_);
+                rows_.insert(rows_.end(), drafts.begin(), drafts.end());
+            }
+        }
+        return rows_;
+    }
+    /// The proposed window in a forward of its own: false, the answer over
+    template <class Emit, class Pick> bool run(Emit emit, Pick pick) {
+        if constexpr (E::kDrafts) {
+            if (n_drafts_ > 0 || rows_.size() > 1) {
+                e_.window(rows_);
+                queue(0);
+                int32_t picks[E::kWindow];
+                e_.sampler.take((int) rows_.size(), picks, e_.st);
+                return settle(picks, 0, emit);
             }
         }
         const size_t i = (size_t) emitted_ - 1;
         e_.step(i < forced_.size() ? forced_[i] : x_);
         return take(pick(hist_), 0, emit);
     }
-
-private:
-    /// x and its drafts verified, the drafts kept and the token after them emitted
-    template <class Emit> bool window(const std::vector<int32_t>& drafts, Emit emit) {
+    /// The picks of the window's rows, from logits row `first` on, by the answer's chain: the sampler's at `first`. The
+    /// answer's session is selected.
+    void queue(int first) {
+        const auto V = (int) e_.m->g.n_vocab;
+        e_.sampler.queue(sp_, e_.logits + (size_t) first * V, (int) rows_.size(), V, e_.pos + 1, hist_.data(),
+                         (int64_t) hist_.size() - 1, rows_.data(), e_.st, first);
+    }
+    /// The window's `picks`: its drafts kept as far as they match and emitted, the state after them, then the next
+    /// token (false: the answer over).  Its rows began at the forward's row `first`.
+    template <class Emit> bool settle(const int32_t* picks, int first, Emit emit) {
         bool going = true;
-        const auto w = e_.verify(x_, drafts, sp_, hist_.data(), (int64_t) hist_.size() - 1, [&](int32_t t, int k) {
+        const std::vector<int32_t> drafts(rows_.begin() + 1, rows_.end());
+        const lamina::spec::Accepted w = lamina::spec::accept_drafts(picks, drafts, [&](int32_t t, int k) {
             hist_.push_back(t);
             ++emitted_;
-            return going = emit(t, k);
+            return going = emit(t, first + k);
         });
+        e_.keep_rows(rows_, w.kept + 1, first);
         ++a_.windows;
         a_.offered += (long long) drafts.size();
         a_.kept += w.kept;
-        return going && take(w.next, w.kept, emit);
+        return going && take(w.next, first + w.kept, emit);
     }
+
+private:
     template <class Emit> bool take(int32_t x, int row, Emit emit) {
         if (x < 0) {
             a_.nonfinite = true;
@@ -258,7 +294,8 @@ private:
     Lookup* lookup_;
     lamina::kernels::SamplerParams sp_;
     std::vector<int32_t> hist_, forced_;
-    int32_t x_ = -1;   // the last token emitted, not processed
+    int32_t x_ = -1;              // the last token emitted, not processed
+    std::vector<int32_t> rows_;   // the window's: x_ and its drafts
     Answered a_;
 };
 
@@ -530,7 +567,8 @@ private:
 /// a request at its next step, QUIT the loop.  With several sessions (--batch N) also BGEN and BGENI <slot>: the prompt
 /// is read and its first token sent the same way, then the answer goes on in the slot (BT lines, BDONE; BSTOP <slot>
 /// ends it) while others are read or decode.  The slots decode in turns, a window each: the window the request alone
-/// would run, its drafts among them.
+/// would run, its drafts among them.  Where the engine shares passes (kShares), the windows that fit a forward's rows
+/// together run in one.
 template <class E> struct SplitServe {
     using Clock = std::chrono::steady_clock;
     E& e;
@@ -545,6 +583,7 @@ template <class E> struct SplitServe {
     std::vector<std::unique_ptr<BiasRow>> biases;   // a slot each, the last a request's without one
     std::vector<int32_t> prev_prompt;   // the request before's, for the marks of where the next parts from it
     ReadShare share;                    // a prompt's read beside the slots
+    bool shared_passes = true;          // (LAMINA_SHARED_PASSES=0: the slots in turns alone)
     EncoderLoan loan;
 
     struct Request {
@@ -573,6 +612,7 @@ template <class E> struct SplitServe {
           loan(engine.m->weights, engine.m->devs(), w), slots(engine.n_sessions()) {
         for (int s = 0; s < e.n_sessions(); ++s) lookups.emplace_back(da.lookup, e.ctx);
         for (int b = 0; b <= slots.count(); ++b) biases.push_back(std::make_unique<BiasRow>());
+        if (const char* v = std::getenv("LAMINA_SHARED_PASSES")) shared_passes = std::atoi(v) != 0;
         if (copt.chain <= 0) {
             lamina::core::log_cache_off();
             return;
@@ -815,16 +855,59 @@ template <class E> struct SplitServe {
         return f == nullptr;
     }
 
-    /// The answer's next window, in its session
-    void turn(Request& r) {
+    /// The rows of the answer's next window, `most` at most, `chain` of them the drafter's, its session selected
+    int propose(Request& r, int most = E::kWindow, int chain = E::kWindow) {
         e.select(r.session);
-        const lamina::kernels::SamplerParams& sp = r.answer->chain();
         // a greedy request keeps a draft wherever it is the model's pick, which the drafter's probability foretells
         // less than a draw's: its chain runs to the count (Mistral 5 Nano at a floor of 0.5: sampled +2-7%, greedy -4%)
-        if constexpr (requires { e.spec_min_p; }) e.draft_min_p = sp.greedy ? 0.f : e.spec_min_p;
-        r.going = r.answer->turn([&](int32_t t, int) { return emit(r, t); },
-                                 [&](const std::vector<int32_t>& hist) { return e.pick_next(sp, 0, hist); });
+        if constexpr (requires { e.spec_min_p; }) e.draft_min_p = r.answer->chain().greedy ? 0.f : e.spec_min_p;
+        return (int) r.answer->propose(most, chain).size();
+    }
+    /// The proposed window
+    void run(Request& r) {
+        r.going =
+            r.answer->run([&](int32_t t, int) { return emit(r, t); },
+                          [&](const std::vector<int32_t>& hist) { return e.pick_next(r.answer->chain(), 0, hist); });
         settle(r);
+    }
+    /// The answer's next window
+    void turn(Request& r) {
+        propose(r);
+        run(r);
+    }
+    /// The proposed windows of several answers in one forward
+    void run_shared(std::vector<Request*>& pass) {
+        if constexpr (E::kShares) {
+            // (the longest first: fewer shapes to capture)
+            std::stable_sort(pass.begin(), pass.end(), [](const Request* a, const Request* b) {
+                return a->answer->rows().size() > b->answer->rows().size();
+            });
+            std::vector<lamina::core::SessionRows> of;
+            std::vector<int32_t> rows;
+            for (const Request* r : pass) {
+                const std::vector<int32_t>& w = r->answer->rows();
+                of.push_back({r->session, (int) rows.size(), (int) w.size(), e.session_of(r->session).pos});
+                rows.insert(rows.end(), w.begin(), w.end());
+            }
+            e.window(rows, of);
+            for (size_t i = 0; i < pass.size(); ++i) {
+                e.select(pass[i]->session);
+                pass[i]->answer->queue(of[i].first);
+            }
+            int32_t picks[E::kWindow];
+            e.sampler.take((int) rows.size(), picks, e.st);
+            for (size_t i = 0; i < pass.size(); ++i) {
+                Request& r = *pass[i];
+                e.select(r.session);
+                r.going =
+                    r.answer->settle(picks + of[i].first, of[i].first, [&](int32_t t, int) { return emit(r, t); });
+                settle(r);
+            }
+        }
+    }
+    bool shares() const {
+        if constexpr (E::kShares) return shared_passes && e.shares();
+        else return false;
     }
 
     /// After a window: the cache told the tokens the state took, or a non-finite answer's state dropped
@@ -839,14 +922,25 @@ template <class E> struct SplitServe {
         r.decode_ms = lamina::core::ms_since(r.decode_from);
     }
 
-    /// A window of the slot whose turn it is: false, none decodes
+    /// A window of the slot whose turn it is, in a shared pass those after it too, as many as its rows hold: the
+    /// drafter's chains share the rows evenly (a chain's first drafts are kept the most often), a lookup's drafts,
+    /// which a text repeats, take what is left.  False: none decodes.
     bool slot_turn() {
         if (slots.decoding()) loan.await_weights(*in);
         in->take_slot_stops([this](int b) { slots.stop(b); });
-        Request* const r = slots.next();
-        if (r == nullptr) return false;
-        turn(*r);
-        if (!r->going) slot_done(*r);
+        std::vector<Request*> pass;
+        int left = E::kWindow, waiting = shares() ? std::min(slots.busy(), E::kWindow) : 1;
+        for (; waiting > 0 && left > 0; --waiting) {
+            Request* const r = slots.next();
+            if (r == nullptr) return false;
+            pass.push_back(r);
+            left -= propose(*r, left, (left + waiting - 1) / waiting - 1);
+        }
+        if (pass.empty()) return false;
+        if (pass.size() > 1) run_shared(pass);
+        else run(*pass.front());
+        for (const Request* r : pass)
+            if (!r->going) slot_done(*r);
         if (warm) warm->end();   // (no pause while a slot decodes)
         return true;
     }

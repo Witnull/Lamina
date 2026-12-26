@@ -80,7 +80,7 @@ template <bool Q8> bool attention(int heads, int rows, int parts, bool picked) {
     const size_t n_part = (size_t) rows * parts * heads;
     DevBuf<float> pm(n_part), pl(n_part), pacc(n_part * kDim);
     const int per = nck::blocks(nck::blocks(k, parts), nck::kFaBc) * nck::kFaBc;
-    check(cudaFuncSetAttribute(nck::k_attn<Q8>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+    check(cudaFuncSetAttribute(nck::k_attn<Q8, __half*>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                (int) sizeof(nck::FaSmem<Q8>)),
           "k_attn's shared memory");
     nck::k_attn<Q8><<<dim3(parts, rows, nck::blocks(heads, nck::kFaRows)), nck::kFaThreads, sizeof(nck::FaSmem<Q8>)>>>(

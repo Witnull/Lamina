@@ -291,6 +291,12 @@ struct DecCells {
     __device__ __forceinline__ int pos(int t) const { return *pos0 + t; }
     __device__ __forceinline__ int window() const { return win; }
 };
+/// The same in a shared pass: K and V by the rows' session
+struct SharedDecCells : DecCells {
+    lamina::kernels::SessionRef<__half> ks, vs;
+    __device__ __forceinline__ const __half* k(int) const { return here(ks); }
+    __device__ __forceinline__ const __half* v(int) const { return here(vs); }
+};
 
 /// A window layer's chunk's own K and V (sk, sv [T][HKV][hd]) of its last n rows into the ring at their positions p0 +
 /// t: grid (n, HKV), block hd / 8

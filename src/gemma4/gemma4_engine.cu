@@ -13,6 +13,7 @@
 #include "lamina/kernels/fast_math.cuh"
 #include "lamina/kernels/iq_kernels.hpp"
 #include "lamina/kernels/per_device.cuh"
+#include "lamina/kernels/session_ref.cuh"
 #include "lamina/kernels/verify_kernels.hpp"
 #include "lamina/kernels/warp.cuh"
 
@@ -33,6 +34,16 @@ using g4k::kThreads;
 unsigned grid1(int64_t n, int b = kThreads) { return (unsigned) ((n + b - 1) / b); }
 
 g4k::Cells cells_of(const LayerCells& c) { return {c.k, c.v, c.cap, c.ring, c.q8}; }
+/// The cells of a shared pass's rows whose session is *of, by those of session `s`
+g4k::SharedCells cells_of(const LayerCells& c, int s, const int32_t* of) {
+    return {K::session_ref(c.k, c.stride, s, of), K::session_ref(c.v, c.stride, s, of), c.cap, c.ring, c.q8};
+}
+g4fa::DecCells dec_cells(const g4k::Cells& c, const int32_t* pos0, int window) {
+    return {{c.k, c.v, c.cap, c.ring}, pos0, window};
+}
+g4fa::SharedDecCells dec_cells(const g4k::SharedCells& c, const int32_t* pos0, int window) {
+    return {{{nullptr, nullptr, c.cap, c.ring}, pos0, window}, c.k, c.v};
+}
 
 /// f(std::integral_constant<int, HD>) at a layer's head width HD (kernel_limits refuses others)
 template <class F> void at_width(int hd, F&& f) {
@@ -44,14 +55,14 @@ static_assert(sizes::kWindowPicks == K::kGroupRankEntries, "a window's picks: gr
 
 /// The (row, head) pairs a decode attention block takes: 16 warps at most, and the shared memory the device gives (its
 /// opt-in set with them), once a device
-template <int HD> int attn_pairs() {
+template <int HD, class Cells> int attn_pairs() {
     static K::PerDevice<int> of_device;
     return of_device.get("Gemma 4's decode attention", [](int dev) {
         int most = 0;
         CK(cudaDeviceGetAttribute(&most, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev));
         const int fit = (int) (((size_t) most - g4k::attn_smem<HD>(0)) / (HD * sizeof(float)));
         const int pairs = std::max(1, std::min(g4k::kDecMaxWarps, fit));
-        CK(cudaFuncSetAttribute(g4k::k_attn_dec<HD>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+        CK(cudaFuncSetAttribute(g4k::k_attn_dec<HD, Cells>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                 (int) g4k::attn_smem<HD>(pairs)));
         return pairs;
     });
@@ -61,18 +72,18 @@ namespace fa_dec = K::fa_dec;
 
 /// A decode attention on the tensor cores (lamina/kernels/fa_dec.cuh), MT m-tiles a block, Q8: the cells in q8_0 rows:
 /// its dynamic shared memory allowed on the first launch
-template <int HD, int MT, bool Q8>
-void dec_launch(const float* q, const g4k::Cells& c, const int32_t* pos0, int T, int H, int HKV, int window, int chunk,
-                int n_chunk, float* pacc, float* pm, float* pl, cudaStream_t st) {
+template <int HD, int MT, bool Q8, class DecCells>
+void dec_launch(const float* q, const DecCells& cells, int T, int H, int HKV, int chunk, int n_chunk, float* pacc,
+                float* pm, float* pl, cudaStream_t st) {
     static K::SmemOnce smem;
     constexpr size_t bytes = fa_dec::smem_bytes<HD, MT, Q8>();
     constexpr int R = fa_dec::rows<MT>();
-    smem(fa_dec::k_fa_dec<HD, MT, Q8, g4fa::DecCells>, (int) bytes, "Gemma 4's decode attention");
+    smem(fa_dec::k_fa_dec<HD, MT, Q8, DecCells>, (int) bytes, "Gemma 4's decode attention");
     const int rows = T * (H / HKV);
     const dim3 grid((unsigned) n_chunk, (unsigned) HKV, (unsigned) ((rows + R - 1) / R));
     // (the q norm scales: the scores as they are)
-    fa_dec::k_fa_dec<HD, MT, Q8, g4fa::DecCells><<<grid, fa_dec::threads<HD, MT>(), bytes, st>>>(
-        q, g4fa::DecCells{{c.k, c.v, c.cap, c.ring}, pos0, window}, T, H, R, 1.f, chunk, n_chunk, pacc, pm, pl);
+    fa_dec::k_fa_dec<HD, MT, Q8, DecCells>
+        <<<grid, fa_dec::threads<HD, MT>(), bytes, st>>>(q, cells, T, H, R, 1.f, chunk, n_chunk, pacc, pm, pl);
 }
 
 /// A decode or verify forward's attention of a layer, its chunks' partials merged into out, by its heads' width.  The
@@ -84,25 +95,26 @@ void dec_launch(const float* q, const g4k::Cells& c, const int32_t* pos0, int T,
 // k_fa_dec masks a tile only where the rows' bounds cross it: a chunk's cells are whole tiles, or the zeros past a
 // partial tile's cells would enter the sums
 static_assert(kChunkCells % fa_dec::kBc == 0 && kSwaChunkCells % fa_dec::kBc == 0, "a decode chunk in whole tiles");
-template <int HD>
-void attn_launch(const float* q, const g4k::Cells& c, const int32_t* pos0, int T, int H, int HKV, int window,
-                 int n_chunk, float* pacc, float* pm, float* pl, float* out, cudaStream_t st) {
+template <int HD, class Cells>
+void attn_launch(const float* q, const Cells& c, const int32_t* pos0, int T, int H, int HKV, int window, int n_chunk,
+                 float* pacc, float* pm, float* pl, float* out, cudaStream_t st) {
     const int G = H / HKV, chunk = window > 0 ? kSwaChunkCells : kChunkCells;
     if constexpr (HD == sizes::kHeadWide) {
+        const auto cells = dec_cells(c, pos0, window);
         const auto by_rows = [&](auto q8) {
             constexpr bool Q8 = decltype(q8)::value;
             if (T * G <= fa_dec::kMTileRows)
-                dec_launch<HD, 1, Q8>(q, c, pos0, T, H, HKV, window, chunk, n_chunk, pacc, pm, pl, st);
+                dec_launch<HD, 1, Q8>(q, cells, T, H, HKV, chunk, n_chunk, pacc, pm, pl, st);
             else if (T * G <= 2 * fa_dec::kMTileRows)
-                dec_launch<HD, 2, Q8>(q, c, pos0, T, H, HKV, window, chunk, n_chunk, pacc, pm, pl, st);
-            else dec_launch<HD, 4, Q8>(q, c, pos0, T, H, HKV, window, chunk, n_chunk, pacc, pm, pl, st);
+                dec_launch<HD, 2, Q8>(q, cells, T, H, HKV, chunk, n_chunk, pacc, pm, pl, st);
+            else dec_launch<HD, 4, Q8>(q, cells, T, H, HKV, chunk, n_chunk, pacc, pm, pl, st);
         };
         if (c.q8) by_rows(std::true_type{});
         else by_rows(std::false_type{});
     } else {   // (a window layer's ring: FP16)
-        const int np = std::min(T * G, attn_pairs<HD>());
+        const int np = std::min(T * G, attn_pairs<HD, Cells>());
         const dim3 grid((unsigned) n_chunk, (unsigned) HKV, (unsigned) ((T * G + np - 1) / np));
-        g4k::k_attn_dec<HD><<<grid, 32 * std::max(np, g4k::kDecWarps), g4k::attn_smem<HD>(np), st>>>(
+        g4k::k_attn_dec<HD, Cells><<<grid, 32 * std::max(np, g4k::kDecWarps), g4k::attn_smem<HD>(np), st>>>(
             q, c, pos0, T, H, np, window, chunk, n_chunk, pacc, pm, pl);
     }
     g4k::k_attn_merge<<<T * H, HD, 0, st>>>(pacc, pm, pl, pos0, H, window, chunk, n_chunk, out);
@@ -141,6 +153,19 @@ void Engine::put_tokens(const int32_t* toks, int T) {
     each_card([&](int) { tok_stage.put(pos0, pos, toks, T, st); });
 }
 
+void Engine::window(const std::vector<int32_t>& rows) {
+    put_tokens(rows.data(), (int) rows.size());
+    forward((int) rows.size(), (int) rows.size());
+}
+
+void Engine::window(const std::vector<int32_t>& rows, const std::vector<lamina::core::SessionRows>& of) {
+    const int T = (int) rows.size();
+    put_tokens(rows.data(), T);
+    each_card([&](int) { shared_pass.begin(of, st); });
+    forward(T, T);
+    each_card([&](int) { shared_pass.end(); });
+}
+
 void Engine::attention(const Layer& L, int li, int T) {
     const Geometry& g = m->g;
     const LayerCells& c = cells[(size_t) li];
@@ -151,11 +176,16 @@ void Engine::attention(const Layer& L, int li, int T) {
     // ring holds a window's rows past the window, fewer than the chunk's); a forward with a picture's rows is one too
     // (its window layers' rows may see later ones)
     const bool prompt = T > kMaxT || map_on, apart = prompt && !L.full;
-    g4k::k_qkv<<<dim3((unsigned) (L.n_head + (own ? 2 * L.n_kv : 0)), (unsigned) T), L.hd, 0, st>>>(
-        qp, kp, L.wv.d ? vp : nullptr, L.q_norm, L.k_norm, qr, cells_of(c), apart ? sk : nullptr, apart ? sv : nullptr,
-        L.n_head, L.n_kv, L.hd, L.n_rot, L.theta_scale, L.rope_ff, pos0, g.eps);
+    // rows r0 .. r0 + n - 1, at *p0 on, into their cells
+    const auto put_cells = [&](int r0, int n, const int32_t* p0, const auto& to) {
+        const size_t q = (size_t) r0 * L.n_head * L.hd, kv = (size_t) r0 * L.n_kv * L.hd;
+        g4k::k_qkv<<<dim3((unsigned) (L.n_head + (own ? 2 * L.n_kv : 0)), (unsigned) n), L.hd, 0, st>>>(
+            qp + q, kp + kv, L.wv.d ? vp + kv : nullptr, L.q_norm, L.k_norm, qr + q, to, apart ? sk : nullptr,
+            apart ? sv : nullptr, L.n_head, L.n_kv, L.hd, L.n_rot, L.theta_scale, L.rope_ff, p0, g.eps);
+    };
     const int window = L.full ? 0 : (int) g.n_swa;
     if (prompt) {
+        put_cells(0, T, pos0, cells_of(c));
         const g4fa::Src src{c.k, c.v, c.cap, c.ring, apart ? sk : nullptr, apart ? sv : nullptr};
         const int32_t* see = map_on && !L.full && g.pictures_see_ahead() ? d_map + tmax : nullptr;
         at_width(L.hd, [&](auto hd) {
@@ -168,10 +198,18 @@ void Engine::attention(const Layer& L, int li, int T) {
         }
     } else {
         const int n_chunk = L.full ? chunks_full : chunks_swa;
-        at_width(L.hd, [&](auto hd) {
-            attn_launch<decltype(hd)::value>(qr, cells_of(c), pos0, T, L.n_head, L.n_kv, window, n_chunk, pacc, pm, pl,
-                                             att, st);
-        });
+        const auto attend = [&](const lamina::core::RowSpan& s, const auto& over) {
+            const size_t q = (size_t) s.first * L.n_head * L.hd;
+            put_cells(s.first, s.rows, s.pos0, over);
+            at_width(L.hd, [&](auto hd) {
+                attn_launch<decltype(hd)::value>(qr + q, over, s.pos0, s.rows, L.n_head, L.n_kv, window, n_chunk, pacc,
+                                                 pm, pl, att + q, st);
+            });
+        };
+        for (const lamina::core::RowSpan& s : shared_pass.spans(pos0, T)) {
+            if (s.session == nullptr) attend(s, cells_of(c));
+            else attend(s, cells_of(c, session, s.session));
+        }
     }
     quant(att, L.n_head * L.hd, T);
     mm(L.wo, o, T);
@@ -411,15 +449,17 @@ void Engine::part_body(int T, int heads) {
     }
     for (int li = l0; li < l1; ++li) layer(li, T);
     if (l1 < g.n_layers) return;
-    // the last row's normed hidden: the drafter's seed
-    CK(cudaMemcpyAsync(hlast, hfin + (size_t) (T - 1) * N, (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
+    // the last row's normed hidden: the drafter's seed (a shared pass: keep_rows')
+    if (!shared_pass.on())
+        CK(cudaMemcpyAsync(hlast, hfin + (size_t) (T - 1) * N, (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
     if (heads > 0) head(hfin + (size_t) (T - heads) * N, heads, logits, pick);
 }
 
 void Engine::forward_part(int T, int heads) {
     // graphs for the decode and verify windows (every row's logits), eagerly otherwise
     if (use_graphs && !map_on && heads == T) {
-        ram.window(cur, T, [&] { lamina::core::graph_launch(st, gx[T], [&] { part_body(T, heads); }); });
+        cudaGraphExec_t& graph = shared_pass.on() ? shared_pass.graph() : gx[T];
+        ram.window(cur, T, [&] { lamina::core::graph_launch(st, graph, [&] { part_body(T, heads); }); });
         return;
     }
     part_body(T, heads);
