@@ -32,6 +32,7 @@
 #include "lamina/core/model_check.hpp"
 #include "lamina/core/prompt_marks.hpp"
 #include "lamina/core/run_owned.hpp"
+#include "lamina/core/sessions.hpp"
 #include "lamina/core/state_copy.hpp"
 #include "lamina/core/vmm.hpp"
 #include "lamina/core/warm_up.hpp"
@@ -181,7 +182,33 @@ struct Mark {
     uint8_t* host = nullptr;
 };
 
-struct Engine {
+/// What a conversation keeps (lamina/core/sessions.hpp: a set a session, the selected one's in the engine)
+struct Session {
+    std::vector<int32_t> seq;              // the tokens in the state, in order
+    std::vector<LayerCells> layer_cells;   // Engine::cl's (the selected session's are in the layers)
+    int64_t kv_mapped = 0;                 // the sparse layers' cells mapped (Engine::ensure)
+    int64_t snap_base = -1;   // DFly2: the rows of the last pass whose picks CardSession::snap_cells holds, from
+    int snap_rows = 0;        // position snap_base (-1: none)
+    std::vector<float> held_logits;   // a prompt end's, back from its checkpoint (state_in)
+    bool logits_held = false;
+    std::unique_ptr<lamina::spec::SuffixDrafter> sfx;   // prompt lookup's history, the state's tokens ...
+    size_t sfx_ok = 0;                                  // ... its first sfx_ok right (a rewind or a return lowers it)
+};
+/// Its part on the main GPU
+struct CardSession {
+    float* hring = nullptr;   // the trunk's normed final hidden rows of the last kHRing positions
+    int32_t *snap_cells = nullptr, *snap_n = nullptr;   // DFly2: the trunk's picks of its target layers
+    hy4k::MRope mr;   // the cells' M-RoPE positions (Engine::mrope_set): `tab` mrope_d
+    int32_t* mrope_d = nullptr;
+    bool mrope_identity = false;                          // each cell's index
+    std::map<int, cudaGraphExec_t> graphs, dfly_graphs;   // the forward's and DFly's captured with the addresses above
+};
+
+struct Engine : CardSession, Session, lamina::core::Sessions<Engine, Session, CardSession> {
+    int n_cards() const { return 1; }   // (the sessions' cards: the main GPU)
+    template <class F> void each_card(F f) { f(0); }
+    /// Session `s` into the engine and its cells into the layers
+    void select(int s);
     Model* m = nullptr;
     int64_t ctx = 0;   // cells of the sparse layers' caches
     /// a row of the indexer's scores: the cells' groups and one more, as topk_cells takes them
@@ -193,7 +220,6 @@ struct Engine {
     /// --ssd-keepalive: while the table is in use, a page read whenever no read went out for 100 ms, until 30 s after
     /// the last (PleReader::set_keepalive), for a drive that stalls the first read after a short idle
     bool ssd_keepalive = false;
-    std::vector<int32_t> seq;   // the tokens in the state, in order
 
     // buffers (kMaxT rows)
     float *X = nullptr, *xh = nullptr, *xn = nullptr, *y = nullptr, *sy = nullptr, *emb = nullptr, *post = nullptr,
@@ -296,8 +322,15 @@ struct Engine {
     /// and output, Engram's rows), the pictures' (--vision), the routed entries' grouping
     void make_buffers();
 
-    /// init's caches (the window layers' rings, the sparse layers' cells and pooled keys); their bytes
+    /// init's sessions: each one's caches (the window layers' rings, the sparse layers' cells and pooled keys) and
+    /// drafter's state; their K/V's bytes
     size_t make_caches();
+    size_t session_caches();
+    void session_drafter();
+    /// The selected session's cells between the layers and Session::layer_cells (select)
+    void swap_cells();
+    /// DFly's layers on the selected session's cells
+    void bind_dfly();
 
     /// The decode attention's shared memory: its kernels' limit raised
     void attention_smem();
@@ -317,24 +350,20 @@ struct Engine {
     // 700 MiB on one without (a session's requests left 40 MiB of the 1.5 GiB used: graphs, the prompt path's first
     // run)
     size_t kReserve = (size_t) 1536 << 20;
-    int64_t kv_mapped = 0;
     lamina::core::VmmPool spare;                     // chunks out of every range for now
     std::vector<std::reference_wrapper<Layer>> cl;   // the layers with caches: the trunk, then the MTP block
     // ---- the drafters' buffers: the MTP block's and DFly2's
-    // the drafters' input: the trunk's normed final hidden rows of the last kHRing positions; the MTP block's buffers
+    // the drafters' input's rows (CardSession::hring); the MTP block's buffers
     static constexpr int kHRing = 16;
-    float *hring = nullptr, *mtp_cat = nullptr, *mtp_x = nullptr, *mtp_hs = nullptr, *mtp_h = nullptr;
+    float *mtp_cat = nullptr, *mtp_x = nullptr, *mtp_hs = nullptr, *mtp_h = nullptr;
     uint8_t* mtp_catq = nullptr;
     int32_t *mtp_src = nullptr, *h_src = nullptr;
     bool drafts_on = false;   // drafted windows: the MTP block kept up with the trunk, or DFly's inputs kept (m->dfly)
-    // DFly2: the trunk's picks of its target layers for the rows of the last pass (snap_rows of them from position
-    // snap_base; -1: none), its block's cells, rows and buffers
+    // DFly2: its block's cells, rows and buffers
     int dfly_ld = 0;   // a block row's cells: the trunk's top-k picks and the block, in whole attention chunks
-    int32_t *snap_cells = nullptr, *snap_n = nullptr, *dfly_cells = nullptr, *dfly_n = nullptr;
+    int32_t *dfly_cells = nullptr, *dfly_n = nullptr;
     float *dfly_h = nullptr, *dfly_res = nullptr, *dfly_out = nullptr, *dfly_cat = nullptr, *dfly_d = nullptr;
     uint8_t* dfly_catq = nullptr;
-    int64_t snap_base = -1;
-    int snap_rows = 0;
     /// The DFly snapshot slot of trunk layer il, or -1
     int dfly_slot(int il) const;
     float spec_min_p = 0.f;                           // a window's drafts while their joint probability
@@ -342,11 +371,23 @@ struct Engine {
     cudaEvent_t ev_moe = nullptr, ev_mtp = nullptr;   // the MoE block's routing event: ev (the decode's), ev_mtp
     ~Engine();
     // ---- the K/V's growth: the chunks the sparse layers' ranges need, from free VRAM or the main GPU's slots
+    /// `cells` in whole steps, the context at most
+    int64_t kv_steps(int64_t cells) const;
     /// Chunks the sparse layers' ranges need mapped for `cells` cells that they do not have
     int64_t kv_need(int64_t cells) const;
     /// Room for `cells` cells (a step at a time): chunks from the free VRAM above the reserve, then the main GPU's
     /// slots'.  The GPU is idle first (its slots may be read).
     void ensure(int64_t cells);
+    /// ensure(cells) has the VRAM for it: the free chunks, the free VRAM above the reserve and every slot of the main
+    /// GPU's
+    bool room(int64_t cells) const;
+    /// The selected session's cells past `cells` (a multiple of kKvStep) out of its ranges, their chunks spare
+    void unmap_cells(int64_t cells);
+    /// The selected session holds no conversation, its cells no memory
+    void empty_session() {
+        state_reset();
+        unmap_cells(0);
+    }
     // ---- a GPU's slots lending their VRAM: the main GPU's (elastic) and those of the tiers in lend_tiers.  Each
     // function works on GPU `gi` of `gpus`, whichever device is current.
     std::vector<int> lend_tiers;                                  // the tiers (devices) whose slots can lend
@@ -400,6 +441,8 @@ struct Engine {
         bool wants(int64_t p) const { return std::find(wanted.begin(), wanted.end(), p) != wanted.end(); }
     };
     int64_t snap_every = 8192;   // --prompt-cache-every (this path's default)
+    /// A checkpoint of `s`'s belongs at the state's end (feed takes those inside its tokens, none at their end)
+    bool snap_due(const Snaps& s) const { return pos() % snap_every == 0 || s.wants(pos()); }
     /// n tokens into the state; `on(done)` after each piece (false: stop there); `snaps`: the read's checkpoints
     /// (null: none taken).  Returns the logits row of the last token (host_logits), -1 when stopped first.
     int feed(const int32_t* toks, int64_t n, const std::function<bool(int64_t)>& on, const Snaps* snaps = nullptr);
@@ -414,8 +457,6 @@ struct Engine {
     /// A checkpoint's buffer: the snapshot's bytes, a 16-byte header (whether its logits follow), the logits
     size_t ckpt_bytes() const { return snap_bytes() + lamina::core::end_logits_bytes(m->g.n_vocab); }
     const std::vector<float>* end_logits = nullptr;   // a prompt end's logits, for the checkpoint state_out writes then
-    std::vector<float> held_logits;                   // a prompt end's, back from its checkpoint (state_in)
-    bool logits_held = false;
     /// The state now into `host` (a ckpt_bytes() buffer): the rings, tails and the drafter's ring, then a header
     /// (whether logits follow) and end_logits where they are set
     bool state_out(uint8_t* host);
@@ -466,22 +507,18 @@ struct Engine {
     // (the CPU's rows), and every decision a row's position makes (its cells, its group's pooling, the indexer's pick)
     // is the GPU's.
     std::vector<int> moe_layers;
-    std::map<int, cudaGraphExec_t> graphs;
-    bool use_graphs = true;
+    bool use_graphs = true;   // (CardSession::graphs)
     // pictures (--vision): the request's (feed's) rows; a forward's image cells staged for its first segment
     bool vision = false;
     const ImgReq* img = nullptr;
     float *img_rows_d = nullptr, *h_img = nullptr;
     int32_t *img_slot_d = nullptr, *h_slot = nullptr;
-    // the cells' M-RoPE positions (--vision: every rope reads them; a CUDA graph keeps the table's address, its
-    // contents change): a request's with pictures, else each cell's index (mrope_identity)
-    hy4k::MRope mr;
-    int32_t* mrope_d = nullptr;
+    // the cells' M-RoPE positions (CardSession::mr; --vision: every rope reads them; a CUDA graph keeps the table's
+    // address, its contents change): a request's with pictures, else each cell's index
     std::vector<int32_t> mrope_h;
-    bool mrope_identity = false;
 
-    /// The table for a request (`ir`: its pictures' cells and positions, the cells after its prompt counting on from
-    /// ir->next; null: the identity, written only where a request with pictures left another).
+    /// The selected session's table for a request (`ir`: its pictures' cells and positions, the cells after its prompt
+    /// counting on from ir->next; null: the identity, written only where a request with pictures left another).
     void mrope_set(const ImgReq* ir);
 
     /// T rows (tokens toks, at positions pos() ..) through the model; logits of every row into `logits`.
@@ -554,10 +591,9 @@ struct Engine {
     /// the first), through the trunk's head.  None when the last pass did not end at anchor - 1 (a restored state),
     /// fewer than n past --spec-min-p.
     // the block pass's window values on the device ([0] the source row, [1] the anchor, [2] the ring's row), the
-    // trunk's state row copied out of the ring, the pass's graphs by block size (LAMINA_HY4_DFLY_GRAPH=0: none)
+    // trunk's state row copied out of the ring; the pass's graphs by block size (LAMINA_HY4_DFLY_GRAPH=0: none)
     int32_t *dfly_prm_d = nullptr, *h_dfly_prm = nullptr;
     float* dfly_ring = nullptr;
-    std::map<int, cudaGraphExec_t> dfly_graphs;
     bool dfly_graph_on = [] {
         const char* v = std::getenv("LAMINA_HY4_DFLY_GRAPH");
         return v == nullptr || std::atoi(v) != 0;
@@ -594,18 +630,14 @@ struct Engine {
         bool looked = false;   // the drafts the context's own continuation (prompt lookup)
     };
     // prompt lookup (--spec-lookup N): when the text's last N tokens or more occurred before and the tokens that
-    // followed there outnumber the drafter's drafts, the window takes up to kMaxT - 1 of them instead; the drafter's
-    // history is the state's tokens, its first sfx_ok of them right (rewind and unpark lower it)
-    int lookup_min = 16;
-    std::unique_ptr<lamina::spec::SuffixDrafter> sfx;
-    size_t sfx_ok = 0;
+    // followed there outnumber the drafter's drafts, the window takes up to kMaxT - 1 of them instead
+    int lookup_min = 16;   // (0: off)
     int64_t looked_windows = 0;
     /// The context's continuation after x (the token at pos()) when it is longer than n tokens, else none
     std::vector<int32_t> look_up(int32_t x, int n);
     /// The rows' tokens by a request's chain (lamina/program/head_sampler.hpp): row k's at position at + k, after
     /// tail[0..n_tail) and win[0..k] (win null: one row, the tail's last token its win[0]); -1 for a non-finite row
     lamina::program::HeadSampler sampler{kMaxT};
-    lamina::program::BiasRow logit_bias;   // a request's logit_bias, the row sampler's picks add
     void pick_rows(const lamina::kernels::SamplerParams& sp, int row0, int rows, int64_t at, const int32_t* tail,
                    int64_t n_tail, const int32_t* win, int32_t* out);
     /// The token after the state's last one from the last forward's logits row `row`: at position pos(), after `hist`

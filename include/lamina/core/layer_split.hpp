@@ -23,9 +23,6 @@ inline SplitBy split_by(const std::string& flag) {
     return flag.empty() || flag == "auto" ? SplitBy::Auto : flag == "0" ? SplitBy::Layers : SplitBy::Experts;
 }
 
-/// A path's sessions at most whose batch slots decode in turns (the server's "parallel" at most)
-inline constexpr int kMostSessions = 8;
-
 /// Where a model's layers go: the GPUs a layer split may take, in order (the first the current one), the layers each
 /// takes (empty: the fewest that hold the model, each its share), the VRAM each leaves free (one a GPU), and the
 /// context's cells and a prompt chunk's rows the plan keeps room for: `ram_chunk` where experts stay in RAM (they cross

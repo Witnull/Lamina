@@ -439,6 +439,8 @@ void print_lent(const void* base, unsigned long long bytes, long long a, long lo
                 (unsigned long long) (uintptr_t) base, bytes, a, b, words.empty() ? "" : " ", words.c_str());
 }
 
+void print_unlent() { serve_print("%.*s\n", (int) proto::kUnlent.size(), proto::kUnlent.data()); }
+
 void print_no_loan(const std::string& why) {
     serve_print("%.*s %.*s%s\n", (int) proto::kErr.size(), proto::kErr.data(), (int) proto::kNoLoan.size(),
                 proto::kNoLoan.data(), why.c_str());
@@ -503,7 +505,7 @@ int serve_lines(ServeInput& in, const ServeLines& h) {
             h.lend(line);
         } else if (line == proto::kUnlend) {
             if (h.unlend) h.unlend();
-            serve_print("%.*s\n", (int) proto::kUnlent.size(), proto::kUnlent.data());
+            print_unlent();
         } else if (line == proto::kQuit) {
             in.quit();
         } else {

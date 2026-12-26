@@ -40,8 +40,17 @@ struct SlotSet {
                                                   // (Engine::lend_chunks)
 };
 
-struct Layer {
-    int il = 0;   // its layer (a DFly layer: the trunk layer it reads)
+/// What a conversation keeps of a layer (Engine::Session)
+struct LayerCells {
+    uint8_t* kv = nullptr;   // latent rows: the context's cells (sparse) or the window's ring
+    // the K/V grown with the context (Engine::ensure): the sparse layer's cells and pooled keys
+    std::shared_ptr<lamina::core::VmmRange> kv_vm, pooled_vm;
+    float* pooled = nullptr;   // the indexer's pooled keys [ctx / pool][idx_dim]
+    float* tail = nullptr;     // the indexer's last kTail cells' value and gate rows [kTail][2][idx_dim]
+};
+
+struct Layer : LayerCells {   // (the selected session's cells)
+    int il = 0;               // its layer (a DFly layer: the trunk layer it reads)
     bool mtp = false, swa = false, has_idx = false, dense = false;
     int eng = -1;   // its Engram module, or -1
     int H = 0;
@@ -82,15 +91,9 @@ struct Layer {
     std::vector<char> moving;   // [n_expert]: a copy into some GPU's slot in flight (Engine::issue)
     std::vector<float> total;   // the run's routing counts (the learned profile's)
     std::vector<float> start;   // the start profile's shares (empty: none)
-    // caches
-    uint8_t* kv = nullptr;   // latent rows: the context's cells (sparse) or the window's ring
-    int64_t kv_cells = 0;
-    bool kv_q8 = false;   // its rows in q8_0 (--kv q8_0: the sparse layers'), else halves
+    int64_t kv_cells = 0;       // LayerCells::kv's
+    bool kv_q8 = false;         // its rows in q8_0 (--kv q8_0: the sparse layers'), else halves
     size_t kv_row() const { return kv_q8 ? (size_t) hy4k::kKvQ8Row : (size_t) hy4k::kKvRow * sizeof(__half); }
-    // the K/V grown with the context (Engine::ensure): the sparse layer's cells and pooled keys
-    std::shared_ptr<lamina::core::VmmRange> kv_vm, pooled_vm;
-    float* pooled = nullptr;   // the indexer's pooled keys [ctx / pool][idx_dim]
-    float* tail = nullptr;     // the indexer's last kTail cells' value and gate rows [kTail][2][idx_dim]
 };
 
 struct Model {

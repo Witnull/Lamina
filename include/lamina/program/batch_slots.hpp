@@ -64,6 +64,20 @@ private:
     size_t last_ = 0;   // the one that decoded last
 };
 
+/// Without a conversation cache, the session of engine `e` (lamina/core/sessions.hpp; `seq`: the tokens one holds) a
+/// request of `ids` takes: of those no slot decodes in (`busy`), the one whose tokens it goes on from, else the one
+/// that holds the fewest; -1: none
+template <class Engine> int idle_session(const Engine& e, const std::vector<int32_t>& ids, uint64_t busy) {
+    int best = -1;
+    const auto rank = [&](int s) {
+        const std::vector<int32_t>& held = e.session_of(s).seq;
+        return std::pair<size_t, size_t>(held_extends(held, ids), SIZE_MAX - held.size());
+    };
+    for (int s = 0; s < e.n_sessions(); ++s)
+        if ((busy >> s & 1) == 0 && (best < 0 || rank(s) > rank(best))) best = s;
+    return best;
+}
+
 /// The slots' INFO line, before READY: their number, whether the conversation cache spans their sessions
 inline void print_turn_slots(int slots, bool cache) {
     serve_print("%.*s %s=%d %s=%d %s=1\n", (int) proto::kInfo.size(), proto::kInfo.data(), proto::kInfoSlots, slots,

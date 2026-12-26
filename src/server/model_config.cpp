@@ -13,6 +13,7 @@
 #include "lamina/core/gpu_select.hpp"
 #include "lamina/core/model_check.hpp"
 #include "lamina/core/peer_link.hpp"
+#include "lamina/core/sessions.hpp"
 #include "lamina/embedded.hpp"
 #include "lamina/gemma4/geometry.hpp"
 #include "lamina/gemma4/split.hpp"
@@ -1668,9 +1669,9 @@ namespace {
 /// states of its own (another path: 1, its report counts one)
 int turn_sessions(const json& cfg, const ModelFacts& m) {
     const ModelFamily f = model_family_from_arch(m.arch);
-    if (f != ModelFamily::Gemma4 && f != ModelFamily::NemoChonk) return 1;
+    if (f != ModelFamily::Gemma4 && f != ModelFamily::NemoChonk && f != ModelFamily::HyV4Flash) return 1;
     const std::optional<std::string> n = EngineArgs(engine_args(cfg)).value_of({"--batch", "--slots"});
-    return n ? std::clamp(std::atoi(n->c_str()), 1, core::kMostSessions) : 1;
+    return n ? core::session_count(*n) : 1;
 }
 
 /// `m` with the cells and states of `n` sessions

@@ -12,6 +12,12 @@
 
 namespace lamina::program {
 
+/// Before a request, while a loan is out: its UNLEND waited for, `window`'s decode windows run meanwhile (false: none
+/// ran).  True: the line came and is taken, unanswered; false: it did not in kLoanWaitMs, or the input ended, and the
+/// engine takes the loan back.
+constexpr double kLoanWaitMs = 300000.0;
+bool await_unlend(ServeInput& in, const std::function<bool()>& window);
+
 /// The encoder runs in this process and, where its config section says "lend", holds no VRAM between pictures: for a
 /// new one it asks for memory on its card, loads its weights there, encodes and gives it back (LEND <device> <bytes> ->
 /// LENT or ERR; UNLEND -> UNLENT).  The loan is VRAM the card has free, or a part of the engine's weights
@@ -30,7 +36,7 @@ public:
     /// The LEND and UNLEND lines next in the queue (the slots' BSTOPs apart), answered: between a request's windows
     void poll(ServeInput& in);
     /// Before a request: its loan waited for, `window`'s decode windows run meanwhile where they can (false: no slot
-    /// decodes).  One that does not come back in kWaitMs is taken back.
+    /// decodes).  One that does not come back in kLoanWaitMs is taken back.
     void await(ServeInput& in, const std::function<bool()>& window);
     /// Before a window: the engine's weights waited for where they are out
     void await_weights(ServeInput& in) {
@@ -38,8 +44,6 @@ public:
     }
 
 private:
-    static constexpr double kWaitMs = 300000.0;
-    static constexpr int kPollMs = 20;
     bool out() const { return free_ != nullptr || part_.out(); }
     void* take(int dev, uint64_t bytes, std::string& words, std::string& why);
     void answer_unlend();

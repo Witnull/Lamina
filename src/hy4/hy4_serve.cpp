@@ -7,25 +7,41 @@
 #include "lamina/core/expert_cache.hpp"
 #include "lamina/core/peer_link.hpp"
 #include "lamina/core/prompt_cache.hpp"
+#include "lamina/program/batch_slots.hpp"
+#include "lamina/program/encoder_loan.hpp"
+#include "lamina/program/read_share.hpp"
 
 using lamina::program::serve_print;
 
 namespace lamina::hy4 {
 
 // ------------------------------------------------------------------------------------------------ serve
-/// lamina's engine protocol, one request at a time: GEN <max_new> [key=value ...] <ids>, or with --vision GENI
-/// <max_new> [keys] <file> <ids> (the file lamina-vision's rows of the prompt's pictures) -> RESUME (the tokens the
-/// state already held), PP lines while the prompt is read, a T line a token, DONE; STOP ends a request at its next
-/// step, QUIT the loop.
+/// lamina's engine protocol: GEN <max_new> [key=value ...] <ids>, or with --vision GENI <max_new> [keys] <file> <ids>
+/// (the file lamina-vision's rows of the prompt's pictures) -> RESUME (the tokens the state already held), PP lines
+/// while the prompt is read, a T line a token, DONE; STOP ends a request at its next step, QUIT the loop.  With several
+/// sessions (--batch N) also BGEN and BGENI <slot>: the answer goes on in the slot after its first token
+/// (lamina/program/batch_slots.hpp), a window in turn with the others'.
 /// --serve's conversation cache (lamina/core/prompt_cache.hpp, the other paths' options): a request continues from the
 /// longest start of its prompt the engine holds - the live conversation's end or a few cells before it (kMaxT: its
 /// rings keep them), one of its checkpoints, or a conversation another request replaced, parked in RAM or on the disk
 /// tier with its sparse layers' cells and pooled keys.
 struct Cache final : lamina::core::SequenceCache {
     Engine& E;
-    Cache(Engine& e, const lamina::core::CacheOptions& o) : SequenceCache(o, e.ckpt_bytes()), E(e) {}
+    Cache(Engine& e, const lamina::core::CacheOptions& o) : SequenceCache(o, e.ckpt_bytes(), e.n_sessions()), E(e) {}
 
 protected:
+    void session_select(int s) override { E.select(s); }
+    bool session_holds(int s) const override { return E.session_of(s).kv_mapped > 0; }
+    void session_emptied() override { E.empty_session(); }
+    bool kv_from(int from, int64_t cells) override {
+        const int to = E.session;
+        if (!ensure_kv(cells)) return false;
+        E.select(from);
+        const std::vector<lamina::core::KvSpan> theirs = E.cells_spans(0, cells, cells, nullptr);
+        E.select(to);
+        const bool ok = lamina::core::kv_spans_copy(theirs, E.cells_spans(0, cells, cells, nullptr));
+        return soft(cudaStreamSynchronize(E.st)) && ok;
+    }
     bool state_save(int64_t pos, void* host, bool filled) override {
         (void) pos;   // (at the live length: the state now, or a buffer the run filled there)
         return filled || E.state_out(static_cast<uint8_t*>(host));
@@ -61,13 +77,46 @@ protected:
 };
 
 struct Serve {
+    /// A request through its steps: its line parsed (parse), where the state continues from (resume), the prompt's
+    /// read, the answer a window at a time (begin, turn), its end
+    struct Request {
+        bool geni = false;
+        int slot = -1;           // BGEN's (-1: GEN)
+        bool admitted = false;   // it decodes in its slot
+        bool stop = false;       // BSTOP
+        int session = 0;
+        lamina::program::GenRequest rq;   // max_new, the sampler's keys, img_keys, GENI's file, the ids
+        ImgReq ir;
+        const float* bias = nullptr;   // its logit_bias row
+        size_t reuse = 0;
+        std::vector<float> lg;
+        int64_t fresh = 0;   // the prompt's tokens past `reuse`
+        int64_t noted = 0;   // the cache has the session's tokens up to `noted`
+        int last = 0;        // the logits row of the read's last token (host_logits)
+        double prompt_ms = 0;
+        int64_t landed0 = 0;      // the slots' copies landed before the answer
+        int moved_at_start = 0;   // the slots' copies planned at its start
+        lamina::kernels::SamplerParams sp;
+        std::vector<int32_t> hist;   // the text, for the penalties
+        std::vector<int32_t> rows;   // drafted: the tokens the MTP block has not caught up with
+        int32_t next = -1;           // the token after the last window
+        bool going = false;
+        long long hits = 0, lookups = 0;   // of its windows' routed entries
+        long long produced = 0;
+        const char* finish = proto::kFinishLength;
+        long long offered = 0, kept = 0;
+        Clock::time_point decode_from;
+        double decode_ms = 0;
+    };
+
     Engine& E;
     int32_t eos = -1;
     lamina::program::ServeInput* in = nullptr;   // run()'s input lines, while it runs
 
     Serve(Engine& e, int32_t eos_id, int drafts_, const lamina::core::CacheOptions& co)
-        : E(e), eos(eos_id), drafts(drafts_) {
+        : E(e), eos(eos_id), slots(e.n_sessions()), share(true, true), drafts(drafts_) {
         copt = co;
+        for (int b = 0; b <= slots.count(); ++b) biases.push_back(std::make_unique<lamina::program::BiasRow>());
         if (copt.chain <= 0) {
             lamina::core::log_cache_off();
             return;
@@ -76,13 +125,18 @@ struct Serve {
         cache->whole_prompt = true;   // (a prompt's end is a checkpoint with its logits)
         cache->free_rewind = kMaxT;   // (the rings keep kMaxT cells to spare)
         cache->ensure_kv = [this](int64_t cells) {
+            if (!E.room(cells)) return false;
             E.ensure(cells);
-            return cells <= E.ctx;
+            return true;
         };
         cache->open(copt, ", one at each " + std::to_string(copt.every) + " cells of a read",
                     lamina::core::kib_a_token((double) E.cells_bytes(0, E.m->g.idx_pool) / E.m->g.idx_pool));
     }
-    int drafts = 0;                     // the drafts a window (E.drafts_on)
+    lamina::program::TurnSlots<Request> slots;
+    lamina::program::ReadShare share;                                // a prompt's read beside the slots
+    std::vector<std::unique_ptr<lamina::program::BiasRow>> biases;   // a slot each, the last a request's without one
+    bool reading = false;                                            // a prompt's read is under way
+    int drafts = 0;                                                  // the drafts a window (E.drafts_on)
     std::vector<int32_t> prev_prompt;   // the request before's prompt: where the next one leaves it
     lamina::core::CacheOptions copt;
     std::unique_ptr<Cache> cache;   // null: off
@@ -146,53 +200,45 @@ struct Serve {
         }
     }
 
-    /// A GEN or GENI request through its steps (request()): its line parsed, where the state continues from, what
-    /// the read and the decode leave for the steps after them
-    struct Request {
-        bool geni = false;
-        lamina::program::GenRequest rq;   // max_new, the sampler's keys, img_keys, GENI's file, the ids
-        ImgReq ir;
-        const float* bias = nullptr;   // its logit_bias row (Engine::logit_bias)
-        size_t reuse = 0;
-        std::vector<float> lg;
-        int64_t fresh = 0;   // the prompt's tokens past `reuse`
-        int64_t noted = 0;   // the cache has the tokens up to `noted`
-        int last = 0;        // the logits row of the read's last token (host_logits)
-        double prompt_ms = 0;
-        int64_t landed0 = 0;      // the slots' copies landed before the answer
-        int moved_at_start = 0;   // the slots' copies planned at its start
-        long long hits0 = 0, lookups0 = 0;
-        long long produced = 0;
-        const char* finish = proto::kFinishLength;
-        long long offered = 0, kept = 0;
-        double decode_ms = 0;
-    };
-
     void request(const std::string& line) {
-        if (enc_vm) {   // a request while a loan is out: the chunks come back first
-            std::fprintf(stderr, "lamina: a request came while the image encoder's loan was out: taken back\n");
+        if (enc_vm) {   // the encoder may still work in the chunks: the slots' windows meanwhile
+            const bool came = lamina::program::await_unlend(*in, [this] { return slot_turn(); });
             enc_back();
+            if (came) lamina::program::print_unlent();
         }
         E.warm.begin();   // a request after a pause: the cards brought up beside its first work
         struct Ended {    // the request's end, for the next one's pause
             lamina::core::WarmUp& w;
             ~Ended() { w.end(); }
         } ended{E.warm};
-        Request r;
-        if (!parse(line, r)) return;
-        resume(r);
-        if (!read(r)) return;
-        decode(r);
-        answer(r);
+        auto r = std::make_unique<Request>();
+        if (!parse(line, *r) || !resume(*r) || !read(*r)) return;
+        begin(*r);
+        if (r->slot >= 0) {
+            admit(std::move(r));
+            return;
+        }
+        while (r->going) {
+            turn(*r);
+            (void) slot_turn();
+        }
+        answer(*r);
     }
 
     /// The line into `r` and its pictures: false, the ERR line sent, where the request does not run
     bool parse(const std::string& line, Request& r) {
         const auto& g = E.m->g;
-        r.geni = proto::has_fields(line, proto::kGenI);
-        std::string bad = lamina::program::parse_gen_line(line, r.geni, r.rq);
+        const lamina::program::GenHead head = *lamina::program::gen_head(line);   // (serve_lines sends no other line)
+        r.geni = head.geni;
+        r.slot = head.slot;
+        if (head.batch && !slots.free(r.slot)) {
+            lamina::program::print_no_slot(slots.count());
+            return false;
+        }
+        std::string bad = lamina::program::parse_gen(head.rest, r.geni, r.rq);
         if (bad.empty()) bad = lamina::program::gen_fits(r.rq, g.n_vocab, E.ctx - kMaxT);
-        if (bad.empty()) (void) E.logit_bias.set(r.rq.smp.bias, g.n_vocab, r.bias, bad);
+        lamina::program::BiasRow& bias = head.batch ? *biases[(size_t) r.slot] : *biases.back();
+        if (bad.empty()) (void) bias.set(r.rq.smp.bias, g.n_vocab, r.bias, bad);
         if (!bad.empty()) {
             serve_print("ERR %s\n", bad.c_str());
             return false;
@@ -212,24 +258,54 @@ struct Serve {
                 return false;
             }
         }
-        E.mrope_set(r.geni ? &r.ir : nullptr);
         in->start_request();
         return true;
     }
 
-    /// The start's choice: with the cache the longest start of the prompt it holds, else the held sequence where
-    /// the prompt extends it; the state set there (RESUME)
-    void resume(Request& r) {
+    /// Room for `cells` cells in the selected session: where the main GPU's slots do not hold them, the cells of the
+    /// other sessions no slot decodes in go, their conversations parked
+    bool make_room(int64_t cells) {
+        if (cache) return cache->make_room(cells);
+        const int here = E.session;
+        for (int s = 0; !E.room(cells) && s < E.n_sessions(); ++s) {
+            if (s == here || (slots.sessions() >> s & 1) != 0) continue;
+            E.select(s);
+            E.empty_session();
+            E.select(here);
+        }
+        return E.room(cells);
+    }
+
+    /// The start's choice: with the cache the longest start of the prompt it holds, else the held sequence where the
+    /// prompt extends it; the state set there (RESUME).  False, the ERR line sent: every session decodes in a slot, or
+    /// the main GPU has no room for the prompt's cells beside theirs
+    bool resume(Request& r) {
         std::vector<int32_t>& ids = r.rq.ids;
-        // what the state continues from: with the cache the longest start of the prompt it holds (the live
-        // conversation's end or a few cells before it, a checkpoint of it, a conversation parked in RAM or on the disk
-        // tier), the engine's state set there; without it the held sequence where the prompt extends it
-        const std::vector<int32_t> was = E.seq;   // (the suffix drafter's history follows the tokens kept)
+        // what the state continues from: with the cache the longest start of the prompt it holds (a session's
+        // conversation, its end or a few cells before it, a checkpoint of it, a conversation parked in RAM or on the
+        // disk tier), the engine's state set there; without it the held sequence where the prompt extends it
+        int64_t held = 0;
         if (cache) {
             std::vector<lamina::core::ImgKey> keys;   // each picture's first cell, its key and its cells
             for (const auto& pc : r.ir.pictures) keys.push_back({pc.cell, lamina::core::picture_key(pc.key, pc.n)});
-            const int64_t held = cache->begin(std::vector<int64_t>(ids.begin(), ids.end()), keys);
-            r.reuse = (size_t) std::max<int64_t>(0, held);
+            held = cache->begin(std::vector<int64_t>(ids.begin(), ids.end()), keys, 0, slots.sessions(), &r.session);
+        } else {
+            r.session = lamina::program::idle_session(E, ids, slots.sessions());
+            held = r.session;   // (-1: none)
+        }
+        if (held < 0) {
+            lamina::program::print_sessions_busy();
+            return false;
+        }
+        E.select(r.session);
+        if (!make_room((int64_t) ids.size() + kMaxT)) {
+            serve_print("ERR no VRAM for the prompt's %zu tokens of context\n", ids.size());
+            return false;
+        }
+        if (slots.on()) E.ensure((int64_t) ids.size() + kMaxT);   // (before another session's growth takes it)
+        const std::vector<int32_t> was = E.seq;   // (the suffix drafter's history follows the tokens kept)
+        if (cache) {
+            r.reuse = (size_t) held;
             if (r.reuse == ids.size() && !E.logits_held) {   // (a whole prompt without its logits: read again)
                 cache->set(0, static_cast<const int32_t*>(nullptr), 0);
                 E.state_reset();
@@ -243,7 +319,18 @@ struct Serve {
         E.sfx_ok = std::min(E.sfx_ok, lamina::program::same_start(was, ids, r.reuse));
         if (r.reuse == ids.size()) r.lg = E.held_logits;   // the held prompt again: its checkpoint has the first pick's
         E.logits_held = false;
+        E.mrope_set(r.geni ? &r.ir : nullptr);
         if (r.reuse > 0) serve_print("RESUME %zu\n", r.reuse);
+        return true;
+    }
+
+    /// The tokens the read's next piece takes of the `left` ones: all of them while no slot decodes, else a chunk, cut
+    /// as Engine::feed cuts them
+    int64_t piece(int64_t left) const {
+        if (!slots.decoding()) return left;
+        const int64_t chunk = E.chunk_cap > 0 ? E.chunk_cap : lamina::program::ReadShare::kDenseRows;
+        const int64_t most = share.rows((int) chunk), pieces = (left + most - 1) / most;
+        return (left + pieces - 1) / pieces;
     }
 
     /// The prompt's tokens past the start through the engine, the read's checkpoints on the way and at its end:
@@ -321,25 +408,39 @@ struct Serve {
             };
             snaps.buffer = [&] { return cache->prepare_more(); };
         }
-        E.img = r.geni ? &r.ir : nullptr;
         E.dump_route(2, 0, 0, nullptr);
-        r.last = E.feed(
-            ids.data() + r.reuse, r.fresh,
-            [&](int64_t d) {
-                done = d;
-                pp.at(done);
-                return !in->stop.load();
-            },
-            cache ? &snaps : nullptr);
-        E.img = nullptr;
+        share.start();
+        bool stopped = false;
+        reading = true;
+        while (done < r.fresh && !stopped) {   // whole, or beside the slots' windows a piece at a time
+            const int64_t from = done, n = piece(r.fresh - from);
+            const auto piece_from = Clock::now();
+            E.img = r.geni ? &r.ir : nullptr;
+            r.last = E.feed(
+                ids.data() + r.reuse + from, n,
+                [&](int64_t d) {
+                    done = from + d;
+                    pp.at(done);
+                    return !in->stop.load();
+                },
+                cache ? &snaps : nullptr);
+            E.img = nullptr;
+            if (done == r.fresh) break;
+            stopped = r.last < 0 || in->stop.load();
+            if (stopped) break;
+            if (cache && E.snap_due(snaps)) snaps.take(E.pos(), nullptr);
+            share.beside(ms_since(piece_from), [this] { return slot_turn(); });
+            E.select(r.session);
+        }
+        reading = false;
         note((int64_t) r.reuse + done);
         E.trace_print("the prompt");
-        const bool cancelled = r.last < 0;
         r.prompt_ms = ms_since(t0);
-        if (cancelled) {
+        if (stopped) {
             if (cache) cache->shed();
             print_cache();
             lamina::program::print_read_ended(ids.size(), r.reuse, r.prompt_ms, (long long) done);
+            if (r.slot >= 0) lamina::program::print_admitted(r.slot, false);
             if (cache) cache->spare();
             return false;
         }
@@ -357,97 +458,156 @@ struct Serve {
         return true;
     }
 
-    /// The answer's tokens (T lines), drafted where the engine drafts, to its end
-    void decode(Request& r) {
-        const long long max_new = r.rq.max_new;
-        lamina::program::Sampling& smp = r.rq.smp;
-        std::vector<int32_t>& ids = r.rq.ids;
+    /// The answer's start: score='s line and the first token, the prompt's last row's pick
+    void begin(Request& r) {
         E.settle(false);
         r.landed0 = E.moves_landed;
-        r.moved_at_start = E.move_at_start > 0 ? E.plan_moves(E.move_at_start, false) : 0;   // the slots toward
-                                                                                             // the prompt's
-                                                                                             // routing, beside
-                                                                                             // the answer
-        lamina::kernels::SamplerParams sp = lamina::program::sampler_params(smp);
-        sp.logit_bias = r.bias;
-        std::vector<int32_t> hist = lamina::program::penalty_history(ids);
-        r.hits0 = E.hits;
-        r.lookups0 = E.lookups;
+        // the slots toward the prompt's routing, beside the answer
+        r.moved_at_start = E.move_at_start > 0 ? E.plan_moves(E.move_at_start, false) : 0;
+        r.sp = lamina::program::sampler_params(r.rq.smp);
+        r.sp.logit_bias = r.bias;
+        r.hist = lamina::program::penalty_history(r.rq.ids);
         E.dump_route(3, 0, 0, nullptr);
-        const auto d0 = Clock::now();
-        std::vector<int32_t> rows;   // drafted: the tokens the MTP block has not caught up with
+        r.decode_from = Clock::now();
         // score=: the ids' log-probabilities from the logits the read left (or the checkpoint brought back)
         if (!r.rq.score.empty())
             lamina::program::print_logprobs(r.rq.score, r.lg.empty() ? nullptr : r.lg.data(), (int64_t) r.lg.size());
-        // the next token: the prompt's last row's pick (the read's logits row, or row 0 for a snapshot's), then each
-        // window's next
-        int32_t nx = E.pick_next(sp, r.fresh > 0 ? r.last : 0, hist);
-        // a token out: false when the answer ends there (finish set)
-        auto emit = [&](int32_t t) {
-            serve_print("T %d\n", t);
-            ++r.produced;
-            hist.push_back(t);
-            if (const char* f = lamina::program::finish_of(
-                    t == eos, in->stop.load(), r.produced >= max_new || E.pos() + kMaxT + 1 >= E.ctx - kMaxT)) {
-                r.finish = f;
-                return false;
-            }
-            return true;
-        };
-        while (true) {
-            E.step_moves();
-            if (nx < 0) {
-                r.finish = proto::kFinishNonfinite;
-                break;
-            }
-            if (!emit(nx)) break;
-            const long long before = r.produced;
-            if (E.drafts_on) {
-                rows.push_back(nx);
-                const int n = (int) std::min<long long>(drafts, max_new - r.produced);
-                bool going = true;
-                // (the window's history: the text before x, its first row's token)
-                const Engine::Window w = E.drafted(rows, n, sp, hist.data(), (int64_t) hist.size() - 1,
-                                                   [&](int32_t t, int) { return going = emit(t); });
-                r.offered += (long long) w.drafts.size();
-                r.kept += w.kept;
-                if (!going) break;
-                nx = w.next;
-            } else {
-                const int32_t one = nx;
-                E.forward(&one, 1);
-                nx = E.pick_next(sp, 0, hist);
-            }
-            if (r.produced / 128 != before / 128) E.plan_moves(E.move_budget, true);
-            E.maybe_lend(r.produced);
-        }
-        if (std::strcmp(r.finish, proto::kFinishNonfinite) == 0) {   // the state holds the non-finite rows: not
-                                                                     // continued
+        // (the read's logits row, or row 0 for a snapshot's)
+        r.next = E.pick_next(r.sp, r.fresh > 0 ? r.last : 0, r.hist);
+        take_next(r);
+    }
+
+    /// A token of the answer sent: false, `finish` said, where the answer ends after it
+    bool emit(Request& r, int32_t t) {
+        lamina::program::print_token(r.admitted ? r.slot : -1, t);
+        ++r.produced;
+        r.hist.push_back(t);
+        const int64_t after = E.pos() + kMaxT + 1;   // a window's cells
+        const bool full = r.produced >= r.rq.max_new || after >= E.ctx - kMaxT || !E.room(after);
+        const char* const f = lamina::program::finish_of(t == eos, r.admitted ? r.stop : in->stop.load(), full);
+        if (f != nullptr) r.finish = f;
+        return f == nullptr;
+    }
+
+    /// The token after the last window sent; the answer ends there or goes on
+    void take_next(Request& r) {
+        E.step_moves();
+        if (r.next < 0) {   // the state holds the non-finite rows: not continued, nor is anything else the cache holds
+            r.finish = proto::kFinishNonfinite;
+            r.going = false;
             E.state_reset();
-            if (cache) cache->poison(0);   // (nor is anything else the cache holds: forgotten at the next request)
+            if (cache) cache->poison(r.session);
             lamina::program::log_nonfinite();
         } else {
-            // the block caught up
-            if (E.drafts_on && E.m->has_mtp && !rows.empty() && E.pos() >= (int64_t) rows.size())
-                E.mtp_catch_up(rows.data(), (int64_t) rows.size(), E.pos() - (int64_t) rows.size());
-            if (cache && E.pos() > r.noted)
-                cache->set(r.noted, E.seq.data() + r.noted, E.pos() - r.noted);   // the answer's
+            r.going = emit(r, r.next);
         }
-        r.decode_ms = ms_since(d0);
+        settle(r);
+    }
+
+    /// The answer's next window, in its session: the last token sent and its drafts
+    void turn(Request& r) {
+        E.select(r.session);
+        const int64_t hits = E.hits, lookups = E.lookups;
+        const long long before = r.produced;
+        bool stopped = false;
+        if (E.drafts_on) {
+            r.rows.push_back(r.next);
+            const int n = (int) std::min<long long>(drafts, r.rq.max_new - r.produced);
+            // (the window's history: the text before the last token, its first row's)
+            const Engine::Window w = E.drafted(r.rows, n, r.sp, r.hist.data(), (int64_t) r.hist.size() - 1,
+                                               [&](int32_t t, int) { return !(stopped = !emit(r, t)); });
+            r.offered += (long long) w.drafts.size();
+            r.kept += w.kept;
+            r.next = w.next;
+        } else {
+            const int32_t one = r.next;
+            E.forward(&one, 1);
+            r.next = E.pick_next(r.sp, 0, r.hist);
+        }
+        r.hits += E.hits - hits;
+        r.lookups += E.lookups - lookups;
+        if (stopped) {
+            r.going = false;
+            settle(r);
+            return;
+        }
+        if (r.produced / 128 != before / 128) E.plan_moves(E.move_budget, true);
+        if (!reading) E.maybe_lend(r.produced);
+        take_next(r);
+    }
+
+    /// After a window: the cache told the tokens the state took; at the answer's end the MTP block caught up
+    void settle(Request& r) {
+        if (!r.going && r.next != -1 && E.drafts_on && E.m->has_mtp && !r.rows.empty() &&
+            E.pos() >= (int64_t) r.rows.size())
+            E.mtp_catch_up(r.rows.data(), (int64_t) r.rows.size(), E.pos() - (int64_t) r.rows.size());
+        for (; cache && r.noted < E.pos(); ++r.noted) cache->append(r.session, E.seq[(size_t) r.noted]);
+        r.decode_ms = ms_since(r.decode_from);
+    }
+
+    /// A window of the slot whose turn it is: false, none decodes
+    bool slot_turn() {
+        in->take_slot_stops([this](int b) { slots.stop(b); });
+        Request* const r = slots.next();
+        if (r == nullptr) return false;
+        turn(*r);
+        if (!r->going) {
+            lamina::program::print_slot_done(r->slot, r->produced, r->finish, r->decode_ms, r->kept, r->offered);
+            slot_ended(r->slot);
+        }
+        E.warm.end();   // (no pause while a slot decodes)
+        return true;
+    }
+
+    /// A BGEN request's prompt is read and its first token out: it goes on in its slot, unless that token ended it
+    void admit(std::unique_ptr<Request> r) {
+        if (cache) cache->shed();
+        print_cache();
+        print_done(*r);
+        lamina::program::print_admitted(r->slot, r->going);
+        if (cache) cache->spare();
+        r->admitted = true;
+        const Request& in_slot = slots.put(std::move(r));
+        if (!in_slot.going) slot_ended(in_slot.slot);
+    }
+
+    /// The slot is free, its session's conversation the cache's.  Beside a prompt's read, whose checkpoints may still
+    /// be on their way into the cache's buffers, those wait for that request's end.
+    void slot_ended(int b) {
+        const std::unique_ptr<Request> r = slots.take(b);
+        rest(*r, "; slot " + std::to_string(r->slot) + ", session " + std::to_string(r->session));
+        if (!cache) return;
+        cache->touch(r->session);
+        cache->log_summary();
+        if (reading) return;
+        cache->shed();
+        cache->spare();
+    }
+
+    void print_done(const Request& r) {
+        lamina::program::print_done({r.produced, r.rq.ids.size(), r.prompt_ms, r.decode_ms, r.finish, r.kept, r.offered,
+                                     r.reuse, r.hits, r.lookups, (long long) r.fresh, 0});
     }
 
     /// CACHE and DONE, then the work between requests: the slots' copies, the profile, the cache's spare
-    void answer(Request& r) {
-        std::vector<int32_t>& ids = r.rq.ids;
+    void answer(const Request& r) {
         E.trace_print("generation");
-        const long long hits = E.hits - r.hits0, lookups = E.lookups - r.lookups0;
         if (cache) {
-            cache->touch(0);
+            cache->touch(r.session);
             cache->shed();
         }
         print_cache();
-        lamina::program::print_done({r.produced, ids.size(), r.prompt_ms, r.decode_ms, r.finish, r.kept, r.offered,
-                                     r.reuse, hits, lookups, (long long) r.fresh, 0});
+        print_done(r);
+        rest(r, "");
+        if (cache) {
+            cache->log_summary();
+            cache->spare();
+        }
+    }
+
+    /// After an answer: its session's cells past what it needs back, the slots' copies planned, the profile, the log
+    void rest(const Request& r, const std::string& where) {
+        E.select(r.session);
         E.settle(false);
         const long long landed = (long long) (E.moves_landed - r.landed0);
         E.relax();
@@ -457,26 +617,33 @@ struct Serve {
                      "lamina: expert copies: %d planned at the answer's start, %lld landed during it, %d planned "
                      "after it; MiB of VRAM free: %s\n",
                      r.moved_at_start, landed, queued, E.vram_free().c_str());
-        lamina::program::print_request_line(ids.size(), r.reuse, r.prompt_ms, r.produced, r.decode_ms, r.finish,
-                                            lamina::program::drafts_tail(r.kept, r.offered));
-        if (cache) {
-            cache->log_summary();
-            cache->spare();
-        }
+        lamina::program::print_request_line(r.rq.ids.size(), r.reuse, r.prompt_ms, r.produced, r.decode_ms, r.finish,
+                                            lamina::program::drafts_tail(r.kept, r.offered) + where);
     }
 
     int run() {
-        serve_print("READY %lld stop\n", (long long) (E.ctx - kMaxT));
+        std::string words;
+        if (slots.on()) {
+            lamina::program::print_turn_slots(slots.count(), cache != nullptr);
+            words = lamina::program::slot_words({eos}, E.m->turn_start);
+        }
+        serve_print("READY %lld stop%s\n", (long long) (E.ctx - kMaxT), words.c_str());
         print_cache();
         const lamina::program::ServeIo& io = lamina::program::serve_io();
         // Ctrl+C in the console ends the engine as QUIT does, before any request queued (the running one stops at its
         // next token), then the exit work runs (the learned profile).  In-process the host handles it.
         lamina::program::ServeInput input(true);
         in = &input;
-        return lamina::program::serve_lines(input,
-                                            {[this](const std::string& line, bool) { request(line); },
-                                             [&](const std::string& line) { lend(line, io.in_process); },
-                                             [this] { enc_back(); }, [this] { return cache && cache->write_ahead(); }});
+        lamina::program::ServeLines lines;
+        lines.request = [this](const std::string& line, bool) { request(line); };
+        lines.lend = [&](const std::string& line) { lend(line, io.in_process); };
+        lines.unlend = [this] { enc_back(); };
+        lines.idle = [this] { return cache && cache->write_ahead(); };
+        if (slots.on()) {
+            lines.turn = [this] { return slot_turn(); };
+            lines.stop = [this](int b) { slots.stop(b); };
+        }
+        return lamina::program::serve_lines(input, lines);
     }
 };
 
@@ -488,6 +655,7 @@ struct Args {
     int64_t max_ctx = 8192;
     int threads = 0;
     bool serve = false;
+    int sessions = 1;   // --batch: the batch slots', each with a session
     double expert_vram = -1;
     std::string profile, profile_save;
     double save_every = 1.0;
@@ -529,6 +697,7 @@ int parse_args(int argc, char** argv, Args& o) {
         else if (o.gen.parse(a, next)) {
         } else if (a == "--cpu-threads" || a == "--pool-workers") o.threads = std::atoi(next());
         else if (a == "--serve") o.serve = true;
+        else if (a == "--batch" || a == "--slots") o.sessions = lamina::core::session_count(next());
         else if (a == "--expert-vram") o.expert_vram = std::atof(next());
         else if (a == "--expert-profile") o.profile = next();
         else if (a == "--expert-profile-save") o.profile_save = next();
@@ -643,15 +812,13 @@ int configure(Engine& E, Model& m, const Args& o) {
     E.adapt = o.adapt;
     if (!o.adapt) E.move_at_start = E.move_budget = 0;
     E.tier_doorbell = o.tier_doorbell;
-    if (o.lookup > 0)
-        E.sfx = std::make_unique<lamina::spec::SuffixDrafter>(
-            lamina::spec::SuffixDrafter::for_context(o.lookup, o.max_ctx));
     E.vision = o.vision || !o.gen.emb.empty();
     if (E.vision && m.image_pad < 0) {
         std::fprintf(stderr,
                      "lamina: the model's vocabulary has no image pad token, so --vision has no cells to fill\n");
         return 2;
     }
+    E.make_sessions(o.serve ? o.sessions : 1);
     E.init(m, o.max_ctx, o.threads);
     E.snap_every = o.copt.every;
     return 0;

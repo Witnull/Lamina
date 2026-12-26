@@ -295,7 +295,7 @@ const std::vector<OptionHelp>& engine_options() {
         {"--vision", "", C, "--serve takes pictures too, the image encoder's rows beside a request's tokens"},
         {"--batch", "N", 0,
          "N sessions at once (--slots; lamina's parallel): Qwen3.6 and Qwen3.8-27B decode them together on one GPU, "
-         "Gemma 4 and Mistral 5 Nano in turns, each with its drafts"},
+         "Gemma 4, Mistral 5 Nano and Hy4-flash in turns, each with its drafts"},
         {"--tail-role-token", "ID", 0,
          "Flash-Next, Qwen3.6 and Qwen3.8-27B: a turn of this role right before the last one stays out of its "
          "checkpoint (lamina's effort_position end; default -1: off)"},

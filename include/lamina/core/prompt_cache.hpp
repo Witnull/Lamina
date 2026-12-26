@@ -132,6 +132,13 @@ public:
     void append(int s, int64_t token);
     /// Session `s`'s conversation is not continued: its state is no longer what its tokens say.
     void drop(int s);
+    /// An engine short of room for the selected session's cells: of the other sessions that hold some (session_holds)
+    /// but those in `kept` (bit s: session s; the ones that decode), the one with the shortest conversation is emptied,
+    /// the conversation parked where the park takes it.  False: there is none.  Not within begin(), which does it for
+    /// a conversation that comes back.
+    bool empty_idle(uint64_t kept);
+    /// Room for `cells` cells in the selected session after begin(): ensure_kv, idle sessions emptied until it has it
+    bool make_room(int64_t cells) { return make_room(cells, busy_); }
     /// Session `s` was used now (a request that decoded in it ended): of sessions that hold as much, a new
     /// conversation takes the one used longest ago.
     void touch(int s);
@@ -249,6 +256,13 @@ protected:
     virtual void kv_take(const uint8_t* host) { (void) host; }
     /// An engine with several sessions: the hooks above act on session `s` from here.
     virtual void session_select(int s) { (void) s; }
+    /// Session `s`'s cells hold memory that another session's could take
+    virtual bool session_holds(int s) const {
+        (void) s;
+        return false;
+    }
+    /// The selected session's conversation is parked or given up: its cells' memory is free for the others'
+    virtual void session_emptied() {}
     /// The first `cells` K/V cells of session `from` into the selected one's (a start lent by a conversation that
     /// stays in its session).
     virtual bool kv_from(int from, int64_t cells) {
@@ -362,6 +376,8 @@ private:
     bool resume(Seq& c, int64_t L, int64_t best, int64_t n_ids);
     /// The session's conversation starts over, empty, with `tag` (its pictures the caller's); 0.
     int64_t restart(uint64_t tag);
+    /// make_room() with the sessions that stay as they are
+    bool make_room(int64_t cells, uint64_t kept);
     /// The session's own conversation gives way to another one: parked whole where the park takes it, then empty.
     void vacate();
     /// The same for the first `cells` cells of `next`, parked in RAM: they may come in as the session's own leave.
@@ -462,6 +478,7 @@ private:
     std::unique_ptr<DiskTier> disk_;
     std::vector<Seq> lives_;   // each session's conversation
     int cur_ = 0;              // the session of the last begin()
+    uint64_t busy_ = 0;        // the sessions that decoded then
     ConversationCache parked_;
     std::vector<void*> idle_pinned_, idle_pageable_;
     int pinned_ = 0;                 // pinned buffers made

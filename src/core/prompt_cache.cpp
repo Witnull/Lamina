@@ -895,6 +895,7 @@ int64_t SequenceCache::begin_from(const std::vector<int64_t>& ids, const std::ve
     drop_prepared();
     trim();
     incoming_ = {};
+    busy_ = busy;
     // (a conversation of another tag holds another state for the same tokens: it is not continued)
     Start st;
     if (enabled()) st = choose_start(lives_, busy, parked_.entries(), ids, imgs, tag, whole_prompt, free_rewind);
@@ -928,6 +929,27 @@ void SequenceCache::vacate() {
     release(live(), 0);
     drop_file_of(live());   // (where it was not parked with it)
     live().tokens.clear();
+}
+
+bool SequenceCache::empty_idle(uint64_t kept) {
+    const int here = cur_;
+    int out = -1;
+    for (int s = 0; s < (int) lives_.size(); ++s)
+        if (s != here && (kept >> s & 1) == 0 && session_holds(s) &&
+            (out < 0 || lives_[(size_t) s].tokens.size() < lives_[(size_t) out].tokens.size()))
+            out = s;
+    if (out < 0) return false;
+    use(out);
+    vacate();
+    session_emptied();
+    use(here);
+    return true;
+}
+
+bool SequenceCache::make_room(int64_t cells, uint64_t kept) {
+    while (ensure_kv && !ensure_kv(cells))
+        if (!empty_idle(kept)) return false;
+    return true;
 }
 
 void SequenceCache::vacate_for(const Seq& next, int64_t cells) {
@@ -980,6 +1002,7 @@ int64_t SequenceCache::start_borrow_session(const Start& st, const std::vector<I
     Seq& lender = lives_[(size_t) st.from];
     touch(st.from);   // (the lender's stamp before the session's)
     use(st.session);
+    make_room(best, busy_ | (uint64_t) 1 << st.from);
     vacate();
     const Ckpt* const ck = load_ckpt(lender, best) ? lender.find(best) : nullptr;
     if (ck == nullptr || !kv_from(st.from, best) || !state_load(best, ck->host)) return restart(tag);
@@ -991,12 +1014,15 @@ int64_t SequenceCache::start_borrow_session(const Start& st, const std::vector<I
 // reorders the park, where its pin finds it again.
 int64_t SequenceCache::start_borrow_parked(const Start& st, const std::vector<ImgKey>& imgs, uint64_t tag) {
     const int64_t best = st.cells;
-    Seq& lender = parked_.entries()[(size_t) st.from];
-    lender.pin = best;
+    const auto pinned = [&] {
+        return std::find_if(parked_.entries().begin(), parked_.entries().end(),
+                            [](const Seq& s) { return s.pin >= 0; });
+    };
+    parked_.entries()[(size_t) st.from].pin = best;
     use(st.session);
-    vacate_for(lender, best);
-    auto donor =
-        std::find_if(parked_.entries().begin(), parked_.entries().end(), [](const Seq& s) { return s.pin >= 0; });
+    make_room(best, busy_);
+    vacate_for(*pinned(), best);
+    const auto donor = pinned();
     if (donor == parked_.entries().end()) return restart(tag);
     const auto t0 = Clock::now();
     const bool ok = restore(*donor, best, true, true, false);
@@ -1018,8 +1044,10 @@ int64_t SequenceCache::start_take(const Start& st, const std::vector<ImgKey>& im
     const int64_t best = st.cells;
     const bool whole = best >= parked_.entries()[(size_t) st.from].ckpts.back().pos;
     Seq chosen = parked_.take((size_t) st.from);
+    const int64_t cells = whole ? chosen.kv_cells : best;
     use(st.session);
-    vacate_for(chosen, whole ? chosen.kv_cells : best);
+    make_room(cells, busy_);
+    vacate_for(chosen, cells);
     const bool from_ram = chosen.kv != nullptr;   // (with a file written ahead, which it keeps)
     if (from_ram) kv_take(chosen.kv.get());
     const auto t0 = Clock::now();

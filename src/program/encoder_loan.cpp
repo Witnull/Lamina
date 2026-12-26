@@ -62,7 +62,7 @@ void EncoderLoan::back() {
 
 void EncoderLoan::answer_unlend() {
     back();
-    serve_print("%.*s\n", (int) proto::kUnlent.size(), proto::kUnlent.data());
+    print_unlent();
 }
 
 void EncoderLoan::poll(ServeInput& in) {
@@ -82,13 +82,12 @@ void EncoderLoan::poll(ServeInput& in) {
     }
 }
 
-void EncoderLoan::await(ServeInput& in, const std::function<bool()>& window) {
-    if (!out()) return;
+bool await_unlend(ServeInput& in, const std::function<bool()>& window) {
+    constexpr int kPollMs = 20;
     const auto t0 = std::chrono::steady_clock::now();
-    bool taken = false;
-    while (out()) {
-        const bool ran = !part_.out() && window();
-        bool back_now = false;
+    bool came = false, over = false;
+    while (!came && !over) {
+        const bool ran = window();
         in.locked([&](auto& q) {
             const auto find = [&] {
                 return std::find_if(q.lines.begin(), q.lines.end(),
@@ -99,16 +98,20 @@ void EncoderLoan::await(ServeInput& in, const std::function<bool()>& window) {
                 q.wait_for(std::chrono::milliseconds(kPollMs));
                 it = find();
             }
-            if (it != q.lines.end()) {
-                q.lines.erase(it);
-                back_now = true;
-            } else taken = q.eof || core::ms_since(t0) > kWaitMs;
+            came = it != q.lines.end();
+            if (came) q.lines.erase(it);
+            else over = q.eof || core::ms_since(t0) > kLoanWaitMs;
         });
-        if (back_now) answer_unlend();
-        else if (taken) back();
     }
     std::fprintf(stderr, "lamina serve: the engine waited %.0f ms for the image encoder's loan%s\n", core::ms_since(t0),
-                 taken ? ", which did not come back: taken back" : "");
+                 came ? "" : ", which did not come back: taken back");
+    return came;
+}
+
+void EncoderLoan::await(ServeInput& in, const std::function<bool()>& window) {
+    if (!out()) return;
+    if (await_unlend(in, [&] { return !part_.out() && window(); })) answer_unlend();
+    else back();
 }
 
 }   // namespace lamina::program

@@ -129,8 +129,9 @@ void Engine::init(Model& model, int64_t max_ctx, int threads) {
     const size_t kv_bytes = make_caches();
     attention_smem();
     drafter_buffers();
-    std::fprintf(stderr, "lamina: %lld cells of context: K/V (%s) and pooled keys %.2f GiB%s\n", (long long) ctx,
-                 kv_q8 ? "q8_0" : "fp16", (double) kv_bytes / (double) (1ull << 30),
+    std::fprintf(stderr, "lamina: %lld cells of context%s: K/V (%s) and pooled keys %.2f GiB%s\n", (long long) ctx,
+                 lamina::core::sessions_note(n_sessions()).c_str(), kv_q8 ? "q8_0" : "fp16",
+                 (double) kv_bytes / (double) (1ull << 30),
                  elastic ? ", mapped as the context grows (the main GPU's expert slots give way)" : "");
     pool = std::make_unique<C::ExpertPool>(threads);
     std::string err;
@@ -233,12 +234,6 @@ void Engine::make_buffers() {
         img_slot_d = dalloc<int32_t>(T);
         h_img = halloc<float>(T * N);
         h_slot = halloc<int32_t>(T);
-        mrope_d = dalloc<int32_t>((size_t) ctx * 3);
-        mr.s1 = (int) g.mrope[1];
-        mr.s2 = (int) g.mrope[2];
-        mrope_identity = false;
-        mrope_set(nullptr);
-        mr.tab = mrope_d;
     }
     for (size_t li = 0; li < m->layers.size(); ++li)
         if (!m->layers[li].dense) moe_layers.push_back((int) li);
@@ -259,17 +254,30 @@ void Engine::make_buffers() {
 }
 
 size_t Engine::make_caches() {
-    const auto& g = m->g;
-    const size_t idd = (size_t) g.idx_dim;
-    // the caches: the window layers' rings; the sparse layers' cells and pooled keys for the whole context, or
-    // (grown) address ranges for it that ensure() maps as the positions come
     elastic = elastic && lamina::core::vmm_available();
     cl.assign(m->layers.begin(), m->layers.end());
     if (m->has_mtp) cl.push_back(std::ref(m->mtp));
-    size_t kv_bytes = 0;
     for (Layer& l : cl) {
         l.kv_cells = l.swa ? ring : ctx;
         l.kv_q8 = kv_q8 && !l.swa;   // the window layers' rings stay halves (512 cells each)
+    }
+    size_t kv_bytes = 0;
+    each_session([&](int) {
+        layer_cells.resize(cl.size());
+        kv_bytes += session_caches();
+        session_drafter();
+    });
+    if (elastic) ensure(std::min<int64_t>(ctx, kKvStep));   // (the other sessions' at their first request)
+    return kv_bytes;
+}
+
+size_t Engine::session_caches() {
+    const auto& g = m->g;
+    const size_t idd = (size_t) g.idx_dim;
+    // the window layers' rings; the sparse layers' cells and pooled keys for the whole context, or (grown) address
+    // ranges for it that ensure() maps as the positions come
+    size_t kv_bytes = 0;
+    for (Layer& l : cl) {
         const size_t kb = (size_t) l.kv_cells * l.kv_row(), pb = (size_t) (ctx / g.idx_pool) * idd * 4;
         if (!l.swa && elastic) {
             l.kv_vm = std::make_shared<lamina::core::VmmRange>();
@@ -287,8 +295,46 @@ size_t Engine::make_caches() {
         kv_bytes += kb + (l.has_idx ? pb : 0);
         if (l.has_idx) l.tail = dalloc<float>((size_t) kTail * 2 * idd);
     }
-    if (elastic) ensure(std::min<int64_t>(ctx, kKvStep));
+    if (vision) {
+        mrope_d = dalloc<int32_t>((size_t) ctx * 3);
+        mr.s1 = (int) g.mrope[1];
+        mr.s2 = (int) g.mrope[2];
+        mrope_identity = false;
+        mrope_set(nullptr);
+        mr.tab = mrope_d;
+    }
     return kv_bytes;
+}
+
+void Engine::session_drafter() {
+    const size_t N = (size_t) m->g.n_embd;
+    if (m->dfly.on) {
+        const size_t rows = m->dfly.layers.size() * (size_t) kMaxT;
+        snap_cells = dalloc<int32_t>(rows * (size_t) m->g.idx_top_k);
+        snap_n = dalloc<int32_t>(rows);
+    }
+    if (m->has_mtp || m->dfly.on) {
+        hring = dalloc<float>((size_t) kHRing * N);
+        CK(cudaMemset(hring, 0, (size_t) kHRing * N * 4));
+    }
+    if (lookup_min > 0)
+        sfx = std::make_unique<lamina::spec::SuffixDrafter>(lamina::spec::SuffixDrafter::for_context(lookup_min, ctx));
+}
+
+void Engine::swap_cells() {
+    for (size_t i = 0; i < layer_cells.size(); ++i) std::swap(static_cast<LayerCells&>(cl[i].get()), layer_cells[i]);
+}
+
+void Engine::bind_dfly() {
+    for (size_t i = 0; i < m->dfly.layers.size(); ++i) m->dfly.layers[i].kv = m->layers[(size_t) m->dfly.target[i]].kv;
+}
+
+void Engine::select(int s) {
+    if (s == session) return;
+    swap_cells();
+    lamina::core::Sessions<Engine, Session, CardSession>::select(s);
+    swap_cells();
+    bind_dfly();
 }
 
 void Engine::drafter_buffers() {
@@ -297,8 +343,6 @@ void Engine::drafter_buffers() {
     const size_t q81 = kQ8_1Bytes;
     if (m->dfly.on) {
         const size_t nl = m->dfly.layers.size(), W = (size_t) m->dfly.width;
-        snap_cells = dalloc<int32_t>(nl * T * (size_t) g.idx_top_k);
-        snap_n = dalloc<int32_t>(nl * T);
         dfly_cells = dalloc<int32_t>(nl * W * (size_t) dfly_ld);
         dfly_n = dalloc<int32_t>(nl * W);
         dfly_h = dalloc<float>(W * N);
@@ -312,16 +356,12 @@ void Engine::drafter_buffers() {
         dfly_ring = dalloc<float>(N);
         for (size_t i = 0; i < nl; ++i) {   // the K/V of its trunk layer; its cells from the block's pass
             Layer& d = m->dfly.layers[i];
-            d.kv = m->layers[(size_t) m->dfly.target[i]].kv;
             d.kv_q8 = m->layers[(size_t) m->dfly.target[i]].kv_q8;
             d.ext_cells = dfly_cells + i * W * (size_t) dfly_ld;
             d.ext_n = dfly_n + i * W;
             d.ext_ld = dfly_ld;
         }
-    }
-    if (m->has_mtp || m->dfly.on) {
-        hring = dalloc<float>((size_t) kHRing * N);
-        CK(cudaMemset(hring, 0, (size_t) kHRing * N * 4));
+        bind_dfly();
     }
     if (drafts_on) {
         draft_head.make({GgmlType::BF16, (int) N, g.n_vocab, m->head}, st);
@@ -357,6 +397,17 @@ Engine::~Engine() {   // (the ranges free their own chunks with the model)
     spare.release_all();
 }
 
+namespace {
+/// Layer l's slots' range on GPU gi, null where they cannot lend
+lamina::core::VmmRange* slot_vm(const Layer& l, int gi) {
+    return l.held.size() > (size_t) gi ? l.held[(size_t) gi].vm.get() : nullptr;
+}
+}   // namespace
+
+int64_t Engine::kv_steps(int64_t cells) const {
+    return std::min<int64_t>(ctx, (cells + kKvStep - 1) / kKvStep * kKvStep);
+}
+
 int64_t Engine::kv_need(int64_t cells) const {
     const uint64_t G = lamina::core::vmm_granularity();
     int64_t n = 0;
@@ -370,9 +421,21 @@ int64_t Engine::kv_need(int64_t cells) const {
     return n;
 }
 
+bool Engine::room(int64_t cells) const {
+    if (cells > ctx) return false;
+    if (!elastic || cells <= kv_mapped) return true;
+    size_t fr = 0, tot = 0;
+    CK(lamina::core::device_mem_info(&fr, &tot));
+    int64_t have = spare.room(fr, kReserve);
+    for (const Layer& l : m->layers)
+        if (const auto* vm = slot_vm(l, 0))
+            for (int64_t c = 0; c < vm->chunks(); ++c) have += vm->mapped(c) ? 1 : 0;
+    return kv_need(kv_steps(cells)) <= have;
+}
+
 void Engine::ensure(int64_t cells) {
     if (!elastic || cells <= kv_mapped) return;
-    const int64_t target = std::min<int64_t>(ctx, (cells + kKvStep - 1) / kKvStep * kKvStep);
+    const int64_t target = kv_steps(cells);
     const int64_t need = kv_need(target);
     CK(cudaStreamSynchronize(st));
     const uint64_t G = lamina::core::vmm_granularity();
@@ -395,13 +458,6 @@ void Engine::ensure(int64_t cells) {
     }
     kv_mapped = target;
 }
-
-namespace {
-/// Layer l's slots' range on GPU gi, null where they cannot lend
-lamina::core::VmmRange* slot_vm(const Layer& l, int gi) {
-    return l.held.size() > (size_t) gi ? l.held[(size_t) gi].vm.get() : nullptr;
-}
-}   // namespace
 
 void Engine::shrink_slots(int gi, int64_t chunks) {
     if (gpus.empty() || gpus[(size_t) gi].S <= 0) {
@@ -595,23 +651,28 @@ void Engine::slots_back(int gi) {
     if (s2 > gp.S) grow_slots(gi, s2);
 }
 
-void Engine::relax() {
-    if (!elastic || gpus.empty()) return;
-    const uint64_t G = lamina::core::vmm_granularity();
-    const int64_t target = std::min<int64_t>(ctx, (pos() + 2 * kKvStep + kKvStep - 1) / kKvStep * kKvStep);
-    if (kv_mapped <= target || gpus[0].S >= gpus[0].s_max) return;
+void Engine::unmap_cells(int64_t cells) {
+    if (!elastic || kv_mapped <= cells) return;
     {
         const lamina::core::WarmUp::Pause wp(&warm);
         CK(cudaDeviceSynchronize());
     }
+    const uint64_t G = lamina::core::vmm_granularity();
     for (Layer& l : cl) {
         if (!l.kv_vm) continue;
-        const int64_t kc = (int64_t) (((uint64_t) target * l.kv_row() + G - 1) / G);
-        const int64_t pc = (int64_t) (((uint64_t) (target / m->g.idx_pool) * (uint64_t) m->g.idx_dim * 4 + G - 1) / G);
+        const int64_t kc = (int64_t) (((uint64_t) cells * l.kv_row() + G - 1) / G);
+        const int64_t pc = (int64_t) (((uint64_t) (cells / m->g.idx_pool) * (uint64_t) m->g.idx_dim * 4 + G - 1) / G);
         spare.unmap_from(*l.kv_vm, kc, l.kv_vm->chunks());
         spare.unmap_from(*l.pooled_vm, pc, l.pooled_vm->chunks());
     }
-    kv_mapped = target;
+    kv_mapped = cells;
+}
+
+void Engine::relax() {
+    if (!elastic || gpus.empty()) return;
+    const int64_t target = kv_steps(pos() + 2 * kKvStep);
+    if (kv_mapped <= target || gpus[0].S >= gpus[0].s_max) return;
+    unmap_cells(target);
     // the slots back while the spare chunks cover a whole slot more in every layer
     const int S = gpus[0].S;
     int s2 = S;

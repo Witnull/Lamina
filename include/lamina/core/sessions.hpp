@@ -1,14 +1,19 @@
-// include/lamina/core/sessions.hpp - an engine's sessions, for the paths whose batch slots decode in turns (Gemma 4,
-// NemoChonk): what a conversation keeps, a set a session, the selected one's in the engine itself (its methods read it
-// as their own), the others' in their slots.  With lamina/core/split_cards.hpp, whose cards each hold a part.
+// include/lamina/core/sessions.hpp - an engine's sessions, for the paths whose batch slots decode in turns: what a
+// conversation keeps, a set a session, the selected one's in the engine itself (its methods read it as their own), the
+// others' in their slots.  With lamina/core/split_cards.hpp, whose cards each hold a part.
 #pragma once
 
 #include <algorithm>
+#include <cstdlib>
 #include <string>
 #include <utility>
 #include <vector>
 
 namespace lamina::core {
+
+/// The sessions a count flag's value asks for (--batch, the server's "parallel"), kMostSessions at most
+inline constexpr int kMostSessions = 8;
+inline int session_count(const std::string& n) { return std::clamp(std::atoi(n.c_str()), 1, kMostSessions); }
 
 /// " in each of <n> sessions", for the start's context line ("": one session)
 inline std::string sessions_note(int n) {
@@ -28,7 +33,8 @@ template <class Self, class Session, class CardSession> struct Sessions {
         slots_.resize((size_t) n);
         for (Slot& s : slots_) s.on.resize((size_t) self().n_cards());
     }
-    /// Session `s` into the engine, the selected one's back in its slot (the last card current after)
+    /// Session `s` into the engine, the selected one's back in its slot (the last card current after).  An engine that
+    /// keeps some of it elsewhere hides this with a select of its own.
     void select(int s) {
         if (s == session) return;
         exchange(session);
@@ -37,10 +43,10 @@ template <class Self, class Session, class CardSession> struct Sessions {
     }
     template <class F> void each_session(F f) {
         for (int s = 0; s < n_sessions(); ++s) {
-            select(s);
+            self().select(s);
             f(s);
         }
-        select(0);
+        self().select(0);
     }
     /// Session `s`'s part outside the cards, selected or not
     const Session& session_of(int s) const {

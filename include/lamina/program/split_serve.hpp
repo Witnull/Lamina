@@ -20,6 +20,7 @@
 #include "lamina/core/prompt_cache.hpp"
 #include "lamina/core/ram_experts.hpp"
 #include "lamina/core/run_owned.hpp"
+#include "lamina/core/sessions.hpp"
 #include "lamina/core/state_copy.hpp"
 #include "lamina/core/warm_up.hpp"
 #include "lamina/program/batch_slots.hpp"
@@ -82,8 +83,7 @@ struct SplitArgs {
         else if (a == "--stage-clocks") stage_clocks = clocks_list(next());
         else if (a == "--clocks-hold") clocks_hold = seconds_flag(a, next());
         else if (a == "--warm-ms") warm_ms = std::max(0, std::atoi(next()));
-        else if (a == "--batch" || a == "--slots")
-            sessions = std::clamp(std::atoi(next()), 1, lamina::core::kMostSessions);
+        else if (a == "--batch" || a == "--slots") sessions = lamina::core::session_count(next());
         else if (a == "--park-vram") park_vram = std::atoi(next()) != 0;
         else return parse_ram_flag(ram, a, next);
         return true;
@@ -657,19 +657,6 @@ template <class E> struct SplitServe {
         return true;
     }
 
-    /// Without the cache, the session a request of `ids` takes: of those no slot decodes in, the one whose tokens it
-    /// goes on from, else the one that holds the fewest; -1: none
-    int idle_session(const std::vector<int32_t>& ids, uint64_t busy) const {
-        int best = -1;
-        const auto rank = [&](int s) {
-            const std::vector<int32_t>& held = e.session_of(s).seq;
-            return std::pair<size_t, size_t>(held_extends(held, ids), SIZE_MAX - held.size());
-        };
-        for (int s = 0; s < e.n_sessions(); ++s)
-            if ((busy >> s & 1) == 0 && (best < 0 || rank(s) > rank(best))) best = s;
-        return best;
-    }
-
     /// The session and the cells the request continues from.  False, the ERR line sent: every session decodes in a slot
     bool resume(Request& r) {
         std::vector<int32_t>& ids = r.rq.ids;
@@ -680,7 +667,7 @@ template <class E> struct SplitServe {
             for (const auto& pc : r.ir.pictures) keys.push_back({pc.cell, lamina::core::picture_key(pc.key, pc.n)});
             held = cache->begin(std::vector<int64_t>(ids.begin(), ids.end()), keys, 0, busy, &r.session);
         } else {
-            r.session = idle_session(ids, busy);
+            r.session = idle_session(e, ids, busy);
             held = r.session;   // (-1: none)
         }
         if (held < 0) {

@@ -132,6 +132,8 @@ std::string lend_refusal(const std::string& line, bool in_process, bool out, lon
 /// A loan's answer: "LENT <address> <bytes> <a> <b>[ <words>]" (the path's counts: kLent's), or a refusal's ERR
 void print_lent(const void* base, unsigned long long bytes, long long a, long long b, const std::string& words = {});
 void print_no_loan(const std::string& why);
+/// UNLEND's answer
+void print_unlent();
 
 /// A serve loop's lines, each as it comes: GEN and GENI to request(line, geni), LEND to lend(line), UNLEND to unlend()
 /// (where set) and its UNLENT, QUIT the input's end (the lines behind it dropped), another line an ERR; idle() while
