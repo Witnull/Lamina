@@ -1289,7 +1289,7 @@ cudaGraphExec_t Verifier::shared_graph(const std::vector<WindowShare>& of, std::
         name += (rows.empty() ? "" : "+") + std::to_string(s.rows);
         rows.push_back(s.rows);
     }
-    GraphExec& x = joined_->window_of(rows);
+    GraphExec& x = joined_->windows.of(rows);
     if (x != nullptr) return x;
     const int T = of.back().first + of.back().rows;
     if (!capture_graph(

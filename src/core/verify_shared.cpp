@@ -63,15 +63,6 @@ bool Verifier::Shared::init(const ModelGeometry& g, const SessionState& ss, cons
     return true;
 }
 
-GraphExec& Verifier::Shared::window_of(const std::vector<int>& rows) {
-    if (windows.find(rows) == windows.end() && windows.size() >= kGraphs)
-        windows.erase(std::min_element(windows.begin(), windows.end(),
-                                       [](const auto& a, const auto& b) { return a.second.used < b.second.used; }));
-    Window& w = windows[rows];
-    w.used = ++runs;
-    return w.graph;
-}
-
 void* Verifier::Shared::copy_of(int first, const void* dev) const {
     for (const Small& p : small_)
         if (p.dev == dev) return copies_.as<uint8_t>() + (uint64_t) first * copy_bytes_ + p.at;

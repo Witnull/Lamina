@@ -7,6 +7,7 @@
 // bytes, are read where the bank keeps them.
 #pragma once
 
+#include "lamina/core/last_used.hpp"
 #include "lamina/core/layer.hpp"
 #include "lamina/core/session_bank.hpp"
 #include "lamina/core/verify.hpp"
@@ -14,7 +15,6 @@
 #include "lamina/kernels/verify_kernels.hpp"
 
 #include <cstdint>
-#include <map>
 #include <string>
 #include <vector>
 
@@ -42,17 +42,10 @@ struct Verifier::Shared {
                 words(first) + kPlace};
     }
 
-    /// The windows' graphs by the shares' numbers of rows, the kGraphs used last: a graph takes about 16 MiB of VRAM
-    /// and less than half a window's time to capture, and a few numbers of rows make up most windows
+    /// The windows' graphs by the shares' numbers of rows (null: to be captured).  A graph takes about 16 MiB of VRAM
+    /// and less than half a window's time to capture, and a few numbers of rows make up most windows.
     static constexpr size_t kGraphs = 8;
-    struct Window {
-        GraphExec graph;
-        int64_t used = 0;
-    };
-    std::map<std::vector<int>, Window> windows;
-    int64_t runs = 0;
-    /// The graph for `rows`, null where it has to be captured: the one unused the longest makes room
-    GraphExec& window_of(const std::vector<int>& rows);
+    LastUsed<std::vector<int>, GraphExec> windows{kGraphs};
     std::vector<GraphExec> commits;   // by a share's first row
     std::vector<WindowShare> last;    // the last window's shares
 

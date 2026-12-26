@@ -525,12 +525,16 @@ if(LAMINA_ENABLE_CUDA)
   # a sampled request's drafts: the number a position draws with, on the host, and a draft's chance to pass (CPU only)
   add_executable(draft_pass_test tests/core/draft_pass_test.cpp)
   target_include_directories(draft_pass_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  # values of which the ones used last stay, as the shared windows' graphs do (CPU only)
+  add_executable(last_used_test tests/core/last_used_test.cpp)
+  target_include_directories(last_used_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   # Inkling 2's checkpoint marks against the rules they had before the shared glue, over generated conversations
   # (CPU only)
   add_executable(inkling2_marks_test tests/inkling2/checkpoint_marks_test.cpp src/inkling2/inkling2_marks.cpp)
   target_include_directories(inkling2_marks_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   if(LAMINA_BUILD_TESTS)
     add_test(NAME draft_pass_test COMMAND draft_pass_test)
+    add_test(NAME last_used_test COMMAND last_used_test)
     add_test(NAME expert_profile_save_test COMMAND expert_profile_save_test)
     add_test(NAME prompt_cache_spread_test COMMAND prompt_cache_spread_test)
     add_test(NAME conversation_cache_test COMMAND conversation_cache_test)
@@ -1488,7 +1492,7 @@ endif()
 # The tests that need no GPU (nor a CUDA driver): `ctest -L cpu`, what CI runs (.github/workflows/build.yml)
 if(LAMINA_BUILD_TESTS)
   foreach(_t suffix_drafter_test accept_drafts_test gpu_cards_test bf16_bits_test prompt_plan_test chat_marks_test tool_args_test block_form_test
- qwen_form_test gemma4_form_test mistral_form_test output_parser_test jsonschema_suite pool_test pool_stress pool_placement iq_avx2_parity q8k_quant_parity draft_pass_test
+ qwen_form_test gemma4_form_test mistral_form_test output_parser_test jsonschema_suite pool_test pool_stress pool_placement iq_avx2_parity q8k_quant_parity draft_pass_test last_used_test
              adaptive_policy_test adaptive_guard_test transfer_policy_test split_stages_test gemma4_split_test expert_places_test expert_split_test gemma4_pictures_test gemm_plan_test expert_profile_save_test prompt_cache_spread_test prompt_cache_poison_test prompt_cache_room_test prompt_cache_ahead_test conversation_cache_test disk_tier_test
              layout_test gguf_loader_test gpu_select_test boot_cache_test native_dense_test
              control_vector_test hy4_file_check_test hy4_entry_plan_test engram_reads_test inkling2_file_check_test qwen35_file_check_test gemma4_file_check_test nemochonk_file_check_test mtp_tensors_test inkling2_marks_test model_family_test gguf_reader_test pack_embed_test pack_hadamard_test

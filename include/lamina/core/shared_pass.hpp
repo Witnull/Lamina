@@ -4,13 +4,13 @@
 // serves whichever sessions have rows of these numbers.
 #pragma once
 
+#include "lamina/core/last_used.hpp"
 #include "lamina/core/run_owned.hpp"
 #include "lamina/core/session_rows.hpp"
 #include "lamina/core/token_stage.hpp"
 
 #include <algorithm>
 #include <cstdint>
-#include <map>
 #include <utility>
 #include <vector>
 
@@ -64,14 +64,15 @@ public:
         return out;
     }
     /// The graph of a pass with the sessions' rows of this one (`variant`: what else its kernels depend on)
-    cudaGraphExec_t& graph(int variant = 0) { return graphs_[{variant, rows_}]; }
+    cudaGraphExec_t& graph(int variant = 0) { return graphs_.of({variant, rows_}, graph_drop); }
 
 private:
     std::vector<int> rows_;   // each session's
     int64_t cells_ = 0;
     int32_t* words_ = nullptr;   // the sessions' number, then each one's position and its number
     TokenStage stage_;
-    std::map<std::pair<int, std::vector<int>>, cudaGraphExec_t> graphs_;
+    static constexpr size_t kGraphs = 24;   // (each takes up to some 10 MiB of VRAM)
+    LastUsed<std::pair<int, std::vector<int>>, cudaGraphExec_t> graphs_{kGraphs};
 };
 
 }   // namespace lamina::core
