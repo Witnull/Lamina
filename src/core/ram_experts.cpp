@@ -580,12 +580,16 @@ void RamExperts::last_uses() {
     }
 }
 
-void RamExperts::kept(int n) {
+void RamExperts::kept(const std::vector<SessionRows>& rows) {
     if (std::none_of(layers_.begin(), layers_.end(), [](const Layer& y) { return y.rows > 0; })) return;
-    for (int r = 0; r < n; ++r) {
-        passed(1, kAnswer);
-        for (Layer& y : layers_)
-            if (!y.drafts && r < y.rows) count(y, r, 1, kAnswer);
+    int n = 0;
+    for (const SessionRows& of : rows) {
+        n += of.rows;
+        for (int r = of.first; r < of.first + of.rows; ++r) {
+            passed(1, kAnswer);
+            for (Layer& y : layers_)
+                if (!y.drafts && r < y.rows) count(y, r, 1, kAnswer);
+        }
     }
     for (Layer& y : layers_) {
         if (y.drafts) count(y, 0, y.rows, kAnswer);

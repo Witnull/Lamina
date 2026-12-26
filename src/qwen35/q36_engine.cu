@@ -426,9 +426,9 @@ void Engine::lora_gemms(const float* xin, int ldx, int n_in, int T, std::initial
     }
 }
 
-void Engine::layer(const Layer& L, size_t li, int T, int64_t p0, const int32_t* dpos, bool graph_mode, bool verify,
-                   const float* wn, float* hout) {
-    if (!L.attn) mixer_gdn(L, li, T, verify);
+void Engine::layer(const Layer& L, size_t li, int T, int64_t p0, const int32_t* dpos, bool graph_mode, const float* wn,
+                   float* hout) {
+    if (!L.attn) mixer_gdn(L, li, T);
     else mixer_attention(L, li, T, p0, dpos, graph_mode);
     add_rms_post(L, T);
     if (!m->moe) {
@@ -456,15 +456,16 @@ void Engine::gdn_rates(const Layer& L, int T, float* al, float* be) {
     k_gdn_gb<<<grid1((int64_t) HV * T), kThreads, 0, st>>>(al, L.dt, L.ssm_a, be, HV, T);
 }
 
-void Engine::mixer_gdn(const Layer& L, size_t li, int T, bool verify) {
+void Engine::mixer_gdn(const Layer& L, size_t li, int T) {
     const auto& g = m->g;
     const int N = (int) g.n_embd;
     const int HK = (int) g.ssm_k_heads, HV = (int) g.ssm_v_heads;
     const int C = (int) g.ssm_conv_channels;
-    float* qkv_b = verify ? v_qkv[li] : qkv;
-    float* hc_b = verify ? v_hc[li] : hc;
-    float* al_b = verify ? v_alpha[li] : alpha;
-    float* be_b = verify ? v_beta[li] : beta;
+    const bool window = in_window();
+    float* qkv_b = window ? v_qkv[li] : qkv;
+    float* hc_b = window ? v_hc[li] : hc;
+    float* al_b = window ? v_alpha[li] : alpha;
+    float* be_b = window ? v_beta[li] : beta;
     prep_in(T);
     il_ready(xq, {&L.qkv, &L.zg}, T);
     constexpr int kInputs = 3;
@@ -476,12 +477,15 @@ void Engine::mixer_gdn(const Layer& L, size_t li, int T, bool verify) {
     });
     lora_site(h, nullptr, N, N, T,
               {{L.qkv.lora, qkv_b, L.qkv.n_out, L.qkv.n_out}, {L.zg.lora, z, L.zg.n_out, L.zg.n_out}});
-    if (rows_mode) {   // batch rows: a slot's rows (one, or a verify window's two) in sequence on its own state
-        k_conv_seq<<<dim3(C / 128, rows_G), 128, 0, st>>>(nullptr, qkv_b, L.conv, hc_b, C, 2 * HK, m->eps, 1, !verify,
-                                                          d_conv_tab + li * n_sess, d_gslot, d_grow0, d_gcnt);
+    if (window) {   // each session's rows in sequence on its own state
+        const int G = (int) groups.size();
+        const int32_t *const of = words(d_rows, kGroupSession), *const first = words(d_rows, kGroupFirst),
+                             *const rows = words(d_rows, kGroupRows);
+        k_conv_seq<<<dim3(C / 128, G), 128, 0, st>>>(nullptr, qkv_b, L.conv, hc_b, C, 2 * HK, m->eps, 1, false,
+                                                     d_conv_tab + li * n_sess, of, first, rows);
         lamina::kernels::fused_gdn_seq(nullptr, hc_b, hc_b + (size_t) HK * 128, hc_b + (size_t) 2 * HK * 128, C, al_b,
-                                       be_b, z, L.ssm_norm, m->eps, gdn_y, HK, HV, 1, !verify, true, st, rows_G,
-                                       d_S_tab + li * n_sess, d_gslot, d_grow0, d_gcnt);
+                                       be_b, z, L.ssm_norm, m->eps, gdn_y, HK, HV, 1, false, true, st, G,
+                                       d_S_tab + li * n_sess, of, first, rows);
     } else {
         // one token, a window or a chunk: the same kernels (every token in one launch each), so a decode step
         // and a verify window compute bitwise the same rows and the MTP's greedy text is the plain greedy text.
@@ -490,24 +494,24 @@ void Engine::mixer_gdn(const Layer& L, size_t li, int T, bool verify) {
         // into a flipped near-tie later; with it the KL is the same, 1.05x / 0.81x the floor, but MTP would
         // not be exact.) a prompt chunk: tiles of kConvTile tokens
         // side by side (tile mode); else one block per head walks the tokens
-        const int tiles = (fast_k && T > kGemmT && !verify) ? (T + kConvTile - 1) / kConvTile : 1;
+        const int tiles = (fast_k && T > kGemmT) ? (T + kConvTile - 1) / kConvTile : 1;
         // the checkpoints inside the chunk: the state after its first `sr` rows goes into the image
         // (snap_row), after each later one's rows out through the ring (`marks`).  The scan walks the tokens
         // one after the other, so it runs in pieces between their rows with the state copied out between two,
         // the same arithmetic as one launch; the conv history there is the last three inputs before the row
         // (the image's taken before k_conv_seq moves the history on, which a row under 3 reads; the ring's rows
         // are 2 or more past it)
-        const int sr = !verify && snap_row > 0 && snap_row < T ? snap_row : 0;
+        const int sr = snap_row > 0 && snap_row < T ? snap_row : 0;
         float* const image = sr ? reinterpret_cast<float*>(snap + snap_at[li]) : nullptr;
         const bool mk = sr > 0 && !marks.empty();
         const size_t cb = (size_t) C * (g.ssm_d_conv - 1), sb = (size_t) HV * g.ssm_state_size * g.ssm_state_size;
         const size_t ZV = (size_t) HV * g.ssm_state_size;   // a row of z / gdn_y
         if (sr) k_conv_hist<<<C / 128, 128, 0, st>>>(conv[li], qkv_b, image, C, sr);
-        k_conv_seq<<<dim3(C / 128, tiles), 128, 0, st>>>(conv[li], qkv_b, L.conv, hc_b, C, 2 * HK, m->eps, T, !verify);
+        k_conv_seq<<<dim3(C / 128, tiles), 128, 0, st>>>(conv[li], qkv_b, L.conv, hc_b, C, 2 * HK, m->eps, T, true);
         // a prompt chunk: the delta rule chunkwise on the tensor cores where a compiled shape has this GDN (the prompt
         // path's recurrence, FP16 products into FP32 sums and state), else column-split; then the norm; a short one,
         // decode, verify windows and commits: the decode kernel (one launch: a window's rows are a decode step's rows)
-        const bool cols = T > kGemmT && !verify;
+        const bool cols = T > kGemmT;
         auto scan = [&](int a, int b) {   // rows [a, b)
             if (cols && gdn_sh >= 0)
                 lamina::prefill::gdn_scan(S[li], hc_b + (size_t) a * C, al_b + (size_t) a * HV, be_b + (size_t) a * HV,
@@ -520,8 +524,8 @@ void Engine::mixer_gdn(const Layer& L, size_t li, int T, bool verify) {
                 const float* const ha = hc_b + (size_t) a * C;   // a row: q | k | v
                 lamina::kernels::fused_gdn_seq(S[li], ha, ha + (size_t) HK * 128, ha + (size_t) 2 * HK * 128, C,
                                                al_b + (size_t) a * HV, be_b + (size_t) a * HV, z + (size_t) a * ZV,
-                                               L.ssm_norm, m->eps, gdn_y + (size_t) a * ZV, HK, HV, b - a, !verify,
-                                               true, st);
+                                               L.ssm_norm, m->eps, gdn_y + (size_t) a * ZV, HK, HV, b - a, true, true,
+                                               st);
             }
         };
         int from = 0;
@@ -557,16 +561,12 @@ void Engine::mixer_attention(const Layer& L, size_t li, int T, int64_t p0, const
                {L.wk.lora, kx, L.wk.n_out, L.wk.n_out},
                {L.wv.lora, vx, L.wv.n_out, L.wv.n_out}});
     RowSel rs;
-    if (rows_mode) {
-        rs.cell = d_rcell;
-        rs.slot = d_rslot;
-        rs.delta = d_rdelta;
-        rs.kc = d_kc_tab + li * n_sess;
-        rs.vc = d_vc_tab + li * n_sess;
-    }
-    k_attn_prep<<<dim3(H + HKV, T), kThreads, 0, st>>>(
-        qg, kx, vx, L.q_norm, L.k_norm, q, gate, rows_mode ? nullptr : kc[li], rows_mode ? nullptr : vc[li], H, HKV, HD,
-        m->n_rot, dpos, ctx, m->rope_base, m->eps, d_delta, mtab_now, rs, m->kv_q8);
+    if (in_window())
+        rs = {words(d_rows, kCell), words(d_rows, kSession), words(d_rows, kDelta), d_kc_tab + li * n_sess,
+              d_vc_tab + li * n_sess};
+    k_attn_prep<<<dim3(H + HKV, T), kThreads, 0, st>>>(qg, kx, vx, L.q_norm, L.k_norm, q, gate, kc[li], vc[li], H, HKV,
+                                                       HD, m->n_rot, dpos, ctx, m->rope_base, m->eps, d_delta, mtab_now,
+                                                       rs, m->kv_q8);
     if (T > kGemmT) {
         // a prompt chunk: flash attention on the tensor cores (q36_attn.cuh), the output gated; at depth each block's
         // cells in the parts that fill the card's waves best, joined after
@@ -586,12 +586,23 @@ void Engine::mixer_attention(const Layer& L, size_t li, int T, int64_t p0, const
     } else {
         // flash-decoding on the tensor cores over kChunkCells chunks (lamina/kernels/fa_dec.cuh): those that hold a
         // cell a row can see (graph mode: the whole context's, past-the-end chunks return at once)
-        const DecCells cells{kc[li], vc[li], ctx, dpos, rs};
         const int nc =
             graph_mode ? n_chunk : (int) std::min<int64_t>(n_chunk, (p0 + T + kChunkCells - 1) / kChunkCells);
-        const int block = (rows_mode ? 1 : T) * (H / HKV);
-        (m->kv_q8 ? attn_dec_for<true>(block) : attn_dec_for<false>(block))(q, cells, T, H, HKV, nc, n_chunk, pacc, pm,
-                                                                            pl, st);
+        const auto decode = [&](int first, int n, int sessions) {   // the rows of sessions with n each, a block theirs
+            const DecCells cells{kc[li], vc[li], ctx, dpos, rs.from(first)};
+            const size_t at = (size_t) first * H, part = at * n_chunk;
+            const int block = n * (H / HKV);
+            (m->kv_q8 ? attn_dec_for<true>(block)
+                      : attn_dec_for<false>(block))(q + at * HD, cells, n * sessions, H, HKV, block, nc, n_chunk,
+                                                    pacc + part * HD, pm + part, pl + part, st);
+        };
+        if (!in_window()) decode(0, T, 1);
+        int first = 0;
+        for (size_t at = 0, same = 0; at < groups.size(); at += same) {
+            for (same = 1; at + same < groups.size() && groups[at + same] == groups[at];) ++same;
+            decode(first, groups[at], (int) same);
+            first += groups[at] * (int) same;
+        }
         k_attn_merge<<<T * H, HD, 0, st>>>(pacc, pm, pl, gate, dpos, H, n_chunk, att, rs);
     }
     mm(L.wo, att, y, T);
@@ -671,11 +682,12 @@ void Engine::dense_ffn(const Layer& L, int T, const float* wn, float* hout) {
     xq_ready = row_end(sy, L.cvec, wn, hout, T);
 }
 
-void Engine::forward(int T, int64_t p0, int heads, bool graph_mode, bool verify) {
+void Engine::forward(int T, int64_t p0, int heads, bool graph_mode) {
     const auto& g = m->g;
     const int N = (int) g.n_embd;
     if (l0 == 0) {
-        K::iq_embed_rows(m->embd_type, m->embd, m->embd_row, m->embd_rows, tok, T, N, x, st);
+        const int32_t* const from = in_window() ? words(d_rows, kToken) : tok;
+        K::iq_embed_rows(m->embd_type, m->embd, m->embd_row, m->embd_rows, from, T, N, x, st);
         if (map_on) K::put_rows<<<T, kThreads, 0, st>>>(x, d_img, d_map, N);   // a picture's cells take its rows
     }
     // the stage's first layer's norm (later layers: from k_moe_out; a later stage: over the residual handed in),
@@ -687,7 +699,7 @@ void Engine::forward(int T, int64_t p0, int heads, bool graph_mode, bool verify)
         // the next layer's norm fused into this one's end; a
         // stage's last layer hands x over (no norm: the next GPU's)
         const float* wn = last ? m->out_norm : l + 1 < l1 ? m->layers[l + 1].attn_norm : nullptr;
-        layer(m->layers[l], l, T, p0, pos0, graph_mode, verify, wn, last ? hmain : h);
+        layer(m->layers[l], l, T, p0, pos0, graph_mode, wn, last ? hmain : h);
     }
     if (heads > 0 && l1 == m->layers.size()) head_rows(hmain + (size_t) (T - heads) * N, heads, logits, pick);
 }
@@ -700,18 +712,20 @@ void Engine::head_rows(const float* hn, int n, float* lg, int32_t* pk) {
     k_argmax<<<dim3(1, n), kThreads, 0, st>>>(lg, kArgBlocks, pk, amv, ami, true);
 }
 
-void Engine::head_draft(const float* hn) {
+void Engine::head_draft(const float* hn, int to, bool wide) {
     const auto& g = m->g;
     const int N = (int) g.n_embd;
     const Mat& hd = m->head;
-    if (draft_wide || vocab.n <= 0) {
-        head_rows(hn, 1, logits_m, pick_m);
-        if (draft_min_p > 0.f) k_pmax<<<1, 1024, 0, st>>>(logits_m, (int) g.n_vocab, p_draft);
+    int32_t* const id = pick_m + to;
+    float* const prob = p_draft + to;
+    if (wide) {
+        head_rows(hn, 1, logits_m, id);
+        if (draft_min_p > 0.f) k_pmax<<<1, 1024, 0, st>>>(logits_m, (int) g.n_vocab, prob);
         return;
     }
     quant(hn, N, 1, q8);
     if (draft_head.on()) {
-        draft_head.pick(hn, q8, pick_m, p_draft, st);
+        draft_head.pick(hn, q8, id, prob, st);
         return;
     }
     Mat sub = hd;   // the head's first vocab.n rows: the matrix is row-major, so they are its first bytes
@@ -721,37 +735,45 @@ void Engine::head_draft(const float* hn) {
     // the special tokens' rows after them (no adapter pairs), a pick there to its token's id
     const int n = vocab.n + (dtail.d != nullptr ? dtail.n_out : 0);
     if (dtail.d != nullptr) apply(dtail, hn, q8, logits_m + vocab.n, 1);
-    k_argmax<<<dim3(kArgBlocks, 1), kThreads, 0, st>>>(logits_m, n, pick_m, amv, ami, false);
-    k_argmax<<<dim3(1, 1), kThreads, 0, st>>>(logits_m, kArgBlocks, pick_m, amv, ami, true);
-    if (dtail.d != nullptr) lamina::kernels::pick_tail(pick_m, vocab.n, draft_ids, st);
-    if (draft_min_p > 0.f) k_pmax<<<1, 1024, 0, st>>>(logits_m, n, p_draft);
+    k_argmax<<<dim3(kArgBlocks, 1), kThreads, 0, st>>>(logits_m, n, id, amv, ami, false);
+    k_argmax<<<dim3(1, 1), kThreads, 0, st>>>(logits_m, kArgBlocks, id, amv, ami, true);
+    if (dtail.d != nullptr) lamina::kernels::pick_tail(id, vocab.n, draft_ids, st);
+    if (draft_min_p > 0.f) k_pmax<<<1, 1024, 0, st>>>(logits_m, n, prob);
 }
 
-void Engine::forward_mtp(int T, int64_t p0, const float* seeds, bool draft, bool graph_mode) {
+void Engine::forward_mtp(int T, int64_t p0, const float* seeds, bool graph_mode) {
     const auto& g = m->g;
     const int N = (int) g.n_embd;
-    K::iq_embed_rows(m->embd_type, m->embd_mtp, m->embd_row, m->embd_rows, tok_m, T, N, y, st);
+    const int32_t* const from = in_window() ? words(d_rows, kToken) : tok_m;
+    K::iq_embed_rows(m->embd_type, m->embd_mtp, m->embd_row, m->embd_rows, from, T, N, y, st);
     if (map_on) K::put_rows<<<T, kThreads, 0, st>>>(y, d_img, d_map, N);
     k_rms_ld<<<T, kThreads, 0, st>>>(y, N, m->mtp_enorm, mtp_cat, 2 * N, N, m->eps);           // [e | ...]
     k_rms_ld<<<T, kThreads, 0, st>>>(seeds, N, m->mtp_hnorm, mtp_cat + N, 2 * N, N, m->eps);   // [... | h]
     mm(m->eh_proj, mtp_cat, x, T);
     lora_site(mtp_cat, nullptr, 2 * N, 2 * N, T, {{m->eh_proj.lora, x, N, N}});
     k_rms_ld<<<T, kThreads, 0, st>>>(x, N, m->mtp.attn_norm, h, N, N, m->eps);
-    layer(m->mtp, m->layers.size(), T, p0, pos0_m, graph_mode, false, m->mtp_shnorm, hmtp);
-    if (draft) head_draft(hmtp + (size_t) (T - 1) * N);
+    layer(m->mtp, m->layers.size(), T, p0, pos0_m, graph_mode, m->mtp_shnorm, hmtp);
 }
 
-void Engine::commit_own(int n_keep) {
+void Engine::commit_part(const std::vector<SessionRows>& rows) {
     const auto& g = m->g;
     const int HK = (int) g.ssm_k_heads, HV = (int) g.ssm_v_heads, C = (int) g.ssm_conv_channels;
-    for (size_t l = l0; l < l1; ++l) {
-        const Layer& L = m->layers[l];
-        if (L.attn) continue;
-        k_conv_seq<<<C / 128, 128, 0, st>>>(conv[l], v_qkv[l], L.conv, hc, C, 2 * HK, m->eps, n_keep, true);
-        lamina::kernels::fused_gdn_seq(S[l], v_hc[l], v_hc[l] + (size_t) HK * 128, v_hc[l] + (size_t) 2 * HK * 128, C,
-                                       v_alpha[l], v_beta[l], z, L.ssm_norm, m->eps, nullptr, HK, HV, n_keep, true,
-                                       true, st);
-    }
+    const int G = (int) rows.size();
+    put_rows(d_kept, kept_stage, {}, rows);
+    const int32_t *const of = words(d_kept, kGroupSession), *const first = words(d_kept, kGroupFirst),
+                         *const n = words(d_kept, kGroupRows);
+    graph_run(graph_of(Graph::commit, {G}), {}, [&] {
+        for (size_t l = l0; l < l1; ++l) {
+            const Layer& L = m->layers[l];
+            if (L.attn) continue;
+            k_conv_seq<<<dim3(C / 128, G), 128, 0, st>>>(nullptr, v_qkv[l], L.conv, hc, C, 2 * HK, m->eps, 1, true,
+                                                         d_conv_tab + l * n_sess, of, first, n);
+            lamina::kernels::fused_gdn_seq(nullptr, v_hc[l], v_hc[l] + (size_t) HK * 128,
+                                           v_hc[l] + (size_t) 2 * HK * 128, C, v_alpha[l], v_beta[l], z, L.ssm_norm,
+                                           m->eps, nullptr, HK, HV, 1, true, true, st, G, d_S_tab + l * n_sess, of,
+                                           first, n);
+        }
+    });
 }
 
 int64_t Engine::process_tokens(const int32_t* toks, int64_t n, const std::function<bool(int64_t)>& on_chunk,
@@ -767,9 +789,8 @@ int64_t Engine::process_tokens(const int32_t* toks, int64_t n, const std::functi
         }
         return c;
     };
-    lora_rows(nullptr, 0);   // the current session's adapters
-    Engine& L = *lst;        // the head, the MTP block and hlast are the last stage's
-    auto g1 = [](Engine& e) -> cudaGraphExec_t& { return e.gs().g1; };
+    sess[(size_t) cur].unread.clear();
+    Engine& L = *lst;   // the head, the MTP block and hlast are the last stage's
     if (n == 1) {
         sync_all();   // the pinned staging is free again
         hpin[0] = toks[0];
@@ -780,7 +801,7 @@ int64_t Engine::process_tokens(const int32_t* toks, int64_t n, const std::functi
         // is in the table, its row a picture's) runs eagerly
         bool eager = false;
         for (Engine* e = this; e != nullptr; e = e->nxt) eager = eager || e->mtab_now || e->map_on;
-        pass(g1, !eager, 1, pos(), 1, false);
+        pass(!eager, 1, pos(), 1);
         pictures_off();
         L.on();
         CK(cudaMemcpyAsync(L.hlast, L.hmain, (size_t) N * 4, cudaMemcpyDeviceToDevice, L.st));
@@ -816,7 +837,7 @@ int64_t Engine::process_tokens(const int32_t* toks, int64_t n, const std::functi
                                        L.st));
                 CK(cudaMemcpyAsync(L.tok_m, toks + i, (size_t) T * 4, cudaMemcpyHostToDevice, L.st));
                 k_set_i32<<<1, 1, 0, L.st>>>(L.pos0_m, (int32_t) pos());
-                L.forward_mtp(T, pos(), L.mtp_seed(), false, false);
+                L.forward_mtp(T, pos(), L.mtp_seed(), false);
             }
             if (timing) CK(cudaEventRecord(L.ev_te, L.st));
             CK(cudaMemcpyAsync(L.hlast, L.hmain + (size_t) (T - 1) * N, (size_t) N * 4, cudaMemcpyDeviceToDevice,
@@ -842,7 +863,7 @@ int64_t Engine::process_tokens(const int32_t* toks, int64_t n, const std::functi
         pictures(pos(), T);
         snap_rows(ck.snap);
         mark_rows(ck.marks);
-        pass(g1, false, T, pos(), i + T == n ? 1 : 0, false);
+        pass(false, T, pos(), i + T == n ? 1 : 0);
         L.on();
         if (m->has_mtp && mtp_d > 0) {
             // seeds: h_{q-1} for each row q: hlast, then this chunk's rows 0 .. T - 2 (in `y`, free here)
@@ -852,7 +873,7 @@ int64_t Engine::process_tokens(const int32_t* toks, int64_t n, const std::functi
                                    L.st));
             CK(cudaMemcpyAsync(L.tok_m, toks + i, (size_t) T * 4, cudaMemcpyHostToDevice, L.st));
             CK(cudaMemcpyAsync(L.pos0_m, L.hpin + 1, 4, cudaMemcpyHostToDevice, L.st));
-            L.forward_mtp(T, pos(), L.mtp_seed(), false, false);
+            L.forward_mtp(T, pos(), L.mtp_seed(), false);
         }
         CK(cudaMemcpyAsync(L.hlast, L.hmain + (size_t) (T - 1) * N, (size_t) N * 4, cudaMemcpyDeviceToDevice, L.st));
         on();
@@ -866,78 +887,6 @@ int64_t Engine::process_tokens(const int32_t* toks, int64_t n, const std::functi
     }
     ram.end_feed();
     return i;
-}
-
-void Engine::commit_rows(const Group* gr, const int* keep, int G) {
-    const auto& g = m->g;
-    const int HK = (int) g.ssm_k_heads, HV = (int) g.ssm_v_heads, C = (int) g.ssm_conv_channels;
-    for (int i = 0; i < G; ++i) hrow[56 + i] = keep[i];   // (hrow's slot / first-row words are the window's, unchanged)
-    CK(cudaMemcpyAsync(d_gcnt, hrow + 56, (size_t) G * 4, cudaMemcpyHostToDevice, st));
-    rows_mode = true;
-    rows_G = G;
-    run_graph_key(2000 + G, {}, [&] {
-        for (size_t l = 0; l < m->layers.size(); ++l) {
-            const Layer& L = m->layers[l];
-            if (L.attn) continue;
-            k_conv_seq<<<dim3(C / 128, G), 128, 0, st>>>(nullptr, v_qkv[l], L.conv, hc, C, 2 * HK, m->eps, 1, true,
-                                                         d_conv_tab + l * n_sess, d_gslot, d_grow0, d_gcnt);
-            lamina::kernels::fused_gdn_seq(nullptr, v_hc[l], v_hc[l] + (size_t) HK * 128,
-                                           v_hc[l] + (size_t) 2 * HK * 128, C, v_alpha[l], v_beta[l], z, L.ssm_norm,
-                                           m->eps, nullptr, HK, HV, 1, true, true, st, G, d_S_tab + l * n_sess, d_gslot,
-                                           d_grow0, d_gcnt);
-        }
-    });
-    rows_mode = false;
-    CK(cudaStreamSynchronize(st));
-    for (int i = 0; i < G; ++i) sess[(size_t) gr[i].slot].pos += keep[i];
-}
-
-void Engine::mtp_rows(const MtpRow* rows, int T) {
-    const auto& g = m->g;
-    const int N = (int) g.n_embd;
-    if (!logits_mr) {
-        logits_mr = dzero<float>((size_t) kVerify * g.n_vocab);
-        pick_mr = dzero<int32_t>(kVerify);
-    }
-    CK(cudaStreamSynchronize(st));
-    int64_t pmax = 0;
-    int row_sess[kVerify];
-    for (int r = 0; r < T; ++r) row_sess[r] = rows[r].slot;
-    lora_rows(row_sess, T);
-    for (int r = 0; r < T; ++r) {
-        hrow[r] = rows[r].tok;
-        hrow[8 + r] = (int32_t) rows[r].cell;
-        hrow[16 + r] = rows[r].slot;
-        hrow[24 + r] = sess[(size_t) rows[r].slot].rdelta;
-        pmax = std::max<int64_t>(pmax, rows[r].cell);
-        CK(cudaMemcpyAsync(mtp_seed() + (size_t) r * N, rows[r].seed, (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
-    }
-    CK(cudaMemcpyAsync(tok_m, hrow, (size_t) T * 4, cudaMemcpyHostToDevice, st));
-    CK(cudaMemcpyAsync(d_rcell, hrow + 8, (size_t) T * 4, cudaMemcpyHostToDevice, st));
-    CK(cudaMemcpyAsync(d_rslot, hrow + 16, (size_t) T * 4, cudaMemcpyHostToDevice, st));
-    CK(cudaMemcpyAsync(d_rdelta, hrow + 24, (size_t) T * 4, cudaMemcpyHostToDevice, st));
-    mtab_now = nullptr;
-    map_on = false;
-    rows_mode = true;
-    rows_G = T;
-    auto body = [&] {
-        K::iq_embed_rows(m->embd_type, m->embd, m->embd_row, m->embd_rows, tok_m, T, N, y, st);
-        k_rms_ld<<<T, kThreads, 0, st>>>(y, N, m->mtp_enorm, mtp_cat, 2 * N, N, m->eps);                // [e | ...]
-        k_rms_ld<<<T, kThreads, 0, st>>>(mtp_seed(), N, m->mtp_hnorm, mtp_cat + N, 2 * N, N, m->eps);   // [... | h]
-        mm(m->eh_proj, mtp_cat, x, T);
-        lora_site(mtp_cat, nullptr, 2 * N, 2 * N, T, {{m->eh_proj.lora, x, N, N}});
-        k_rms_ld<<<T, kThreads, 0, st>>>(x, N, m->mtp.attn_norm, h, N, N, m->eps);
-        layer(m->mtp, m->layers.size(), T, pmax, pos0_m, use_graph, false, m->mtp_shnorm, hmtp);
-        mm(m->head, hmtp, logits_mr, T);
-        lora_site(hmtp, nullptr, N, N, T, {{m->head.lora, logits_mr, (int) g.n_vocab, (int) g.n_vocab}});
-        k_argmax<<<dim3(kArgBlocks, T), kThreads, 0, st>>>(logits_mr, (int) g.n_vocab, pick_mr, amv, ami, false);
-        k_argmax<<<dim3(1, T), kThreads, 0, st>>>(logits_mr, kArgBlocks, pick_mr, amv, ami, true);
-    };
-    run_graph_key(3000 + T, mtp_layer(T), body);
-    rows_mode = false;
-    CK(cudaMemcpyAsync(hrow + 32, pick_mr, (size_t) T * 4, cudaMemcpyDeviceToHost, st));
-    CK(cudaStreamSynchronize(st));
-    for (int r = 0; r < T; ++r) mtp_pick[r] = hrow[32 + r];
 }
 
 bool Engine::snap_send(uint8_t* host, int row, bool pinned, bool end) {

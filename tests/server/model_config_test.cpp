@@ -179,13 +179,13 @@ int main() {
     }
     {   // engine args read as the engine reads them (EngineArgs)
         const lamina::EngineArgs ea({"--native", "a.gguf", "--no-mtp", "--kv", "q8_0", "--slots", "2", "--gpu", "0",
-                                     "--gpu", "1:layers=6-17", "--native", "b.gguf", "--batch-mtp", "--x",
-                                     "--max-context", "--weird"});
+                                     "--gpu", "1:layers=6-17", "--native", "b.gguf", "--vision", "--x", "--max-context",
+                                     "--weird"});
         CHECK(ea.value("--native") == "b.gguf" && ea.value_of({"--batch", "--slots"}) == "2");
         CHECK(ea.has("--no-mtp") && ea.value("--no-mtp") == "");
         CHECK(ea.value("--kv") == "q8_0" && ea.value("--slots") == "2");   // (--slots: no option the table lists)
         CHECK((ea.values("--gpu") == std::vector<std::string>{"0", "1:layers=6-17"}));
-        CHECK(ea.has("--batch-mtp") && ea.has("--x"));   // a switch the table lists; an option it does not, alone
+        CHECK(ea.has("--vision") && ea.has("--x"));      // a switch the table lists; an option it does not, alone
         CHECK(ea.value("--max-context") == "--weird");   // the next word, as the engine's parser takes it
         CHECK(!ea.has("--drafter") && !ea.has("a.gguf"));
     }

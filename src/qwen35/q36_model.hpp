@@ -152,6 +152,7 @@ struct LoraSpec {
 
 /// What the command line adds to the model's file
 struct ModelExtras {
+    int sessions = 1;                       // --batch: the conversations whose states the GPUs hold
     std::vector<LoraSpec> loras;            // --lora / --lora-scaled, in their order
     lamina::core::ControlVectorSpec cvec;   // --control-vector*, --cvec-*
 };

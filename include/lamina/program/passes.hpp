@@ -52,6 +52,12 @@ public:
     /// pass's picks, its answers' next windows proposed, those begun, then the pass behind it ended.
     struct Steps {
         std::function<int(Request&, int most, int chain)> propose;   // TurnSlots::next_pass's
+        std::function<void(const std::vector<Request*>&)> draft;     // the drafts of a pass's answers, whose rows
+                                                                     // propose kept (none: it made them)
+        // the rows an answer's windows have use for (Answer::wants).  Where one pass holds every answer's, the answers
+        // wait for it and share it: more rows cost a dense model little beside the weights every pass reads (none:
+        // they never wait)
+        std::function<double(const Request&)> wants;
         std::function<int64_t(int session)> pos;
         std::function<void(const Pass<Request>&)> begin;   // queued up to its last card, behind the passes before it
         std::function<void(const Pass<Request>&)> end;     // its last card's part and its picks queued
@@ -87,19 +93,28 @@ private:
             return std::find(p.answers.begin(), p.answers.end(), r) != p.answers.end();
         });
     }
+    /// The most passes under way for now
+    int most() const {
+        double rows = 0;
+        const int live = slots_.count([&](const Request& r) {
+            if (r.going && steps_.wants) rows += steps_.wants(r);
+            return r.going;
+        });
+        return std::min(live, steps_.wants && rows <= rows_ ? 1 : cards_);
+    }
     /// The windows of the answers in no pass, divided over the passes that are missing
     Passes proposed() {
-        const int live = slots_.count([](const Request& r) { return r.going; });
         std::vector<const Request*> taken;
         const auto waits = [&](const Request& r) {
             return r.going && !in_pass(&r) && std::find(taken.begin(), taken.end(), &r) == taken.end();
         };
         Passes made;
-        for (int missing = std::min(live, cards_) - (int) passes_.size(); missing > 0; --missing) {
+        for (int missing = most() - (int) passes_.size(); missing > 0; --missing) {
             const int share = (slots_.count(waits) + missing - 1) / missing;
             std::vector<Request*> next = slots_.next_pass(rows_, share, steps_.propose, waits);
             if (next.empty()) break;
             taken.insert(taken.end(), next.begin(), next.end());
+            if (steps_.draft) steps_.draft(next);
             made.push_back(joined_pass(std::move(next), steps_.pos));
         }
         return made;

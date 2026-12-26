@@ -99,9 +99,9 @@ __global__ void k_gdn_gb(float* alpha, const float* dt, const float* ssm_a, floa
     beta[i] = sigmoid_expf(beta[i]);
 }
 
-/// Batch rows (several sessions decoded in one window, one token each): row t reads and writes the cache of session
-/// slot[t] at cell[t]; its rotary position is cell[t] + delta[t].  Every field null: one session, the rows are its
-/// consecutive cells *pos0 + t (the prompt, a verify window, a decode step).
+/// A window's rows, of one session or several: row t reads and writes the cache of session slot[t] at cell[t]; its
+/// rotary position is cell[t] + delta[t].  Every field null: the current session's consecutive cells *pos0 + t (the
+/// prompt, a decode step).
 struct RowSel {
     const int32_t* cell = nullptr;    // device [T]
     const int32_t* slot = nullptr;    // device [T]
@@ -109,6 +109,8 @@ struct RowSel {
     __half* const* kc = nullptr;      // device [n_sessions]: this layer's K / V
                                       // base of each session (FP16 or q8_0 rows)
     __half* const* vc = nullptr;
+    /// Those from row `t` on
+    RowSel from(int t) const { return cell == nullptr ? *this : RowSel{cell + t, slot + t, delta + t, kc, vc}; }
 };
 
 static_assert(kKvQ8Row == q36a::kQ8Row, "the prompt attention reads the same rows");
@@ -173,8 +175,8 @@ __global__ void k_attn_prep(const float* qg, const float* kx, const float* vx, c
     }
 }
 
-/// A layer's cells for the decode attention on the tensor cores (lamina/kernels/fa_dec.cuh): token t at *pos0 + t over
-/// the one session's K / V, or (rs) at its own cell of its session's
+/// A layer's cells for the decode attention on the tensor cores (lamina/kernels/fa_dec.cuh): token t of one session's
+/// consecutive rows, at *pos0 + t of the current session's K / V, or (rs) at its cell of its session's
 struct DecCells {
     const __half *kc, *vc;
     int ctx;
@@ -186,23 +188,24 @@ struct DecCells {
     __device__ __forceinline__ int pos(int t) const { return rs.cell ? rs.cell[t] : *pos0 + t; }
     __device__ __forceinline__ int window() const { return 0; }
 };
-/// The decode attention of T rows (rows mode: a block a row, whose cells are its session's) over the first `nc` of the
-/// partials' n_chunk chunks, MT m-tiles a block
+/// The decode attention of T rows over the first `nc` of the partials' n_chunk chunks: MT m-tiles a block, which takes
+/// `rows` query rows, one session's
 template <int MT, bool Q8>
-void attn_dec(const float* q, const DecCells& c, int T, int H, int HKV, int nc, int n_chunk, float* pacc, float* pm,
-              float* pl, cudaStream_t st) {
+void attn_dec(const float* q, const DecCells& c, int T, int H, int HKV, int rows, int nc, int n_chunk, float* pacc,
+              float* pm, float* pl, cudaStream_t st) {
     namespace fa_dec = lamina::kernels::fa_dec;
     constexpr int HD = 256;
     static_assert(kChunkCells % fa_dec::kBc == 0, "a decode chunk in whole tiles");
     constexpr size_t bytes = fa_dec::smem_bytes<HD, MT, Q8>();
     static lamina::kernels::SmemOnce smem;
     smem(fa_dec::k_fa_dec<HD, MT, Q8, DecCells>, (int) bytes, "the decode attention");
-    const int G = H / HKV, rows = c.rs.cell ? G : fa_dec::rows<MT>();
+    const int G = H / HKV;
     fa_dec::k_fa_dec<HD, MT, Q8, DecCells>
         <<<dim3(nc, HKV, (T * G + rows - 1) / rows), fa_dec::threads<HD, MT>(), bytes, st>>>(
             q, c, T, H, rows, 1.0f / sqrtf((float) HD), kChunkCells, n_chunk, pacc, pm, pl);
 }
-using AttnDec = void (*)(const float*, const DecCells&, int, int, int, int, int, float*, float*, float*, cudaStream_t);
+using AttnDec = void (*)(const float*, const DecCells&, int, int, int, int, int, int, float*, float*, float*,
+                         cudaStream_t);
 /// ... by the rows a block takes: one, two or four m-tiles
 template <bool Q8> constexpr AttnDec attn_dec_for(int rows) {
     return rows <= 16 ? attn_dec<1, Q8> : rows <= 32 ? attn_dec<2, Q8> : attn_dec<4, Q8>;
@@ -388,7 +391,7 @@ __global__ void __launch_bounds__(128) k_conv_seq(float* hist, const float* qkv,
                                                   float* const* hist_tab = nullptr, const int32_t* slot_rows = nullptr,
                                                   const int32_t* grow0 = nullptr, const int32_t* gcnt = nullptr) {
     __shared__ float part[4];
-    if (hist_tab) {   // batch rows, grid y = group: group g's history is session slot_rows[g]'s; its rows are
+    if (hist_tab) {   // a window's rows, grid y = group: group g's history is session slot_rows[g]'s; its rows are
                       // grow0[g] .. + gcnt[g] - 1 (one row at row g when there are no group arrays)
         const int g = blockIdx.y, r0 = grow0 ? grow0[g] : g;
         hist = hist_tab[slot_rows[g]];

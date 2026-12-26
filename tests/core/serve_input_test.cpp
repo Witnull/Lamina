@@ -194,6 +194,7 @@ int main() {
         };
         struct Answer {
             int slot = 0, session = 0, left = 0;   // (windows)
+            double wants = 1;
             bool stop = false, going = true;
             std::unique_ptr<Window> answer = std::make_unique<Window>();
         };
@@ -206,8 +207,9 @@ int main() {
             for (const Answer* a : p.answers) said += std::to_string(a->slot);
             said += ' ';
         };
-        const auto passes = [&](int cards) {
+        const auto passes = [&](int cards, bool dense = false) {
             OverlappedPasses<Answer>::Steps steps;
+            if (dense) steps.wants = [](const Answer& a) { return a.wants; };
             steps.propose = [](Answer& a, int, int chain) {
                 a.answer->w.assign((size_t) std::min(chain, 1 + a.slot) + 1, a.slot);
                 return (int) a.answer->w.size();
@@ -221,7 +223,9 @@ int main() {
             };
             return OverlappedPasses<Answer>(slots, 8, cards, steps);
         };
-        const auto put = [&](int slot, int left) { slots.put(std::make_unique<Answer>(Answer{slot, slot, left})); };
+        const auto put = [&](int slot, int left) {
+            return &slots.put(std::make_unique<Answer>(Answer{slot, slot, left}));
+        };
         const auto turns = [&](OverlappedPasses<Answer>& on, int n) {
             said.clear();
             for (int i = 0; i < n; ++i)
@@ -246,6 +250,15 @@ int main() {
         check(turns(two, 3) == "=1 +30 +1 >30 =30 +30 >1 =1 +1 >30 ",
               "two more join: the answers divide over the passes, the longest window first");
         check(down(two) == "=30 >1 =1 ", "wound down: none begun after those under way");
+        for (int slot = 0; slot < 4; ++slot) slots.take(slot);
+        Answer* const both[] = {put(1, 9), put(2, 9)};
+        OverlappedPasses<Answer> joined = passes(2, true);
+        check(turns(joined, 2) == "+21 >21 =21 +21 >21 =21 +21 >21 ", "windows that fit one pass share it");
+        for (Answer* a : both) a->wants = 5;
+        check(turns(joined, 3) == "=21 +2 +1 >2 =2 +2 >1 =1 +1 >2 ", "longer ones part into a pass a card");
+        for (Answer* a : both) a->wants = 2;
+        check(turns(joined, 3) == "=2 >1 =1 +21 >21 =21 +21 >21 ", "... and join again: the first waits for the other");
+        (void) down(joined);
         const Pass<Answer> one = lamina::program::joined_pass(std::vector<Answer*>{slots.next()},
                                                               [](int session) { return (int64_t) session; });
         check(one.of.size() == 1 && one.of[0].first == 0 && one.of[0].pos == one.answers[0]->session, "a pass of one");

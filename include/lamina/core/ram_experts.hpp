@@ -21,6 +21,7 @@
 #include "lamina/core/expert_places.hpp"
 #include "lamina/core/expert_store.hpp"
 #include "lamina/core/host_door.hpp"
+#include "lamina/core/session_rows.hpp"
 #include "lamina/kernels/cpu/miss_jobs.hpp"
 #include "lamina/kernels/cpu/pool.hpp"
 #include "lamina/kernels/iq_kernels.hpp"
@@ -115,7 +116,9 @@ public:
     /// The last window's first n rows are the text's (between a prompt's chunks they move nothing: its end does).  They
     /// count one after another, so that drafted text moves the same experts as text written a token at a time where no
     /// window is kept past until_move()
-    void kept(int n);
+    void kept(int n) { kept({{0, 0, n, 0}}); }
+    /// ... or, of a window that several sessions share, these rows of each
+    void kept(const std::vector<SessionRows>& rows);
     /// The text's tokens until the experts next move
     int until_move() const;
     /// Between warm_up(true) and warm_up(false) no expert moves, and the picks count for nothing

@@ -96,9 +96,10 @@ uint64_t buffer_bytes_per_row(const Model& m) {
 /// file's trained context where the GPUs hold it, else the longest they do in steps of kCtxStep, one GPU's too (with
 /// experts in RAM: at most kCtxDefault; --layer-split: the trained one). `chunk` 0 (auto): the largest of the split's
 /// chunks that leaves the context its room, left 0 on one GPU. `lora`: the adapters' bytes per block (the MTP block at
-/// n_layers), the head's at n_layers + 1.
+/// n_layers), the head's at n_layers + 1.  `sessions`: each has its K / V and states.
 bool plan_stages(Model& m, const lamina::GgufModel& gm, const std::vector<int>& devs, const std::vector<int>& split,
-                 int& ctx, bool ctx_auto, int& chunk, const std::vector<uint64_t>& lora, std::string& err) {
+                 int& ctx, bool ctx_auto, int& chunk, const std::vector<uint64_t>& lora, int sessions,
+                 std::string& err) {
     const auto& g = m.g;
     const size_t nl = (size_t) g.n_layers;
     m.stage_dev = devs;
@@ -154,9 +155,13 @@ bool plan_stages(Model& m, const lamina::GgufModel& gm, const std::vector<int>& 
                 tail += b;
             }
         }
-    const uint64_t kv_cell = (uint64_t) g.n_head_kv * m.kv_row() * 2;
+    // (a session's state is in kBesideRows, the others' beside their layers)
+    const uint64_t kv_cell = (uint64_t) sessions * (uint64_t) g.n_head_kv * m.kv_row() * 2;
+    const uint64_t states =
+        (uint64_t) (sessions - 1) * (uint64_t) g.ssm_v_heads * g.ssm_state_size * g.ssm_state_size * 4;
     for (size_t l = 0; l <= nl; ++l)
         if (l == nl ? g.n_mtp_layers > 0 : lamina::core::is_qsa_layer(g, (int64_t) l)) kv[l] = kv_cell;
+        else if (l < nl) cost[l] += states;
     for (size_t l = 0; l < lora.size() && l <= nl + 1; ++l) (l <= nl ? cost[l] : tail) += lora[l];
     tail += cost[nl];
     const uint64_t embd_copy = g.n_mtp_layers > 0 ? embd : 0;   // the MTP block's, on the last of several GPUs
@@ -538,7 +543,7 @@ bool load(const std::string& path, Model& m, std::string& err, const std::vector
     }
     std::vector<uint64_t> lora_cost;
     if (!lora_scan(extras.loras, m.g.n_layers, lora_cost, err)) return false;
-    if (!plan_stages(m, gm, devs, split, ctx, ctx_auto, chunk, lora_cost, err)) return false;
+    if (!plan_stages(m, gm, devs, split, ctx, ctx_auto, chunk, lora_cost, extras.sessions, err)) return false;
     uint64_t bytes = 0;
     const lamina::core::GgufLoader GL(gm, m.weights);
     std::map<int, std::vector<lamina::core::Upload>> uploads;   // each GPU's matrices, sent at the load's end

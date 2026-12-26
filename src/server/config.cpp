@@ -966,7 +966,7 @@ std::vector<std::string> engine_args(const json& cfg) {
     // #465 (opt-in): "parallel": N - up to N requests decode together in the engine's batch slots
     const std::optional<int64_t> n = parallel_of(cfg);
     if (const EngineArgs ea(args); n && *n > 1 && !ea.has("--batch") && !ea.has("--slots")) {
-        if (*n > kParallelMax && !ea.has("--batch-mtp"))
+        if (*n > kParallelMax)
             log_line("\"parallel\": " + std::to_string(*n) + " - the engine runs at most " +
                      std::to_string(kParallelMax) + " requests together; it will use " + std::to_string(kParallelMax));
         args.insert(args.end(), {"--batch", std::to_string(*n)});

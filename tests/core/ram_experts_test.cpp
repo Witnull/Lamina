@@ -276,8 +276,9 @@ void stays(bool split) {
 }
 
 /// The experts on the card after a text of `text`'s picks written in windows of `drafted` + 1 rows, none kept past the
-/// next moves; a window's last row is another text's, and not kept
-std::vector<int32_t> written(const std::vector<int32_t>& text, int drafted) {
+/// next moves; a window's last row (its first, `behind`: the text's rows are then another session's) is another text's,
+/// and not kept
+std::vector<int32_t> written(const std::vector<int32_t>& text, int drafted, bool behind = false) {
     RamOptions o;
     o.workers = 2;
     Rig r(o, kFew, false);
@@ -286,9 +287,10 @@ std::vector<int32_t> written(const std::vector<int32_t>& text, int drafted) {
         const int kept = std::min({drafted + 1, r.ram.until_move(), n - at});
         std::vector<int32_t> v(text.begin() + at * kTopK, text.begin() + (at + kept) * kTopK);
         if (kept < kWindow)
-            for (int k = 0; k < kTopK; ++k) v.push_back(k);
+            for (int k = 0; k < kTopK; ++k) v.insert(behind ? v.begin() + k : v.end(), k);
+        const int first = behind ? (int) v.size() / kTopK - kept : 0;
         (void) r.window((int) v.size() / kTopK, v);
-        r.ram.kept(kept);
+        r.ram.kept({{behind ? 1 : 0, first, kept, 0}});
         at += kept;
     }
     std::vector<int32_t> slot((size_t) kExperts);
@@ -309,6 +311,7 @@ void drafts_move_alike() {
     }();
     check(one != loaded, "an answer a token at a time moves experts");
     check(one == written(text, 1) && one == written(text, kWindow - 1), "drafted windows move the same ones");
+    check(one == written(text, 1, true), "... and so do a session's rows behind another's in a shared window");
 }
 
 /// Another session's captured windows between a prompt's chunks, each of which moves experts

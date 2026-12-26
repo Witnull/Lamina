@@ -245,12 +245,13 @@ const std::vector<OptionHelp>& engine_options() {
         {"--lora-init-without-apply", "", S,
          "the adapters loaded at scale 0: a request's \"lora\" or POST /lora-adapters sets their scales"},
 
-        {"", "", 0, "Layer splits and batch slots"},
+        {"", "", 0, "Layer splits"},
         {"--layer-split", "LIST", S,
          "layer counts per GPU, such as 26,38 (Qwen3.6, Qwen3.8-27B, Gemma 4 and Mistral 5 Nano; default: by the "
          "GPUs' speeds, as far as each holds them). Inkling 2: DEV:A-B, "
          "or 0 to keep layers on the first GPU and overflow experts to RAM"},
-        {"--batch-mtp", "", S, "Qwen3.6 and Qwen3.8-27B: use MTP drafts for every parallel session"},
+        {"--batch-mtp", "", S,
+         "Qwen3.6 and Qwen3.8-27B: ignored, so that older configs start: every parallel session has its drafts"},
 
         {"", "", 0, "Hy4-flash"},
         {"--prefill-min", "N", S,

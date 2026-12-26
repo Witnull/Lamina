@@ -38,10 +38,14 @@
 #include "lamina/core/gpu_select.hpp"
 #include "lamina/core/graph_branches.hpp"
 #include "lamina/core/kv_spans.hpp"
+#include "lamina/core/last_used.hpp"
 #include "lamina/core/model_check.hpp"
+#include "lamina/core/pass_hand.hpp"
 #include "lamina/core/prompt_marks.hpp"
 #include "lamina/core/ram_experts.hpp"
 #include "lamina/core/run_owned.hpp"
+#include "lamina/core/session_rows.hpp"
+#include "lamina/core/token_stage.hpp"
 #include "lamina/kernels/bf16_bits.hpp"
 #include "lamina/kernels/cpu/native_expert.hpp"
 #include "lamina/kernels/f16_bits.hpp"
@@ -121,6 +125,7 @@ struct ImgKey {
 };
 
 struct Engine {
+    using SessionRows = lamina::core::SessionRows;
     const Model* m = nullptr;
     cudaStream_t st = nullptr;
     int ctx = 32768, tmax = 512;
@@ -144,8 +149,7 @@ struct Engine {
                         : std::atoi(std::getenv("LAMINA_Q36_IL"))              ? 2
                                                                                : 0;
     int32_t *ids, *grp_start, *n_groups, *ent_dst, *ent_tok, *tok, *pos0, *pick;
-    int32_t* hpin = nullptr;   // pinned staging: [0] decode token, [1] position,
-                               // [2..9] picks, [10] max rows, [16..] tokens
+    int32_t* hpin = nullptr;   // pinned staging: [0] decode token, [1] position, [2] pick, [10] max rows
     unsigned long long* grp_ptr;
     float *pacc, *pm, *pl, *amv;
     int32_t* ami;
@@ -157,24 +161,25 @@ struct Engine {
     size_t fa_scratch_n = 0;       // floats
     std::vector<float*> conv, S;   // per layer: the CURRENT session's (select)
     std::vector<__half*> kc, vc;   // per layer, FP16; the MTP block's K / V at index n_layers
-    // verify windows (T <= kVerify): the GDN inputs of every row per layer, kept for the commit
+    // a window's (T <= kVerify) GDN inputs of every row per layer, kept for the commit: parts of `win_block`, of
+    // `win_floats`.  On a layer split's stages but the last the next window begins before that: `win_passes` has those
+    // of each one under way (put_aside)
     static constexpr int kVerify = 8;
     std::vector<float*> v_qkv, v_hc, v_alpha, v_beta;
+    float *win_block = nullptr, *win_passes = nullptr;
+    size_t win_floats = 0;
     lamina::program::HeadSampler sampler{kVerify};   // a sampled request's picks from the head's rows (the last
                                                      // stage's)
-    lamina::program::BiasRow logit_bias;             // a request's logit_bias (the last stage's)
     // the MTP block (when loaded)
     float *mtp_cat = nullptr, *hmtp = nullptr, *logits_m = nullptr;
     int32_t *tok_m = nullptr, *pos0_m = nullptr, *pick_m = nullptr;
-    // graphs: [0] the decode step, [T] a verify window of T rows, gm1 the MTP draft step (gm1w: its head over the whole
-    // vocabulary)
-    // (the graphs hold the current session's state pointers as kernel arguments: one set per session, and one more for
-    // the passes that apply an adapter, whose LoRA kernels read the rows' scales from the device)
-    struct GSet {
-        cudaGraphExec_t g1 = nullptr, gv[kVerify + 1] = {}, gm1 = nullptr, gm1w = nullptr;
-    };
-    std::vector<GSet> gsets;
-    GSet& gs() { return gsets[(size_t) cur * 2 + (lora_live ? 1 : 0)]; }
+    int32_t* hpick = nullptr;   // [kVerify] a step's drafts of its sessions, pinned, and their probabilities
+    float* hprob = nullptr;
+    // the captured graphs, each by what its kernels depend on (graph_of); a window's takes some 3 MiB of VRAM
+    enum class Graph { step, window, commit, draft };
+    static constexpr size_t kGraphs = 48;
+    lamina::core::LastUsed<std::vector<int>, cudaGraphExec_t> graphs{kGraphs};
+    cudaGraphExec_t& graph_of(Graph what, std::vector<int> shape);
     // ---- LoRA adapters (Model::loras): the pass's rows' scales on this stage's GPU, the A stage's partials and t
     int n_ad = 0;
     bool lora_live = false;                                      // a row of the pass uses an adapter
@@ -214,6 +219,8 @@ struct Engine {
     // this one ends the model - the head, the MTP block, the logits), lst the last; stage 0 drives them all
     int dev = 0;
     size_t l0 = 0, l1 = 0;
+    /// This one's number
+    int stage() const { return (int) (std::find(m->stage_end.begin(), m->stage_end.end(), l1) - m->stage_end.begin()); }
     Engine* nxt = nullptr;
     Engine* lst = this;
     bool split = false;
@@ -294,21 +301,10 @@ struct Engine {
     void advance(int64_t n);
     /// a picture's rows replace embeddings: the main model's on the first stage, the MTP block's on the last
     bool takes_rows() const { return l0 == 0 || (lst == this && m->has_mtp); }
-    // ---- drafts: the MTP block's and prompt lookup's
-    int mtp_d = 0;   // MTP drafts per speculative step (0: none)
-    /// Prompt lookup (--spec-lookup N: a match of N tokens or more; null: off): where the text's last tokens occurred
-    /// before, the tokens that followed there are a window's drafts when they outnumber the MTP block's
-    std::unique_ptr<lamina::spec::SuffixDrafter> sfx;
-    size_t sfx_ok = 0;    // the text's tokens the lookup's history holds
-    int64_t looked = 0;   // windows of the lookup's drafts
-    /// A request's text as the lookup's history from here on (what it shares with the last one's stays indexed)
-    void look_start(const std::vector<int32_t>& text);
-    /// The text's continuation after x_tok (the first n tokens of `text` the ones before it), when the lookup has at
-    /// least as much of it as the MTP block's D drafts (as many: the window skips the block's chain); else none
-    std::vector<int32_t> look_up(const std::vector<int32_t>& text, size_t n, int32_t x_tok, int D);
+    int mtp_d = 0;   // the MTP block's drafts a window (0: none)
 
     // ---- sessions: the conversation states.  One for a single-request engine; --batch N keeps N, each with its own
-    // recurrent state and KV cache, so N requests run at once: their rows share one decode window (forward_rows).  The
+    // recurrent state and KV cache, so N requests run at once: their windows' rows share passes (window).  The
     // members conv / S / kc / vc / hlast above are the CURRENT session's (select() swaps them); pos() is its position.
     struct Sess {
         std::vector<float*> conv, S;
@@ -318,25 +314,29 @@ struct Engine {
         int32_t rdelta = 0;          // rotary offset of the text after the last picture (see k_attn_prep)
         std::vector<int32_t> live;   // the tokens whose state it holds (cell i = live[i])
         std::vector<ImgKey> imgs;    // the pictures among them
-        std::vector<float> lora;     // the adapters' scales its state was read with (its request's; stage 0's)
-        bool active = false;         // a batch slot is decoding in it
+        std::vector<float> lora;     // the adapters' scales its state was read with (its request's)
         uint64_t used = 0;           // when it was last used (the LRU pick)
+        // the MTP block has yet to read the drafts the last window kept: the tokens (stage 0's) and the main model's
+        // hidden state before each (the last stage's, [kVerify][N]); then hlast's
+        std::vector<int32_t> unread;
+        float* seeds = nullptr;
+        lamina::spec::DraftVocab vocab;   // the draft head's vocabulary for its text (stage 0's)
     };
     std::vector<Sess> sess;
     int n_sess = 1, cur = 0;
     uint64_t use_clock = 0;
-    // device tables for batch rows: per state index (layer, then the MTP block) the session pointers
+    // device tables for a window's rows: per state index (layer, then the MTP block) the session pointers
     float **d_conv_tab = nullptr, **d_S_tab = nullptr;
     __half **d_kc_tab = nullptr, **d_vc_tab = nullptr;
-    int32_t *d_rcell = nullptr, *d_rslot = nullptr, *d_rdelta = nullptr;   // [kVerify] the rows'
-                                                                           // cell / session / rotary offset
-    // the GDN layers run a slot's rows in sequence: per group (a slot) its session, its first row and its row count
-    int32_t *d_gslot = nullptr, *d_grow0 = nullptr, *d_gcnt = nullptr;
-    int rows_G = 0;            // groups of the rows being run
-    int32_t* hrow = nullptr;   // pinned staging for the rows
-    bool rows_mode = false;    // layer(): the rows are sessions' (not consecutive cells)
-    bool bmtp = false;         // --batch-mtp: batch windows verify MTP proposals
-    int64_t rows_pmax = 0;     // (eager) the highest cell of the rows
+    /// The words of a window's rows on the device, kVerify of each: a row's token, cell, session and rotary offset, and
+    /// of each session's rows, which the GDN layers run in sequence, the session, the first one and their number
+    enum RowWord { kToken, kCell, kSession, kDelta, kGroupSession, kGroupFirst, kGroupRows, kRowWords };
+    int32_t *d_rows = nullptr, *d_kept = nullptr;      // (behind an unused word) a window's; those of the rows it keeps
+    lamina::core::TokenStage rows_stage, kept_stage;   // their pinned staging
+    static int32_t* words(int32_t* d, RowWord w) { return d + 1 + (size_t) w * kVerify; }
+    std::vector<int> groups;   // the window under way: each session's rows (none: the forward
+                               // is of the current session's consecutive cells)
+    bool in_window() const { return !groups.empty(); }
     // pictures (--vision): the request's rows replace the embeddings of its <|image_pad|> cells; M-RoPE
     bool vision = false;
     int32_t* d_mtab = nullptr;           // [ctx][3] t, h, w of the current request's prompt cells (vision)
@@ -384,14 +384,14 @@ struct Engine {
     /// init's attention: its kernels' shared memory, the decode's split-K partials
     void make_attention();
 
-    /// init's verify windows' GDN inputs (one set, whichever session runs)
-    void make_verify_gdn();
+    /// init's windows' GDN inputs (one set, whichever sessions run, and one a window under way: win_passes)
+    void make_window_gdn();
 
     /// init's MTP block's buffers
     void make_mtp();
 
     /// init's sessions (each one's caches and recurrent state, checked against the VRAM first), the adapters'
-    /// rows, the batch rows' tables
+    /// rows, the windows' tables
     void make_sessions();
 
     /// init's image of a checkpoint for the conversation cache (the session's that reads a prompt), its ring and
@@ -414,6 +414,7 @@ struct Engine {
     /// FP16); a decode batch on the native MMVQ (q8_1 activations).  F16, BF16 and F32 matrices read the activations'
     /// floats in a batch and halves of their type in a chunk (prefill::float_window, float_chunk).
     static constexpr int kGemmT = 8;
+    static_assert(kVerify <= kGemmT, "a window's rows are a decode batch");
     void prep(const float* xin, int n, int T, void* xq81);
     /// `xin`: a batch's floats, `xq81` their q8_1 image; a chunk's are prep's
     void apply(const Mat& w, const float* xin, const void* xq81, float* out, int T);
@@ -478,10 +479,11 @@ struct Engine {
     lamina::core::GraphBranches branches;   // a captured window's independent products
 
     // ---- LoRA adapters
-    /// The scales of the pass's rows on every stage: row r's are session rows[r]'s (its request's), every row's the
-    /// current session's when `rows` is null; lora_live when a row uses an adapter.  Before the pass (a table that
-    /// changed is an upload, not a graph's node).
-    void lora_rows(const int* rows, int T);
+    /// This stage's scales of the pass's rows, their sessions' (`of`); lora_live when a row uses an adapter.  Before
+    /// the pass (a table that changed is an upload, not a graph's node).
+    void lora_rows(const std::vector<SessionRows>& of);
+    /// The current session's scales from here on, on every stage
+    void set_scales(const std::vector<float>& scales);
     /// one product of a site: its pairs (null: none) and its output [T][ld] (its first n columns)
     struct LoraOut {
         const LoraMat* lm;
@@ -499,14 +501,14 @@ struct Engine {
     void lora_gemms(const float* xin, int ldx, int n_in, int T, std::initializer_list<LoraOut> outs);
 
     /// One layer for T rows: x (the residual) += mixer(h); then MoE; x += moe; `hout` = rms(x) * wn (the next norm).
-    /// `li` indexes the layer's state; positions *dpos .. + T - 1 (device), p0 the same on the host (eager grids);
-    /// `verify`: a verify window - the GDN state is read, not written (commit() writes it for the kept rows).
-    void layer(const Layer& L, size_t li, int T, int64_t p0, const int32_t* dpos, bool graph_mode, bool verify,
-               const float* wn, float* hout);
+    /// `li` indexes the layer's state; positions *dpos .. + T - 1 (device), p0 the same on the host (eager grids).  A
+    /// window's rows have their sessions' cells and leave the GDN states as they are (commit).
+    void layer(const Layer& L, size_t li, int T, int64_t p0, const int32_t* dpos, bool graph_mode, const float* wn,
+               float* hout);
     /// The GDN mixer of a layer without attention: the projections with their LoRA sites, the convolution and the
-    /// delta rule's state step (a batch's slots each on its own state), the gated norm and the output product
-    /// (`verify`: a verify window's own buffers, the state read alone)
-    void mixer_gdn(const Layer& L, size_t li, int T, bool verify);
+    /// delta rule's state step (a window's sessions each on its own state, read alone), the gated norm and the output
+    /// product
+    void mixer_gdn(const Layer& L, size_t li, int T);
     /// Its decay `al` and rate `be` of T rows, with their LoRA sites
     void gdn_rates(const Layer& L, int T, float* al, float* be);
     /// The attention of an attention layer: q, k and v with their LoRA sites, the rope and the cells' store, the
@@ -525,15 +527,16 @@ struct Engine {
 
     /// The main model over T rows (device `tok`, positions p0 .. p0 + T - 1, also at *pos0): hmain gets every row's
     /// final normed hidden; `heads` rows from the end get logits (rows [T - heads, T): logits row r - (T - heads)) and
-    /// their greedy picks (`pick`).  `verify`: a verify window (the GDN state left for commit()).
-    void forward(int T, int64_t p0, int heads, bool graph_mode, bool verify);
-    /// The main model over every stage (one stage: its forward): each stage's layers - in the stage's graph that `gx`
-    /// picks when `graph` - then the residual x copied to the next stage's GPU.
-    template <class Gx> void pass(Gx gx, bool graph, int T, int64_t p0, int heads, bool verify) {
+    /// their greedy picks (`pick`).
+    void forward(int T, int64_t p0, int heads, bool graph_mode);
+    /// The main model over the current session's rows, on every stage (one stage: its forward): each stage's layers -
+    /// in its decode step's graph when `graph` - then the residual x copied to the next stage's GPU.
+    void pass(bool graph, int T, int64_t p0, int heads) {
         for (Engine* e = this; e != nullptr; e = e->nxt) {
             e->on();
-            auto body = [&] { e->forward(T, p0, heads, graph && e->use_graph, verify); };
-            if (graph) e->graph_run(gx(*e), e->main_layers(T), body);
+            e->lora_rows({{e->cur, 0, kVerify, 0}});
+            auto body = [&] { e->forward(T, p0, heads, graph && e->use_graph); };
+            if (graph) e->graph_run(e->graph_of(Graph::step, {e->cur}), e->main_layers(T), body);
             else body();
             if (e->nxt != nullptr) {
                 CK(cudaEventRecord(e->ev_hand, e->st));
@@ -551,13 +554,12 @@ struct Engine {
     /// logits [n][V] = W_out hn rows, and each row's greedy pick.
     void head_rows(const float* hn, int n, float* lg, int32_t* pk);
 
-    /// The draft head: the MTP block's pick over --draft-vocab's subset of the vocabulary (the text's window on stage
-    /// 0, the subset's head on the last stage) or over the whole of it
+    /// The draft head: the MTP block's pick over --draft-vocab's subset of the vocabulary (its head on the last stage)
+    /// or, as each session's text has it (Sess::vocab), over the whole of it
     lamina::spec::DraftVocab vocab;
     lamina::core::DraftHead draft_head;   // the subset's rows through a 2-bit copy, on the last stage; not on:
     Mat dtail;                            // its product, with the special tokens' rows past vocab.n (d null: none)
     int32_t* draft_ids = nullptr;         // dtail's tokens
-    bool draft_wide = false;              // this step's drafts over the whole vocabulary (the last stage's)
     /// The subset's head on the last stage: the 2-bit copy where the card holds it and no adapter changes the head,
     /// else the special tokens' rows gathered
     void draft_subset();
@@ -566,17 +568,14 @@ struct Engine {
     // step's drafts before it (0: every step makes --drafts-per-step drafts)
     float draft_min_p = 0.f;
     float* p_draft = nullptr;
-    void head_draft(const float* hn);
+    /// ... after the block's output `hn`, over the subset or the whole vocabulary (`wide`): the pick and its
+    /// probability into place `to` of pick_m and p_draft
+    void head_draft(const float* hn, int to, bool wide);
 
-    /// The MTP block over T rows: row t reads token tok_m[t] at position p0 + t (also at *pos0_m) and the seed hidden
-    /// seeds[t] (the main model's normed hidden of the position before, or the block's own for a chained draft);
-    /// hmtp gets each row's normed output.  `draft`: logits of the last row and its pick (`pick_m`).
-    void forward_mtp(int T, int64_t p0, const float* seeds, bool draft, bool graph_mode);
-
-    /// After a verify window of T rows: the GDN state takes the first n_keep rows (conv history and recurrence run
-    /// again over the rows' kept inputs).
-    void commit(int n_keep);
-    void commit_own(int n_keep);
+    /// The MTP block over T rows: row t reads token tok_m[t] at position p0 + t (also at *pos0_m; a window's rows
+    /// theirs) and the seed hidden seeds[t] (the main model's normed hidden of the position before, or the block's own
+    /// for a chained draft); hmtp gets each row's normed output.
+    void forward_mtp(int T, int64_t p0, const float* seeds, bool graph_mode);
 
     /// The layers [first, end) that a graph runs over T rows: the host computes their experts in RAM (none: T 0)
     struct Served {
@@ -646,52 +645,55 @@ struct Engine {
     int64_t process_tokens(const int32_t* toks, int64_t n, const std::function<bool(int64_t)>& on_chunk,
                            const std::function<Chunk(int64_t, int)>* plan);
 
-    // ---- batch rows: one decode window for the next token of several sessions
-    struct Row {
-        int slot;
-        int32_t tok;
+    // ---- windows: the next token and the drafts after it of one session or several, whose rows share the pass
+    /// `rows`, those of the sessions `of` (one after another, kVerify in all), through the model: every row's logits
+    /// and hidden state, neither the positions nor the GDN states moved.  The last stage's GPU is current after it.
+    void window(const std::vector<int32_t>& rows, const std::vector<SessionRows>& of);
+    /// ... on a layer split in two parts, so that each GPU works on another window meanwhile: every stage but the last,
+    /// then that one, the windows ended in the order they began
+    void window_ahead(const std::vector<int32_t>& rows, const std::vector<SessionRows>& of);
+    void window_end(const std::vector<int32_t>& rows, const std::vector<SessionRows>& of);
+    /// The rows `kept` of the window just run (or ended) are their session's text: its tokens and its position, at once
+    void keep_rows(const std::vector<int32_t>& tokens, const SessionRows& kept);
+    /// ... and the state of every session with such rows since the last commit
+    void commit();
+    /// The rows of one answer's window the experts in RAM leave (they move between windows): kVerify without any
+    int window_room() const { return main_in_vram ? kVerify : std::min(kVerify, ram.until_move()); }
+
+    /// A session's drafts after x, its next token: up to `most` of the MTP block's, a pick after another
+    struct Chain {
+        int session = 0;
+        int32_t x = 0;
+        int most = 0;
+        std::vector<int32_t> drafts;
     };
-    std::map<int, cudaGraphExec_t> row_graphs;   // by (rows, groups, kind): graphs of the batch windows
-    /// A slot's rows of one window: `n` consecutive cells from the session's position (1: the next token; 2: also an
-    /// MTP proposal the window verifies).
-    struct Group {
-        int slot;
-        int n;
-        int32_t tok[2];
-    };
-    int32_t rows_pick[kVerify] = {};
-    int rows_G_last = 0;   // groups of the window run last (commit_rows takes their keep counts)
+    /// The chains' drafts, their steps in one forward of the block each, the sessions' `unread` tokens before the first
+    void draft(std::vector<Chain>& chains);
 
-    void run_graph_key(int key, const Served& by_host, const std::function<void()>& body);
-
-    /// One window over the groups' rows.  `verify`: a verify window - the GDN state is read, not written (commit_rows
-    /// writes it for the kept rows) and the sessions' positions stay.  The greedy picks end up in rows_pick (one per
-    /// row), every row's logits in `logits`.  Without verify the sessions' positions advance by their rows.
-    void run_rows(const Group* gr, int G, bool verify);
-    /// One window for the next token of each of the rows' sessions (no proposals): the greedy picks in rows_pick.
-    void step_rows(const Row* rows, int nb);
-    /// After run_rows(.., verify = true): the GDN state of group g takes its first keep[g] rows (the conv history and
-    /// the recurrence run again over the rows' kept inputs, as commit() does) and the session advances by keep[g].
-    void commit_rows(const Group* gr, const int* keep, int G);
-
-    /// The MTP block over rows of several sessions: row r reads token tok at cell `cell` of session `slot` and the seed
-    /// hidden at `seed` (device, n_embd floats); its draft - the block's greedy pick after that row - ends up in
-    /// mtp_pick[r], and the block's K / V cells are written.
-    struct MtpRow {
-        int slot;
-        int32_t tok;
-        int64_t cell;
-        const float* seed;
-    };
-    int32_t mtp_pick[kVerify] = {};
-    float* logits_mr = nullptr;
-    int32_t* pick_mr = nullptr;
-    void mtp_rows(const MtpRow* rows, int T);
-
-    /// Session dst takes session src's state: the recurrent state, the cache's first src.pos cells, the position, the
-    /// pictures' offset (for a conversation read in one session that continues in another).
-    void copy_session(int src, int dst);
-    void copy_session_own(int src, int dst);
+    std::vector<SessionRows> kept;                 // keep_rows' since the last commit
+    size_t windows_ahead = 0, windows_ended = 0;   // begun and ended in two parts so far
+    lamina::core::PassHand hand;                   // the rows of the stage before into this one
+    /// This stage's part of a window
+    void window_part(const std::vector<int32_t>& rows, const std::vector<SessionRows>& of);
+    /// A window's words to `to` by `stage`
+    void put_rows(int32_t* to, lamina::core::TokenStage& stage, const std::vector<int32_t>& rows,
+                  const std::vector<SessionRows>& of);
+    /// The forward under way is of `of`'s rows (none: the current session's)
+    void begin_rows(const std::vector<SessionRows>& of);
+    /// The window's GDN inputs of pass number `n` put aside, or back for the commit
+    void put_aside(size_t n, bool back);
+    /// The GDN states of the sessions of `rows` take those rows: the conv history and the recurrence run again over
+    /// their inputs
+    void commit_part(const std::vector<SessionRows>& rows);
+    /// The hidden states of a kept window's rows for the MTP block's next ones (Sess::hlast, seeds), on the last stage
+    void keep_hidden(const SessionRows& k);
+    /// The block's forward of the drafts' next step on this stage, the picks and their probabilities in hpick and
+    /// hprob; `heads`: which head each session's last row gets
+    enum Head { kNone, kSubset, kWhole };
+    void draft_step(const std::vector<int32_t>& rows, const std::vector<SessionRows>& of,
+                    const std::vector<int>& heads);
+    /// draft() for chains whose first step fits a window
+    void draft_together(Chain* chains, size_t n);
 
     // ---- the conversation cache's view of the current session (lamina/core/prompt_cache.hpp; stage 0 drives).  A
     // checkpoint is the recurrent state of each stage's layers and its hlast, stage after stage; a parked copy the
@@ -756,25 +758,6 @@ struct Engine {
     /// the MTP seed rows of a prompt chunk: a buffer the block's own forward does not use (`moe_out`, [tmax][N])
     float* mtp_seed() { return moe_out; }
 
-    /// One speculative step with D MTP drafts (the draft head's greedy picks): `x` is the next token (decided, not
-    /// processed); `fix` the tokens of the rows the block must redo first (the drafts the last window accepted, seeded
-    /// by hmain rows 0 .. fix.size() - 1 of that window).  Drafts d1 .. dD, then the window [x, d1 .. dD] through the
-    /// main model; returns the accepted count a and writes the picks of rows 0 .. a (row a's pick is the token after
-    /// them).  The picks are the rows' greedy ones, or with `sp` a sampled request's: row t's token by its chain at
-    /// the position it takes (pos + 1 + t), after `hist` (the text the state holds, x last) and the drafts before it,
-    /// so a draft passes only as the token drawn and the text is the one a token at a time draws.
-    /// `cancel`: a stop asked for before the state moves keeps only x (the caller then emits no draft), so that a
-    /// request stopped mid-answer leaves the state at the tokens it has shown: a conversation that continues from them
-    /// (the server's hand-over of a stopped request to a batch slot) reuses it instead of reading them again.
-    /// `look` (non-empty): prompt lookup's drafts, in the MTP chain's place (the block's first call still fills its
-    /// cache, without its head); without the MTP block (mtp_d 0) the window of x and those drafts alone.
-    /// `follow` (generate mode's --spec-follow): the text's D + 1 tokens after x, the rows' picks in place of the
-    /// window's, so that the drafts are judged against one text whatever the settings.
-    int spec_step(int x_tok, const std::vector<int32_t>& fix, int D, std::vector<int32_t>& drafts, int32_t* picks,
-                  const std::atomic<bool>* cancel = nullptr, const lamina::kernels::SamplerParams* sp = nullptr,
-                  const std::vector<int32_t>* hist = nullptr, const std::vector<int32_t>* look = nullptr,
-                  const int32_t* follow = nullptr);
-
     /// The first prompt after load ran at about half speed (pp4096 rep 0: ~1770 tok/s against ~3290): the GPU's code
     /// objects and the decode graph are made on first use.  A throw-away prompt of one
     /// chunk, a decode step and (with drafts) a speculative step at load do that before the first request; then the
@@ -785,8 +768,6 @@ struct Engine {
     /// The token after the state's last one by a request's chain `sp`, from the last stage's logits row 0: drawn at the
     /// position it takes, after `hist` (the text the state holds, its last token last); -1 for a non-finite row
     int sampled(const lamina::kernels::SamplerParams& sp, const std::vector<int32_t>& hist);
-    /// A request's logit_bias as the last stage's row (nullptr for none): false where its GPU refuses it (why in err)
-    bool bias_row(const std::vector<lamina::program::TokenBias>& bias, const float*& row, std::string& err);
     void host_logits(std::vector<float>& out);
 };
 
