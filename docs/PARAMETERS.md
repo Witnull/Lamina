@@ -290,7 +290,7 @@ A card's settings, each optional:
 
 | Option | Models | Default | What it does, and its trade-off |
 | --- | --- | --- | --- |
-| `--prefill N\|auto` | every model (`--chunk` too on Qwen3.6 and Qwen3.8-27B) | `auto` or an engine-specific preset | Prompt chunk size. Larger chunks usually read long prompts faster but need more temporary VRAM. `auto` chooses the largest suitable size; 0 uses the slower generation path. |
+| `--prefill N\|auto` | every model (`--chunk` too on Qwen3.6 and Qwen3.8-27B) | `auto` or an engine-specific preset | Prompt chunk size. Larger chunks usually read long prompts faster but need more temporary VRAM. `auto` chooses the largest suitable size (a split Qwen3.8-27B reads as fast in smaller chunks, so there it gives way to a longer context); 0 uses the slower generation path. |
 | `--feed-max N` | Flash-Next | `auto` | Process prompt additions up to N tokens through verify windows, avoiding the batched path's fixed startup cost. `auto` uses the GPU layout and link speed. |
 | `--prompt-shift F` | Flash-Next | 0 | For large prompt chunks, move share F of main-GPU experts to the first tier. Useful only when that tier has spare throughput. |
 | `--prompt-split L[,M]` | Flash-Next, Hy4-flash (L alone) | 0: off | Pipeline long prompts across tiers from layer L, or across three stages with L,M. This can make 32K-128K prompts 1.1-1.9x faster, but uses pinned RAM, tier VRAM and tier power. On Hy4-flash the tier's expert slots lend the VRAM for the prompt, and the answer's first second or two runs slower while they refill. Measure the split through the server. |

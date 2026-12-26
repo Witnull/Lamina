@@ -158,10 +158,11 @@ struct ModelExtras {
 
 /// The model's file at `path` into `m`: its checks (lamina check's), the layer split over `devs` (`split`: its
 /// layer counts; the plan for a `ctx`-cell context and `chunk`-token prompt chunks; `ctx_auto`: `ctx` becomes the
-/// trained context, or the longest the GPUs hold), the dense tensors on their stage's GPU, the routed experts mapped
-/// until place_experts; then the adapters and the control vector.  False, with the reason in `err`.
-bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, const std::vector<int>& devs,
-          const std::vector<int>& split, int& ctx, bool ctx_auto, int chunk, const ModelExtras& extras);
+/// trained context, or the longest the GPUs hold; `chunk` 0: the split's choice, 0 still on one GPU), the dense tensors
+/// on their stage's GPU, the routed experts mapped until place_experts; then the adapters and the control vector.
+/// False, with the reason in `err`.
+bool load(const std::string& path, Model& m, std::string& err, const std::vector<int>& devs,
+          const std::vector<int>& split, int& ctx, bool ctx_auto, int& chunk, const ModelExtras& extras);
 
 /// Expert e of layer L as its native blob [gate | up | down] (L.L.bytes) at dst (host memory).
 void expert_blob(const Layer& L, int64_t e, uint8_t* dst);

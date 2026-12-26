@@ -1357,8 +1357,7 @@ int setup(Args& o, Model& m, std::vector<std::unique_ptr<Engine>>& stages) {
     m.kv_q8 = o.kv == "q8_0";
     std::string err;
     try {
-        if (!load(o.model, m, err, o.mtp_d > 0, o.stage_gpus, o.layer_split, o.ctx, o.ctx_auto,
-                  o.chunk > 0 ? o.chunk : 2048, o.extras)) {
+        if (!load(o.model, m, err, o.stage_gpus, o.layer_split, o.ctx, o.ctx_auto, o.chunk, o.extras)) {
             std::fprintf(stderr, "lamina: %s\n", err.c_str());
             return 1;
         }
@@ -1386,7 +1385,6 @@ int setup(Args& o, Model& m, std::vector<std::unique_ptr<Engine>>& stages) {
                      std::to_string(stages[i]->l1 - 1) + " on GPU " + std::to_string(stages[i]->dev);
         std::fprintf(stderr, "lamina: the layer split: %s (the head%s on the last)\n", where.c_str(),
                      m.has_mtp ? " and the MTP block" : "");
-        if (o.chunk == 0) o.chunk = 2048;   // every expert in VRAM: MMQ's rows at a 2048-token chunk
     }
     if (o.chunk == 0) {
         // auto: the largest chunk (4096 .. 1024) that fits beside every expert in VRAM; 2048 when they will not all fit
