@@ -88,8 +88,8 @@ struct Drafts {
                     lamina::spec::SuffixDrafter::for_context(lookup, e.ctx));
             });
     }
-    /// Up to `n` drafts after x, which follows the selected session's tokens
-    std::vector<int32_t> propose(int32_t x, int n, DraftCount& c) {
+    /// Up to `n` drafts after x, which follows the selected session's tokens; the drafter's `chain` at most
+    std::vector<int32_t> propose(int32_t x, int n, int chain, DraftCount& c) {
         std::vector<int32_t> out;
         ++c.windows;
         spark = false;
@@ -114,7 +114,7 @@ struct Drafts {
         if (per_step > 0) {
             const long long blocks = E->sp_blocks;
             const double ms = E->sp_ms;
-            out = E->spark_draft(x, std::min(n, per_step), min_p);
+            out = E->spark_draft(x, std::min({n, chain, per_step}), min_p);
             c.blocks += E->sp_blocks - blocks;
             c.block_ms += E->sp_ms - ms;
             if (!out.empty()) {
@@ -154,30 +154,53 @@ public:
     }
     /// The next window, the last token and the drafts the answer has room for: false, the answer ended
     bool step() {
-        E.smp = chain_;
+        propose();
+        return run();
+    }
+    /// Its rows, `most` at most, the drafter's drafts `chain` at most
+    const std::vector<int32_t>& propose(int most = kMaxT, int chain = kMaxT) {
+        E.smp = chain_;   // (the drafter stops by the request's draws)
         const int room =
-            (int) std::min<long long>({(long long) kMaxT - 1, max_new_ - produced_, (long long) (E.ctx - E.pos() - 1)});
-        const std::vector<int32_t> drafts = dr.on() ? dr.propose(x_, room, count) : std::vector<int32_t>();
-        std::vector<int32_t> win{x_};
-        win.insert(win.end(), drafts.begin(), drafts.end());
-        const int T = (int) win.size();
+            (int) std::min<long long>({(long long) most - 1, max_new_ - produced_, (long long) (E.ctx - E.pos() - 1)});
+        rows_.assign(1, x_);
+        if (dr.on()) {
+            const std::vector<int32_t> drafts = dr.propose(x_, room, chain, count);
+            rows_.insert(rows_.end(), drafts.begin(), drafts.end());
+        }
+        return rows_;
+    }
+    const std::vector<int32_t>& rows() const { return rows_; }
+    /// The proposed window in a forward of its own: false, the answer ended
+    bool run() {
+        E.smp = chain_;
+        const int T = (int) rows_.size();
         const int64_t p0 = E.pos();
-        if (!E.forward(win.data(), T, T, true)) return end(proto::kFinishLength);
+        if (!E.forward(rows_.data(), T, T, true)) return end(proto::kFinishLength);
         int32_t picks[kMaxT];
-        E.pick(T, p0 + 1, hist_.data(), (int64_t) hist_.size() - 1, win.data(), picks);   // (the tail: the text before
-                                                                                          // the window)
+        E.pick(T, p0 + 1, hist_.data(), (int64_t) hist_.size() - 1, rows_.data(), picks);   // (the tail: the text
+                                                                                            // before the window)
         along(picks, T);
+        if (dr.spark && !E.smp.greedy && fixed_ == nullptr) dump(picks, p0);
+        return settle(picks, [&](int a) { E.keep(a); });
+    }
+    /// ... in a shared pass, whose rows from `first` on are the window's: their picks queued
+    void queue(int first) {
+        E.smp = chain_;
+        E.pick_queue((int) rows_.size(), E.pos() + 1, hist_.data(), (int64_t) hist_.size() - 1, rows_.data(), first);
+    }
+    /// The window's rows as far as their picks bear the drafts out, kept by keep(rows): false, the answer ended.  A
+    /// draft that is its row's pick is emitted, and its row gives the next one (a non-finite row's -1 is next: the
+    /// answer ends on it).
+    template <class Keep> bool settle(const int32_t* picks, Keep keep) {
         stay(x_);
-        if (dr.spark && !E.smp.greedy && fixed_ == nullptr) dump(drafts, picks, p0);
-        // a draft that is its row's pick: emitted, and its row gives the next one (a non-finite row's -1 is next: the
-        // answer ends on it)
+        const std::vector<int32_t> drafts(rows_.begin() + 1, rows_.end());
         const lamina::spec::Accepted a = lamina::spec::accept_drafts(picks, drafts, [&](int32_t t, int) {
             if (!said(t)) return false;
             stay(t);
             return true;
         });
         count.kept += a.kept;
-        E.keep(1 + a.kept - (a.stopped ? 1 : 0));   // (x's row, and the kept drafts' but one that ended the answer)
+        keep(1 + a.kept - (a.stopped ? 1 : 0));   // (x's row, and the kept drafts' but one that ended the answer)
         return a.stopped ? end("") : take(a.next);
     }
 
@@ -190,7 +213,8 @@ private:
     Emit emit_;
     Stays stays_;
     const std::vector<int32_t>* fixed_ = nullptr;
-    int32_t x_ = -1;   // the token after the last window
+    int32_t x_ = -1;              // the token after the last window
+    std::vector<int32_t> rows_;   // the window's
     bool end(const char* reason) {
         why = reason;
         return false;
@@ -220,15 +244,15 @@ private:
     /// LAMINA_INK_DRAFT_DUMP=FILE (a test's): a sampled request's drafter drafts, one a line - its step, its
     /// probability under the drafter, the row's draw, the temperature, whether the row and those before it picked their
     /// draft
-    void dump(const std::vector<int32_t>& drafts, const int32_t* picks, int64_t p0) const {
+    void dump(const int32_t* picks, int64_t p0) const {
         static FILE* const to = [] {
             const char* f = std::getenv("LAMINA_INK_DRAFT_DUMP");
             return f != nullptr ? std::fopen(f, "a") : nullptr;
         }();
         if (to == nullptr) return;
         bool all = true;
-        for (int k = 0; k < (int) drafts.size(); ++k) {
-            all = all && picks[k] == drafts[(size_t) k];
+        for (int k = 0; k + 1 < (int) rows_.size(); ++k) {
+            all = all && picks[k] == rows_[(size_t) k + 1];
             std::fprintf(to, "%d %.6g %.6g %.4g %d\n", k, E.sp_q[k],
                          lamina::kernels::philox_uniform(E.smp.seed, (uint64_t) (p0 + 1 + k)), E.smp.temperature,
                          all ? 1 : 0);
@@ -302,7 +326,7 @@ protected:
 /// lamina's engine protocol: GEN <max_new> [key=value ...] <ids> -> RESUME (the tokens the state already held), PP
 /// lines while the prompt is read, a T line a token, CACHE (the cache's state), DONE; STOP ends a request at its next
 /// step, QUIT the loop.  With several sessions (--batch N) also BGEN <slot>: the answer goes on in the slot after its
-/// first token (lamina/program/batch_slots.hpp), a window in turn with the others'.
+/// first token (lamina/program/batch_slots.hpp), a window in turn with the others' or in one pass with theirs.
 struct Serve {
     Engine& E;
     int32_t eos = -1;
@@ -317,6 +341,7 @@ struct Serve {
     lamina::program::ReadShare share;                                // a prompt's read beside the slots
     std::vector<std::unique_ptr<lamina::program::BiasRow>> biases;   // a slot each, the last a request's without one
     bool running = false;                                            // a request runs that is in no slot (yet)
+    const bool shared_passes = lamina::program::shared_passes_on();
     // a layer split's cards kept running from a request's start after a pause (--warm-ms): each works a part of every
     // token, too little to bring its clocks up again; a locked card holds its own
     lamina::core::WarmUp warm;
@@ -734,8 +759,42 @@ struct Serve {
     /// The answer's next window, in its session
     void turn(Request& r) {
         E.select(r.session);
-        r.going = r.answer->step();
+        (void) r.answer->propose();
+        run(r);
+    }
+    /// ... as proposed
+    void run(Request& r) {
+        E.select(r.session);
+        r.going = r.answer->run();
         settle(r);
+    }
+    /// The proposed windows of several answers in one pass; one after another where the engine cannot
+    void run_shared(std::vector<Request*>& pass) {
+        // (by session: fewer orders to capture graphs for)
+        std::sort(pass.begin(), pass.end(), [](const Request* a, const Request* b) { return a->session < b->session; });
+        std::vector<lamina::core::SessionRows> of;
+        std::vector<int32_t> rows;
+        for (const Request* r : pass) {
+            const std::vector<int32_t>& w = r->answer->rows();
+            of.push_back({r->session, (int) rows.size(), (int) w.size(), E.session_of(r->session).n_pos});
+            rows.insert(rows.end(), w.begin(), w.end());
+        }
+        if (!E.forward(rows, of)) {
+            for (Request* const r : pass) run(*r);
+            return;
+        }
+        for (size_t i = 0; i < pass.size(); ++i) {
+            E.select(pass[i]->session);
+            pass[i]->answer->queue(of[i].first);
+        }
+        int32_t picks[kMaxT];
+        E.sampler.take((int) rows.size(), picks, E.st);
+        for (size_t i = 0; i < pass.size(); ++i) {
+            Request& r = *pass[i];
+            E.select(r.session);
+            r.going = r.answer->settle(picks + of[i].first, [&](int a) { E.keep(a, of[i]); });
+            settle(r);
+        }
     }
 
     /// After a window: an end the engine made (a non-finite row, the context's end, no VRAM for more cells)
@@ -749,13 +808,19 @@ struct Serve {
         lamina::program::log_nonfinite();
     }
 
-    /// A window of the slot whose turn it is: false, none decodes
+    /// A window of the slot whose turn it is, in a shared pass those after it too: false, none decodes
     bool slot_turn() {
         in->take_slot_stops([this](int b) { slots.stop(b); });
-        Request* const r = slots.next();
-        if (r == nullptr) return false;
-        turn(*r);
-        if (!r->going) {
+        std::vector<Request*> pass = slots.next_pass(kMaxT, shared_passes && E.shares(slots.sessions()),
+                                                     [this](Request& r, int most, int chain) {
+                                                         E.select(r.session);
+                                                         return (int) r.answer->propose(most, chain).size();
+                                                     });
+        if (pass.empty()) return false;
+        if (pass.size() > 1) run_shared(pass);
+        else run(*pass.front());
+        for (const Request* r : pass) {
+            if (r->going) continue;
             const DraftCount& c = r->answer->count;
             lamina::program::print_slot_done(r->slot, r->produced, r->finish, r->decode_ms, c.kept, c.offered);
             slot_ended(r->slot);

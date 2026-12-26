@@ -788,7 +788,8 @@ void Engine::visit(int v, int T, Rows& R, int64_t p0) {
                       R.q,         R.bias,     H,           D_,
                       Rr,          L.ext,      N,           L.full ? 1 : 0,
                       g.qk_clip,   g.rel_clip, g.log_alpha, (float) g.log_floor};
-    if (!batch && !fuse_qkv)
+    const bool qkv = fuse_qkv && parts.empty();   // (a shared pass: K and V a session at a time)
+    if (!batch && !qkv)
         run("a: q, bias", [&] {
             if (Rr == 16) ik::q_bias_kernel<4><<<dim3((unsigned) T, (unsigned) H), ik::kWide, 0, st>>>(qb);
             else ik::q_bias_kernel<0><<<dim3((unsigned) T, (unsigned) H), ik::kWide, 0, st>>>(qb);
@@ -815,17 +816,27 @@ void Engine::visit(int v, int T, Rows& R, int64_t p0) {
         if (batch) {
             run("a: k, v convolved",
                 [&] { ik::kv_conv_kernel<<<dim3((unsigned) HK, 2, (unsigned) T), (unsigned) D_, 0, st>>>(a); });
-        } else {   // with the cells' store, and a forward of one row its states
-            ik::KvCellsIn b{a, {T == 1 ? ck : nullptr, T == 1 ? cv : nullptr}, cells, R.pos_d};
-            if (fuse_qkv)
-                run("a: q, bias, k, v convolved, stored", [&] {
-                    const dim3 grid((unsigned) T, (unsigned) (H + 2 * HK));
-                    if (Rr == 16) ik::qkv_cells_kernel<4><<<grid, ik::kWide, 0, st>>>(qb, b);
-                    else ik::qkv_cells_kernel<0><<<grid, ik::kWide, 0, st>>>(qb, b);
-                });
-            else
+        } else if (qkv) {   // with the cells' store, and a forward of one row its states
+            const ik::KvCellsIn b{a, {T == 1 ? ck : nullptr, T == 1 ? cv : nullptr}, cells, R.pos_d};
+            run("a: q, bias, k, v convolved, stored", [&] {
+                const dim3 grid((unsigned) T, (unsigned) (H + 2 * HK));
+                if (Rr == 16) ik::qkv_cells_kernel<4><<<grid, ik::kWide, 0, st>>>(qb, b);
+                else ik::qkv_cells_kernel<0><<<grid, ik::kWide, 0, st>>>(qb, b);
+            });
+        } else {
+            each_part(T, [&](int p, int first, int rows) {
+                ik::KvCellsIn b{a, {T == 1 ? ck : nullptr, T == 1 ? cv : nullptr}, cells_of(p, v), R.pos_d + first};
+                const float* const states = conv_of(p, v);
+                const size_t at_kv = (size_t) first * KV, at_dyn = (size_t) first * HK * C;
+                for (int side = 0; side < 2; ++side) {
+                    b.kv.raw[side] += at_kv;
+                    b.kv.state[side] = states + (size_t) side * (C - 1) * KV;
+                    b.kv.out[side] += at_kv;
+                    if (b.kv.dyn[side] != nullptr) b.kv.dyn[side] += at_dyn;
+                }
                 run("a: k, v convolved, stored",
-                    [&] { ik::kv_cells_kernel<<<dim3((unsigned) T, 2, (unsigned) HK), (unsigned) D_, 0, st>>>(b); });
+                    [&] { ik::kv_cells_kernel<<<dim3((unsigned) rows, 2, (unsigned) HK), (unsigned) D_, 0, st>>>(b); });
+            });
         }
     }
     tick_part("q, k, v: K and V convolved");
@@ -865,7 +876,7 @@ void Engine::visit(int v, int T, Rows& R, int64_t p0) {
     at.q = R.q;
     at.bias = R.bias;
     at.pos = R.pos_d;
-    at.live = R.live_d;
+    at.live = R.live_d();
     at.part = R.part;
     at.H = H;
     at.HK = HK;
@@ -920,7 +931,7 @@ void Engine::visit(int v, int T, Rows& R, int64_t p0) {
             at.chunk = ring_cap % (3 * kRingSub) == 0 ? 3 * kRingSub : kRingSub;
             at.n_chunks = (int) (ring_cap / at.chunk);
         } else {   // the stretches from the step record: the same launch for any number of cells
-            at.dyn = R.dyn_d;
+            at.dyn = R.dyn_d();
             at.n_chunks = R.n_part;
         }
         // cells on cards: the rows' q and -sink go to them (pinned memory), they score their cells while this card
@@ -948,7 +959,18 @@ void Engine::visit(int v, int T, Rows& R, int64_t p0) {
                 sg.home = cur_dev();
             }
         }
-        run(L.full ? "a: attention's sums, full" : "a: attention's sums, window", [&] { scan(at, T, st); });
+        const size_t per_row = (size_t) H * at.n_chunks * (D_ + 2);   // (a row's partial sums)
+        each_part(T, [&](int p, int first, int rows) {
+            ik::AttnIn s = at;
+            s.c = cells_of(p, v);
+            s.q += (size_t) first * H * D_;
+            s.bias += (size_t) first * H * (L.ext + 1);
+            s.pos += first;
+            s.live = R.live_d(p);
+            if (at.dyn != nullptr) s.dyn = R.dyn_d(p);
+            s.part += (size_t) first * per_row;
+            run(L.full ? "a: attention's sums, full" : "a: attention's sums, window", [&] { scan(s, rows, st); });
+        });
         ik::AttnOutIn a{R.part, R.graw,     L.wo.type == GgmlType::BF16 ? R.aout : nullptr, R.aimg, at.dyn, H,
                         D_,     at.n_chunks};
         if (carded) {
@@ -962,8 +984,22 @@ void Engine::visit(int v, int T, Rows& R, int64_t p0) {
             a.n_extra = (int) cards.size();
             a.T = kMaxT;
         }
-        run("a: attention's output",
-            [&] { ik::attn_out_kernel<<<dim3((unsigned) T, (unsigned) H), (unsigned) D_, 0, st>>>(a); });
+        const auto output = [&](const ik::AttnOutIn& o, int rows) {
+            run("a: attention's output",
+                [&] { ik::attn_out_kernel<<<dim3((unsigned) rows, (unsigned) H), (unsigned) D_, 0, st>>>(o); });
+        };
+        if (at.dyn == nullptr) output(a, T);
+        else   // (the stretches in use: the session's)
+            each_part(T, [&](int p, int first, int rows) {
+                ik::AttnOutIn o = a;
+                const size_t q = (size_t) first * H * D_;
+                o.part += (size_t) first * per_row;
+                o.gate += q;
+                if (o.out != nullptr) o.out += q;
+                o.q += q / 32;
+                o.dyn = R.dyn_d(p);
+                output(o, rows);
+            });
     }
     for (size_t k = 0; slide && marked && k < R.marks.size(); ++k) {   // (the ring as it stands at each mark's row)
         const int s = mark_ring(mb);
@@ -984,14 +1020,23 @@ void Engine::visit(int v, int T, Rows& R, int64_t p0) {
     else run("a: the output's product", [&] { mm(L.wo, R.aimg, R.aout, oraw, T); });
     const dim3 gN((unsigned) ((N + ik::kTB - 1) / ik::kTB), (unsigned) T);
     const bool one = !batch && T == 1;   // a forward of one row: a sublayer's end is one launch (post_one_kernel)
+    // a sublayer's output into the stream, over the rows before (`state`: the selected session's in V.conv)
+    const auto convolve = [&](const char* what, const float* raw, const float* state, const float* taps, int fresh) {
+        each_part(T, [&](int p, int first, int rows) {
+            const size_t row = (size_t) first * N;
+            run(what, [&] {
+                ik::post_conv_kernel<<<dim3(gN.x, (unsigned) rows), ik::kTB, 0, st>>>(
+                    raw + row, conv_of(p, v) + (state - V.conv), taps, R.x + row, N, C, fresh);
+            });
+        });
+    };
     if (one) {
         run("a: convolved into the stream", [&] {
             ik::post_one_kernel<<<gN.x, ik::kTB, 0, st>>>(nullptr, nullptr, oraw, ca, L.a_conv, R.x, N, C, top_k,
                                                           L.first ? 1 : 0);
         });
     } else {
-        run("a: convolved into the stream",
-            [&] { ik::post_conv_kernel<<<gN, ik::kTB, 0, st>>>(oraw, ca, L.a_conv, R.x, N, C, L.first ? 1 : 0); });
+        convolve("a: convolved into the stream", oraw, ca, L.a_conv, L.first ? 1 : 0);
         if (batch) run("a: output's state kept", [&] { conv_keep(ca, oraw, N, T); });
     }
     tick("attention output");
@@ -1104,8 +1149,7 @@ void Engine::visit(int v, int T, Rows& R, int64_t p0) {
             ik::post_one_kernel<<<gN.x, ik::kTB, 0, st>>>(R.rows, R.w, fraw, cf, L.f_conv, R.x, N, C, top_k, 0);
         });
     } else {
-        run("f: convolved into the stream",
-            [&] { ik::post_conv_kernel<<<gN, ik::kTB, 0, st>>>(fraw, cf, L.f_conv, R.x, N, C, 0); });
+        convolve("f: convolved into the stream", fraw, cf, L.f_conv, 0);
         if (batch) run("f: output's state kept", [&] { conv_keep(cf, fraw, N, T); });
     }
     for (size_t k = 0; marked && k < R.marks.size(); ++k) {   // (the convolutions' states at each mark's row)
@@ -1289,17 +1333,17 @@ void Engine::spark_inject(Rows& R, int T) {
     a.N = N;
     a.eps = s.eps;
     run("d: mixes normed", [&] { norm(a, T, R.batch); });
-    {
-        const int r0 = R.batch ? T - 1 : 0, n = R.batch ? 1 : T;
+    each_part(T, [&](int p, int first, int rows) {
+        const int r0 = R.batch ? T - 1 : first, n = R.batch ? 1 : rows;
         ik::NormIn b{};
         b.x[0] = R.f_fused + (size_t) L * TN + (size_t) r0 * N;
         b.w[0] = s.rnn_norm;
-        b.y[0] = frnn;
+        b.y[0] = parts.empty() ? frnn : parts[(size_t) p].frnn;
         b.n = 1;
         b.N = N;
         b.eps = s.eps;
         run("d: head's context", [&] { ik::norm_kernel<<<dim3((unsigned) n, 1), row4(), 0, st>>>(b); });
-    }
+    });
     for (int l = 0; l < L; ++l) {
         const SparkLayer& y = s.layers[(size_t) l];
         const float* cx = R.f_fused + (size_t) l * TN;
@@ -1329,12 +1373,14 @@ void Engine::spark_inject(Rows& R, int T) {
         run("d: context cells", [&] {
             ik::head_rope_kernel<<<dim3((unsigned) T, (unsigned) s.HK), ik::kHeadDim, 0, st>>>(
                 R.f_kc, y.k_ctx_norm, R.f_cs, R.f_kn, s.HK, s.D, s.eps);
-            // (a chunk's last rows, as many as the ring holds: an earlier row's slot is a later one's)
-            const ik::Cells& rc = sp_ring[(size_t) l].cells;
-            const int n = (int) std::min<int64_t>(T, rc.cap), t0 = T - n;
-            const size_t kv0 = (size_t) t0 * (size_t) s.HK * (size_t) s.D;
-            ik::cells_put_kernel<<<dim3((unsigned) n, 2, (unsigned) s.HK), ik::kPutThreads, 0, st>>>(
-                rc, R.f_kn + kv0, R.f_vc + kv0, R.pos_d + t0, s.HK, s.D);
+            each_part(T, [&](int p, int first, int rows) {
+                // (a chunk's last rows, as many as the ring holds: an earlier row's slot is a later one's)
+                const ik::Cells& rc = parts.empty() ? sp_ring[(size_t) l].cells : parts[(size_t) p].context[(size_t) l];
+                const int n = (int) std::min<int64_t>(rows, rc.cap), t0 = first + rows - n;
+                const size_t kv0 = (size_t) t0 * (size_t) s.HK * (size_t) s.D;
+                ik::cells_put_kernel<<<dim3((unsigned) n, 2, (unsigned) s.HK), ik::kPutThreads, 0, st>>>(
+                    rc, R.f_kn + kv0, R.f_vc + kv0, R.pos_d + t0, s.HK, s.D);
+            });
         });
     }
     tick("drafter's context");
@@ -1458,7 +1504,7 @@ void Engine::cross(Rows& R, int T, int v) {
         if (pull) carry(there);   // (this card's rows are through: the other card reads them)
         for (int i = 0; i < nb; ++i) CK(cudaMemcpyPeerAsync(a.buf[i], to_dev, src[i], from_dev, row * 4, st));
         if (!pull) carry(there);
-        CK(cudaMemcpyAsync(to.step_d, R.step_h, (size_t) (R.cap + 4) * 4, cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(to.step_d, R.step_h, (size_t) R.step_words() * 4, cudaMemcpyHostToDevice, st));
         return;
     }
     if (R.batch) {   // a chunk's rows: each buffer through pinned memory as it lies
@@ -1470,7 +1516,7 @@ void Engine::cross(Rows& R, int T, int v) {
         (void) carry_list(to, v, a.buf);
         for (int i = 0; i < nb; ++i)
             CK(cudaMemcpyAsync(a.buf[i], sat->cpin + (size_t) i * row, row * 4, cudaMemcpyHostToDevice, st));
-        CK(cudaMemcpyAsync(to.step_d, R.step_h, (size_t) (R.cap + 4) * 4, cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(to.step_d, R.step_h, (size_t) R.step_words() * 4, cudaMemcpyHostToDevice, st));
         return;
     }
     const int n = carry_list(from, v, a.buf);
@@ -1495,14 +1541,14 @@ void Engine::cross(Rows& R, int T, int v) {
     a.pack = cross_peer && pull ? from_pack : to_pack;
     if (!cross_peer) CK(cudaMemcpyAsync(a.pack, sat->pin, bytes, cudaMemcpyHostToDevice, st));
     ik::carry_kernel<false><<<grid, ik::kTB, 0, st>>>(a);
-    CK(cudaMemcpyAsync(to.step_d, R.step_h, (size_t) (R.cap + 4) * 4, cudaMemcpyHostToDevice, st));
+    CK(cudaMemcpyAsync(to.step_d, R.step_h, (size_t) R.step_words() * 4, cudaMemcpyHostToDevice, st));
 }
 
-void Engine::conv_commit(int rows) {
+void Engine::conv_commit(int rows, int first) {
     const Geometry& g = m->g;
     const int KV = (int) g.kv_width(), N = (int) g.n_embd, per = (int) g.conv_channels();
     ik::conv_commit_kernel<<<dim3((unsigned) ((per + (ik::kTB - 1)) / ik::kTB), (unsigned) visits.size()), ik::kTB, 0,
-                             st>>>(conv_all, win_raw, KV, N, (int) g.n_conv, rows, kMaxT);
+                             st>>>(conv_all, win_raw, KV, N, (int) g.n_conv, first, rows, kMaxT);
 }
 
 }   // namespace lamina::inkling2

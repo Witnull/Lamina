@@ -156,12 +156,10 @@ void Engine::make_rows(Rows& R, int cap, bool batch) {
         if (batch) R.f_q = dzero<uint8_t>(MMQ::q8_bytes((int64_t) T, (int64_t) N));
         else R.f_img = dzero<K::BlockQ8_1>(L * T * (N / 32));
     }
-    R.step_d = dzero<int32_t>(T + 4);
+    R.step_d = dzero<int32_t>((size_t) R.step_words());
     R.pos_d = R.step_d;
-    R.live_d = R.step_d + T;
-    R.dyn_d = R.step_d + T + 1;   // {the first cell in use, the stretches in use, the first one's number}
     R.emb_h = hzero<float>(T * N);
-    R.step_h = hzero<int32_t>(T + 4);
+    R.step_h = hzero<int32_t>((size_t) R.step_words());
     R.ns = dzero<float>(T * H);
     if (batch) R.spart = dzero<float>((size_t) seg_cap() * H * (D_ + 2));
     if (batch) R.qh = dzero<__half>(T * Q);   // (a chunk's q as halves for the cell cards)
@@ -1616,12 +1614,13 @@ void Engine::embed_row(int32_t tok, float* row) {
     for (size_t i = 0; i < N; ++i) row[i] = row[i] * inv * m->tok_norm[i];
 }
 
-void Engine::embed(Rows& R, const int32_t* tok, int T, int64_t p0) {
+void Engine::embed(Rows& R, const int32_t* tok, int T, int64_t p0, int first) {
     const size_t N = (size_t) m->g.n_embd;
     for (int t = 0; t < T; ++t) {
+        float* const row = R.emb_h + (size_t) (first + t) * N;
         const int32_t r = img != nullptr ? img->row(p0 + t) : -1;
-        if (r >= 0) std::memcpy(R.emb_h + (size_t) t * N, img->rows.data() + (size_t) r * N, N * 4);
-        else embed_row(tok[t], R.emb_h + (size_t) t * N);
+        if (r >= 0) std::memcpy(row, img->rows.data() + (size_t) r * N, N * 4);
+        else embed_row(tok[t], row);
     }
 }
 
@@ -1744,14 +1743,15 @@ std::vector<int32_t> Engine::spark_draft(int32_t x, int n, float min_p) {
     return out;
 }
 
-void Engine::steps(Rows& R, int64_t p0, int T) {
+void Engine::steps(Rows& R, int64_t p0, int T, int p, int first) {
     const int64_t live = p0 + T;
-    for (int t = 0; t < R.cap; ++t) R.step_h[t] = (int32_t) (p0 + std::min(t, T - 1));
+    for (int t = 0; first + t < R.cap; ++t) R.step_h[first + t] = (int32_t) (p0 + std::min(t, T - 1));
     // the main card's cells, from `lo`: {the first, the stretches in use, the first one's number}
-    R.step_h[R.cap] = (int32_t) live;
-    R.step_h[R.cap + 1] = (int32_t) lo;
-    R.step_h[R.cap + 2] = (int32_t) (stretches(live) - stretch_of(lo));
-    R.step_h[R.cap + 3] = (int32_t) stretch_of(lo);
+    int32_t* const s = R.step_h + R.cap + p * Rows::kStep;
+    s[0] = (int32_t) live;
+    s[1] = (int32_t) lo;
+    s[2] = (int32_t) (stretches(live) - stretch_of(lo));
+    s[3] = (int32_t) stretch_of(lo);
 }
 
 void Engine::use_card(bool there) {
@@ -1843,7 +1843,7 @@ void Engine::ensure_ahead(int64_t n) {
 void Engine::stage_a(Rows& R, int T, int64_t p0, int par) {
     const size_t row = (size_t) T * (size_t) m->g.n_embd;
     CK(cudaMemcpyAsync(R.x, R.emb_h, row * 4, cudaMemcpyHostToDevice, st));
-    CK(cudaMemcpyAsync(R.step_d, R.step_h, (size_t) (R.cap + 4) * 4, cudaMemcpyHostToDevice, st));
+    CK(cudaMemcpyAsync(R.step_d, R.step_h, (size_t) R.step_words() * 4, cudaMemcpyHostToDevice, st));
     if (sp != nullptr)
         CK(cudaMemcpyAsync(R.f_cs, R.f_cs_h, (size_t) T * (size_t) sp->D * 4, cudaMemcpyHostToDevice, st));
     for (int v = 0; v < sat->v0; ++v) visit(v, T, R, p0);
@@ -1865,7 +1865,7 @@ void Engine::stage_b(const Rows& Rm, int T, int64_t p0, int par) {
     CK(cudaStreamWaitEvent(st, ev_out[par], 0));
     for (int i = 0; i < nb; ++i)
         CK(cudaMemcpyAsync(buf[i], sat->cpin + (size_t) i * row, row * 4, cudaMemcpyHostToDevice, st));
-    CK(cudaMemcpyAsync(R.step_d, Rm.step_h, (size_t) (R.cap + 4) * 4, cudaMemcpyHostToDevice, st));
+    CK(cudaMemcpyAsync(R.step_d, Rm.step_h, (size_t) R.step_words() * 4, cudaMemcpyHostToDevice, st));
     CK(cudaEventRecord(ev_took[par], st));
     (void) cudaStreamQuery(st);
     stage_started = true;   // (the events this stage's start records exist: the first card's driver goes on)
@@ -2053,7 +2053,7 @@ void Engine::carry(bool there) {
 
 void Engine::launches(Rows& R, int T, int n_head, int64_t p0, bool commit) {
     CK(cudaMemcpyAsync(R.x, R.emb_h, (size_t) T * (size_t) m->g.n_embd * 4, cudaMemcpyHostToDevice, st));
-    CK(cudaMemcpyAsync(R.step_d, R.step_h, (size_t) (R.cap + 4) * 4, cudaMemcpyHostToDevice, st));
+    CK(cudaMemcpyAsync(R.step_d, R.step_h, (size_t) R.step_words() * 4, cudaMemcpyHostToDevice, st));
     tick("embedding");
     if (sp != nullptr)
         CK(cudaMemcpyAsync(R.f_cs, R.f_cs_h, (size_t) T * (size_t) sp->D * 4, cudaMemcpyHostToDevice, st));
@@ -2070,16 +2070,27 @@ void Engine::launches(Rows& R, int T, int n_head, int64_t p0, bool commit) {
     if (commit && !R.batch && T > 1) run("states kept", [&] { conv_commit(T); });
 }
 
+void Engine::conv_commit_cards(int rows, int first) {
+    conv_commit(rows, first);
+    if (!sat) return;
+    use_card(true);
+    conv_commit(rows, first);
+    use_card(false);
+}
+
+void Engine::keep(int a, const lamina::core::SessionRows& r) {
+    conv_commit_cards(a, r.first);
+    n_pos = r.pos + a;
+    logits_held = false;
+    if (sp == nullptr) return;
+    spark_wrote(r.pos, r.rows, false);
+    sp_vhi = n_pos;
+    frnn_n = a;
+}
+
 void Engine::keep(int a) {
     if (win_p0 < 0) return;
-    if (win_T > 1) {
-        conv_commit(a);
-        if (sat) {   // (the split's card: its visits' states)
-            use_card(true);
-            conv_commit(a);
-            use_card(false);
-        }
-    }
+    if (win_T > 1) conv_commit_cards(a, 0);
     n_pos = win_p0 + a;
     win_p0 = -1;
     if (sp != nullptr) {   // (the rows after: their context cells are written over by the next forward's)
@@ -2094,8 +2105,7 @@ bool Engine::forward(const int32_t* tok, int T, int n_head, bool window) {
     // whatever the forwards' rows)
     if (p0 + T > ctx || !ensure(std::min<int64_t>(p0 + kMaxT, ctx))) return false;
     const bool waits = window && T > 1;   // (a window of one row: its states as any forward's)
-    const GraphKey key{T, n_head, waits, false, false, lot};
-    CK(cudaStreamSynchronize(st));   // the last forward has read the pinned rows
+    CK(cudaStreamSynchronize(st));        // the last forward has read the pinned rows
     prof_start();
     embed(D, tok, T, p0);
     steps(D, p0, T);
@@ -2103,12 +2113,58 @@ bool Engine::forward(const int32_t* tok, int T, int n_head, bool window) {
     far_mode = lo > 0;
     moe_cuts = m->in_ram && n_held < (int64_t) m->ranked.size();
     if (moe_cuts) adapt();
+    run_window({T, n_head, waits, far_mode, moe_cuts, lot, {}});
+    n_pos += T;
+    logits_held = false;
+    win_p0 = window ? p0 : -1;
+    win_T = T;
+    spark_wrote(p0, T, false);
+    return true;
+}
+
+bool Engine::forward(const std::vector<int32_t>& rows, const std::vector<lamina::core::SessionRows>& of) {
+    const int T = (int) rows.size();
+    for (const lamina::core::SessionRows& r : of) {   // (one's cells may take another's room: all of them, then a look)
+        select(r.session);
+        if (r.pos + r.rows > ctx || !ensure(std::min<int64_t>(r.pos + kMaxT, ctx))) return false;
+    }
+    for (const lamina::core::SessionRows& r : of)
+        if (session_of(r.session).lo > 0 || session_of(r.session).mapped < r.pos + r.rows) return false;
+    CK(cudaStreamSynchronize(st));   // the last forward has read the pinned rows
+    prof_start();
+    GraphKey key{T, T, true, false, false, -1, {}};
+    parts.clear();
+    for (const lamina::core::SessionRows& r : of) {
+        select(r.session);
+        embed(D, rows.data() + r.first, r.rows, r.pos, r.first);
+        steps(D, r.pos, r.rows, (int) parts.size(), r.first);
+        if (sp != nullptr) rope_rows(D.f_cs_h + (size_t) r.first * (size_t) sp->D, r.pos, r.rows);
+        Part p{r.first, r.rows, {}, {}, {}, frnn};
+        for (const Visit& V : visits) {
+            p.cells.push_back(V.cells);
+            p.conv.push_back(V.conv);
+        }
+        for (const SparkRing& ring : sp_ring) p.context.push_back(ring.cells);
+        parts.push_back(std::move(p));
+        key.shared.emplace_back(r.session, r.rows);
+    }
+    far_mode = moe_cuts = false;
+    run_window(key);
+    parts.clear();
+    win_p0 = -1;
+    return true;
+}
+
+void Engine::run_window(const GraphKey& key) {
+    const int T = key.T, n_head = key.n_head;
+    const int64_t p0 = pos();
+    const bool waits = key.waits;
     if (!use_graphs) {
         launches(D, T, n_head, p0, !waits);
         prof_collect();
     } else if (far_mode || moe_cuts || sat) {   // cells on cards, experts in RAM, a
                                                 // layer split: the graph in segments
-        std::vector<Seg>& segs = seg_graphs[{T, n_head, waits, far_mode, moe_cuts, lot}];
+        std::vector<Seg>& segs = seg_graphs[key];
         if (segs.empty()) {
             cur_segs = &segs;
             capturing = true;
@@ -2169,12 +2225,6 @@ bool Engine::forward(const int32_t* tok, int T, int n_head, bool window) {
         CK(cudaGraphLaunch(exec, st));
         if (n_head > 0) lg_rows = &D;
     }
-    n_pos += T;
-    logits_held = false;
-    win_p0 = window ? p0 : -1;
-    win_T = T;
-    spark_wrote(p0, T, false);
-    return true;
 }
 
 bool Engine::chunk(const int32_t* tok, int T, bool logits) {
@@ -2309,6 +2359,12 @@ void Engine::host_logits(int row, std::vector<float>& lg) {
 void Engine::pick(int rows, int64_t at, const int32_t* tail, int64_t n_tail, const int32_t* win, int32_t* out) {
     Rows& R = *lg_rows;
     sampler.pick(smp, R.logits, rows, (int) m->g.n_vocab, at, tail, n_tail, win, st, out, R.bad);
+}
+
+void Engine::pick_queue(int rows, int64_t at, const int32_t* tail, int64_t n_tail, const int32_t* win, int first) {
+    const Rows& R = *lg_rows;
+    const int V = (int) m->g.n_vocab;
+    sampler.queue(smp, R.logits + (size_t) first * V, rows, V, at, tail, n_tail, win, st, first, R.bad + first);
 }
 
 }   // namespace lamina::inkling2

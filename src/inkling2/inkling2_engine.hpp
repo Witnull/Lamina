@@ -34,6 +34,7 @@
 #include "lamina/core/run_owned.hpp"
 #include "lamina/core/safetensors.hpp"
 #include "lamina/core/sessions.hpp"
+#include "lamina/core/shared_pass.hpp"
 #include "lamina/core/vmm.hpp"
 #include "lamina/core/warm_up.hpp"
 #include "lamina/inkling2/engine.hpp"
@@ -155,9 +156,13 @@ struct Rows {
     __half* qh = nullptr;     // a chunk's q as halves, for the cell cards
     float* crows = nullptr;   // with experts in RAM: the CPU's rows of a visit (or the RAM experts' card's), packed in
                               // the entries' order
-    // the step record: the rows' positions, then the cells in use and the full visits' {the first cell in use, the
-    // stretches in use, the first one's number}
-    int32_t *step_d = nullptr, *pos_d = nullptr, *live_d = nullptr, *dyn_d = nullptr;
+    // the step record: the rows' positions, then kStep words for each session with rows in the forward: the cells in
+    // use and the full visits' {the first cell in use, the stretches in use, the first one's number}
+    static constexpr int kStep = 4;
+    int32_t *step_d = nullptr, *pos_d = nullptr;
+    int step_words() const { return cap + kStep * (batch ? 1 : kMaxT); }
+    int32_t* live_d(int p = 0) const { return step_d + cap + kStep * p; }
+    int32_t* dyn_d(int p = 0) const { return live_d(p) + 1; }
     // -sink a row and head (a chunk's attention, and with cells on cards a decode forward's); with cells on cards the
     // cards' sums [cards][T][H][D + 2] and this card's own partial sums; a chunk's segments' partial sums
     float *ns = nullptr, *rpart = nullptr, *tpart = nullptr, *spart = nullptr;
@@ -272,9 +277,15 @@ struct Engine : CardState, Session, lamina::core::Sessions<Engine, Session, Card
         int T = 0, n_head = 0;
         bool waits = false, far_mode = false, moe_cuts = false;   // (not `far`: a macro of the Windows headers)
         int lot = 0;
+        std::vector<std::pair<int, int>> shared;   // a shared pass's sessions and their rows (lot: -1)
         bool operator<(const GraphKey& o) const {
-            return std::tie(lot, moe_cuts, far_mode, waits, T, n_head) <
-                   std::tie(o.lot, o.moe_cuts, o.far_mode, o.waits, o.T, o.n_head);
+            return std::tie(lot, moe_cuts, far_mode, waits, T, n_head, shared) <
+                   std::tie(o.lot, o.moe_cuts, o.far_mode, o.waits, o.T, o.n_head, o.shared);
+        }
+        /// Its graph reads lot l's cells
+        bool reads(int l) const {
+            return lot == l || std::any_of(shared.begin(), shared.end(),
+                                           [&](const std::pair<int, int>& s) { return s.first == l; });
         }
     };
     std::map<GraphKey, cudaGraphExec_t> graphs;
@@ -331,6 +342,27 @@ struct Engine : CardState, Session, lamina::core::Sessions<Engine, Session, Card
     size_t conv_floats = 0;   // a visit's
     int64_t win_p0 = -1;      // a window's first position while its rows wait for keep() (-1: none)
     int win_T = 0;
+    /// A shared pass's rows of one session, and what its launches address of it: each visit's cells and convolution
+    /// states, the drafter's rings a layer and its head's context
+    struct Part {
+        int first = 0, rows = 0;
+        std::vector<ik::Cells> cells, context;
+        std::vector<float*> conv;
+        float* frnn = nullptr;
+    };
+    std::vector<Part> parts;   // the shared pass under way (else empty)
+    /// Visit v's cells and convolution states of part p's session (no shared pass: the selected one's)
+    const ik::Cells& cells_of(int p, int v) const {
+        return parts.empty() ? visits[(size_t) v].cells : parts[(size_t) p].cells[(size_t) v];
+    }
+    float* conv_of(int p, int v) const {
+        return parts.empty() ? visits[(size_t) v].conv : parts[(size_t) p].conv[(size_t) v];
+    }
+    /// f(p, first row, rows) for each session with rows in a decode forward of T (p: its place, 0 the selected one's)
+    template <class F> void each_part(int T, F f) const {
+        if (parts.empty()) f(0, 0, T);
+        for (size_t p = 0; p < parts.size(); ++p) f((int) p, parts[p].first, parts[p].rows);
+    }
     // ---- the full visits' cells over other cards (--cell-gpus).  The main card keeps the newest [lo, pos); the
     // positions before `lo` are on the cards, in units of `unit` positions in the order they left the main card
     // (unit_card: each unit's card).  A card's cells are all older than any row by more than the bias table reaches,
@@ -1332,7 +1364,8 @@ struct Engine : CardState, Session, lamina::core::Sessions<Engine, Session, Card
     void embed_row(int32_t tok, float* row);
     /// T tokens' rows at positions p0 .., in R.emb_h: a token's embedding, normed; a picture's cell its row as the
     /// image encoder gave it
-    void embed(Rows& R, const int32_t* tok, int T, int64_t p0);
+    /// (from row `first` on)
+    void embed(Rows& R, const int32_t* tok, int T, int64_t p0, int first = 0);
     // pictures (--vision): the request's rows while its prompt is read
     bool vision = false;
     const ImgReq* img = nullptr;
@@ -1369,8 +1402,8 @@ struct Engine : CardState, Session, lamina::core::Sessions<Engine, Session, Card
 
     // ---- a pass's step record; a split's two cards (the one the launches go to, the rows that cross between
     // them, the host's turns while one waits) and its chunks in stages
-    /// The step record of T rows at p0 ..
-    void steps(Rows& R, int64_t p0, int T);
+    /// The step record of T rows at p0 .., the selected session's; in a shared pass part p's, from row `first` on
+    void steps(Rows& R, int64_t p0, int T, int p = 0, int first = 0);
     /// The card the next visits run on: its stream and its buffers are the engine's from here
     void use_card(bool there);
     /// The rows that carry the state into visit v, in `R`: the stream and the block inputs made before its layer, and
@@ -1436,13 +1469,29 @@ struct Engine : CardState, Session, lamina::core::Sessions<Engine, Session, Card
     /// A forward's launches: the rows and the step record from their pinned copies, every visit, the head's rows; with
     /// `commit` the convolutions' states after a decode forward of several rows (without: keep() takes them)
     void launches(Rows& R, int T, int n_head, int64_t p0, bool commit);
-    /// Every visit's convolution states after the first `rows` rows of the last decode forward of several
-    void conv_commit(int rows);
+    /// Every visit's convolution states after the rows first .. first + rows - 1 of the last decode forward of several
+    void conv_commit(int rows, int first = 0);
+    void conv_commit_cards(int rows, int first);   // ... on both cards of a split
     /// The window's first `a` rows stay: the sequence ends after them
     void keep(int a);
+    /// ... the shared pass's rows `r` of the selected session
+    void keep(int a, const lamina::core::SessionRows& r);
     /// T tokens at the sequence's end through every visit; the logits of the last n_head rows.  False: no cells left.
     /// `window`: the rows stay as far as keep() says (a token and its drafts).
     bool forward(const int32_t* tok, int T, int n_head, bool window = false);
+    /// A window of several sessions' rows (a shared pass), each over its session's cells and states: keep() and
+    /// queue() for each.  False, nothing run: a session finds no cells, or not without the cell cards.
+    bool forward(const std::vector<int32_t>& rows, const std::vector<lamina::core::SessionRows>& of);
+    /// Whether the sessions (a bit each) can share passes: with every cell on the layers' cards, and no experts in RAM
+    /// (the CPU's work grows with the rows)
+    bool shares(uint64_t sessions) const {
+        if (m->in_ram) return false;
+        for (int s = 0; s < n_sessions(); ++s)
+            if ((sessions >> s & 1) != 0 && session_of(s).lo > 0) return false;
+        return true;
+    }
+    /// The queued launches of a decode forward: its graph, captured where `key` has none yet
+    void run_window(const GraphKey& key);
     /// T tokens of a prompt as one chunk (T <= chunk_cap); the last one's logits with `logits`.  False: no cells left.
     bool chunk(const int32_t* tok, int T, bool logits);
 
@@ -1466,6 +1515,8 @@ struct Engine : CardState, Session, lamina::core::Sessions<Engine, Session, Card
     /// draw's number) and follows tail[0..n_tail), then win[0..t] (the penalties' history; `win` null: the tail alone,
     /// one row).  -1 where a row's logits hold a non-finite one.
     void pick(int rows, int64_t at, const int32_t* tail, int64_t n_tail, const int32_t* win, int32_t* out);
+    /// ... of the head's rows from `first` on, queued: `sampler`'s take() has them
+    void pick_queue(int rows, int64_t at, const int32_t* tail, int64_t n_tail, const int32_t* win, int first);
 
     // ---- the sequence's start, and the state to and from the prompt cache's buffers
     void reset();

@@ -440,12 +440,12 @@ __global__ void conv_state_kernel(float* __restrict__ state, const float* __rest
         if (j < C - 1) state[(size_t) j * n + i] = keep[j];
 }
 
-/// Every visit's states after the first `rows` rows of a decode forward of several: conv_state_kernel's for each of
+/// Every visit's states after the rows first .. first + rows - 1 of a decode forward: conv_state_kernel's for each of
 /// a visit's four convolutions, from the rows the forward left the visit (`raw`: [visits][K's | V's | the attention's
 /// output | the MoE's], `cap` rows each; `state` as
 /// Engine::Visit::conv).  A block kTB of a visit's 2 KV + 2 N channels.
 __global__ void __launch_bounds__(kTB) conv_commit_kernel(float* __restrict__ state, const float* __restrict__ raw,
-                                                          int KV, int N, int C, int rows, int cap) {
+                                                          int KV, int N, int C, int first, int rows, int cap) {
     const int v = blockIdx.y, c = blockIdx.x * kTB + threadIdx.x, per = 2 * KV + 2 * N;
     if (c >= per) return;
     int n, i, before;   // the convolution's width, the channel in it, the channels of the convolutions before it
@@ -458,7 +458,7 @@ __global__ void __launch_bounds__(kTB) conv_commit_kernel(float* __restrict__ st
     }
     i = c - before;
     float* st = state + (size_t) v * (C - 1) * per + (size_t) (C - 1) * before;
-    const float* rw = raw + (size_t) v * cap * per + (size_t) cap * before;
+    const float* rw = raw + (size_t) v * cap * per + (size_t) cap * before + (size_t) first * n;
     float keep[7];
 #pragma unroll
     for (int j = 0; j < 7; ++j) keep[j] = j < C - 1 ? conv_in(rw, st, rows, C - 1 - j, n, i, C) : 0.f;

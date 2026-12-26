@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <string>
 #include <utility>
@@ -58,6 +59,18 @@ public:
         }
         return nullptr;
     }
+    /// The answers whose windows run next: the one whose turn it is, with `share` those after it too, as many as a
+    /// pass's `rows` hold.  propose(answer, most, chain) makes its window: its rows, `most` at most, the drafter's
+    /// chain at most `chain` of the drafts - the chains share the rows evenly (a chain's first drafts are kept the most
+    /// often), a lookup's drafts, which a text repeats, take what is left.  None: no slot decodes.
+    template <class Propose> std::vector<Request*> next_pass(int rows, bool share, Propose propose) {
+        std::vector<Request*> pass;
+        for (int waiting = share ? std::min(busy(), rows) : std::min(busy(), 1); waiting > 0 && rows > 0; --waiting) {
+            pass.push_back(next());
+            rows -= propose(*pass.back(), rows, (rows + waiting - 1) / waiting - 1);
+        }
+        return pass;
+    }
     /// BSTOP: the slot's answer ends at its next window
     void stop(int slot) {
         if (slot >= 0 && slot < count() && at_[(size_t) slot]) at_[(size_t) slot]->stop = true;
@@ -67,6 +80,12 @@ private:
     std::vector<std::unique_ptr<Request>> at_;
     size_t last_ = 0;   // the one that decoded last
 };
+
+/// LAMINA_SHARED_PASSES=0: the slots in turns alone
+inline bool shared_passes_on() {
+    const char* v = std::getenv("LAMINA_SHARED_PASSES");
+    return v == nullptr || std::atoi(v) != 0;
+}
 
 /// Without a conversation cache, the session of engine `e` (lamina/core/sessions.hpp; `seq`: the tokens one holds) a
 /// request of `ids` takes: of those no slot decodes in (`busy`), the one whose tokens it goes on from, else the one

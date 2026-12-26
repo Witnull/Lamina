@@ -583,7 +583,7 @@ template <class E> struct SplitServe {
     std::vector<std::unique_ptr<BiasRow>> biases;   // a slot each, the last a request's without one
     std::vector<int32_t> prev_prompt;   // the request before's, for the marks of where the next parts from it
     ReadShare share;                    // a prompt's read beside the slots
-    bool shared_passes = true;          // (LAMINA_SHARED_PASSES=0: the slots in turns alone)
+    bool shared_passes = shared_passes_on();
     EncoderLoan loan;
 
     struct Request {
@@ -612,7 +612,6 @@ template <class E> struct SplitServe {
           loan(engine.m->weights, engine.m->devs(), w), slots(engine.n_sessions()) {
         for (int s = 0; s < e.n_sessions(); ++s) lookups.emplace_back(da.lookup, e.ctx);
         for (int b = 0; b <= slots.count(); ++b) biases.push_back(std::make_unique<BiasRow>());
-        if (const char* v = std::getenv("LAMINA_SHARED_PASSES")) shared_passes = std::atoi(v) != 0;
         if (copt.chain <= 0) {
             lamina::core::log_cache_off();
             return;
@@ -922,20 +921,12 @@ template <class E> struct SplitServe {
         r.decode_ms = lamina::core::ms_since(r.decode_from);
     }
 
-    /// A window of the slot whose turn it is, in a shared pass those after it too, as many as its rows hold: the
-    /// drafter's chains share the rows evenly (a chain's first drafts are kept the most often), a lookup's drafts,
-    /// which a text repeats, take what is left.  False: none decodes.
+    /// A window of the slot whose turn it is, in a shared pass those after it too.  False: none decodes.
     bool slot_turn() {
         if (slots.decoding()) loan.await_weights(*in);
         in->take_slot_stops([this](int b) { slots.stop(b); });
-        std::vector<Request*> pass;
-        int left = E::kWindow, waiting = shares() ? std::min(slots.busy(), E::kWindow) : 1;
-        for (; waiting > 0 && left > 0; --waiting) {
-            Request* const r = slots.next();
-            if (r == nullptr) return false;
-            pass.push_back(r);
-            left -= propose(*r, left, (left + waiting - 1) / waiting - 1);
-        }
+        std::vector<Request*> pass = slots.next_pass(
+            E::kWindow, shares(), [this](Request& r, int most, int chain) { return propose(r, most, chain); });
         if (pass.empty()) return false;
         if (pass.size() > 1) run_shared(pass);
         else run(*pass.front());

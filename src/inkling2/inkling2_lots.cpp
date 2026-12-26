@@ -219,7 +219,7 @@ void Engine::lot_use(int l) {
 
 void Engine::drop_lot(int l) {
     for (auto it = graphs.begin(); it != graphs.end();) {
-        if (it->first.lot != l) {
+        if (!it->first.reads(l)) {
             ++it;
             continue;
         }
@@ -227,7 +227,7 @@ void Engine::drop_lot(int l) {
         it = graphs.erase(it);
     }
     for (auto it = seg_graphs.begin(); it != seg_graphs.end();) {
-        if (it->first.lot != l) {
+        if (!it->first.reads(l)) {
             ++it;
             continue;
         }
