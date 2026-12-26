@@ -1,8 +1,10 @@
 // q36_kernels.cuh - decode kernels of the Qwen3.6 engine (q36_engine.cu), written to give the SAME BITS as the shared
-// kernels they replace (k_moe_out, k_add_rms, the serial grouping, native_quantize_q8_1) with
+// kernels they replace (k_moe_out, a 256-thread block a row, the serial grouping, native_quantize_q8_1) with
 // a layout that keeps more bytes in flight and fewer launches.  tests/kernels/q36k_parity.cu checks every kernel here
 // bit for bit against the old one.
 #pragma once
+
+#include "q36_types.hpp"
 
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/kernels/activation.cuh"
@@ -48,47 +50,71 @@ struct DivFm {
     __device__ __forceinline__ float operator()(float a, float b) const { return fdiv_fm(a, b); }
 };
 
-/// k_add_rms (x += y; h = rms(x) * w, one block of 256 per row) and the q8_1 image of h in the same launch.
-constexpr int kAddRmsThreads = 256;   // k_add_rms_q's block
-__global__ void __launch_bounds__(kAddRmsThreads) k_add_rms_q(float* x, const float* y, const float* w, float* h,
-                                                              BlockQ8_1* hq, int n, float eps) {
-    __shared__ float sh[kAddRmsThreads];
-    float* xr = x + (size_t) blockIdx.x * n;
-    const float* yr = y + (size_t) blockIdx.x * n;
-    float* hr = h + (size_t) blockIdx.x * n;
-    BlockQ8_1* qr = hq + (size_t) blockIdx.x * (n >> 5);
-    float s = 0.f;
-    for (int i = threadIdx.x; i < n; i += kAddRmsThreads) {
-        const float v = xr[i] + yr[i];
-        xr[i] = v;
-        s += v * v;
-    }
-    sh[threadIdx.x] = s;
+/// The sum of f(i) over a row of n in the order of a block of kMoeOutTree threads (the same bits), on
+/// every thread of a wider block
+template <class F> __device__ __forceinline__ float row_sum(float* sh, int n, const F& f) {
     __syncthreads();
-    for (int o = kAddRmsThreads / 2; o > 0; o >>= 1) {
-        if ((int) threadIdx.x < o) sh[threadIdx.x] += sh[threadIdx.x + o];
+    if (threadIdx.x < kMoeOutTree) {
+        float s = 0.f;
+        for (int i = threadIdx.x; i < n; i += kMoeOutTree) s += f(i);
+        sh[threadIdx.x] = s;
+    }
+    __syncthreads();
+    for (int s = kMoeOutTree / 2; s > 0; s >>= 1) {
+        if ((int) threadIdx.x < s) sh[threadIdx.x] += sh[threadIdx.x + s];
         __syncthreads();
     }
-    const float r = rsqrtf(sh[0] / (float) n + eps);
-    for (int i = threadIdx.x; i < n; i += kAddRmsThreads) {
-        const float hv = __fmul_rn(__fmul_rn(xr[i], r), w[i]);   // no FMA with the quantizer's
-                                                                 // sums: the old h was stored first
-        hr[i] = hv;
-        // the stored value, as the standalone quantizer reads it
-        q8_1_warp_block(((volatile float*) hr)[i], [&] { return &qr[i >> 5]; }, threadIdx.x & 31,
-                        (threadIdx.x & 31) == 0, DivFm{});
+    return sh[0];
+}
+
+/// A control vector `cv` = [a, u] (core/control_vector.hpp) on a row's values: v + a - (v . u) u, stored in xr too
+__device__ __forceinline__ void steer_row(float* vv, float* sh, float* xr, const float* cv, int n) {
+    const float *a = cv, *u = cv + n;
+    const float dot = row_sum(sh, n, [&](int i) { return vv[i] * u[i]; });
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const float v = fmaf(-dot, u[i], vv[i] + a[i]);
+        vv[i] = v;
+        xr[i] = v;
+    }
+}
+
+constexpr int kRowEndThreads = 1024;   // k_row_end's block
+/// A mixer's or a dense FFN's write y into the residual and the next norm, one block per row: x += y, with kSteer the
+/// control vector `cv` (y null: x holds the layer's output already), then with `w` h = rms(x) * w and with `hq` its
+/// q8_1 image, the next product's input.  The row's values in shared memory, a wide block's loads in parallel.
+template <bool kSteer>
+__global__ void __launch_bounds__(kRowEndThreads) k_row_end(float* x, const float* y, const float* cv, const float* w,
+                                                            float* h, BlockQ8_1* hq, int n, float eps) {
+    __shared__ float vv[lamina::qwen35::kRowMaxN];
+    __shared__ float sh[kMoeOutTree];
+    const size_t row = (size_t) blockIdx.x * n;
+    for (int i = threadIdx.x; i < n; i += kRowEndThreads) {
+        const float v = kSteer && y == nullptr ? x[row + i] : x[row + i] + y[row + i];
+        if constexpr (!kSteer) x[row + i] = v;
+        vv[i] = v;
+    }
+    if constexpr (kSteer) steer_row(vv, sh, x + row, cv, n);
+    if (w == nullptr) return;
+    const float r = rsqrtf(row_sum(sh, n, [&](int i) { return vv[i] * vv[i]; }) / (float) n + eps);
+    for (int i = threadIdx.x; i < n; i += kRowEndThreads) {
+        // no FMA with the quantizer's sums: its input is the stored value
+        const float hv = __fmul_rn(__fmul_rn(vv[i], r), w[i]);
+        h[row + i] = hv;
+        if (hq)
+            q8_1_warp_block(((volatile float*) h)[row + i], [&] { return &hq[(row + i) >> 5]; }, threadIdx.x & 31,
+                            (threadIdx.x & 31) == 0, DivFm{});
     }
 }
 
 /// k_moe_out for T <= 8 rows (decode, verify windows) with n <= 2048 and n % 256 == 0: 1024 threads per row instead of
 /// 256 (the elements' loads in parallel), the squares summed per old thread (element t, t + 256, ... in order) and the
-/// 256-wide tree as before: the same bits.  x += sum_k w_k part_k (+ gate * shared); h = rms(x) * wn; with hq the q8_1
-/// image of h as well (the next layer's input).
-__global__ void __launch_bounds__(kMoeOutSmallThreads) k_moe_out_small(float* x, const float* parts,
-                                                                       const int32_t* prow, const float* wts, int K_,
-                                                                       const float* shared, const float* sgate,
-                                                                       int sg_stride, const float* wn, float* h, int n,
-                                                                       float eps, BlockQ8_1* hq = nullptr) {
+/// 256-wide tree as before: the same bits.  x += sum_k w_k part_k (+ gate * shared), kSteer: the control vector `cv`;
+/// h = rms(x) * wn; with hq the q8_1 image of h as well (the next layer's input).
+template <bool kSteer>
+__global__ void __launch_bounds__(kMoeOutSmallThreads)
+k_moe_out_small(float* x, const float* parts, const int32_t* prow, const float* wts, int K_, const float* shared,
+                const float* sgate, int sg_stride, const float* wn, float* h, int n, float eps, BlockQ8_1* hq,
+                const float* cv) {
     __shared__ float vv[kMoeOutSmallN];
     __shared__ float sh[kMoeOutTree];
     __shared__ const float* pk[kMoeOutMaxK + 1];
@@ -104,22 +130,12 @@ __global__ void __launch_bounds__(kMoeOutSmallThreads) k_moe_out_small(float* x,
         for (int k = 1; k < K_; ++k) acc = fmaf(wr[k], pk[k][i], acc);
         acc += gs * shared[(size_t) t * n + i];
         const float v = xr[i] + acc;
-        xr[i] = v;
+        if constexpr (!kSteer) xr[i] = v;
         vv[i] = v;
     }
+    if constexpr (kSteer) steer_row(vv, sh, xr, cv, n);
     if (wn == nullptr) return;
-    __syncthreads();
-    if (threadIdx.x < kMoeOutTree) {
-        float s = 0.f;
-        for (int i = threadIdx.x; i < n; i += kMoeOutTree) s += vv[i] * vv[i];
-        sh[threadIdx.x] = s;
-    }
-    __syncthreads();
-    for (int s = kMoeOutTree / 2; s > 0; s >>= 1) {
-        if ((int) threadIdx.x < s) sh[threadIdx.x] += sh[threadIdx.x + s];
-        __syncthreads();
-    }
-    const float r = rsqrtf(sh[0] / (float) n + eps);
+    const float r = rsqrtf(row_sum(sh, n, [&](int i) { return vv[i] * vv[i]; }) / (float) n + eps);
     for (int i = threadIdx.x; i < n; i += kMoeOutSmallThreads) {
         const float hv = __fmul_rn(__fmul_rn(vv[i], r), wn[i]);
         h[(size_t) t * n + i] = hv;

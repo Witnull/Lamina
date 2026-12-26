@@ -228,10 +228,10 @@ const std::vector<OptionHelp>& engine_options() {
          "Qwen3.6: ignored, so that older configs start: every prompt chunk divides its experts in RAM between the CPU "
          "and the GPU by their speeds"},
 
-        {"", "", 0, "Control vectors (Qwen3.8-Flash-Next)"},
+        {"", "", 0, "Control vectors (Flash-Next, Qwen4, Qwen3.6 and Qwen3.8-27B)"},
         {"--control-vector", "F[,F]", S,
-         "a control vector in llama.cpp's GGUF format (direction.<layer> tensors), applied to every hyper-connection "
-         "stream after each layer at scale 1 (several files add up)"},
+         "a control vector in llama.cpp's GGUF format (direction.<layer> tensors), applied to the residual (every "
+         "hyper-connection stream) after each layer at scale 1 (several files add up)"},
         {"--control-vector-scaled", "F:S[,F:S]", S, "the same at scale S"},
         {"--control-vector-layer-range", "A B", S, "the layers it applies after, inclusive (default 1 to the last)"},
         {"--cvec-mode", "add|project", S,

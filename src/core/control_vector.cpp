@@ -11,6 +11,7 @@
 #include <cctype>
 #include <cerrno>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
@@ -49,8 +50,55 @@ bool parse_control_vectors(const std::string& list, bool scaled, std::vector<Con
     }
 }
 
+bool parse_control_vector_flag(const std::string& a, const std::function<std::string()>& next, ControlVectorSpec& spec,
+                               std::string& err) {
+    if (a.rfind("--control-vector", 0) != 0 && a.rfind("--cvec-", 0) != 0) return false;
+    if (a == "--control-vector" || a == "--control-vector-scaled") {
+        parse_control_vectors(next(), a == "--control-vector-scaled", spec.files, err);
+    } else if (a == "--control-vector-layer-range") {
+        spec.first = std::atoi(next().c_str());
+        spec.last = std::atoi(next().c_str());
+    } else if (a == "--cvec-mode") {
+        const std::string m = next();
+        spec.project = m == "project";
+        if (m != "add" && m != "project") err = "--cvec-mode: add or project, not '" + m + "'";
+    } else if (a == "--cvec-dir") {
+        constexpr std::string_view kSingle = "single:";
+        const std::string d = next();
+        char* end = nullptr;
+        const char* const digits = d.c_str() + std::min(kSingle.size(), d.size());
+        const long l = d.rfind(kSingle, 0) == 0 ? std::strtol(digits, &end, 10) : -1;
+        const bool per_layer = d == "per-layer";
+        spec.single = per_layer ? -1 : (int) l;
+        if (!per_layer && (l < 1 || end == digits || *end != '\0'))
+            err = "--cvec-dir: per-layer or single:L (L >= 1), not '" + d + "'";
+    } else {
+        err = "unknown argument: " + a;
+    }
+    return true;
+}
+
 namespace {
 constexpr std::string_view kDirection = "direction.";
+constexpr const char* kModelHint = "controlvector.model_hint";
+
+/// The models whose engine paths take control vectors
+struct SteeredModel {
+    std::string_view arch;
+    int64_t n_embd;
+    const char* title;
+};
+constexpr SteeredModel kSteeredModels[] = {
+    {"qwen4exp", kCompiledShapes[kShapeFlashNext].n_embd, kShapeTitles[kShapeFlashNext]},
+    {"qwen4exp", kCompiledShapes[kShapeQwen4A3B].n_embd, kShapeTitles[kShapeQwen4A3B]},
+    {"qwen35moe", 2048, "Qwen3.6-35B-A3B"},
+    {"qwen35", 5120, "Qwen3.8-27B"},
+};
+
+std::string model_hint(const lamina::GgufFile& gguf) {
+    const lamina::MetaValue* hint = gguf.get(kModelHint);
+    return hint != nullptr && hint->type == lamina::MetaType::STRING ? hint->s : std::string();
+}
 
 // the layer a tensor named "direction.<l>" is for, -1 for another name (or a layer below 1)
 long direction_layer(const std::string& name) {
@@ -76,15 +124,19 @@ std::string control_vector_problem(const lamina::GgufFile& gguf, int64_t n_embd)
     return {};
 }
 
-int control_vector_shape(const lamina::GgufFile& gguf, std::string& why) {
+const char* control_vector_model(const lamina::GgufFile& gguf, std::string& why) {
     const std::vector<lamina::TensorInfo>& ts = gguf.tensors();
-    const int s = ts.empty() || ts.front().n_dims() != 1 ? -1 : shape_of_width((int64_t) ts.front().shape[0]);
-    why = control_vector_problem(gguf, kCompiledShapes[s < 0 ? kShapeFlashNext : s].n_embd);
-    return why.empty() ? s : -1;
+    const int64_t width = ts.empty() || ts.front().n_dims() != 1 ? 0 : (int64_t) ts.front().shape[0];
+    const std::string hint = model_hint(gguf);
+    const SteeredModel* found = nullptr;
+    for (const SteeredModel& m : kSteeredModels)
+        if (m.n_embd == width && (found == nullptr || m.arch == hint)) found = &m;
+    why = control_vector_problem(gguf, found != nullptr ? found->n_embd : kSteeredModels[0].n_embd);
+    return why.empty() ? found->title : nullptr;
 }
 
-bool control_vector_tables(const ControlVectorSpec& spec, int64_t n_layers, int64_t n_embd, ControlVectorTables& out,
-                           std::string& err) {
+bool control_vector_tables(const ControlVectorSpec& spec, const std::string& arch, int64_t n_layers, int64_t n_embd,
+                           ControlVectorTables& out, std::string& err) {
     out = ControlVectorTables{};
     if (spec.files.empty()) {
         err = "control vector: no file";
@@ -96,9 +148,8 @@ bool control_vector_tables(const ControlVectorSpec& spec, int64_t n_layers, int6
     for (const ControlVectorSpec::File& f : spec.files) {
         try {
             const lamina::GgufFile gguf(f.path);
-            if (const lamina::MetaValue* hint = gguf.get("controlvector.model_hint"))
-                if (hint->type == lamina::MetaType::STRING && hint->s != "qwen4exp")
-                    out.warnings.push_back(f.path + " was made for '" + hint->s + "', not qwen4exp");
+            if (const std::string hint = model_hint(gguf); !hint.empty() && hint != arch)
+                out.warnings.push_back(f.path + " was made for '" + hint + "', not " + arch);
             // its header (lamina check says the same of it), then its values
             if (std::string e = control_vector_problem(gguf, n_embd); !e.empty()) {
                 err = f.path + ": " + e;
@@ -161,12 +212,23 @@ bool control_vector_tables(const ControlVectorSpec& spec, int64_t n_layers, int6
     return true;
 }
 
+void print_control_vector(const ControlVectorSpec& spec, const ControlVectorTables& t) {
+    for (const std::string& w : t.warnings) std::fprintf(stderr, "lamina: control vector: %s\n", w.c_str());
+    std::string files;
+    for (const ControlVectorSpec::File& f : spec.files)
+        files += (files.empty() ? "" : ", ") + f.path + " x " + std::to_string(f.scale);
+    std::fprintf(stderr, "lamina: control vector (%s%s), layers %lld..%lld (%zu steered): %s\n",
+                 spec.project ? "project" : "add",
+                 spec.single >= 0 ? (", the direction of layer " + std::to_string(spec.single)).c_str() : "",
+                 (long long) t.first, (long long) t.last, t.layers.size(), files.c_str());
+}
+
 bool ControlVector::load(const ControlVectorSpec& spec, const ModelGeometry& g, WeightTable& table, std::string& err) {
     if (!lamina::kernels::cvec_supported(g.n_embd)) {
         err = "control vector: no kernel for n_embd " + std::to_string((long long) g.n_embd);
         return false;
     }
-    if (!control_vector_tables(spec, g.n_layers, g.n_embd, t_, err)) return false;
+    if (!control_vector_tables(spec, "qwen4exp", g.n_layers, g.n_embd, t_, err)) return false;
     const size_t bytes = t_.rows.size() * sizeof(float);
     if (!dev_.alloc(bytes) || cudaMemcpy(dev_, t_.rows.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
         err = "control vector: cannot place its " + std::to_string(bytes) + " bytes on the GPU";

@@ -108,16 +108,19 @@ void Engine::apply(const Mat& w, const void* xq81, float* out, int T) {
     }
 }
 
-void Engine::add_rms_post(const Layer& L, int T) {
+void Engine::add_rms_post(const Layer& L, int T) { xq_post = row_end(y, nullptr, L.post_norm, h, T); }
+
+bool Engine::row_end(const float* wr, const float* cv, const float* wn, float* hout, int T) {
     const int N = (int) m->g.n_embd;
-    xq_post = false;
-    if (fast_k && T <= kGemmT) {
-        q36k::k_add_rms_q<<<T, q36k::kAddRmsThreads, 0, st>>>(x, y, L.post_norm, h, (K::BlockQ8_1*) xq, N, m->eps);
-        il_stale(xq);
-        xq_post = true;
-        return;
-    }
-    k_add_rms<<<T, kThreads, 0, st>>>(x, y, L.post_norm, h, N, m->eps);
+    const bool mkq = fast_k && T <= kGemmT && wn != nullptr && hout == h;   // the next product's input, quantized here
+    const auto launch = [&](auto steer) {
+        q36k::k_row_end<decltype(steer)::value>
+            <<<T, q36k::kRowEndThreads, 0, st>>>(x, wr, cv, wn, hout, mkq ? (K::BlockQ8_1*) xq : nullptr, N, m->eps);
+    };
+    if (cv != nullptr) launch(std::true_type{});
+    else launch(std::false_type{});
+    if (mkq) il_stale(xq);
+    return mkq;
 }
 
 bool Engine::route_group(const Layer& L, const int32_t* slot_of, int T, int ld) {
@@ -221,20 +224,27 @@ void Engine::experts_mmq(const Layer& L, int li, int T) {
 }
 
 void Engine::moe_end(int T, const int32_t* prow, const float* shared, const float* sgate_in, const float* wn,
-                     float* hout, int sgs) {
+                     float* hout, int sgs, const float* cv) {
     const int N = (int) m->g.n_embd, Kp = (int) m->top_k;
     const bool small = fast_k && T <= K::kMmvqMaxCols && N <= q36k::kMoeOutSmallN && N % q36k::kMoeOutTree == 0 &&
                        Kp <= q36k::kMoeOutMaxK;
     if (small) {
         const bool mkq = wn != nullptr && hout == h;   // the next layer's input, quantized here
-        q36k::k_moe_out_small<<<T, q36k::kMoeOutSmallThreads, 0, st>>>(
-            x, eparts, prow, ewts, Kp, shared, sgate_in, sgs, wn, hout, N, m->eps, mkq ? (K::BlockQ8_1*) xq : nullptr);
+        const auto launch = [&](auto steer) {
+            q36k::k_moe_out_small<decltype(steer)::value>
+                <<<T, q36k::kMoeOutSmallThreads, 0, st>>>(x, eparts, prow, ewts, Kp, shared, sgate_in, sgs, wn, hout, N,
+                                                          m->eps, mkq ? (K::BlockQ8_1*) xq : nullptr, cv);
+        };
+        if (cv != nullptr) launch(std::true_type{});
+        else launch(std::false_type{});
         if (mkq) il_stale(xq);
         xq_ready = mkq;
         return;
     }
     xq_ready = false;
-    k_moe_out<<<T, kThreads, 0, st>>>(x, eparts, prow, ewts, Kp, shared, sgate_in, sgs, wn, hout, N, m->eps);
+    k_moe_out<<<T, kThreads, 0, st>>>(x, eparts, prow, ewts, Kp, shared, sgate_in, sgs, cv != nullptr ? nullptr : wn,
+                                      hout, N, m->eps);
+    if (cv != nullptr) xq_ready = row_end(nullptr, cv, wn, hout, T);
 }
 
 void Engine::lora_site(const float* xin, const float* u, int ldx, int n_in, int T, std::initializer_list<LoraOut> outs,
@@ -587,7 +597,7 @@ void Engine::ffn_moe(const Layer& L, size_t l, int T, const float* wn, float* ho
     if (divided && window && ram.cpu()) ram.merge(li, ids, eparts, T);
     // the combine, the shared expert's gate, the residual add and the next norm in one launch
     moe_end(T, mmq_rows ? rinv : nullptr, sy, ext ? logits_r + g.n_expert : sgate, wn, hout,
-            ext ? (int) g.n_expert + 1 : 1);
+            ext ? (int) g.n_expert + 1 : 1, L.cvec);
 }
 
 void Engine::glu(const Mat& wg, const Mat& wu, const Mat& wd, int width, int T) {
@@ -611,8 +621,7 @@ void Engine::glu(const Mat& wg, const Mat& wu, const Mat& wd, int width, int T) 
 
 void Engine::dense_ffn(const Layer& L, int T, const float* wn, float* hout) {
     glu(L.ffn_gate, L.ffn_up, L.ffn_down, (int) m->g.n_ff, T);
-    xq_ready = false;
-    k_add_rms<<<T, kThreads, 0, st>>>(x, sy, wn, hout, (int) m->g.n_embd, m->eps);
+    xq_ready = row_end(sy, L.cvec, wn, hout, T);
 }
 
 void Engine::forward(int T, int64_t p0, int heads, bool graph_mode, bool verify) {

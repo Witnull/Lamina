@@ -209,36 +209,11 @@ int parse_options(int argc, char** argv, Options& o, bool& help, bool usage_on_e
                 o.second_gpu_min_mb = (double) b / kMiB;
                 continue;
             }
-            if (a.rfind("--control-vector", 0) == 0 || a.rfind("--cvec-", 0) == 0) {   // core/control_vector.hpp
-                std::string e;
-                bool ok = true;
-                if (a == "--control-vector" || a == "--control-vector-scaled") {
-                    ok = lamina::core::parse_control_vectors(next(a.c_str()), a == "--control-vector-scaled",
-                                                             o.cvec.files, e);
-                } else if (a == "--control-vector-layer-range") {
-                    o.cvec.first = std::atoi(next(a.c_str()));
-                    o.cvec.last = std::atoi(next(a.c_str()));
-                } else if (a == "--cvec-mode") {
-                    const std::string m = next(a.c_str());
-                    ok = m == "add" || m == "project";
-                    o.cvec.project = m == "project";
-                    if (!ok) e = "--cvec-mode: add or project, not '" + m + "'";
-                } else if (a == "--cvec-dir") {
-                    const std::string d = next(a.c_str());
-                    char* end = nullptr;
-                    const long l = d.rfind("single:", 0) == 0 ? std::strtol(d.c_str() + 7, &end, 10) : -1;
-                    ok = d == "per-layer" || (l >= 1 && end != d.c_str() + 7 && *end == '\0');
-                    o.cvec.single = d == "per-layer" ? -1 : (int) l;
-                    if (!ok) e = "--cvec-dir: per-layer or single:L (L >= 1), not '" + d + "'";
-                } else {
-                    ok = false;
-                    e = "unknown argument: " + a;
-                }
-                if (!ok) {
-                    std::fprintf(stderr, "%s\n", e.c_str());
-                    return 2;
-                }
-                continue;
+            if (std::string e; lamina::core::parse_control_vector_flag(
+                    a, [&]() -> std::string { return next(a.c_str()); }, o.cvec, e)) {
+                if (e.empty()) continue;
+                std::fprintf(stderr, "%s\n", e.c_str());
+                return 2;
             }
             {   // the knobs, the texts and the lists below outside the chain as well
                 std::string* text = a == "--expert-profile-save" ? &o.expert_profile_save

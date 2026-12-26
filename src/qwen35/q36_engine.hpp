@@ -428,12 +428,15 @@ struct Engine {
     /// kernel (prefill::gdn_scan); -1, a GDN of no compiled shape: column-split (k_gdn_seq_cols)
     int gdn_sh = -1;
     // ---- the q8_1 images produced by the norm kernels themselves (fast_k, T <= kGemmT): xq_ready = the layer's input
-    // h is already quantized in xq (k_moe_out_small of the layer before), xq_post = the MoE input h is (k_add_rms_q)
+    // h is already quantized in xq (the end of the layer before), xq_post = the FFN's input h is (the mixer's end)
     bool xq_ready = false, xq_post = false;
     void prep_in(int T);
     /// The FFN's input h quantized in xq, unless the norm wrote it
     void prep_post(int T);
     void add_rms_post(const Layer& L, int T);
+    /// The write `wr` into the residual, the control vector `cv` (null: none; then `wr` may be null: written before)
+    /// and the norm `wn` into `hout` (null: none) for T rows; whether xq holds hout's image too (a window's, into h)
+    bool row_end(const float* wr, const float* cv, const float* wn, float* hout, int T);
     bool grouped_by_route = false;   // route_group already filled the group arrays of this layer
     /// The router's top-k and the grouping of the picks in one launch (T <= 8, 256 experts, 8 picks); the logits are in
     /// logits_r. `slot_of`: the experts' cells on the card (null: every expert in its own).  Returns false when the old
@@ -446,9 +449,9 @@ struct Engine {
     void expert_rows(const Layer& L, int li, int r0, int T);
     /// ... of a prompt chunk's T rows on MMQ, into eparts by sorted entry (rinv: entry -> its row)
     void experts_mmq(const Layer& L, int li, int T);
-    /// The MoE block's end (k_moe_out) for T rows.
+    /// The MoE block's end (k_moe_out) for T rows, with the layer's control vector `cv` (null: none).
     void moe_end(int T, const int32_t* prow, const float* shared, const float* sgate_in, const float* wn, float* hout,
-                 int sgs = 1);
+                 int sgs, const float* cv);
     /// y [T][n_out] = W x from x's q8_1 image, 8 columns per launch.
     void mmq(const Mat& w, const void* xq81, float* out, int T);
     /// Whether mmq reads the interleaved copy of T rows for `w`

@@ -356,12 +356,12 @@ is parked with its K/V and its checkpoints ([USING.md](USING.md#the-prompt-cache
 
 ### Control vectors
 
-Flash-Next only ([SETUP.md](SETUP.md#control-vectors)). Generation is 0.2-1% slower with a vector, a long prompt
-0.4%.
+Flash-Next, Qwen4, Qwen3.6 and Qwen3.8-27B ([SETUP.md](SETUP.md#control-vectors)). Generation is at most 1% slower
+with a vector, a long prompt 0.4%.
 
 | Option | Default | What it does |
 | --- | --- | --- |
-| `--control-vector F[,F]` | | A control vector in llama.cpp's GGUF format (`direction.<layer>` tensors), applied to every hyper-connection stream after each layer, at scale 1; several files add up. |
+| `--control-vector F[,F]` | | A control vector in llama.cpp's GGUF format (`direction.<layer>` tensors), applied to the residual (every hyper-connection stream) after each layer, at scale 1; several files add up. |
 | `--control-vector-scaled F:S[,F:S]` | | The same at scale S. |
 | `--control-vector-layer-range A B` | 1 to the last | The layers it applies after, inclusive. |
 | `--cvec-mode add\|project` | `add` | Add the scaled direction, matching llama.cpp, or project that direction out. |

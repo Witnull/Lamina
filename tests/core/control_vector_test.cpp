@@ -96,6 +96,37 @@ int main() {
         check(!lamina::core::parse_control_vectors("a.gguf,,b.gguf", false, f, err), "refused: an empty name");
     }
 
+    // ---- the flags: each with its values into the spec, another flag left alone, a wrong value refused
+    {
+        ControlVectorSpec s;
+        const auto flag = [&](const std::string& a, std::vector<std::string> values, std::string& err) {
+            size_t at = 0;
+            return lamina::core::parse_control_vector_flag(
+                a, [&] { return at < values.size() ? values[at++] : std::string(); }, s, err);
+        };
+        const auto taken = [&](const std::string& a, std::vector<std::string> values) {
+            std::string err;
+            return flag(a, std::move(values), err) && err.empty();
+        };
+        const auto wrong = [&](const std::string& a, std::vector<std::string> values) {
+            std::string err;
+            return flag(a, std::move(values), err) && !err.empty();
+        };
+        check(taken("--control-vector-scaled", {"D:/v.gguf:0.5"}) && s.files.size() == 1 && s.files[0].scale == 0.5f,
+              "flag: a scaled file");
+        check(taken("--control-vector-layer-range", {"17", "51"}) && s.first == 17 && s.last == 51, "flag: the range");
+        check(taken("--cvec-mode", {"project"}) && s.project && taken("--cvec-mode", {"add"}) && !s.project,
+              "flag: the mode");
+        check(taken("--cvec-dir", {"single:35"}) && s.single == 35 && taken("--cvec-dir", {"per-layer"}) &&
+                  s.single == -1,
+              "flag: the direction");
+        for (const char* bad : {"single:", "single:0", "single:3x", "sing", ""})
+            check(wrong("--cvec-dir", {bad}), std::string("flag refused: --cvec-dir ") + bad);
+        check(wrong("--cvec-mode", {"both"}) && wrong("--cvec-scale", {"1"}) && wrong("--control-vector", {""}),
+              "flag refused: a mode, a flag there is not, no file");
+        std::string err;
+        check(!flag("--lora", {"a.gguf"}, err) && err.empty(), "flag: another's left alone");
+    }
     const std::filesystem::path dir = std::filesystem::temp_directory_path() / "lamina_control_vector_test";
     std::filesystem::create_directories(dir);
     const std::vector<float> d1 = ramp(E, 0.5f), d2 = ramp(E, -0.25f);
@@ -111,10 +142,14 @@ int main() {
         s.files = {{f1, 2.0f}, {f2, -1.0f}};
         ControlVectorTables t;
         std::string err;
-        const bool ok = lamina::core::control_vector_tables(s, L, E, t, err);
+        const bool ok = lamina::core::control_vector_tables(s, "qwen4exp", L, E, t, err);
         check(ok, "add: " + err);
         check(t.first == 1 && t.last == L - 1 && t.layers == std::vector<int64_t>({1, 2, 3, 4, 5}), "add: the range");
         check(t.warnings.size() == 1 && t.warnings[0].find("'llama'") != std::string::npos, "add: the hint warning");
+        check(lamina::core::control_vector_tables(s, "llama", L, E, t, err) && t.warnings.size() == 1 &&
+                  t.warnings[0].find("'qwen4exp', not llama") != std::string::npos,
+              "add: the hint against the model's own architecture");
+        lamina::core::control_vector_tables(s, "qwen4exp", L, E, t, err);
         bool same = ok && t.rows.size() == (size_t) (5 * 2 * E);
         for (int i = 0; same && i < 5; ++i) {
             const int l = i + 1;
@@ -136,8 +171,8 @@ int main() {
         b.files = {{write_gguf(dir, "column.gguf", one, "qwen4exp", true), 1.0f}};
         ControlVectorTables ta, tb;
         std::string err;
-        const bool ok = lamina::core::control_vector_tables(a, L, E, ta, err) &&
-                        lamina::core::control_vector_tables(b, L, E, tb, err);
+        const bool ok = lamina::core::control_vector_tables(a, "qwen4exp", L, E, ta, err) &&
+                        lamina::core::control_vector_tables(b, "qwen4exp", L, E, tb, err);
         check(ok && ta.rows == tb.rows && ta.layers == tb.layers, "[n_embd, 1] directions: the [n_embd] tables " + err);
     }
     // ---- project in a range: a zero, (h . u) u = |d| (h . v) v
@@ -149,7 +184,7 @@ int main() {
         s.last = 3;
         ControlVectorTables t;
         std::string err;
-        const bool ok = lamina::core::control_vector_tables(s, L, E, t, err);
+        const bool ok = lamina::core::control_vector_tables(s, "qwen4exp", L, E, t, err);
         check(ok && t.layers == std::vector<int64_t>({2, 3}), "project: layers 2..3 " + err);
         bool good = ok;
         for (int i = 0; good && i < 2; ++i) {
@@ -182,7 +217,7 @@ int main() {
         s.last = 40;
         ControlVectorTables t;
         std::string err;
-        const bool ok = lamina::core::control_vector_tables(s, L, E, t, err);
+        const bool ok = lamina::core::control_vector_tables(s, "qwen4exp", L, E, t, err);
         check(ok && t.last == L - 1 && t.layers == std::vector<int64_t>({3, 4, 5}), "single: layers 3..5 " + err);
         check(ok && std::memcmp(t.rows.data() + E, t.rows.data() + 5 * E, E * 4) == 0,
               "single: layer 4's u everywhere");
@@ -191,7 +226,8 @@ int main() {
     auto refused = [&](const ControlVectorSpec& s, const char* what) {
         ControlVectorTables t;
         std::string err;
-        check(!lamina::core::control_vector_tables(s, L, E, t, err) && !err.empty(), std::string("refused: ") + what);
+        check(!lamina::core::control_vector_tables(s, "qwen4exp", L, E, t, err) && !err.empty(),
+              std::string("refused: ") + what);
     };
     {
         ControlVectorSpec s;

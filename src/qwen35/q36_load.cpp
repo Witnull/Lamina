@@ -467,10 +467,21 @@ bool load_loras(Model& m, const std::vector<LoraSpec>& specs, std::string& err) 
     return true;
 }
 
+/// The control vector onto the loaded model, each steered layer's vectors on its stage's GPU
+void load_control_vector(Model& m, const lamina::core::ControlVectorTables& t) {
+    const size_t n = (size_t) (2 * m.g.n_embd);
+    for (size_t i = 0; i < t.layers.size(); ++i) {
+        CK(cudaSetDevice(m.dev_of(t.layers[i])));
+        m.layers[(size_t) t.layers[i]].cvec =
+            reinterpret_cast<const float*>(m.weights.copy(t.rows.data() + i * n, n * sizeof(float)));
+    }
+    CK(cudaSetDevice(m.stage_dev.front()));
+}
+
 }   // namespace
 
 bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, const std::vector<int>& devs,
-          const std::vector<int>& split, int& ctx, bool ctx_auto, int chunk, const std::vector<LoraSpec>& lora_specs) {
+          const std::vector<int>& split, int& ctx, bool ctx_auto, int chunk, const ModelExtras& extras) {
     const auto t0 = Clock::now();
     m.file = std::make_shared<lamina::GgufModel>(lamina::GgufModel::open(path));
     const lamina::GgufModel& gm = *m.file;
@@ -478,6 +489,11 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, co
     // geometry, layout, kernels' limits and tensors' types; the geometry and the tensors counted come back
     size_t checked = 0;
     if (err = lamina::core::qwen35_file_problem(gm, &m.g, &m.top_k, &checked); !err.empty()) return false;
+    if (m.g.n_embd > kRowMaxN) {
+        err = "a hidden width of " + std::to_string(m.g.n_embd) + ", the kernels take " + std::to_string(kRowMaxN) +
+              " at most";
+        return false;
+    }
     m.moe = m.g.family == lamina::ModelFamily::Qwen35Moe;
     const auto& g = m.g;
     const std::string p = lamina::architecture(gm.meta()) + ".";
@@ -488,7 +504,7 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, co
     m.chat = gm.meta().chat_tokens();
     m.special_ids = gm.meta().special_ids();
     // each adapter against the model, from their headers, before anything is placed (lamina check says the same)
-    for (const LoraSpec& sp : lora_specs) {
+    for (const LoraSpec& sp : extras.loras) {
         try {
             const lamina::GgufFile adapter(sp.path);
             if (std::string e = lamina::core::lora_file_problem(adapter, &gm); !e.empty()) {
@@ -500,8 +516,15 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, co
             return false;
         }
     }
+    lamina::core::ControlVectorTables steer;
+    if (!extras.cvec.files.empty()) {
+        if (!lamina::core::control_vector_tables(extras.cvec, lamina::architecture(gm.meta()), g.n_layers, g.n_embd,
+                                                 steer, err))
+            return false;
+        lamina::core::print_control_vector(extras.cvec, steer);
+    }
     std::vector<uint64_t> lora_cost;
-    if (!lora_scan(lora_specs, m.g.n_layers, lora_cost, err)) return false;
+    if (!lora_scan(extras.loras, m.g.n_layers, lora_cost, err)) return false;
     if (!plan_stages(m, gm, devs, split, ctx, ctx_auto, chunk, lora_cost, err)) return false;
     uint64_t bytes = 0;
     const lamina::core::GgufLoader GL(gm, m.weights);
@@ -627,7 +650,8 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, co
                  "lamina: %s: %zu tensors (layout checked), %.2f GiB on the GPU in %.1f s (the routed "
                  "experts are placed after the engine's buffers)\n",
                  path.c_str(), checked, (double) bytes / (1 << 30), ms_since(t0) / 1000.0);
-    return load_loras(m, lora_specs, err);
+    load_control_vector(m, steer);
+    return load_loras(m, extras.loras, err);
 }
 
 void expert_blob(const Layer& L, int64_t e, uint8_t* dst) {

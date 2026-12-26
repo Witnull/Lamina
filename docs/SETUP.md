@@ -225,8 +225,8 @@ lamina check -m https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/blob/main/Ink
   each by path: what it is, its architecture, its shards and size, whether Lamina reads it and whether a model would
   start on this PC once downloaded. A file is a model; a drafter (one of Lamina's, or another engine's: EAGLE-3,
   DFlash, DFly, a model's MTP head); an image projector; a LoRA adapter (`--lora`, on Qwen3.6-35B-A3B and
-  Qwen3.8-27B, checked against a model of its architecture in the table); a control vector (`--control-vector`, on
-  Qwen3.8-Flash-Next); an Engram table (a model's per-layer token embeddings alone: Qwen3.8-Flash-Next's PLE table,
+  Qwen3.8-27B, checked against a model of its architecture in the table); a control vector (`--control-vector`,
+  the models of its width); an Engram table (a model's per-layer token embeddings alone: Qwen3.8-Flash-Next's PLE table,
   `--ple-gguf`); an importance matrix, a split model's later shard, or a GGUF of no architecture. `--verbose` says
   under each row what the file is and why Lamina does not read it or how it does (a projector: which model it is made
   for, whether it lies beside one). A split model's shard kept under another name (one table for several quants) is
@@ -409,9 +409,10 @@ yours before keeping them.
 ## Control vectors
 
 A control vector in llama.cpp's format (a GGUF of `direction.<layer>` tensors, `general.architecture`
-`controlvector`) steers Qwen3.8-Flash-Next, or Qwen4-35B-A3B (a vector of its width, 2048 values a layer), at every
-token: after each layer of `--control-vector-layer-range A B` (default 1 to the last, 47 or 39, inclusive), on every
-hyper-connection stream h, as llama.cpp applies it with `build_cvec`:
+`controlvector`) of the model's width steers Qwen3.8-Flash-Next (2560 values a layer), Qwen4-35B-A3B and
+Qwen3.6-35B-A3B (2048) and Qwen3.8-27B (5120) at every token: after each layer of `--control-vector-layer-range A B`
+(default 1 to the last, inclusive), on the residual h, each hyper-connection stream where the model has several, as
+llama.cpp applies it with `build_cvec`:
 
 | `--cvec-mode` | |
 | --- | --- |

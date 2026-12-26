@@ -520,15 +520,7 @@ int FlashEngine::read_model() {
             std::fprintf(stderr, "lamina: %s\n", err.c_str());
             return 2;
         }
-        const lamina::core::ControlVectorTables& t = cvec.tables();
-        for (const std::string& w : t.warnings) std::fprintf(stderr, "lamina: control vector: %s\n", w.c_str());
-        std::string files;
-        for (const auto& f : o.cvec.files)
-            files += (files.empty() ? "" : ", ") + f.path + " x " + std::to_string(f.scale);
-        std::fprintf(stderr, "lamina: control vector (%s%s), layers %lld..%lld (%zu steered): %s\n",
-                     o.cvec.project ? "project" : "add",
-                     o.cvec.single >= 0 ? (", the direction of layer " + std::to_string(o.cvec.single)).c_str() : "",
-                     (long long) t.first, (long long) t.last, t.layers.size(), files.c_str());
+        lamina::core::print_control_vector(o.cvec, cvec.tables());
     }
 
     // The vision path: every rope kernel reads a cell's (t, h, w) from this table (lamina/kernels/mrope.hpp).  It is

@@ -1,6 +1,7 @@
-// include/lamina/core/control_vector.hpp - control vectors (--control-vector, llama.cpp's GGUF format) as a layer
-// weight: `blk.<l>.cvec`, the vectors [a, u] (2 x n_embd f32) that the verify windows and the prompt path apply after
-// layer l's FFN write (kernels/cvec.hpp).  A prompt split's second stage copies it with the layer's other weights.
+// include/lamina/core/control_vector.hpp - control vectors (--control-vector, llama.cpp's GGUF format): a steered layer
+// l's vectors [a, u] (2 x n_embd f32), applied to the residual after its FFN write.  On Flash-Next's path they are the
+// layer weight `blk.<l>.cvec` (ControlVector; kernels/cvec.hpp), which a prompt split's second stage copies with the
+// layer's other weights; on the qwen35 path a layer's Layer::cvec (qwen35/q36_load.cpp).
 //
 // The files are read as llama.cpp's common_control_vector_load reads them: every tensor `direction.<l>` (l >= 1, F32,
 // one dimension of n_embd values) times its file's scale, summed per layer over the files; layer 0 has none, and a
@@ -11,8 +12,9 @@
 //   project (--cvec-mode project, the cvec-hooks fork's):
 //                       h <- h - |d_l| (h . v) v,  v = d_l / |d_l|        a = 0, u = d_l / sqrt(|d_l|)
 //
-// on each hyper-connection stream h.  --cvec-dir single:L (project): layer L's d for every layer of the range.  So a
-// unit direction at scale 1 removes its component from every stream; at 1.78 it inverts 78% of it.
+// on the residual h (each hyper-connection stream of Flash-Next's).  --cvec-dir single:L (project): layer L's d for
+// every layer of the range.  So a unit direction at scale 1 removes its component from every stream; at 1.78 it inverts
+// 78% of it.
 #pragma once
 
 #include "lamina/core/cuda_owners.hpp"
@@ -20,6 +22,7 @@
 #include "lamina/core/weights.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -33,10 +36,11 @@ namespace lamina::core {
 /// tensors direction.<layer> from layer 1 on, each `n_embd` F32 values inside the file (its values are read as it
 /// loads: control_vector_tables); "" where it takes it
 std::string control_vector_problem(const GgufFile& f, int64_t n_embd);
-/// The compiled shape (kCompiledShapes) whose models take the control vector `f`, without a model to check it for
-/// (lamina check): the shape of its first direction's width, where control_vector_problem at that width finds
-/// nothing; -1 with `why` (at Qwen3.8-Flash-Next's width for a width no shape has)
-int control_vector_shape(const GgufFile& f, std::string& why);
+/// The model that takes the control vector `f`, without one to check it for (lamina check): its name, by the
+/// architecture the file names (controlvector.model_hint) and its first direction's width, or by the width alone where
+/// it names none the engine steers.  Null with `why` where none takes it (control_vector_problem, at
+/// Qwen3.8-Flash-Next's width for a width no model has)
+const char* control_vector_model(const GgufFile& f, std::string& why);
 
 struct ControlVectorSpec {
     struct File {
@@ -54,6 +58,11 @@ struct ControlVectorSpec {
 bool parse_control_vectors(const std::string& list, bool scaled, std::vector<ControlVectorSpec::File>& out,
                            std::string& err);
 
+/// Whether `a` is a flag of the control vectors' (--control-vector*, --cvec-*); then its values (`next()`: the command
+/// line's next word) are in `spec`, or `err` says what is wrong with them.
+bool parse_control_vector_flag(const std::string& a, const std::function<std::string()>& next, ControlVectorSpec& spec,
+                               std::string& err);
+
 /// The steered layers' vectors, built on the host.
 struct ControlVectorTables {
     std::vector<int64_t> layers;         ///< ascending
@@ -61,8 +70,11 @@ struct ControlVectorTables {
     int64_t first = 0, last = 0;         ///< the range as resolved
     std::vector<std::string> warnings;   ///< a file made for another model (controlvector.model_hint)
 };
-bool control_vector_tables(const ControlVectorSpec& spec, int64_t n_layers, int64_t n_embd, ControlVectorTables& out,
-                           std::string& err);
+/// `arch`: the model's architecture, as a file's hint names it
+bool control_vector_tables(const ControlVectorSpec& spec, const std::string& arch, int64_t n_layers, int64_t n_embd,
+                           ControlVectorTables& out, std::string& err);
+/// The start's lines about them, on stderr: the warnings, then the mode, the layers and the files
+void print_control_vector(const ControlVectorSpec& spec, const ControlVectorTables& tables);
 
 /// The tables on the current device, put into `table` as `blk.<l>.cvec`.
 class ControlVector {

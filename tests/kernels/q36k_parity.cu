@@ -1,7 +1,10 @@
 // q36k_parity: the qwen35 path's decode kernels (src/qwen35/q36_kernels.cuh) against the kernels they replace, bit for
 // bit, on synthetic activations (the engine runs them for windows of up to 8 rows):
-//   * k_add_rms_q: x += y, h = rms(x) * w and h's q8_1 image, against q36_engine_kernels.cuh's k_add_rms and
+//   * k_row_end: x += y, h = rms(x) * w and h's q8_1 image, against k_add_rms (a narrower block a row) and
 //     native_quantize_q8_1 (1-8 rows of 5120, 2048 and 256; rows of other magnitudes, a row of zeros);
+//   * k_row_end<true>: a steered layer's end against k_add_rms where the control vector is zero or additive (bit for
+//   bit),
+//     its projection against the host's in FP64, and the residual added before it (the MoE block's) or in it;
 //   * k_moe_out_small: the MoE block's end against k_moe_out, and the next layer's q8_1 image against
 //     native_quantize_q8_1 where it writes one (8, 15 and 1 picks; with and without the next norm; the picks in entry
 //     order and through a row table; the shared expert's gate in every row or every other);
@@ -112,6 +115,25 @@ void same(const void* a, const void* b, size_t bytes, const std::string& what, b
     ++g_fail;
 }
 
+/// The reference, one block of 256 a row: x[r] += y[r]; h[r] = rms(x[r]) * w (one block per row of n): the residual add
+/// and the next norm in one launch.
+__global__ void k_add_rms(float* x, const float* y, const float* w, float* h, int n, float eps) {
+    __shared__ float sh[kThreads];
+    float* xr = x + (size_t) blockIdx.x * n;
+    const float* yr = y + (size_t) blockIdx.x * n;
+    float* hr = h + (size_t) blockIdx.x * n;
+    float s = 0.f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const float v = xr[i] + yr[i];
+        xr[i] = v;
+        s += v * v;
+    }
+    if (w == nullptr) return;   // the add alone
+    s = block_sum(s, sh);
+    const float r = rsqrtf(s / (float) n + eps);
+    for (int i = threadIdx.x; i < n; i += blockDim.x) hr[i] = xr[i] * r * w[i];
+}
+
 void add_rms() {
     const float eps = 1e-6f;
     for (int n : {5120, 2048, 256})
@@ -128,13 +150,72 @@ void add_rms() {
             void *qa = zeros(qbytes), *qb = zeros(qbytes);
             k_add_rms<<<T, kThreads, 0, g_st>>>(xa, dy, dw, ha, n, eps);
             K::native_quantize_q8_1(ha, qa, n * T, 1, g_st);
-            q36k::k_add_rms_q<<<T, 256, 0, g_st>>>(xb, dy, dw, hb, (q36k::BlockQ8_1*) qb, n, eps);
+            q36k::k_row_end<false>
+                <<<T, q36k::kRowEndThreads, 0, g_st>>>(xb, dy, nullptr, dw, hb, (q36k::BlockQ8_1*) qb, n, eps);
             CK(cudaGetLastError());
             const std::string c = "add_rms n " + std::to_string(n) + " T " + std::to_string(T);
             same(xa, xb, (size_t) T * n * 4, c + ": x");
             same(ha, hb, (size_t) T * n * 4, c + ": h");
             same(qa, qb, qbytes, c + ": q8_1");
             for (void* p : {(void*) xa, (void*) xb, (void*) dy, (void*) dw, (void*) ha, (void*) hb, qa, qb})
+                CK(cudaFree(p));
+        }
+}
+
+void steer() {
+    const float eps = 1e-6f;
+    for (int n : {5120, 2048})
+        for (int T : {1, 4, 9}) {
+            const size_t total = (size_t) T * n, bytes = total * 4;
+            const std::vector<float> x = normal(total, 0.f, 1.f), y = normal(total, 0.f, 0.5f);
+            const std::vector<float> w = normal((size_t) n, 1.f, 0.1f), a = normal((size_t) n, 0.f, 0.2f);
+            std::vector<float> u = normal((size_t) n, 0.f, 1.f), zero(2 * (size_t) n, 0.f), add = zero, project = zero;
+            double norm = 0;
+            for (float v : u) norm += (double) v * v;
+            for (float& v : u) v = (float) (v / std::sqrt(norm));
+            std::copy(a.begin(), a.end(), add.begin());
+            std::copy(u.begin(), u.end(), project.begin() + n);
+            std::vector<float> rows(total);   // the additive vector as a residual write
+            for (size_t i = 0; i < total; ++i) rows[i] = a[i % (size_t) n];
+            float *dy = up(y), *dw = up(w), *drows = up(rows), *dzero = up(zero), *dadd = up(add), *dproj = up(project);
+            float *ha = (float*) zeros(bytes), *hb = (float*) zeros(bytes);
+            const std::string c = "steer n " + std::to_string(n) + " T " + std::to_string(T);
+            float *xa = up(x), *xb = up(x);
+            k_add_rms<<<T, kThreads, 0, g_st>>>(xa, dy, dw, ha, n, eps);
+            q36k::k_row_end<true><<<T, q36k::kRowEndThreads, 0, g_st>>>(xb, dy, dzero, dw, hb, nullptr, n, eps);
+            same(xa, xb, bytes, c + " zero: x");
+            same(ha, hb, bytes, c + " zero: h");
+            k_add_rms<<<T, kThreads, 0, g_st>>>(xa, drows, dw, ha, n, eps);
+            q36k::k_row_end<true><<<T, q36k::kRowEndThreads, 0, g_st>>>(xb, nullptr, dadd, dw, hb, nullptr, n, eps);
+            same(xa, xb, bytes, c + " add: x");
+            same(ha, hb, bytes, c + " add: h");
+            CK(cudaMemcpy(xa, x.data(), bytes, cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(xb, x.data(), bytes, cudaMemcpyHostToDevice));
+            q36k::k_row_end<true><<<T, q36k::kRowEndThreads, 0, g_st>>>(xa, dy, dproj, dw, ha, nullptr, n, eps);
+            k_add_rms<<<T, kThreads, 0, g_st>>>(xb, dy, nullptr, nullptr, n, eps);
+            q36k::k_row_end<true><<<T, q36k::kRowEndThreads, 0, g_st>>>(xb, nullptr, dproj, dw, hb, nullptr, n, eps);
+            same(xa, xb, bytes, c + " project: the write in it or before");
+            same(ha, hb, bytes, c + " project: h");
+            CK(cudaGetLastError());
+            CK(cudaDeviceSynchronize());
+            std::vector<float> got(total);
+            CK(cudaMemcpy(got.data(), xa, bytes, cudaMemcpyDeviceToHost));
+            double worst = 0;
+            for (int r = 0; r < T; ++r) {
+                const size_t at = (size_t) r * n;
+                double dot = 0;
+                for (int i = 0; i < n; ++i) dot += ((double) x[at + i] + y[at + i]) * u[(size_t) i];
+                for (int i = 0; i < n; ++i)
+                    worst = std::max(worst,
+                                     std::fabs(got[at + i] - ((double) x[at + i] + y[at + i] - dot * u[(size_t) i])));
+            }
+            ++g_checks;
+            if (worst > 1e-5) {
+                std::printf("  FAIL %s project: %.2e from the host's\n", c.c_str(), worst);
+                ++g_fail;
+            }
+            for (void* p : {(void*) xa, (void*) xb, (void*) dy, (void*) dw, (void*) drows, (void*) dzero, (void*) dadd,
+                            (void*) dproj, (void*) ha, (void*) hb})
                 CK(cudaFree(p));
         }
 }
@@ -174,8 +255,9 @@ void moe_out() {
                         const float* nw = norm ? dwn : nullptr;
                         k_moe_out<<<T, kThreads, 0, g_st>>>(xa, dp, pr, dw, Kp, ds, dg, sgs, nw, ha, n, eps);
                         if (norm) K::native_quantize_q8_1(ha, qa, n * T, 1, g_st);
-                        q36k::k_moe_out_small<<<T, 1024, 0, g_st>>>(xb, dp, pr, dw, Kp, ds, dg, sgs, nw, hb, n, eps,
-                                                                    norm ? (q36k::BlockQ8_1*) qb : nullptr);
+                        q36k::k_moe_out_small<false><<<T, 1024, 0, g_st>>>(xb, dp, pr, dw, Kp, ds, dg, sgs, nw, hb, n,
+                                                                           eps, norm ? (q36k::BlockQ8_1*) qb : nullptr,
+                                                                           nullptr);
                         CK(cudaGetLastError());
                         const std::string c = "moe_out n " + std::to_string(n) + " K " + std::to_string(Kp) + " T " +
                                               std::to_string(T) + (norm ? " norm" : "") + (table ? " table" : "");
@@ -184,6 +266,20 @@ void moe_out() {
                             same(ha, hb, (size_t) T * n * 4, c + ": h");
                             same(qa, qb, qbytes, c + ": q8_1");
                         }
+                        // steered: k_moe_out, then k_row_end
+                        const std::vector<float> cv = normal(2 * (size_t) n, 0.f, 0.02f);
+                        float* dcv = up(cv);
+                        CK(cudaMemcpy(xa, x.data(), (size_t) T * n * 4, cudaMemcpyHostToDevice));
+                        CK(cudaMemcpy(xb, x.data(), (size_t) T * n * 4, cudaMemcpyHostToDevice));
+                        k_moe_out<<<T, kThreads, 0, g_st>>>(xa, dp, pr, dw, Kp, ds, dg, sgs, nullptr, ha, n, eps);
+                        q36k::k_row_end<true>
+                            <<<T, q36k::kRowEndThreads, 0, g_st>>>(xa, nullptr, dcv, nw, ha, nullptr, n, eps);
+                        q36k::k_moe_out_small<true>
+                            <<<T, 1024, 0, g_st>>>(xb, dp, pr, dw, Kp, ds, dg, sgs, nw, hb, n, eps, nullptr, dcv);
+                        CK(cudaGetLastError());
+                        same(xa, xb, (size_t) T * n * 4, c + " steered: x");
+                        if (norm) same(ha, hb, (size_t) T * n * 4, c + " steered: h");
+                        CK(cudaFree(dcv));
                         for (void* p : {(void*) xa, (void*) xb, (void*) dp, (void*) ds, (void*) dg, (void*) dw,
                                         (void*) dwn, (void*) dprow, (void*) ha, (void*) hb, qa, qb})
                             CK(cudaFree(p));
@@ -287,6 +383,7 @@ int main() {
     CK(cudaStreamCreate(&g_st));
     try {
         add_rms();
+        steer();
         moe_out();
         route_group();
     } catch (const std::exception& e) {   // (the shared kernels' argument checks)

@@ -1290,7 +1290,7 @@ struct Args {
     std::vector<int> stage_gpus, layer_split;             // the layer split: the GPUs (the first
                                                           // the main one) and their layer counts
     std::vector<std::optional<uint64_t>> stage_reserve;   // --stage-reserve-mib: each GPU's reserve= (none: by its use)
-    std::vector<LoraSpec> lora_specs;                     // --lora / --lora-scaled, in their order
+    ModelExtras extras;                                   // the adapters and the control vector
     bool lora_no_apply = false;   // --lora-init-without-apply: every adapter at scale 0 to start
     bool serve_mode = false, graph = true, vision = false, batch_mtp = false;
     CacheOpts cache_opts;
@@ -1396,14 +1396,16 @@ int parse_args(int argc, char** argv, Args& o) {
                     sp.path = item.substr(0, c);
                     sp.scale = s_;
                 }
-                o.lora_specs.push_back(sp);
+                o.extras.loras.push_back(sp);
             }
         } else if (a == "--lora-init-without-apply")
             o.lora_no_apply = true;               // loaded at scale 0: a request names its own
         else if (o.cache_opts.parse(a, next)) {   // --serve's prompt cache (every path's flags)
-        } else if (a.rfind("--control-vector", 0) == 0 || a.rfind("--cvec-", 0) == 0) {   // not a skip: it steers
-            std::fprintf(stderr, "lamina: %s: control vectors run on Qwen3.8-Flash-Next's engine only\n", a.c_str());
-            return 2;
+        } else if (std::string e; lamina::core::parse_control_vector_flag(a, next, o.extras.cvec, e)) {
+            if (!e.empty()) {
+                std::fprintf(stderr, "lamina: %s\n", e.c_str());
+                return 2;
+            }
         } else {   // under --serve too: a flag this path does not have is refused, not skipped
             std::fprintf(stderr, "lamina: unknown argument for Qwen3.6-35B-A3B and Qwen3.8-27B: %s\n", a.c_str());
             std::fprintf(stderr,
@@ -1429,8 +1431,8 @@ int parse_args(int argc, char** argv, Args& o) {
         std::fprintf(stderr, "lamina: --kv takes fp16 or q8_0 on this path\n");
         return 2;
     }
-    for (const LoraSpec& sp : o.lora_specs) {   // the adapters' headers now (no GPU yet): a wrong file fails a check
-                                                // too
+    for (const LoraSpec& sp : o.extras.loras) {   // the adapters' headers now (no GPU yet): a wrong file fails a check
+                                                  // too
         try {
             const lamina::GgufFile f(sp.path);
             if (const std::string pe = lamina::core::lora_file_problem(f); !pe.empty()) {
@@ -1467,7 +1469,7 @@ int setup(Args& o, Model& m, std::vector<std::unique_ptr<Engine>>& stages) {
     std::string err;
     try {
         if (!load(o.model, m, err, o.mtp_d > 0, o.stage_gpus, o.layer_split, o.ctx, o.ctx_auto,
-                  o.chunk > 0 ? o.chunk : 2048, o.lora_specs)) {
+                  o.chunk > 0 ? o.chunk : 2048, o.extras)) {
             std::fprintf(stderr, "lamina: %s\n", err.c_str());
             return 1;
         }
@@ -1590,8 +1592,9 @@ int setup(Args& o, Model& m, std::vector<std::unique_ptr<Engine>>& stages) {
     m.file.reset();
     E.on();
     // the adapters' scales a request that names none takes (every session starts with them)
-    E.lora_default.assign(o.lora_specs.size(), 0.f);
-    for (size_t a = 0; a < o.lora_specs.size(); ++a) E.lora_default[a] = o.lora_no_apply ? 0.f : o.lora_specs[a].scale;
+    E.lora_default.assign(o.extras.loras.size(), 0.f);
+    for (size_t a = 0; a < o.extras.loras.size(); ++a)
+        E.lora_default[a] = o.lora_no_apply ? 0.f : o.extras.loras[a].scale;
     for (Engine::Sess& ss : E.sess) ss.lora = E.lora_default;
     return 0;
 }

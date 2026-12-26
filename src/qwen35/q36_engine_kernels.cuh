@@ -33,23 +33,6 @@ __global__ void k_rms_ld(const float* x, int ldx, const float* w, float* out, in
     const float r = rsqrtf(s / (float) n + eps);
     for (int i = threadIdx.x; i < n; i += blockDim.x) yr[i] = xr[i] * r * w[i];
 }
-/// x[r] += y[r]; h[r] = rms(x[r]) * w (one block per row of n): the residual add and the next norm in one launch.
-__global__ void k_add_rms(float* x, const float* y, const float* w, float* h, int n, float eps) {
-    __shared__ float sh[kThreads];
-    float* xr = x + (size_t) blockIdx.x * n;
-    const float* yr = y + (size_t) blockIdx.x * n;
-    float* hr = h + (size_t) blockIdx.x * n;
-    float s = 0.f;
-    for (int i = threadIdx.x; i < n; i += blockDim.x) {
-        const float v = xr[i] + yr[i];
-        xr[i] = v;
-        s += v * v;
-    }
-    if (w == nullptr) return;   // the add alone
-    s = block_sum(s, sh);
-    const float r = rsqrtf(s / (float) n + eps);
-    for (int i = threadIdx.x; i < n; i += blockDim.x) hr[i] = xr[i] * r * w[i];
-}
 /// The MoE block's end for one token row (block per row): x += sum_k w_k part_k (in pick order, FMA after the first
 /// product, as native_moe_combine) + sigmoid(sgate) * shared; then, with `wn`, h = rms(x) * wn (the next layer's
 /// attention norm).  Replaces combine + gate + add + rms.

@@ -279,6 +279,17 @@ void test_roles(const fs::path& dir) {
           r.use == "--control-vector, on Qwen3.8-Flash-Next");
     r = role("cvec-qwen4.gguf", cv, {{"direction.1", {w4}, F32, 1}, {"direction.2", {w4}, F32, 2}});
     CHECK(r.kind == "control vector" && r.problem.empty() && r.use == "--control-vector, on Qwen4-35B-A3B");
+    // the qwen35 path's models: by the hint where two have a width, by the width alone where there is none
+    const auto hinted = [](const char* arch) {
+        return std::vector<Kv>{str("general.architecture", "controlvector"), str("controlvector.model_hint", arch)};
+    };
+    CHECK(role("cvec-q36.gguf", hinted("qwen35moe"), {{"direction.1", {w4}, F32, 1}}).use ==
+          "--control-vector, on Qwen3.6-35B-A3B");
+    CHECK(role("cvec-27b.gguf", hinted("qwen35"), {{"direction.1", {5120}, F32, 1}}).use ==
+          "--control-vector, on Qwen3.8-27B");
+    CHECK(
+        role("cvec-bare.gguf", {str("general.architecture", "controlvector")}, {{"direction.1", {5120}, F32, 1}}).use ==
+        "--control-vector, on Qwen3.8-27B");
     CHECK(role("cvec-mixed.gguf", cv, {{"direction.1", {w4}, F32, 1}, {"direction.2", {w}, F32, 2}})
               .problem.find("direction.2 must be " + std::to_string(w4) + " F32 values") != std::string::npos);
     r = role("cvec-narrow.gguf", cv, {{"direction.1", {64}, F32, 1}});

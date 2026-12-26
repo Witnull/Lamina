@@ -1,6 +1,7 @@
 // src/qwen35/q36_types.hpp - the constants of the qwen35 path's kernels that its host code reads too (q36_lora.cuh
 // and q36_engine.hpp include it): the row kernels' threads, the attention's split-K chunk, the prompt conv's tile, a
-// K/V cell's row in q8_0, the argmax's blocks, the LoRA kernels' ranks and input chunk.  No CUDA in it.
+// K/V cell's row in q8_0, the argmax's blocks, the residual's width, the LoRA kernels' ranks and input chunk.  No
+// CUDA in it.
 #pragma once
 
 #include "lamina/core/lora_limits.hpp"
@@ -14,6 +15,7 @@ constexpr int kConvTile = 16;      // tokens per block of the prompt conv (k_con
 /// scales in FP16 (llama.cpp's q8_0 rounding: d = amax / 127, q = round(x / d)), 272 bytes against FP16's 512.
 constexpr int kKvQ8Row = 256 + 8 * 2;
 constexpr int kArgBlocks = 128;   // (the row stride of k_argmax's partials)
+constexpr int kRowMaxN = 8192;    // the widest residual the kernels take (k_row_end's shared row)
 
 }   // namespace lamina::qwen35
 

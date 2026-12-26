@@ -119,8 +119,8 @@ GgufRole gguf_role(const std::string& path) {
             r.kind = "control vector";
             r.what = "a control vector for " + (hint.empty() ? std::string("a model it does not name") : hint) + ", " +
                      std::to_string(g.tensors().size()) + " layers";
-            if (const int shape = core::control_vector_shape(g, r.problem); shape >= 0)
-                r.use = std::string("--control-vector, on ") + core::kShapeTitles[shape];
+            if (const char* const model = core::control_vector_model(g, r.problem); model != nullptr)
+                r.use = std::string("--control-vector, on ") + model;
         } else if (g.tensors().size() == 1 && g.tensors().front().name == "per_layer_token_embd.weight") {
             // an Engram (per-layer embedding) table alone, a model's own shard or a table to swap in
             const TensorInfo& t = g.tensors().front();

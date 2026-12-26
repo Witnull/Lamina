@@ -7,6 +7,7 @@
 
 #include "lamina/artifact/chat_tokens.hpp"
 #include "lamina/artifact/gguf_reader.hpp"
+#include "lamina/core/control_vector.hpp"
 #include "lamina/core/cuda_owners.hpp"
 #include "lamina/core/expert_store.hpp"
 #include "lamina/core/geometry.hpp"
@@ -82,6 +83,7 @@ struct Mat : lamina::core::Mat {
 struct Layer {
     bool attn = false;
     const float *attn_norm = nullptr, *post_norm = nullptr;
+    const float* cvec = nullptr;   // the control vector [a, u] after the layer's FFN (k_row_end; null: none)
     // GDN
     Mat qkv, zg, ssm_out;
     const float *alpha = nullptr, *beta = nullptr, *dt = nullptr, *ssm_a = nullptr, *conv = nullptr,
@@ -156,12 +158,18 @@ struct LoraSpec {
     float scale = 1.f;
 };
 
+/// What the command line adds to the model's file
+struct ModelExtras {
+    std::vector<LoraSpec> loras;            // --lora / --lora-scaled, in their order
+    lamina::core::ControlVectorSpec cvec;   // --control-vector*, --cvec-*
+};
+
 /// The model's file at `path` into `m`: its checks (lamina check's), the layer split over `devs` (`split`: its
 /// layer counts; the plan for a `ctx`-cell context and `chunk`-token prompt chunks; `ctx_auto`: `ctx` becomes the
 /// trained context, or the longest the GPUs hold), the dense tensors on their stage's GPU, the routed experts mapped
-/// until place_experts; then the adapters (`lora_specs`).  False, with the reason in `err`.
+/// until place_experts; then the adapters and the control vector.  False, with the reason in `err`.
 bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, const std::vector<int>& devs,
-          const std::vector<int>& split, int& ctx, bool ctx_auto, int chunk, const std::vector<LoraSpec>& lora_specs);
+          const std::vector<int>& split, int& ctx, bool ctx_auto, int chunk, const ModelExtras& extras);
 
 /// Expert e of layer L as its native blob [gate | up | down] (L.L.bytes) at dst (host memory).
 void expert_blob(const Layer& L, int64_t e, uint8_t* dst);
