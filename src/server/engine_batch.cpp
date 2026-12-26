@@ -4,7 +4,7 @@
 // BGEN admits a request into a free slot, whose own BT lines follow until BDONE: a request alone takes one too, where
 // it decodes as without slots. The control lines (prompt reading, admission) are one request's at a time, and a free
 // slot one request's: each is a line in the order the requests came (fifo.hpp). A consumer that stops early leaves the
-// engine in step: an admission is read to its BADM, a slot is BSTOPped and freed at its BDONE.
+// engine in step: an admission is STOPped and read to its BADM, a slot is BSTOPped and freed at its BDONE.
 #include "engine.hpp"
 
 #include "lamina/program/serve_protocol.hpp"
@@ -589,7 +589,11 @@ void LaminaEngine::BatchRequest::cleanup() {
     }
     if (phase == Phase::kAdmit) {   // (#1012: the engine is gone; #1059: no DONE follows an ERR)
         const bool answers = eng.gen_ == born && eng.alive() && !eng.ctl_erred_;
-        phase = answers && eng.drain_admission(born) ? Phase::kSlot : Phase::kNone;
+        phase = Phase::kNone;
+        try {
+            if (answers) eng.send("STOP");   // (its read, which nobody waits for; read already: no effect)
+            if (answers && eng.drain_admission(born)) phase = Phase::kSlot;
+        } catch (const EngineDied&) {}
     }
     bool bdone_in = false;
     if (phase == Phase::kSlot && slot && !out.empty() && eng.end_ids_.count(out.back()) && eng.gen_ == born) {

@@ -19,9 +19,10 @@
 //  10. batch slots (INFO batch_slots), the test writing the engine's lines as each step comes: a start that shows its
 //      slots once they exist (their count, their view and the engine up all after them); a request alone in a slot at
 //      once, its figures the BDONE's; two at once, each slot's tokens and BDONE its own request's, what each slot holds
-//      after; a consumer that leaves in its slot (BSTOP, the slot free and holding its stream at its BDONE) beside a
-//      slot ending non-finite; numbers past their types in a slot's lines (its number, a released slot's token),
-//      malformed lines that end nothing; a BGEN the engine refuses (the slot parked, another tried).
+//      after; a client gone while its prompt is read (STOP); a consumer that leaves in its slot (BSTOP, the slot free
+//      and holding its stream at its BDONE) beside a slot ending non-finite; numbers past their types in a slot's lines
+//      (its number, a released slot's token), malformed lines that end nothing; a BGEN the engine refuses (the slot
+//      parked, another tried).
 #include "check.hpp"
 #include "engine.hpp"
 #include "lamina/core/cuda_fault.hpp"
@@ -30,6 +31,7 @@
 #include "log.hpp"
 #include "service.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -149,7 +151,8 @@ struct Run {
     lamina::DoneFigures fig;
     std::string error;
     std::thread th;
-    int leave_at = -1;   ///< the consumer stops after this many tokens (-1: never)
+    int leave_at = -1;               ///< the consumer stops after this many tokens (-1: never)
+    std::atomic<bool> gone{false};   ///< the client is found gone at the next beat
     lamina::Cancel cancel;
     std::mutex mu;
 
@@ -163,7 +166,7 @@ struct Run {
                         tokens.push_back(t);
                         return leave_at < 0 || (int) tokens.size() < leave_at;
                     },
-                    [] { return true; });
+                    [this] { return !gone; });
                 fig = eng.last_figures();
             } catch (const std::exception& e) {
                 error = std::string(typeid(e).name()) + ": " + e.what();
@@ -491,6 +494,22 @@ int main() {
         r1.th.join();
         CHECK(r1.error.find("EngineNonFinite") != std::string::npos);
         CHECK(slot_of(slots, 0) == std::make_pair(std::string(lamina::kSlotIdle), (int64_t) 0));   // its state dropped
+        slots.close();
+    }
+    {   //    a client found gone while its prompt is read: STOP, and the slot free once the engine has answered
+        g_heard.clear();
+        lamina::LaminaEngine slots({"--max-context", "4096"}, "", false, batch_peer);
+        Run r;
+        r.gone = true;
+        r.start(slots, {1, 2, 3}, 8);
+        CHECK(wait_heard("BGEN 0 ") == "BGEN 0 8 1,2,3");
+        say("PP 1 3 1.0 1000\n");
+        CHECK(wait_heard("STOP") == "STOP");
+        P::print_done({0, 1, 1.0, 0.0, "cancel", 0, 0, 0, 0, 0, 1});
+        say("BADM 0 0\n");
+        r.th.join();
+        CHECK(r.error.empty() && r.tokens.empty() && slot_of(slots, 0).first == lamina::kSlotIdle);
+        CHECK(!heard_from("BSTOP"));
         slots.close();
     }
     {   //    numbers past their types in the engine's lines, read on threads of their own: a slot's number (the pump),
