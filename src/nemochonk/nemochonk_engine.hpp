@@ -33,6 +33,7 @@
 #include "lamina/core/draft_tail.hpp"
 #include "lamina/core/expert_exchange.hpp"
 #include "lamina/core/kv_spans.hpp"
+#include "lamina/core/pass_hand.hpp"
 #include "lamina/core/ram_experts.hpp"
 #include "lamina/core/run_owned.hpp"
 #include "lamina/core/sessions.hpp"
@@ -131,6 +132,10 @@ struct Card : CardSession {
     int32_t* pos0 = nullptr;   // [0] the position, [1..] the tokens
     lamina::core::TokenStage tok_stage;   // their pinned staging
     lamina::core::SharedPass shared_pass;
+    // overlapped passes, a card before the last: its layers' verify-window inputs (Engine::wins) in one block of
+    // `win_floats`, and that of each pass which has yet to be settled
+    float *win_block = nullptr, *win_passes = nullptr;
+    size_t win_floats = 0;
     // the head (the last card's)
     float* logits = nullptr;
     int32_t* pick = nullptr;
@@ -220,7 +225,7 @@ struct Engine : Card,
     static constexpr int64_t kRewind = 0;
     // (pictures: a picture's rows read in as many chunks as the text's, the attention causal over them, as mtmd
     // decodes Pixtral's)
-    static constexpr bool kDrafts = true, kPictures = true, kWholePictures = false, kShares = true, kOverlaps = false;
+    static constexpr bool kDrafts = true, kPictures = true, kWholePictures = false, kShares = true, kOverlaps = true;
     bool vision = false;                                // --vision: GENI requests' pictures
     const lamina::program::ImageCells* img = nullptr;   // the request's pictures (null: none)
     int drafts = 0;                                     // drafts a step (the MTP block's: 0 without it)
@@ -353,6 +358,18 @@ struct Engine : Card,
     void window(const std::vector<int32_t>& rows, const std::vector<lamina::core::SessionRows>& of);
     /// (not with experts in RAM: the CPU's work grows with the rows)
     bool shares() const { return !ram.on(); }
+    /// A shared pass in two parts, so that a layer split's cards work on several at once (not a split by experts, whose
+    /// cards all work on one): on every card but the last, behind the passes before, then on the last, the passes in
+    /// their order.  The last card current after either; after window_end, keep_rows for that pass's sessions.
+    bool overlaps() const { return n_cards() > 1 && !expert_split() && shares(); }
+    void window_ahead(const std::vector<int32_t>& rows, const std::vector<lamina::core::SessionRows>& of);
+    void window_end(const std::vector<int32_t>& rows, const std::vector<lamina::core::SessionRows>& of);
+    /// The current card's part of a pass: its rows in, then its layers
+    void shared_part(const std::vector<int32_t>& rows, const std::vector<lamina::core::SessionRows>& of);
+    /// The current card's window inputs of pass number `n` put aside, or back for keep_rows
+    void window_inputs(size_t n, bool back);
+    std::vector<lamina::core::PassHand> hands;   // a pass's rows into each card but the first
+    size_t passes_ahead = 0, passes_ended = 0;
     /// After a window: its first n rows kept (the DeltaProduct states take them, the position moves past them), the
     /// MTP block's rows of them pending where it drafts (mtp_settle, or the next draft's first forward); `first`: the
     /// pass's row `win` began at

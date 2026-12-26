@@ -220,14 +220,20 @@ lamina::core::RamSplit split_bytes(const lamina::GgufModel& gm, const lamina::Gg
                                                            (int) g.n_embd);
         b.last += mtp_buffer_bytes(g.n_embd, chunk);
     }
+    // a DeltaProduct layer's verify-window inputs: in the prompt's buffers, of its own or (overlapped passes) a pass
+    // each
+    const size_t slots = Engine::window_slots(g, pass_rows(chunk, split));
+    const bool overlapped = sessions > 1 && devs.size() > 1 && !split;
+    const auto window_bytes = [&](size_t l) {
+        if (overlapped) return (devs.size() + 1) * gdp_window_bytes(g);
+        return l >= slots ? gdp_window_bytes(g) : 0;
+    };
     for (size_t l = 0; l < nl; ++l) {
         const uint64_t pad = exps[l].pad(b.n_expert);
         b.weights[l] += pad;
         b.experts[l] = exps[l].bytes + pad;
         if (g.attn((int64_t) l)) b.per_cell[l] = cell_bytes(g, m.kv_q8) * sessions;
-        else
-            b.weights[l] += layer_state_bytes(g) * sessions +
-                            (l >= Engine::window_slots(g, pass_rows(chunk, split)) ? gdp_window_bytes(g) : 0);
+        else b.weights[l] += layer_state_bytes(g) * sessions + window_bytes(l);
     }
     b.speed = where.speed;
     b.stream = where.ram_stream;

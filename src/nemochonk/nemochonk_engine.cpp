@@ -402,9 +402,14 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, const std::vector<
         keep[(size_t) s] += c.bytes + kCardSlack;
     });
     const size_t slots = window_slots(g, pass);
+    const auto pass_blocks = [&](int s) { return n_sessions() > 1 && overlaps() && s + 1 < S; };
     if (mtp()) keep.back() += mtp_buffer_bytes(g.n_embd, tmax);
-    for (size_t li = slots; li < m->layers.size(); ++li)
-        if (!m->layers[li].attn) keep[(size_t) m->stages.of((int64_t) li)] += gdp_window_bytes(g);
+    for (size_t li = 0; li < m->layers.size(); ++li) {
+        const int s = m->stages.of((int64_t) li);
+        if (m->layers[li].attn) continue;
+        if (pass_blocks(s)) keep[(size_t) s] += (uint64_t) (S + 1) * gdp_window_bytes(g);
+        else if (li >= slots) keep[(size_t) s] += gdp_window_bytes(g);
+    }
     if (expert_split()) start_homes(pass);
     if (max_ctx <= 0) max_ctx = fitting_context(*this, keep);
     ctx = std::max<int64_t>(kCellGrain, (std::min(max_ctx, g.n_ctx) + kCellGrain - 1) / kCellGrain * kCellGrain);
@@ -419,12 +424,29 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, const std::vector<
     });
     each_session([&](int) { session_buffers(*this); });
     wins.resize(m->layers.size());   // the verify windows' inputs
-    for (size_t li = 0; li < wins.size(); ++li) {
-        if (m->layers[li].attn) continue;
-        use_card(cells_card(li));
-        const size_t count = gdp_window_bytes(g) / sizeof(float);
-        wins[li] = gdp_window(g, li < slots ? static_cast<float*>(mq_hq) + li * count : dzero<float>(count));
-    }
+    const size_t count = gdp_window_bytes(g) / sizeof(float);
+    each_card([&](int s) {
+        const int begin = m->stages.begin(s), end = m->stages.end[(size_t) s];
+        const auto recurrent = [&](int li) { return !m->layers[(size_t) li].attn; };
+        if (pass_blocks(s)) {
+            for (int li = begin; li < end; ++li) win_floats += recurrent(li) ? count : 0;
+            if (win_floats > 0) {
+                win_block = dzero<float>(win_floats);
+                win_passes = dzero<float>((size_t) S * win_floats);
+            }
+        }
+        float* at = win_block;
+        for (int li = begin; li < end; ++li) {
+            if (!recurrent(li)) continue;
+            float* const slot = static_cast<float*>(mq_hq) + (size_t) li * count;
+            wins[(size_t) li] = gdp_window(g, at != nullptr ? at : (size_t) li < slots ? slot : dzero<float>(count));
+            if (at != nullptr) at += count;
+        }
+        if (s > 0 && n_sessions() > 1 && overlaps()) {
+            hands.resize((size_t) S);
+            hands[(size_t) s].start(m->stages.dev[(size_t) s - 1], dev, (int) (g.hc * g.n_embd), kMaxT, S);
+        }
+    });
     for (int s = 0; expert_split() && s + 1 < S; ++s) {
         use_card(s);
         home().kept.assign((size_t) S, std::vector<GdpState>(states.size()));

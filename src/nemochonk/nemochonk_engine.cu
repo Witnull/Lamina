@@ -103,6 +103,50 @@ void Engine::window(const std::vector<int32_t>& rows, const std::vector<lamina::
     each_card([&](int) { shared_pass.end(); });
 }
 
+void Engine::shared_part(const std::vector<int32_t>& rows, const std::vector<lamina::core::SessionRows>& of) {
+    // (its words by kernels, as its rows: lamina/core/pass_hand.hpp)
+    const int T = (int) rows.size();
+    if (cur > 0) hands[(size_t) cur].receive(hs, T, st);
+    tok_stage.put(pos, rows.data(), T, st,
+                  [&](const int32_t* from, size_t bytes) { K::exchange_copy(pos0, from, bytes, st); });
+    shared_pass.begin(of, st,
+                      [&](int32_t* to, const int32_t* from, size_t bytes) { K::exchange_copy(to, from, bytes, st); });
+    verifying = true;
+    forward_part(T, T);
+    verifying = false;
+    shared_pass.end();
+}
+
+void Engine::window_inputs(size_t n, bool back) {
+    if (win_floats == 0) return;   // (no DeltaProduct layer here)
+    float* const aside = win_passes + n % (size_t) n_cards() * win_floats;
+    CK(cudaMemcpyAsync(back ? win_block : aside, back ? aside : win_block, win_floats * sizeof(float),
+                       cudaMemcpyDeviceToDevice, st));
+}
+
+void Engine::window_ahead(const std::vector<int32_t>& rows, const std::vector<lamina::core::SessionRows>& of) {
+    const int last = n_cards() - 1;
+    for (int s = 0; s < last; ++s) {
+        use_card(s);
+        shared_part(rows, of);
+        hands[(size_t) s + 1].send(hs, (int) rows.size(), st);
+        window_inputs(passes_ahead, false);
+    }
+    ++passes_ahead;
+    use_card(last);
+}
+
+void Engine::window_end(const std::vector<int32_t>& rows, const std::vector<lamina::core::SessionRows>& of) {
+    const int last = n_cards() - 1;
+    for (int s = 0; s < last; ++s) {   // (behind the passes begun since)
+        use_card(s);
+        window_inputs(passes_ended, true);
+    }
+    ++passes_ended;
+    use_card(last);
+    shared_part(rows, of);
+}
+
 void Engine::put_rows(const int32_t* toks, int64_t at, int T) {
     // (by kernels: core/expert_exchange.hpp)
     const auto put = [&](lamina::core::TokenStage& stage, int32_t* dst, int r0, int n) {

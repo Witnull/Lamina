@@ -266,9 +266,9 @@ alone. Flash-Next and Qwen4, and with every expert in VRAM Gemma 4, Mistral 5 Na
 several sessions as one pass of up to eight rows instead: the matrices are read once for all rows, and only the
 attention, the convolutions and the recurrent state work a session at a time. On Flash-Next and Qwen4 each session's
 K/V is a range of the same mapped pools, which its page table points at; a shared pass reads a session's recurrent
-state where it is kept, while a step of one session alone exchanges it on the GPU first. Where Gemma 4's layers are
-split over GPUs, a single pass would leave every card but one waiting, so the running answers divide into as many
-passes as there are cards, each on the card behind the one before it. On every path a prompt read beside running
-answers leaves them a quarter of the time, between its chunks, which are shorter then (512 tokens on a dense model,
-2,048 on a mixture of experts) unless they bring experts from RAM: Flash-Next and Qwen4 then read 4,096 tokens at a
-time, or whole chunks where the experts take over two seconds to come.
+state where it is kept, while a step of one session alone exchanges it on the GPU first. Where the layers of Gemma 4
+or Mistral 5 Nano are split over GPUs, a single pass would leave every card but one waiting, so the running answers
+divide into as many passes as there are cards, each on the card behind the one before it. On every path a prompt read
+beside running answers leaves them a quarter of the time, between its chunks, which are shorter then (512 tokens on a
+dense model, 2,048 on a mixture of experts) unless they bring experts from RAM: Flash-Next and Qwen4 then read 4,096
+tokens at a time, or whole chunks where the experts take over two seconds to come.
