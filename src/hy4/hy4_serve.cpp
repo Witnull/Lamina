@@ -967,10 +967,12 @@ int run_engine(int argc, char** argv, bool check_only) {
         o.arena_pin = 1e6;
 #endif
     }
+    int main_dev = 0;
+    CK(cudaGetDevice(&main_dev));
+    CK(cudaSetDevice(main_dev));   // (chosen: OnDevice's scopes go back to it, not to none)
     // the tiers' peer copies with the main GPU, checked before the model fills them (a process of its own)
     if (!o.tier_devs.empty()) {
-        std::vector<int> devs{0};
-        (void) cudaGetDevice(&devs[0]);
+        std::vector<int> devs{main_dev};
         devs.insert(devs.end(), o.tier_devs.begin(), o.tier_devs.end());
         lamina::core::PeerLinks::get().check(devs);
     }

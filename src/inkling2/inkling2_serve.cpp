@@ -817,6 +817,7 @@ int load_all(Args& o, Model& m, Spark& spark, Loaded& ld) {
     }
     int main_dev = 0;
     CK(cudaGetDevice(&main_dev));
+    CK(cudaSetDevice(main_dev));   // (chosen: OnDevice's scopes go back to it, not to none)
     if (!o.reserve)
         o.reserve = lamina::core::gpu_default_reserve(main_dev);   // (a card the desktop draws on keeps more free)
     std::string err;
