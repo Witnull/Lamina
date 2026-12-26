@@ -705,9 +705,8 @@ __device__ __forceinline__ void cell_put32(const Cells& c, uint8_t* dst, int g, 
 }
 /// T rows' K and V into their cells (positions pos[t]).  A block a row, a side and a head; a warp a group of 32 values.
 constexpr int kPutThreads = 128;   // cells_put_kernel's block
-__global__ void __launch_bounds__(kPutThreads) cells_put_kernel(Cells c, const float* __restrict__ k,
-                                                                const float* __restrict__ v,
-                                                                const int32_t* __restrict__ pos, int HK, int D) {
+__device__ __forceinline__ void cells_put_do(const Cells& c, const float* __restrict__ k, const float* __restrict__ v,
+                                             const int32_t* __restrict__ pos, int HK, int D) {
     const int t = blockIdx.x, side = blockIdx.y, g = blockIdx.z;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int64_t p = pos[t];
@@ -715,6 +714,17 @@ __global__ void __launch_bounds__(kPutThreads) cells_put_kernel(Cells c, const f
     const float* src = (side ? v : k) + ((size_t) t * HK + g) * D;
     uint8_t* dst = (side ? c.v : c.k) + (size_t) cell_slot(c, p) * cell_bytes(c, HK, D);
     for (int b = warp; b < D / 32; b += kPutThreads / 32) cell_put32(c, dst, g, b, lane, src[b * 32 + lane], D);
+}
+__global__ void __launch_bounds__(kPutThreads) cells_put_kernel(Cells c, const float* __restrict__ k,
+                                                                const float* __restrict__ v,
+                                                                const int32_t* __restrict__ pos, int HK, int D) {
+    cells_put_do(c, k, v, pos, HK, D);
+}
+__global__ void __launch_bounds__(kPutThreads) cells_put_shared_kernel(PlaceRef p, const float* __restrict__ k,
+                                                                       const float* __restrict__ v,
+                                                                       const int32_t* __restrict__ pos, int HK, int D) {
+    const Cells c = p.here().cells;
+    cells_put_do(c, k, v, pos, HK, D);
 }
 
 /// A decode forward's K and V in one launch: kv_conv_kernel's rows into their cells (cells_put_kernel's store), and
@@ -758,6 +768,13 @@ __device__ __forceinline__ void kv_cells_do(const KvCellsIn& b, int t, int side,
     cell_put32(c, dst, g, i >> 5, i & 31, val, a.D);   // (thread i: group i / 32's value i % 32)
 }
 __global__ void __launch_bounds__(kHeadDim) kv_cells_kernel(KvCellsIn b) {
+    kv_cells_do(b, blockIdx.x, blockIdx.y, blockIdx.z);
+}
+__global__ void __launch_bounds__(kHeadDim) kv_cells_shared_kernel(KvCellsIn b, PlaceRef p) {
+    const Place at = p.here();
+    b.cells = at.cells;
+    b.kv.state[0] = at.conv;
+    b.kv.state[1] = at.conv + (size_t) (b.kv.C - 1) * b.kv.HK * b.kv.D;
     kv_cells_do(b, blockIdx.x, blockIdx.y, blockIdx.z);
 }
 /// q_bias_kernel's and kv_cells_kernel's work in one launch (the two read and write apart): block (t, y) with y < H
@@ -897,9 +914,9 @@ __global__ void nsink_kernel(const float* __restrict__ bias, float* __restrict__
 // ---------------------------------------------------------------------------------------------- after a sublayer
 /// A sublayer's output through its causal convolution into the stream: y = (a + conv(a)) / sqrt(C + 1), then x = y (a
 /// block's first attention: the stream starts again) or x += y.  `raw` the sublayer's rows [T][N], `state` its visit's.
-__global__ void __launch_bounds__(kTB) post_conv_kernel(const float* __restrict__ raw, const float* __restrict__ state,
-                                                        const float* __restrict__ w, float* __restrict__ x, int N,
-                                                        int C, int fresh) {
+__device__ __forceinline__ void post_conv_do(const float* __restrict__ raw, const float* __restrict__ state,
+                                             const float* __restrict__ w, float* __restrict__ x, int N, int C,
+                                             int fresh) {
     const int t = blockIdx.y, i = blockIdx.x * kTB + threadIdx.x;
     if (i >= N) return;
     float acc = 0.f;
@@ -907,6 +924,17 @@ __global__ void __launch_bounds__(kTB) post_conv_kernel(const float* __restrict_
     const float y = (raw[(size_t) t * N + i] + acc) * rsqrtf((float) (C + 1));
     float* o = x + (size_t) t * N + i;
     *o = fresh ? y : *o + y;
+}
+__global__ void __launch_bounds__(kTB) post_conv_kernel(const float* __restrict__ raw, const float* __restrict__ state,
+                                                        const float* __restrict__ w, float* __restrict__ x, int N,
+                                                        int C, int fresh) {
+    post_conv_do(raw, state, w, x, N, C, fresh);
+}
+/// ... `state` floats into the session's convolution states
+__global__ void __launch_bounds__(kTB) post_conv_shared_kernel(const float* __restrict__ raw, PlaceRef p, int state,
+                                                               const float* __restrict__ w, float* __restrict__ x,
+                                                               int N, int C, int fresh) {
+    post_conv_do(raw, p.here().conv + state, w, x, N, C, fresh);
 }
 
 /// The same for a forward of one row, with the launches around it: with `rows` the sublayer's row is the routed
@@ -1906,7 +1934,7 @@ template <int NW, bool Q8, int NP = 0> __global__ void __launch_bounds__((NW + N
 /// current one's products.  Grid (stretches, K/V heads), block 256.
 constexpr int kRowsThreads = 256;   // attn_rows_kernel's block: 8 warps, a cell's eighth (Q8) or two of its chunks each
 static_assert(kRowsThreads == 8 * kTcCells && 2 * kRowsThreads == kTcCells * (kHeadDim / 8), "attn_rows_kernel's tile");
-template <bool Q8> __global__ void __launch_bounds__(kRowsThreads, 1) attn_rows_kernel(AttnIn a, int T) {
+template <bool Q8> __device__ __forceinline__ void attn_rows_do(const AttnIn& a, int T) {
     constexpr int D = kHeadDim;
     __shared__ TcSmem sm;
     const int cb = blockIdx.x, g = blockIdx.y;
@@ -2040,6 +2068,15 @@ template <bool Q8> __global__ void __launch_bounds__(kRowsThreads, 1) attn_rows_
         if (inA) *reinterpret_cast<float2*>(oA + 2 + d) = make_float2(o[j][0], o[j][1]);
         if (inB) *reinterpret_cast<float2*>(oB + 2 + d) = make_float2(o[j][2], o[j][3]);
     }
+}
+
+template <bool Q8> __global__ void __launch_bounds__(kRowsThreads, 1) attn_rows_kernel(AttnIn a, int T) {
+    attn_rows_do<Q8>(a, T);
+}
+template <bool Q8>
+__global__ void __launch_bounds__(kRowsThreads, 1) attn_rows_shared_kernel(AttnIn a, int T, PlaceRef p) {
+    a.c = p.here().cells;
+    attn_rows_do<Q8>(a, T);
 }
 
 /// A chunk's attention where cells are on cards: this card's partial sums (with the zero sink) and the cards' joined,

@@ -1,9 +1,9 @@
 // src/inkling2/inkling2_types.hpp - the constants and plain structs of Inkling 2's kernels that the path's host code
 // reads too (inkling2_kernels.cuh includes it): a forward's rows, a head's values, the Markov head's rank, the block
 // inputs, the row kernels' threads, the query heads a K/V head, a grouping tile's entries, an attention tile's
-// cells, a split's carried buffers, a layer's experts, a chunk's attention segments; a visit's cells, the
-// attention's arguments and the stretches a range's cells are scored in.  No CUDA in it (its functions host and
-// device ones under nvcc).
+// cells, a split's carried buffers, a layer's experts, a chunk's attention segments; a visit's cells, a session's
+// place in it, the attention's arguments and the stretches a range's cells are scored in.  No CUDA in it (its functions
+// host and device ones under nvcc).
 #pragma once
 
 #include "lamina/inkling2/kernel_sizes.hpp"
@@ -39,6 +39,19 @@ struct Cells {
     int64_t cap;     // cells
     int ring;        // 1: slot = pos % cap
     int q8;          // 1: q8_0 blocks (34 bytes a 32 values), else halves
+};
+
+/// What a session keeps for a visit (or a drafter's layer: its cells alone)
+struct Place {
+    Cells cells;
+    float* conv;   // the visit's convolution states
+};
+/// The place of the session whose number is at `session` (device): one captured graph serves any sessions
+struct PlaceRef {
+    const Place* of;   // session 0's
+    const int32_t* session;
+    int stride;   // places a session
+    LAMINA_HD_INLINE const Place& here() const { return of[(long long) *session * stride]; }
 };
 
 /// A decode forward's rows against a visit's cells, in stretches: attn_rows_kernel (with the chunks' kernel, below)

@@ -157,12 +157,13 @@ struct Rows {
     float* crows = nullptr;   // with experts in RAM: the CPU's rows of a visit (or the RAM experts' card's), packed in
                               // the entries' order
     // the step record: the rows' positions, then kStep words for each session with rows in the forward: the cells in
-    // use and the full visits' {the first cell in use, the stretches in use, the first one's number}
-    static constexpr int kStep = 4;
+    // use, the full visits' {the first cell in use, the stretches in use, the first one's number}, the session
+    static constexpr int kStep = 5;
     int32_t *step_d = nullptr, *pos_d = nullptr;
     int step_words() const { return cap + kStep * (batch ? 1 : kMaxT); }
     int32_t* live_d(int p = 0) const { return step_d + cap + kStep * p; }
     int32_t* dyn_d(int p = 0) const { return live_d(p) + 1; }
+    int32_t* session_d(int p) const { return live_d(p) + 4; }
     // -sink a row and head (a chunk's attention, and with cells on cards a decode forward's); with cells on cards the
     // cards' sums [cards][T][H][D + 2] and this card's own partial sums; a chunk's segments' partial sums
     float *ns = nullptr, *rpart = nullptr, *tpart = nullptr, *spart = nullptr;
@@ -193,6 +194,7 @@ struct Rows {
     float *f_fused = nullptr, *f_kc = nullptr, *f_vc = nullptr, *f_kn = nullptr, *f_cs = nullptr, *f_cs_h = nullptr;
     K::BlockQ8_1* f_img = nullptr;
     uint8_t* f_q = nullptr;
+    float* f_rnn = nullptr;   // a shared pass's rows of the head's context, copied to their sessions after it
     int32_t *ent_row = nullptr, *ent_exp = nullptr, *bounds = nullptr, *ident = nullptr;
     int64_t ids_rows = 0;
     int32_t *ids_h = nullptr, *ent_row_h = nullptr, *ent_dst_h = nullptr, *ent_exp_h = nullptr, *bounds_h = nullptr;
@@ -258,6 +260,7 @@ struct CardState : CardSession {
     std::unique_ptr<MMQ::Context> mmq;
     bool tc_on = false;
     long long* nan_at = nullptr;   // LAMINA_INK_NAN: the first non-finite value's place
+    ik::Place* places = nullptr;   // with several sessions: what each keeps for each visit [sessions][visits]
 };
 
 struct Engine : CardState, Session, lamina::core::Sessions<Engine, Session, CardSession> {
@@ -277,15 +280,10 @@ struct Engine : CardState, Session, lamina::core::Sessions<Engine, Session, Card
         int T = 0, n_head = 0;
         bool waits = false, far_mode = false, moe_cuts = false;   // (not `far`: a macro of the Windows headers)
         int lot = 0;
-        std::vector<std::pair<int, int>> shared;   // a shared pass's sessions and their rows (lot: -1)
+        std::vector<int> shared;   // a shared pass's rows of each session (any sessions': lot -1)
         bool operator<(const GraphKey& o) const {
             return std::tie(lot, moe_cuts, far_mode, waits, T, n_head, shared) <
                    std::tie(o.lot, o.moe_cuts, o.far_mode, o.waits, o.T, o.n_head, o.shared);
-        }
-        /// Its graph reads lot l's cells
-        bool reads(int l) const {
-            return lot == l || std::any_of(shared.begin(), shared.end(),
-                                           [&](const std::pair<int, int>& s) { return s.first == l; });
         }
     };
     std::map<GraphKey, cudaGraphExec_t> graphs;
@@ -342,22 +340,21 @@ struct Engine : CardState, Session, lamina::core::Sessions<Engine, Session, Card
     size_t conv_floats = 0;   // a visit's
     int64_t win_p0 = -1;      // a window's first position while its rows wait for keep() (-1: none)
     int win_T = 0;
-    /// A shared pass's rows of one session, and what its launches address of it: each visit's cells and convolution
-    /// states, the drafter's rings a layer and its head's context
+    /// A shared pass's rows of one session.  Its launches find the session's cells and states in `places` (the
+    /// drafter's rings in `contexts`, [sessions][its layers]), by the number in the step record.
     struct Part {
         int first = 0, rows = 0;
-        std::vector<ik::Cells> cells, context;
-        std::vector<float*> conv;
-        float* frnn = nullptr;
     };
     std::vector<Part> parts;   // the shared pass under way (else empty)
-    /// Visit v's cells and convolution states of part p's session (no shared pass: the selected one's)
-    const ik::Cells& cells_of(int p, int v) const {
-        return parts.empty() ? visits[(size_t) v].cells : parts[(size_t) p].cells[(size_t) v];
+    ik::Place* contexts = nullptr;
+    ik::PlaceRef place_of(const Rows& R, int p, int v) const {
+        return {places + v, R.session_d(p), (int) visits.size()};
     }
-    float* conv_of(int p, int v) const {
-        return parts.empty() ? visits[(size_t) v].conv : parts[(size_t) p].conv[(size_t) v];
+    ik::PlaceRef context_of(const Rows& R, int p, int l) const {
+        return {contexts + l, R.session_d(p), (int) sp_ring.size()};
     }
+    /// The selected session's addresses into those tables: after they are made, or move (window_to)
+    void places_put();
     /// f(p, first row, rows) for each session with rows in a decode forward of T (p: its place, 0 the selected one's)
     template <class F> void each_part(int T, F f) const {
         if (parts.empty()) f(0, 0, T);
@@ -1156,8 +1153,9 @@ struct Engine : CardState, Session, lamina::core::Sessions<Engine, Session, Card
     /// one is captured), the rows' q and -sink are in pinned memory, and the cards start their scans
     void seg_end(int fi, int T);
     /// A decode forward's scan of a visit's cells on stream `s`: every row's in one launch on the tensor cores
-    /// (attn_rows_kernel), each row's sums what they are when it is scored alone
-    void scan(const ik::AttnIn& at, int T, cudaStream_t s);
+    /// (attn_rows_kernel), each row's sums what they are when it is scored alone; `place`: the cells are a session's of
+    /// a shared pass
+    void scan(const ik::AttnIn& at, int T, cudaStream_t s, const ik::PlaceRef* place = nullptr);
     /// The cards' sums are in pinned memory: the next segment takes them
     void seg_begin();
 

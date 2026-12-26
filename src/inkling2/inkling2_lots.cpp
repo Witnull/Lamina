@@ -219,7 +219,7 @@ void Engine::lot_use(int l) {
 
 void Engine::drop_lot(int l) {
     for (auto it = graphs.begin(); it != graphs.end();) {
-        if (!it->first.reads(l)) {
+        if (it->first.lot != l) {
             ++it;
             continue;
         }
@@ -227,7 +227,7 @@ void Engine::drop_lot(int l) {
         it = graphs.erase(it);
     }
     for (auto it = seg_graphs.begin(); it != seg_graphs.end();) {
-        if (!it->first.reads(l)) {
+        if (it->first.lot != l) {
             ++it;
             continue;
         }
@@ -267,6 +267,7 @@ void Engine::window_to(int64_t b) {
         V.cells.v = V.v_vm->ptr();
     }
     drop_lot(lot);
+    places_put();
     if (stage_log)
         std::fprintf(stderr, "lamina: parked: lot %d's window from cell %lld\n", lot,
                      (long long) ((uint64_t) b * lamina::core::vmm_granularity() / cell_bytes));

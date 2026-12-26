@@ -153,8 +153,12 @@ void Engine::make_rows(Rows& R, int cap, bool batch) {
         R.f_kn = dzero<float>(T * KVs);
         R.f_cs = dzero<float>(T * (size_t) sp->D);
         R.f_cs_h = hzero<float>(T * (size_t) sp->D);
-        if (batch) R.f_q = dzero<uint8_t>(MMQ::q8_bytes((int64_t) T, (int64_t) N));
-        else R.f_img = dzero<K::BlockQ8_1>(L * T * (N / 32));
+        if (batch) {
+            R.f_q = dzero<uint8_t>(MMQ::q8_bytes((int64_t) T, (int64_t) N));
+        } else {
+            R.f_img = dzero<K::BlockQ8_1>(L * T * (N / 32));
+            R.f_rnn = dzero<float>(T * N);
+        }
     }
     R.step_d = dzero<int32_t>((size_t) R.step_words());
     R.pos_d = R.step_d;
@@ -940,6 +944,24 @@ void Engine::bind_state() {
     }
 }
 
+void Engine::places_put() {
+    if (n_sessions() < 2) return;
+    const auto put = [&](ik::Place*& table, const std::vector<ik::Place>& at) {
+        if (at.empty()) return;
+        if (table == nullptr) table = dalloc<ik::Place>(at.size() * (size_t) n_sessions());
+        CK(cudaMemcpy(table + at.size() * (size_t) session, at.data(), at.size() * sizeof(ik::Place),
+                      cudaMemcpyHostToDevice));
+    };
+    std::vector<ik::Place> at, context;
+    for (const Visit& V : visits) at.push_back({V.cells, V.conv});
+    for (const SparkRing& r : sp_ring) context.push_back({r.cells, nullptr});
+    put(places, at);
+    put(contexts, context);
+    if (!sat) return;
+    const OnDevice dv(sat->dev);
+    put(sat->places, at);
+}
+
 uint64_t Engine::spark_bytes() const {
     uint64_t n = 0;
     for (const SparkRing& r : sp_ring) n += 2 * (uint64_t) r.cells.cap * sp_cell;
@@ -1217,9 +1239,11 @@ void Engine::make_lots() {
         limit_sessions(lots);
     }
     each_session([this](int s) {   // (the first has its state: make_visits, spark_init)
-        if (s == 0) return;
-        make_state();
-        if (sp != nullptr) make_spark_state();
+        if (s > 0) {
+            make_state();
+            if (sp != nullptr) make_spark_state();
+        }
+        places_put();
     });
 }
 
@@ -1752,6 +1776,7 @@ void Engine::steps(Rows& R, int64_t p0, int T, int p, int first) {
     s[1] = (int32_t) lo;
     s[2] = (int32_t) (stretches(live) - stretch_of(lo));
     s[3] = (int32_t) stretch_of(lo);
+    s[4] = session;
 }
 
 void Engine::use_card(bool there) {
@@ -2139,18 +2164,16 @@ bool Engine::forward(const std::vector<int32_t>& rows, const std::vector<lamina:
         embed(D, rows.data() + r.first, r.rows, r.pos, r.first);
         steps(D, r.pos, r.rows, (int) parts.size(), r.first);
         if (sp != nullptr) rope_rows(D.f_cs_h + (size_t) r.first * (size_t) sp->D, r.pos, r.rows);
-        Part p{r.first, r.rows, {}, {}, {}, frnn};
-        for (const Visit& V : visits) {
-            p.cells.push_back(V.cells);
-            p.conv.push_back(V.conv);
-        }
-        for (const SparkRing& ring : sp_ring) p.context.push_back(ring.cells);
-        parts.push_back(std::move(p));
-        key.shared.emplace_back(r.session, r.rows);
+        parts.push_back({r.first, r.rows});
+        key.shared.push_back(r.rows);
     }
     far_mode = moe_cuts = false;
     run_window(key);
     parts.clear();
+    if (sp != nullptr)
+        for (const lamina::core::SessionRows& r : of)
+            copy(session_of(r.session).frnn, D.f_rnn + (size_t) r.first * (size_t) sp->N,
+                 (size_t) r.rows * (size_t) sp->N);
     win_p0 = -1;
     return true;
 }

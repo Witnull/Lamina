@@ -770,8 +770,10 @@ struct Serve {
     }
     /// The proposed windows of several answers in one pass; one after another where the engine cannot
     void run_shared(std::vector<Request*>& pass) {
-        // (by session: fewer orders to capture graphs for)
-        std::sort(pass.begin(), pass.end(), [](const Request* a, const Request* b) { return a->session < b->session; });
+        // (the longest first: fewer orders to capture graphs for)
+        std::stable_sort(pass.begin(), pass.end(), [](const Request* a, const Request* b) {
+            return a->answer->rows().size() > b->answer->rows().size();
+        });
         std::vector<lamina::core::SessionRows> of;
         std::vector<int32_t> rows;
         for (const Request* r : pass) {

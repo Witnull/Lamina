@@ -131,9 +131,11 @@ void Engine::cards_scan_chunk(int fi, int T) {
     CK(cudaSetDevice(cur_dev()));
 }
 
-void Engine::scan(const ik::AttnIn& at, int T, cudaStream_t s) {
+void Engine::scan(const ik::AttnIn& at, int T, cudaStream_t s, const ik::PlaceRef* place) {
     const dim3 grid((unsigned) at.n_chunks, (unsigned) at.HK);
-    if (kv_q8) ik::attn_rows_kernel<true><<<grid, ik::kRowsThreads, 0, s>>>(at, T);
+    if (place != nullptr && kv_q8) ik::attn_rows_shared_kernel<true><<<grid, ik::kRowsThreads, 0, s>>>(at, T, *place);
+    else if (place != nullptr) ik::attn_rows_shared_kernel<false><<<grid, ik::kRowsThreads, 0, s>>>(at, T, *place);
+    else if (kv_q8) ik::attn_rows_kernel<true><<<grid, ik::kRowsThreads, 0, s>>>(at, T);
     else ik::attn_rows_kernel<false><<<grid, ik::kRowsThreads, 0, s>>>(at, T);
 }
 
@@ -825,17 +827,18 @@ void Engine::visit(int v, int T, Rows& R, int64_t p0) {
             });
         } else {
             each_part(T, [&](int p, int first, int rows) {
-                ik::KvCellsIn b{a, {T == 1 ? ck : nullptr, T == 1 ? cv : nullptr}, cells_of(p, v), R.pos_d + first};
-                const float* const states = conv_of(p, v);
+                ik::KvCellsIn b{a, {T == 1 ? ck : nullptr, T == 1 ? cv : nullptr}, cells, R.pos_d + first};
                 const size_t at_kv = (size_t) first * KV, at_dyn = (size_t) first * HK * C;
                 for (int side = 0; side < 2; ++side) {
                     b.kv.raw[side] += at_kv;
-                    b.kv.state[side] = states + (size_t) side * (C - 1) * KV;
                     b.kv.out[side] += at_kv;
                     if (b.kv.dyn[side] != nullptr) b.kv.dyn[side] += at_dyn;
                 }
-                run("a: k, v convolved, stored",
-                    [&] { ik::kv_cells_kernel<<<dim3((unsigned) rows, 2, (unsigned) HK), (unsigned) D_, 0, st>>>(b); });
+                const dim3 grid((unsigned) rows, 2, (unsigned) HK);
+                run("a: k, v convolved, stored", [&] {
+                    if (parts.empty()) ik::kv_cells_kernel<<<grid, (unsigned) D_, 0, st>>>(b);
+                    else ik::kv_cells_shared_kernel<<<grid, (unsigned) D_, 0, st>>>(b, place_of(R, p, v));
+                });
             });
         }
     }
@@ -962,14 +965,15 @@ void Engine::visit(int v, int T, Rows& R, int64_t p0) {
         const size_t per_row = (size_t) H * at.n_chunks * (D_ + 2);   // (a row's partial sums)
         each_part(T, [&](int p, int first, int rows) {
             ik::AttnIn s = at;
-            s.c = cells_of(p, v);
             s.q += (size_t) first * H * D_;
             s.bias += (size_t) first * H * (L.ext + 1);
             s.pos += first;
             s.live = R.live_d(p);
             if (at.dyn != nullptr) s.dyn = R.dyn_d(p);
             s.part += (size_t) first * per_row;
-            run(L.full ? "a: attention's sums, full" : "a: attention's sums, window", [&] { scan(s, rows, st); });
+            const ik::PlaceRef place = place_of(R, p, v);
+            run(L.full ? "a: attention's sums, full" : "a: attention's sums, window",
+                [&] { scan(s, rows, st, parts.empty() ? nullptr : &place); });
         });
         ik::AttnOutIn a{R.part, R.graw,     L.wo.type == GgmlType::BF16 ? R.aout : nullptr, R.aimg, at.dyn, H,
                         D_,     at.n_chunks};
@@ -1024,9 +1028,12 @@ void Engine::visit(int v, int T, Rows& R, int64_t p0) {
     const auto convolve = [&](const char* what, const float* raw, const float* state, const float* taps, int fresh) {
         each_part(T, [&](int p, int first, int rows) {
             const size_t row = (size_t) first * N;
+            const dim3 grid(gN.x, (unsigned) rows);
             run(what, [&] {
-                ik::post_conv_kernel<<<dim3(gN.x, (unsigned) rows), ik::kTB, 0, st>>>(
-                    raw + row, conv_of(p, v) + (state - V.conv), taps, R.x + row, N, C, fresh);
+                if (parts.empty()) ik::post_conv_kernel<<<grid, ik::kTB, 0, st>>>(raw, state, taps, R.x, N, C, fresh);
+                else
+                    ik::post_conv_shared_kernel<<<grid, ik::kTB, 0, st>>>(
+                        raw + row, place_of(R, p, v), (int) (state - V.conv), taps, R.x + row, N, C, fresh);
             });
         });
     };
@@ -1333,17 +1340,17 @@ void Engine::spark_inject(Rows& R, int T) {
     a.N = N;
     a.eps = s.eps;
     run("d: mixes normed", [&] { norm(a, T, R.batch); });
-    each_part(T, [&](int p, int first, int rows) {
-        const int r0 = R.batch ? T - 1 : first, n = R.batch ? 1 : rows;
+    {
+        const int r0 = R.batch ? T - 1 : 0, n = R.batch ? 1 : T;
         ik::NormIn b{};
         b.x[0] = R.f_fused + (size_t) L * TN + (size_t) r0 * N;
         b.w[0] = s.rnn_norm;
-        b.y[0] = parts.empty() ? frnn : parts[(size_t) p].frnn;
+        b.y[0] = parts.empty() ? frnn : R.f_rnn;
         b.n = 1;
         b.N = N;
         b.eps = s.eps;
         run("d: head's context", [&] { ik::norm_kernel<<<dim3((unsigned) n, 1), row4(), 0, st>>>(b); });
-    });
+    }
     for (int l = 0; l < L; ++l) {
         const SparkLayer& y = s.layers[(size_t) l];
         const float* cx = R.f_fused + (size_t) l * TN;
@@ -1375,11 +1382,16 @@ void Engine::spark_inject(Rows& R, int T) {
                 R.f_kc, y.k_ctx_norm, R.f_cs, R.f_kn, s.HK, s.D, s.eps);
             each_part(T, [&](int p, int first, int rows) {
                 // (a chunk's last rows, as many as the ring holds: an earlier row's slot is a later one's)
-                const ik::Cells& rc = parts.empty() ? sp_ring[(size_t) l].cells : parts[(size_t) p].context[(size_t) l];
+                const ik::Cells& rc = sp_ring[(size_t) l].cells;
                 const int n = (int) std::min<int64_t>(rows, rc.cap), t0 = first + rows - n;
                 const size_t kv0 = (size_t) t0 * (size_t) s.HK * (size_t) s.D;
-                ik::cells_put_kernel<<<dim3((unsigned) n, 2, (unsigned) s.HK), ik::kPutThreads, 0, st>>>(
-                    rc, R.f_kn + kv0, R.f_vc + kv0, R.pos_d + t0, s.HK, s.D);
+                const dim3 grid((unsigned) n, 2, (unsigned) s.HK);
+                if (parts.empty())
+                    ik::cells_put_kernel<<<grid, ik::kPutThreads, 0, st>>>(rc, R.f_kn + kv0, R.f_vc + kv0, R.pos_d + t0,
+                                                                           s.HK, s.D);
+                else
+                    ik::cells_put_shared_kernel<<<grid, ik::kPutThreads, 0, st>>>(
+                        context_of(R, p, l), R.f_kn + kv0, R.f_vc + kv0, R.pos_d + t0, s.HK, s.D);
             });
         });
     }
