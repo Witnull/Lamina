@@ -134,10 +134,14 @@ void qsa_step_fill(int32_t* host_step, int64_t pos, const QsaShapes& s);
 /// to row n_bid on every block completion and holds cell 0's key.  That key is constant, because it is derived from
 /// cell 0's raw key and the rotation at position 0 is the identity - which is what makes a tail of three keys
 /// sufficient.  A design that pooled only from the tail could not produce this key at all after the first block.
+///
+/// Several sequences share one set of pointers where the K/V pools hold a region for each (core::qsa_state_select):
+/// `row0` then names, on the device, the pooled row the current one's block 0 is at (null: row 0).
 struct QsaIndexerBuffers {
     float* tail = nullptr;
     float* dead = nullptr;
     float* pooled = nullptr;
+    const int32_t* row0 = nullptr;
 };
 
 /// n_tok tokens' K and V into the paged FP16 cache in one launch, token t's at the logical cell its step record names
@@ -156,7 +160,7 @@ void kv_append_steps(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_tab
 void kv_append_rows(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_table, int64_t pos0, int64_t T,
                     const float* K, const float* V, int64_t ld, const QsaShapes& s, void* stream);
 /// The page table of `pages` logical pages, written on `stream` (null: the legacy stream, waited for): page p at
-/// physical page p - first, the pages before `first` at the first (0: the identity).
+/// physical page p - first, the pages before `first` at the first (0: the identity; below 0: a later region's).
 void kv_page_table(int32_t* page_table, int64_t pages, int64_t first, void* stream);
 
 }   // namespace lamina::kernels

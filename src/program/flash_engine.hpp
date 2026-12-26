@@ -21,6 +21,7 @@
 #include "lamina/core/native_head.hpp"
 #include "lamina/core/pack_image.hpp"
 #include "lamina/core/session.hpp"
+#include "lamina/core/session_bank.hpp"
 #include "lamina/core/split_head.hpp"
 #include "lamina/core/tier_gpu.hpp"
 #include "lamina/core/verify.hpp"
@@ -151,6 +152,8 @@ public:
     uint64_t ple_ram = 0;   // --ple-io ram: the PLE table's bytes in RAM beside the arena
     lamina::core::MtpDrafter mtp;
     lamina::core::DFlashDrafter dflash;
+    std::vector<lamina::core::QsaState*> kv_states;   // every state with cells (the QSA layers', the draft layer's)
+    lamina::core::SessionBank bank;                   // the sessions on `ss` (--batch)
     /// The drafter loaded: the MTP draft layer, a DFlash2 block drafter, or none (null)
     lamina::core::Drafter* drafter() {
         return !rv.mtp.empty() ? (lamina::core::Drafter*) &mtp : !rv.dflash.empty() ? &dflash : nullptr;
@@ -233,6 +236,7 @@ private:
     int open_ple();        ///< the PLE
     int place_experts();   ///< the experts in RAM: the vram-only pins, the arena and its loads
     int load_drafter();    ///< the MTP draft layer
+    int make_sessions();   ///< --batch: the other sessions' states, before the caches take the GPUs' free memory
     int probe_tiers();     ///< the GPU tiers' probe: the ones that run, auto's order, each card's settings
     int make_host();       ///< the host: the PLE table's RAM load, the CPU pool and its cores, the head
     int size_cache();      ///< the size of the main GPU's expert cache

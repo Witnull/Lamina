@@ -15,8 +15,10 @@
 #include "lamina/core/prompt_cache.hpp"
 #include "lamina/core/verify.hpp"
 #include "lamina/platform/vram_budget.hpp"
+#include "lamina/program/batch_slots.hpp"
 #include "lamina/program/head_sampler.hpp"
 #include "lamina/program/prompt_plan.hpp"
+#include "lamina/program/read_share.hpp"
 #include "lamina/program/serve_io.hpp"
 #include "lamina/spec/suffix_drafter.hpp"
 
@@ -24,6 +26,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -41,7 +44,9 @@ namespace lamina::program {
 ///
 /// (`ERR <message>` instead when a request cannot run; `QUIT` ends the loop).  A request continues from the longest
 /// prefix the prompt cache holds, or from an empty sequence: the rest of its prompt goes through the batched prompt
-/// path, its last tokens through verify windows.  Decoding is greedy unless the request's keys sample.
+/// path, its last tokens through verify windows.  Decoding is greedy unless the request's keys sample.  With --batch a
+/// request may name a slot (BGEN, batch_slots.hpp): the slots' answers take turns, a window each in its session, and
+/// go on between the pieces of a prompt that is read beside them.
 ///
 /// The members are the session's, kept across requests, each declared where the loop makes it (and given back in
 /// reverse); the prompt cache, the input and prompt lookup, whose constructors work, are optionals made where they
@@ -58,9 +63,34 @@ private:
     using Clock = std::chrono::steady_clock;
     using TierSlot = FlashEngine::TierSlot;
 
-    /// One request, from its line to its DONE
+    /// The expert tiers' counters over a request, as a TIERS line before its DONE (whose positional fields are
+    /// upstream's protocol): the moves of every GPU's adaptive tier, the GPU tiers' work and prefetch (the first
+    /// tier's fields are named second_*, the next ones' third_* and fourth_*; second_cpu_layers counts the layers
+    /// the CPU took all the tiers' shares of).
+    struct TierCounters {
+        int64_t main_swaps, main_fills, main_dropped, cpu_layers;
+        struct Gpu {
+            int64_t entries, experts, layers, swaps, fills, dropped, prefetched, prefetch_used;
+            int64_t rounds, rounds_asleep, sleeps;   // a card's sleep=
+            double us_awake, us_asleep;              // its measure, summed over the rounds awake and asleep
+        } gpu[lamina::core::kMaxGpuTiers];
+    };
+    /// One request, from its line to its DONE, or with a slot to its BDONE
     struct Request {
-        explicit Request(ServeLoop& s);
+        Request(ServeLoop& s, int slot);
+        const int slot;          // BGEN's (-1: GEN)
+        bool admitted = false;   // it decodes in its slot
+        bool stop = false;       // BSTOP
+        bool going = false;      // its decode has windows left
+        int session = 0;
+        lamina::kernels::SamplerParams sp;
+        std::vector<int32_t> consumed;   // what the state has read, for the penalties
+        std::vector<lamina::core::ImgKey> imgs;
+        std::vector<int32_t> positions;      // a picture request's, of every cell it can reach
+        std::vector<float> img_rows;         // its pictures' rows
+        std::vector<const float*> row_ptr;   // ... by prompt cell (null: text)
+        TierCounters tiers{};                // at its start
+        std::vector<float> dd_logits;        // the draft dump's
         long long max_new = 0;
         double spec_min_p = 0;        // spec_min_p=: this request's draft floor
         std::vector<int32_t> score;   // score=ID:ID:...: see the first window
@@ -81,31 +111,45 @@ private:
         double prompt_ms = 0;
         const char* finish = proto::kFinishLength;
         Clock::time_point d0{};   // the decode's start
+        double decode_ms = 0;     // ... to its last window's end
         int64_t draft_offered = 0, draft_accepted = 0;
-        // the routed entries of the decode a GPU's VRAM held, all of them, and those read over PCIe: the counts before
-        int64_t hits0 = 0, look0 = 0, pcie0 = 0;
+        // of its windows' routed entries: those a GPU's VRAM held, all of them, those read over PCIe
+        int64_t hits = 0, lookups = 0, pcie = 0;
     };
-    /// The expert tiers' counters over a request, as a TIERS line before its DONE (whose positional fields are
-    /// upstream's protocol): the moves of every GPU's adaptive tier, the GPU tiers' work and prefetch (the first
-    /// tier's fields are named second_*, the next ones' third_* and fourth_*; second_cpu_layers counts the layers
-    /// the CPU took all the tiers' shares of).
-    struct TierCounters {
-        int64_t main_swaps, main_fills, main_dropped, cpu_layers;
-        struct Gpu {
-            int64_t entries, experts, layers, swaps, fills, dropped, prefetched, prefetch_used;
-            int64_t rounds, rounds_asleep, sleeps;   // a card's sleep=
-            double us_awake, us_asleep;              // its measure, summed over the rounds awake and asleep
-        } gpu[lamina::core::kMaxGpuTiers];
-    };
+    /// A failed window of a slot, said (report): the loop ends with it, from wherever the slots took their turn
+    struct SlotFailed {};
 
     int start();   ///< up to READY: the prompt path, the elastic K/V, the verifier, the prompt cache, the input, the
                    ///< warm-up, the windows' graphs, INFO
     bool loan_line(const std::string& line);   ///< LEND / UNLEND, the image encoder's loan: true when the line is one
     int request(const std::string& line);      ///< a GEN / GENI line, then its steps: 0, or the run's exit code
-    int prompt_part(Request& rq);              ///< the prompt's batched part, the checkpoints on the way
-    int feed_prompt(Request& rq);        ///< the rest of the prompt through verify windows, the turn's checkpoints
-    int decode(Request& rq);             ///< the verify windows
-    void answer(Request& rq);            ///< TIERS, CACHE and DONE, then the loop's work between requests
+    /// What follows a request line's `head` into `rq`, its pictures' cells: false, the ERR sent, where it does not run
+    bool parse(const GenHead& head, Request& rq);
+    /// The session the request runs in, from the prompt cache's choice, with the cells, positions and sampling it
+    /// needs: 0 with `rq.reuse` set, else the run's exit code; `runs` false: refused (the ERR sent)
+    int resume(Request& rq, bool& runs);
+    int prompt_part(Request& rq);    ///< the prompt's batched part, the checkpoints on the way
+    int feed_prompt(Request& rq);    ///< the rest of the prompt through verify windows, the turn's checkpoints
+    void begin(Request& rq);         ///< the decode's start
+    int turn(Request& rq);           ///< its next verify window, in its session: 0, or the run's exit code
+    void end(Request& rq);           ///< the decode's end
+    void print_tiers(Request& rq);   ///< TIERS
+    void print_done(Request& rq);    ///< TIERS, CACHE and DONE
+    void answer(Request& rq);        ///< print_done, then the loop's work between requests
+    void rest(Request& rq, const std::string& where);   ///< after an answer: its log line, the work it leaves
+    void admit(std::unique_ptr<Request> r);   ///< a BGEN's prompt is read and its first window through: into its slot
+    void slot_ended(int slot);                ///< the slot is free, its session's conversation the cache's
+    /// A window of the slot whose turn it is: false, none decodes.  Throws SlotFailed.
+    bool slot_turn();
+    /// The seconds a prompt's chunk takes to bring the experts its GPUs lack from RAM, over the link of the GPU that
+    /// computes them
+    double stream_s() const;
+    /// Session `s` into the engine: its state, its cells, the drafter's context; nothing may be running
+    void select(int s);
+    /// The selected session's positions in the GPUs' tables (--vision); false: they could not be uploaded
+    bool put_positions();
+    /// `rq`'s session, positions and sampling, where another request's are in place
+    bool take_up(Request& rq);
     void report(const std::string& e);   ///< a failed request: said, then ERR (the engine exits after it)
     /// --expert-profile-save: the counted routing blended with the profile the engine started from
     /// (blend_learned_profile), written through <P>.tmp
@@ -136,7 +180,8 @@ private:
     std::string& err = eng.err;
     lamina::kernels::cpu::ExpertLayout& xlay = eng.xlay;
     MropeTables& mrope = eng.mrope;
-    std::vector<int32_t>& mrope_host = eng.mrope_host;
+    const std::vector<int32_t>& mrope_host = eng.mrope_host;   // the identity
+    lamina::core::SessionBank& bank = eng.bank;
     const lamina::core::ModelGeometry& g = eng.g;
     lamina::core::SessionState& ss = eng.ss;
     void*& main_cs = eng.main_cs;
@@ -190,6 +235,11 @@ private:
     /// window, then the exit work runs (the learned profile).  In-process the host handles it.
     const ServeIo& io = serve_io();
     std::optional<ServeInput> in;
+    TurnSlots<Request> slots{eng.bank.count()};
+    ReadShare share{true};             // a prompt's read beside the slots
+    bool reading = false;              // ... is under way, its slots lent
+    int64_t wanted = 0;                // the cells of the request the prompt cache begins
+    const Request* placed = nullptr;   // the request whose sampling the verifier and the drafter have
     /// --arena-place: after a request, the arena's swaps for the residency the tiers left, a slice at a time while
     /// no request waits (the GPUs' copies from the arena are done first: nothing reads it meanwhile)
     bool replace = false, replan_due = false;
@@ -216,11 +266,14 @@ private:
     lamina::core::DeviceBuffer hist_buf;
     lamina::core::Mapped<int32_t> hist_rows;   // the windows' penalty rows, written here (Verifier::set_history)
     int32_t* d_hist = nullptr;
-    lamina::program::BiasRow bias_row;   // a request's logit_bias, the row the verifier's sampling adds
+    /// a request's logit_bias, the row the verifier's sampling adds: a slot each, the last a request's without one
+    std::vector<std::unique_ptr<lamina::program::BiasRow>> bias_rows;
     int64_t rounds = 0;
     const int W = o.max_window();   // the widest window: the draft layer's, or prompt lookup's
-    /// prompt lookup: the text so far, kept across requests (a conversation's next request shares its prefix)
-    std::optional<lamina::spec::SuffixDrafter> lookup;
+    /// prompt lookup: the text so far, kept across requests (a conversation's next request shares its prefix), as
+    /// bias_rows
+    std::vector<std::unique_ptr<lamina::spec::SuffixDrafter>> lookups;
+    size_t place(int slot) const { return slot >= 0 ? (size_t) slot : lookups.size() - 1; }
     std::vector<int32_t> ids32;
     /// The previous request's prompt and its pictures: where a new one leaves it, it gets a checkpoint
     /// (prompt_plan.hpp's `fork`).
@@ -230,12 +283,11 @@ private:
     /// or more of the image encoder's records (int32 'SVE1', n, nx, ny, n_embd, then n x n_embd floats) in prompt
     /// order, or a list of such files (read_vision_records); each image's rows go to its run of <|image_pad|> tokens
     /// (a video's group: of <|video_pad|> tokens), whose M-RoPE positions are mtmd's: t = p, h = p + y, w = p + x,
-    /// and the text after the image continues at p + max(nx, ny) (the pads: the model's ChatTokens).
-    bool mrope_identity = true;
-    std::vector<float> img_rows;
-    std::vector<const float*> row_ptr;
-    std::vector<lamina::core::ImgKey> req_imgs;
-    TierCounters req_tiers{};
+    /// and the text after the image continues at p + max(nx, ny) (the pads: the model's ChatTokens).  `positions`: each
+    /// session's, of its last request (empty: the identity, a text request's); `placed_positions`: the session whose
+    /// the GPUs' tables hold (-1: the identity).
+    std::vector<std::vector<int32_t>> positions{(size_t) eng.bank.count()};
+    int placed_positions = -1;
     /// The server's image encoder, which runs in this process, holds no VRAM of its own between pictures where the
     /// server has it borrow (its "vision" section's "lend"): for a new picture it asks for a GPU's last cache
     /// slots, as a prompt's buffers take them, loads its weights there, encodes and gives them back, all between

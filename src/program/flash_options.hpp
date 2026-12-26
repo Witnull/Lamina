@@ -232,6 +232,8 @@ struct Options {
     bool prefill_profile = false;   ///< GPU time per section of the batched prompt path
     /// Stay resident and take requests on stdin (see the --serve block in main).
     bool serve = false;
+    /// --serve's batch slots (--batch): sessions that decode in turns, each with cells and states (session_bank.hpp)
+    int sessions = 1;
     /// The vision path: keep a per-cell (t, h, w) rotary position table so --serve can take GENI requests.
     bool vision = false;
     /// --serve's prompt cache (prompt_cache.hpp's CacheOptions, every path's flags): checkpoints of the sequence state

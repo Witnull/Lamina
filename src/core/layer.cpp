@@ -14,6 +14,7 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <type_traits>
 #include <vector>
 namespace lamina::core {
@@ -75,66 +76,87 @@ void bind_kv_arrays(QsaState& st, const std::vector<uint8_t*>& a) {
 // its K/V arrays and the indexer's pooled keys.
 bool g_kv_elastic = false;
 int64_t g_kv_elastic_init = 16384;
+int g_kv_sessions = 1;
 struct ElasticPool {
     VmmRange range;
     // each array's offset in the range (whole chunks), bytes per page, and bytes past its pages (the pooled keys' two
     // rows past the last block's: the score kernels' width, max_blocks)
     std::vector<uint64_t> off, per_page, extra;
     int64_t n_pages = 0, page_size = 0;
-    /// Appends an array (after n_pages is set).
-    void add(uint64_t page_bytes, uint64_t extra_bytes = 0) {
-        off.push_back(bytes());
-        per_page.push_back(page_bytes);
-        extra.push_back(extra_bytes);
-    }
-    /// The range's size: every array in whole chunks.
-    uint64_t bytes() const {
+    /// Several sessions: each one's pages follow the one's before it in every array, `stride` pages apart, of which
+    /// every array takes whole chunks (0: one session)
+    int64_t stride = 0;
+    /// The arrays, `page_bytes` and `extra_bytes` each, for `sessions` sessions
+    struct Array {
+        uint64_t page_bytes, extra_bytes;
+    };
+    void lay_out(const std::vector<Array>& arrays, int64_t pages, int sessions) {
         const uint64_t G = vmm_granularity();
-        return off.empty() ? 0 : off.back() + ((uint64_t) n_pages * per_page.back() + extra.back() + G - 1) / G * G;
+        n_pages = pages;
+        if (sessions > 1) {
+            int64_t whole = 1, need = pages;   // pages that are whole chunks in every array, the pages one needs at
+                                               // most
+            for (const Array& a : arrays) {
+                whole = std::lcm(whole, (int64_t) (G / std::gcd(G, a.page_bytes)));
+                need = std::max(need, pages + (int64_t) ((a.extra_bytes + a.page_bytes - 1) / a.page_bytes));
+            }
+            stride = (need + whole - 1) / whole * whole;
+        }
+        uint64_t at = 0;
+        for (const Array& a : arrays) {
+            off.push_back(at);
+            per_page.push_back(a.page_bytes);
+            extra.push_back(a.extra_bytes);
+            at += (uint64_t) stride * (uint64_t) (sessions - 1) * a.page_bytes +
+                  ((uint64_t) pages * a.page_bytes + a.extra_bytes + G - 1) / G * G;
+        }
+        bytes = at;
     }
-    /// Array a's chunks: its first, the first past those `pages` pages take, and the next array's first (the range's
-    /// end for the last)
+    uint64_t bytes = 0;   // the range's size: every array in whole chunks
+    /// Array a's chunks of session s: its first, the first past those `pages` pages take, and the first past them all
     struct Span {
         int64_t first, need, end;
     };
-    Span span(size_t a, int64_t pages) const {
+    Span span(size_t a, int64_t pages, int s) const {
         const uint64_t G = vmm_granularity();
-        const int64_t first = (int64_t) (off[a] / G);
-        return {first, first + (int64_t) (((uint64_t) pages * per_page[a] + extra[a] + G - 1) / G),
-                a + 1 < off.size() ? (int64_t) (off[a + 1] / G) : range.chunks()};
+        const int64_t first = (int64_t) ((off[a] + (uint64_t) stride * (uint64_t) s * per_page[a]) / G);
+        auto past = [&](int64_t n) {
+            return n == 0 ? first : first + (int64_t) (((uint64_t) n * per_page[a] + extra[a] + G - 1) / G);
+        };
+        return {first, past(pages), past(n_pages)};
     }
 };
 std::vector<std::unique_ptr<ElasticPool>> g_pools;
 
-/// Array a's bytes mapped from its start.
-uint64_t pool_mapped_bytes(const ElasticPool& p, size_t a) {
-    const ElasticPool::Span c = p.span(a, p.n_pages);
+/// Array a's bytes of session s mapped from its start.
+uint64_t pool_mapped_bytes(const ElasticPool& p, size_t a, int s) {
+    const ElasticPool::Span c = p.span(a, p.n_pages, s);
     int64_t n = 0;
     while (c.first + n < c.end && p.range.mapped(c.first + n)) ++n;
     return std::min<uint64_t>((uint64_t) n * vmm_granularity(), (uint64_t) p.n_pages * p.per_page[a] + p.extra[a]);
 }
 int64_t pool_pages(const ElasticPool& p, int64_t cells) {
-    return std::min<int64_t>(p.n_pages, std::max<int64_t>((cells + p.page_size - 1) / p.page_size, 1));
+    return std::min<int64_t>(p.n_pages, (std::max<int64_t>(cells, 0) + p.page_size - 1) / p.page_size);
 }
 /// Whole pages every array of the pool has mapped.
-int64_t pool_pages_mapped(const ElasticPool& p) {
+int64_t pool_pages_mapped(const ElasticPool& p, int s) {
     int64_t pages = p.n_pages;
     for (size_t a = 0; a < p.off.size(); ++a) {
-        const uint64_t m = pool_mapped_bytes(p, a);
+        const uint64_t m = pool_mapped_bytes(p, a, s);
         pages = std::min<int64_t>(pages, m < p.extra[a] ? 0 : (int64_t) ((m - p.extra[a]) / p.per_page[a]));
     }
     return pages;
 }
 int64_t g_fail_clear = 0;   // (qsa_kv_elastic_fail_clear) the clears to go until one fails; 0: none
 
-bool pool_grow(ElasticPool& p, int64_t cells, const std::function<VmmChunk()>& take) {
+bool pool_grow(ElasticPool& p, int64_t cells, const std::function<VmmChunk()>& take, int s) {
     const uint64_t G = vmm_granularity();
     const int64_t pages = pool_pages(p, cells);
     std::vector<std::vector<int64_t>> fresh(p.off.size());
     size_t most = 0;
     bool mapped_all = true;
     for (size_t a = 0; a < p.off.size() && mapped_all; ++a) {
-        const ElasticPool::Span span = p.span(a, pages);
+        const ElasticPool::Span span = p.span(a, pages, s);
         for (int64_t c = span.first; c < span.need; ++c)
             if (!p.range.mapped(c)) fresh[a].push_back(c);
         if (fresh[a].empty()) continue;
@@ -212,14 +234,19 @@ bool elastic_kv(const QsaShapes& s, int64_t pages, QsaState& st) {
         std::fprintf(stderr, "lamina: the elastic K/V needs whole indexer blocks in a page\n");
         return false;
     }
+    if (g_kv_sessions > 1 && s.page_size != s.idx_block) {   // (qsa_indexer_buffers' row0)
+        std::fprintf(stderr, "lamina: several sessions need a page of one indexer block\n");
+        return false;
+    }
     auto pool = std::make_unique<ElasticPool>();
-    pool->n_pages = pages;
     pool->page_size = s.page_size;
+    std::vector<ElasticPool::Array> arrays;
     for (const uint64_t row : kv_row_bytes(st.kv, (uint64_t) s.head_dim))
-        pool->add((uint64_t) s.n_head_kv * s.page_size * row);
+        arrays.push_back({(uint64_t) s.n_head_kv * s.page_size * row, 0});
     const uint64_t key = (uint64_t) s.idx_dim * 4;
-    pool->add((uint64_t) (s.page_size / s.idx_block) * key, 2 * key);
-    if (!pool->range.reserve(pool->bytes()) || !pool_grow(*pool, g_kv_elastic_init, [] { return (VmmChunk) 0; })) {
+    arrays.push_back({(uint64_t) (s.page_size / s.idx_block) * key, 2 * key});
+    pool->lay_out(arrays, pages, g_kv_sessions);
+    if (!pool->range.reserve(pool->bytes) || !pool_grow(*pool, g_kv_elastic_init, [] { return (VmmChunk) 0; }, 0)) {
         std::fprintf(stderr, "lamina: the elastic K/V could not reserve or map its pools\n");
         return false;
     }
@@ -247,38 +274,40 @@ bool write_page_table(int32_t* table, int64_t pages, int64_t first, void* stream
 }
 }   // namespace
 
-void qsa_set_kv_elastic(bool enabled, int64_t init_cells) {
+void qsa_set_kv_elastic(bool enabled, int64_t init_cells, int sessions) {
     g_kv_elastic = enabled && vmm_available();
     if (init_cells > 0) g_kv_elastic_init = init_cells;
+    g_kv_sessions = g_kv_elastic ? std::max(sessions, 1) : 1;
 }
 bool qsa_kv_elastic() { return g_kv_elastic; }
-int64_t qsa_kv_elastic_cells() {
+int qsa_kv_sessions() { return g_kv_sessions; }
+int64_t qsa_kv_elastic_cells(int s) {
     int64_t cells = std::numeric_limits<int64_t>::max();
-    for (const auto& p : g_pools) cells = std::min<int64_t>(cells, pool_pages_mapped(*p) * p->page_size);
+    for (const auto& p : g_pools) cells = std::min<int64_t>(cells, pool_pages_mapped(*p, s) * p->page_size);
     return cells;
 }
-int64_t qsa_kv_elastic_need(int64_t cells) {
+int64_t qsa_kv_elastic_need(int64_t cells, int s) {
     int64_t n = 0;
     for (const auto& p : g_pools) {
         const int64_t pages = pool_pages(*p, cells);
         for (size_t a = 0; a < p->off.size(); ++a) {
-            const ElasticPool::Span span = p->span(a, pages);
+            const ElasticPool::Span span = p->span(a, pages, s);
             for (int64_t c = span.first; c < span.need; ++c) n += !p->range.mapped(c);
         }
     }
     return n;
 }
-bool qsa_kv_elastic_grow(int64_t cells, const std::function<VmmChunk()>& take) {
+bool qsa_kv_elastic_grow(int64_t cells, const std::function<VmmChunk()>& take, int s) {
     for (auto& p : g_pools)
-        if (!pool_grow(*p, cells, take)) return false;
+        if (!pool_grow(*p, cells, take, s)) return false;
     return cudaDeviceSynchronize() == cudaSuccess;
 }
-int64_t qsa_kv_elastic_shrink(int64_t cells, const std::function<void(VmmChunk)>& give) {
+int64_t qsa_kv_elastic_shrink(int64_t cells, const std::function<void(VmmChunk)>& give, int s) {
     int64_t n = 0;
     for (auto& p : g_pools) {
         const int64_t pages = pool_pages(*p, cells);
         for (size_t a = 0; a < p->off.size(); ++a) {
-            const ElasticPool::Span span = p->span(a, pages);
+            const ElasticPool::Span span = p->span(a, pages, s);
             for (int64_t c = span.need; c < span.end; ++c)
                 if (const VmmChunk h = p->range.unmap(c)) {
                     give(h);
@@ -323,11 +352,28 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     return write_page_table(st.page_table, pages, 0, nullptr) ? b.used : 0;
 }
 std::vector<KvArray> qsa_kv_arrays(const QsaState& st, const ModelGeometry& g) {
+    const uint64_t rows = (uint64_t) st.first_page * (uint64_t) (g.n_head_kv * qsa_shapes(g).page_size);
     std::vector<KvArray> a;
     for_kv_arrays(st, (uint64_t) g.head_dim, [&](const auto& p, uint64_t row) {
-        if (p != nullptr) a.push_back({(void*) p, row});
+        if (p != nullptr) a.push_back({(uint8_t*) p + rows * row, row});
     });
     return a;
+}
+float* qsa_pooled(const QsaState& st, const ModelGeometry& g) {
+    const QsaShapes s = qsa_shapes(g);
+    return st.idx_pooled + st.first_page * (s.page_size / s.idx_block) * s.idx_dim;
+}
+QsaState qsa_state_of(const QsaState& st, int s) {
+    QsaState of = st;
+    of.first_page = st.kv_elastic >= 0 ? g_pools[(size_t) st.kv_elastic]->stride * s : 0;
+    return of;
+}
+bool qsa_state_select(QsaState& st, int s, void* stream) {
+    const int64_t first = qsa_state_of(st, s).first_page;
+    if (first == st.first_page) return true;
+    if (!write_page_table(st.page_table, st.n_pages, -first, stream)) return false;
+    st.first_page = first;
+    return true;
 }
 lamina::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st) {
     // (a state holds its format's arrays alone, the others null)
@@ -335,7 +381,8 @@ lamina::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st) {
             st.k_q4,   st.v_q4,   st.k_q4s, st.v_q4s, st.page_table};
 }
 lamina::kernels::QsaIndexerBuffers qsa_indexer_buffers(const QsaState& st) {
-    return {st.idx_tail, st.idx_dead, st.idx_pooled};
+    // (a page holds one block: the first page's number is its block's row)
+    return {st.idx_tail, st.idx_dead, st.idx_pooled, st.kv_elastic >= 0 && g_kv_sessions > 1 ? st.page_table : nullptr};
 }
 void qsa_kv_append_steps(const QsaState& st, const ModelGeometry& g, const int32_t* step, int step_stride,
                          const float* kcur, const float* vcur, int n_tok, void* stream) {
@@ -365,8 +412,10 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     if (st.kv_elastic >= 0) {
         // an elastic state zeroes what is mapped, the K/V and the pooled keys (the rest is zeroed when it is mapped)
         const ElasticPool& p = *g_pools[(size_t) st.kv_elastic];
+        const int session = p.stride > 0 ? (int) (st.first_page / p.stride) : 0;
         for (size_t a = 0; a < p.off.size(); ++a)
-            cudaMemsetAsync(p.range.base() + p.off[a], 0, (size_t) pool_mapped_bytes(p, a), cs);
+            cudaMemsetAsync(p.range.base() + p.off[a] + (uint64_t) st.first_page * p.per_page[a], 0,
+                            (size_t) pool_mapped_bytes(p, a, session), cs);
     } else {
         const size_t rows = (size_t) st.n_pages * s.n_head_kv * s.page_size;
         for (const KvArray& a : qsa_kv_arrays(st, g)) cudaMemsetAsync(a.data, 0, rows * a.row_bytes, cs);

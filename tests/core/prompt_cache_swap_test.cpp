@@ -55,7 +55,7 @@ public:
     int64_t run(const std::vector<int64_t>& ids, int64_t mark = 0) {
         const int64_t from = begin(ids, {}), n = (int64_t) ids.size();
         for (int64_t to : {mark, n}) {
-            const int64_t at = live_cells();
+            const int64_t at = (int64_t) live_tokens().size();
             if (to <= at) continue;
             write(ids, at, to);
             set(at, ids.data() + at, to - at);

@@ -22,10 +22,14 @@ public:
 
     /// `moe`: the model is a mixture of experts; `ram`: a chunk brings some of them from RAM, which takes as long for
     /// any rows (its chunks stay whole)
-    explicit ReadShare(bool moe, bool ram = false) : rows_(ram ? 0 : moe ? kMoeRows : kDenseRows) {
-        if (const char* v = std::getenv("LAMINA_READ_SHARE")) share_ = std::clamp(std::atof(v), 0.0, kMostShare);
-        if (const char* v = std::getenv("LAMINA_READ_ROWS")) rows_ = std::max(0, std::atoi(v));
+    explicit ReadShare(bool moe, bool ram = false) : ReadShare(ram ? 0 : moe ? kMoeRows : kDenseRows) {}
+    /// A mixture of experts on GPUs whose links differ: a chunk of any rows brings its experts from RAM in about
+    /// `stream_s` seconds.  Up to kLittleStream the pieces are kMoeRows, then twice that, past kLongStream whole chunks
+    /// (a piece of any rows then pauses the slots for as long).
+    static ReadShare streamed(double stream_s) {
+        return ReadShare(stream_s > kLongStream ? 0 : stream_s > kLittleStream ? 2 * kMoeRows : kMoeRows);
     }
+    static constexpr double kLittleStream = 0.25, kLongStream = 2.0;
     /// The next piece's rows, of `most`
     int rows(int most) const { return rows_ > 0 ? std::min(rows_, most) : most; }
     /// A prompt's read starts: nothing is owed
@@ -48,6 +52,10 @@ public:
     }
 
 private:
+    explicit ReadShare(int rows) : rows_(rows) {
+        if (const char* v = std::getenv("LAMINA_READ_SHARE")) share_ = std::clamp(std::atof(v), 0.0, kMostShare);
+        if (const char* v = std::getenv("LAMINA_READ_ROWS")) rows_ = std::max(0, std::atoi(v));
+    }
     double share_ = kShare;
     int rows_ = 0;
     double owed_ms_ = 0;

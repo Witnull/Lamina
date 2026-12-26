@@ -467,8 +467,30 @@ SequenceCache::SequenceCache(const CacheOptions& o, uint64_t ckpt_bytes, int ses
                     (size_t) std::max<int64_t>(0, o.park_slots), o.min_tokens, sessions) {}
 
 PromptCache::PromptCache(const ModelGeometry& g, SessionState& ss, std::vector<QsaState*> kv, void* stream,
-                         const CacheOptions& o)
-    : SequenceCache(o, session_ckpt_bytes(g)), g_(g), ss_(ss), kv_(std::move(kv)), stream_(stream) {}
+                         const CacheOptions& o, int sessions)
+    : SequenceCache(o, session_ckpt_bytes(g), sessions), g_(g), ss_(ss), kv_(std::move(kv)), stream_(stream) {}
+
+void PromptCache::session_select(int s) {
+    if (select_session) select_session(s);
+}
+
+void PromptCache::session_emptied() {
+    if (empty_session) empty_session();
+}
+
+bool PromptCache::kv_from(int from, int64_t cells) {
+    const auto spans = [&](int session) {
+        std::vector<KvSpan> out;
+        uint8_t* none = nullptr;   // (their places in a copy unread)
+        for (const Part& p : kv_parts(0, cells, session))
+            out.push_back(kv_rows_span(p.dev, 1, 0, 1, 0, (int64_t) p.bytes, (int64_t) p.bytes, none, stream_));
+        return out;
+    };
+    const bool ok = kv_spans_copy(spans(from), spans(-1));
+    if (cudaStreamSynchronize((cudaStream_t) stream_) != cudaSuccess || !ok) return session_copy_failed(stream_);
+    if (lent) lent(from);
+    return true;
+}
 
 SequenceCache::~SequenceCache() {
     // the conversations' copies, files and chains go while the disk tier is there, before the buffers; the copies
@@ -700,15 +722,17 @@ void SequenceCache::drop_prepared() {
     prepared_.clear();
 }
 
-std::vector<PromptCache::Part> PromptCache::kv_parts(int64_t lo, int64_t hi) const {
-    // [page][kv_head][page_size][head_dim] with an identity page table: a run of pages is one range of each pool.
+std::vector<PromptCache::Part> PromptCache::kv_parts(int64_t lo, int64_t hi, int session) const {
+    // [page][kv_head][page_size][head_dim], a session's pages one after another: a run of them is one range of each
+    // pool.
     // The indexer's pooled rows: those of the blocks the range's cells complete (an open block's is not read: its
     // key is the checkpoint's).
     const lamina::kernels::QsaShapes sh = lamina::kernels::qsa_shapes(g_);
     const uint64_t row = (uint64_t) g_.idx_key_dim * sizeof(float);
     const uint64_t page = (uint64_t) g_.n_head_kv * (uint64_t) sh.page_size;   // rows a page
     std::vector<Part> parts;
-    for (QsaState* st : kv_) {
+    for (const QsaState* state : kv_) {
+        const QsaState of = session < 0 ? *state : qsa_state_of(*state, session), *const st = &of;
         const int64_t p0 = std::min<int64_t>(st->n_pages, lo / sh.page_size);
         const int64_t p1 = std::min<int64_t>(st->n_pages, (hi + sh.page_size - 1) / sh.page_size);
         for (const KvArray& a : qsa_kv_arrays(*st, g_))
@@ -717,7 +741,7 @@ std::vector<PromptCache::Part> PromptCache::kv_parts(int64_t lo, int64_t hi) con
         const int64_t rows = st->max_cells / sh.idx_block;
         const int64_t r0 = std::min(rows, lo / sh.idx_block), r1 = std::min(rows, hi / sh.idx_block);
         parts.push_back(
-            {(uint8_t*) st->idx_pooled + (uint64_t) r0 * row, (uint64_t) std::max<int64_t>(0, r1 - r0) * row});
+            {(uint8_t*) qsa_pooled(*st, g_) + (uint64_t) r0 * row, (uint64_t) std::max<int64_t>(0, r1 - r0) * row});
     }
     return parts;
 }
@@ -898,11 +922,19 @@ int64_t SequenceCache::begin_from(const std::vector<int64_t>& ids, const std::ve
     busy_ = busy;
     // (a conversation of another tag holds another state for the same tokens: it is not continued)
     Start st;
-    if (enabled()) st = choose_start(lives_, busy, parked_.entries(), ids, imgs, tag, whole_prompt, free_rewind);
-    else st.session = cur_;
+    if (enabled()) {
+        st = choose_start(lives_, busy, parked_.entries(), ids, imgs, tag, whole_prompt, free_rewind);
+    } else {   // the last request's session, or the next that does not decode
+        st.session = -1;
+        for (int k = 0; k < (int) lives_.size() && st.session < 0; ++k)
+            if (const int s = (cur_ + k) % (int) lives_.size(); (busy >> s & 1) == 0) st.session = s;
+    }
     if (st.session < 0) return -1;
     if (session != nullptr) *session = st.session;
-    if (!enabled()) return restart(tag);
+    if (!enabled()) {
+        use(st.session);
+        return restart(tag);
+    }
     switch (st.kind) {
         case Start::kFresh: return start_fresh(st, imgs, tag);
         case Start::kContinue: return start_continue(st, (int64_t) ids.size(), imgs, tag);

@@ -11,6 +11,7 @@
 #include "lamina/core/vmm.hpp"
 #include "lamina/kernels/cpu/expert_layout.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <utility>
@@ -54,7 +55,7 @@ public:
     int64_t top = 0, lo = 0;   // slots [lo, top) hold no expert; their whole chunks may be with the K/V
     int64_t floor = 128;       // the cache keeps at least these slots
     int64_t step = 8192;       // the K/V grows in whole steps of cells
-    int64_t cells = 0;         // what every K/V pool holds now
+    int64_t cells = 0;         // what every K/V pool holds now of the selected session's
 
     /// The start's sizing, once the prompt path is set up: the slots below `bound` (below every loan the prompt path
     /// can take) may go to the K/V while the cache keeps `pins` slots at least (its experts only in VRAM); the step
@@ -65,18 +66,25 @@ public:
     bool init(const Home& home, int64_t bound, int64_t pins, int64_t max_context, int vram_reserve_mib, bool fit_auto);
     /// The context the K/V holds: init's, or the longest that fits
     int64_t context() const { return max_context_; }
+    /// Several sessions (qsa_set_kv_elastic), each with cells up to context(): one's whole context fits, the others'
+    /// in what is left.  The calls below are the selected one's.
+    void select(int s);
+    /// Whether the selected session can hold `want` cells: with the chunks the cache's slots above its floor give and
+    /// the VRAM free past the reserve
+    bool room(int64_t want) const;
+    /// The selected session's cells given up, for another's (its conversation is parked or gone)
+    void empty();
     /// Room for `cells` cells (rounded up to a step); false: no VRAM is left.
     bool ensure(int64_t cells);
     /// A request that needs far fewer cells than the K/V holds gives the rest back: the slots refill with the
     /// hottest experts the GPU does not hold.  False: a CUDA failure left the tier half-changed.
     bool trim(int64_t cells);
-    /// Before a request of `n` prompt tokens, `live` the cells of the live sequence (the prompt cache may stash all of
-    /// them next): room for its prompt before the prompt cache restores or the prompt path writes a cell (the decode
-    /// grows it further).  A K/V far longer than the request is given back only after two such requests in a row: an
-    /// agent's short side requests (a title, a summary) between the turns of a long conversation would otherwise
-    /// shrink it and grow it again every turn.  Null, else the ERR's words (the tier may be half-changed: the engine
-    /// stops, as for a CUDA failure).
-    const char* fit(int64_t n, int64_t live);
+    /// Once the prompt cache has begun a request of `n` prompt tokens: room for its prompt before the prompt path
+    /// writes a cell (the decode grows it further).  A K/V far longer than the request is given back only after two
+    /// such requests in a row: an agent's short side requests (a title, a summary) between the turns of a long
+    /// conversation would otherwise shrink it and grow it again every turn.  Null, else the ERR's words (the tier may
+    /// be half-changed: the engine stops, as for a CUDA failure).
+    const char* fit(int64_t n);
     /// Whether the loan `l` of the main GPU's cache reaches the slots the K/V may take.
     bool reaches(const SlotLoan& l) const { return on && l.cache == home_.cache && l.first >= 0 && l.first < top; }
     /// Windows' budget short: `bytes` of the cache's VRAM freed - the pool's chunks first, then slots given up as for
@@ -91,8 +99,13 @@ public:
 
 private:
     /// The mapped chunks wholly inside [lo, top) (a chunk a live slot shares stays), and the unmapped ones from lo's
-    int64_t freeable() const;
+    int64_t freeable() const { return mapped_from(lo); }
+    int64_t mapped_from(int64_t slot) const;   // (the first alone from `slot` on)
     int64_t unmapped() const;
+    /// The spare chunks back to the slots they came from, which refill
+    bool spare_back(int64_t& back);
+    /// `want` cells in whole steps, within the context
+    int64_t target(int64_t want) const { return std::min<int64_t>(max_context_ + 64, (want + step - 1) / step * step); }
     /// Each expert's heat, by its residency index: the adaptive tiers' routing counts, then the profile's rank
     std::vector<float> heats() const;
     /// Slots below `lo` given up until the pool and freeable() make `want` chunks, or to the floor: a hotter expert
@@ -106,11 +119,14 @@ private:
 
     Home home_;
     int64_t max_context_ = 0;
-    int64_t lent_ = 0;   // chunks give_vram freed and take_vram has not taken back
+    uint64_t reserve_ = 0;   // --vram-reserve-mib, in bytes
+    int session_ = 0;
+    bool emptied_ = false;   // empty() since the last fit()
+    int64_t lent_ = 0;       // chunks give_vram freed and take_vram has not taken back
     // out of the cache, not (yet) in the K/V; freed at the engine's end: they belong to no range (the in-process
     // engine starts again in this process)
     lamina::core::VmmPool spare_;
-    int short_ = 0;   // requests in a row far shorter than the K/V holds (trim after two)
+    std::vector<int> short_;   // a session's requests in a row far shorter than its K/V holds (trim after two)
 };
 
 }   // namespace lamina::program

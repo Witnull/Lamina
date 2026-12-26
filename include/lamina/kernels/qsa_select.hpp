@@ -29,9 +29,10 @@ namespace lamina::kernels {
 
 /// scores [nq, max_blocks]; q_idx [nq, idx_n_head, idx_dim] (normed and rotated); steps [nq, kStepCount].
 /// The grid covers the first `grid_blocks` blocks and goes round for the rest: a captured graph passes a fixed size
-/// (qsa_score_grid_blocks), the prompt path the batch's largest n_bid + 1.
+/// (qsa_score_grid_blocks), the prompt path the batch's largest n_bid + 1.  `row0`: QsaIndexerBuffers'.
 void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
-                      int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t grid_blocks);
+                      int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t grid_blocks,
+                      const int32_t* row0 = nullptr);
 
 /// The block-score grid of the decode paths, whatever the context: one wave of the windows' kernel on the current
 /// device, its SMs times the thread blocks an SM holds, 64 key blocks each (the RTX 3090's 82 SMs x 2: 10,496 key

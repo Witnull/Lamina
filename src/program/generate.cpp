@@ -12,6 +12,7 @@
 #include "lamina/core/expert_cache.hpp"
 #include "lamina/core/geometry.hpp"
 #include "lamina/core/peer_link.hpp"
+#include "lamina/core/sessions.hpp"
 #include "lamina/kernels/rope_scaling.hpp"
 #include "lamina/platform/env.hpp"
 #include "lamina/platform/text.hpp"
@@ -368,6 +369,7 @@ int parse_options(int argc, char** argv, Options& o, bool& help, bool usage_on_e
                 o.pcie_frac = v == "auto" ? -1.0 : std::max(0.0, std::min(1.0, std::atof(v.c_str())));
             } else if (a == "--adapt-every") o.adapt_every = std::atoi(next("--adapt-every"));
             else if (a == "--spec-min-p") o.spec_min_p = std::atof(next("--spec-min-p"));
+            else if (a == "--batch" || a == "--slots") o.sessions = lamina::core::session_count(next(a.c_str()));
             else if (a == "--spec-lookup") o.spec_lookup = std::max(0, std::atoi(next("--spec-lookup")));
             else if (a == "--window-hashes") o.window_hashes = next("--window-hashes");
             else if (a == "--window-logits") o.window_logits = next("--window-logits");

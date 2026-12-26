@@ -446,12 +446,9 @@ void print_no_loan(const std::string& why) {
                 proto::kNoLoan.data(), why.c_str());
 }
 
-namespace {
-/// A BSTOP line's slot (-1: another line)
 int stopped_slot(const std::string& line) {
     return proto::has_fields(line, proto::kBStop) ? std::atoi(proto::fields_of(line, proto::kBStop).data()) : -1;
 }
-}   // namespace
 
 void ServeInput::take_slot_stops(const std::function<void(int slot)>& stop_slot) {
     std::vector<int> slots;

@@ -938,9 +938,8 @@ bool Verifier::WindowRecorder::qsa(const FlashLayer& L, int grp, float* xm) {
                                     (const float*) wikn->data, EPS, ib, s, st.max_cells, rope_scaling(), ver.side_,
                                     grp == 0 ? ver.tail_snap_ + (size_t) qi * TS : nullptr);
     norm_rope(ver.qidx_ + tb * IQ * ID, (int) ID, ver.qidx_ + tb * IQ * ID, wiqn, (int) IQ, (int) ID, ver.side_);
-    qsa_block_scores(st.idx_pooled, st.idx_dead, ver.qidx_ + tb * IQ * ID, ver.step_ + tb * kStepCount, n,
-                     ver.max_blocks_, s, ver.scores_ + (size_t) tb * ver.max_blocks_, ver.side_,
-                     qsa_score_grid_blocks());
+    qsa_block_scores(ib.pooled, ib.dead, ver.qidx_ + tb * IQ * ID, ver.step_ + tb * kStepCount, n, ver.max_blocks_, s,
+                     ver.scores_ + (size_t) tb * ver.max_blocks_, ver.side_, qsa_score_grid_blocks(), ib.row0);
     qsa_block_topk(ver.scores_ + (size_t) tb * ver.max_blocks_, ver.step_ + tb * kStepCount, n, ver.max_blocks_,
                    ver.cap_, s, ver.sel_ + (size_t) tb * ver.cap_, ver.side_);
     if (!mark(ver.side_, ver.bjoin_)) return false;

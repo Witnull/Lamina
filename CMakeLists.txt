@@ -268,6 +268,7 @@ if(LAMINA_ENABLE_CUDA)
                           src/kernels/cuda/shared_expert.cu
                           src/kernels/cuda/gr.cu
                           src/kernels/cuda/qsa.cu
+                          src/kernels/cuda/exchange.cu
                           src/kernels/cuda/mapped_copy.cu
                           src/kernels/cuda/ram_experts.cu
                           src/kernels/cuda/expert_exchange.cu
@@ -325,7 +326,8 @@ if(LAMINA_ENABLE_CUDA)
   # the models' expert profiles (data/expert-profiles), --expert-profile builtin (the default under --serve)
   lamina_embed(${CMAKE_CURRENT_BINARY_DIR}/embedded_profile.cpp ${CMAKE_CURRENT_SOURCE_DIR}/data/expert-profiles *.bin
                profile_file "Embedding the expert profiles")
-  add_library(lamina_engine STATIC src/core/layer.cpp src/core/session.cpp src/core/expert_source.cpp
+  add_library(lamina_engine STATIC src/core/layer.cpp src/core/session.cpp src/core/session_bank.cpp
+                                   src/core/expert_source.cpp
     src/core/expert_cache.cpp src/core/native_head.cpp src/core/native_dense.cpp src/core/verify.cpp src/core/mtp.cpp src/core/dflash.cpp
     src/core/ram_experts.cpp src/core/host_door.cpp src/core/expert_places.cpp src/core/expert_exchange.cpp src/core/stage_hand.cpp src/core/kv_spans.cpp src/core/prompt_cache.cpp src/core/adaptive_tier.cpp src/core/tier_gpu.cpp src/core/arena_place.cpp
     src/core/split_head.cpp src/core/gpu_select.cpp src/core/weight_loan.cpp src/core/peer_link.cpp src/core/poll_wait.cpp src/core/boot_cache.cpp
@@ -472,6 +474,10 @@ if(LAMINA_ENABLE_CUDA)
   # the sequence state: every compiled shape's carve inside its bytes, a checkpoint loaded and saved alike (a GPU)
   add_executable(session_test tests/core/session_test.cpp)
   target_link_libraries(session_test PRIVATE lamina_engine)
+  # several sequences on one session state (--batch): each one's checkpoint, cells and block scores after switches (a
+  # GPU with virtual memory management, else skipped)
+  add_executable(session_bank_test tests/core/session_bank_test.cpp)
+  target_link_libraries(session_bank_test PRIVATE lamina_engine)
   # the projections served in their GGUF blocks, and the shard checks before any upload (synthetic GGUFs, CPU only)
   add_executable(native_dense_test tests/core/native_dense_test.cpp)
   target_link_libraries(native_dense_test PRIVATE lamina_engine)
@@ -545,6 +551,8 @@ if(LAMINA_ENABLE_CUDA)
     add_test(NAME boot_cache_test COMMAND boot_cache_test)
     add_test(NAME session_test COMMAND session_test)
     set_tests_properties(session_test PROPERTIES SKIP_RETURN_CODE 77)
+    add_test(NAME session_bank_test COMMAND session_bank_test)
+    set_tests_properties(session_bank_test PROPERTIES SKIP_RETURN_CODE 77)
     add_test(NAME native_dense_test COMMAND native_dense_test)
     add_test(NAME native_head_test COMMAND native_head_test)
     set_tests_properties(native_head_test PROPERTIES SKIP_RETURN_CODE 77)

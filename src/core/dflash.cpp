@@ -328,6 +328,7 @@ bool DFlashDrafter::make_buffers(int max_t, std::string& err) {
         return false;
     }
     vram_ += count.used + ring;
+    ring_bytes_ = ring;
     Bump real;
     real.base = arena_.as<uint8_t>();
     carve(real);
@@ -509,27 +510,44 @@ bool DFlashDrafter::launch(GraphExec& g, const char* what, std::string& err) {
 
 // ---------------------------------------------------------------------------------------------------- the context
 void DFlashDrafter::wrote(int64_t p, int64_t T) {
-    if (p > hi_ || p < lo_) lo_ = p;   // a gap before it (or a start before the ring's): its positions alone
-    hi_ = p + T;
-    lo_ = std::max(lo_, hi_ - kRing);
+    if (p > ctx_.hi || p < ctx_.lo)
+        ctx_.lo = p;   // a gap before it (or a start before the ring's): its positions alone
+    ctx_.hi = p + T;
+    ctx_.lo = std::max(ctx_.lo, ctx_.hi - kRing);
+}
+
+void DFlashDrafter::select(int s) {
+    if (s == session_) return;
+    contexts_[(size_t) session_] = std::move(ctx_);
+    ctx_ = std::move(contexts_[(size_t) s]);
+    session_ = s;
+}
+
+void DFlashDrafter::take_context(int from, const void* rows) {
+    ctx_ = contexts_[(size_t) from];
+    if (cudaMemcpyAsync(ring_.get(), rows, ring_bytes_, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||
+        cudaStreamSynchronize(cs_) != cudaSuccess) {
+        (void) cudaGetLastError();
+        ctx_ = Context{};   // (its drafts see less, no token changes)
+    }
 }
 
 void DFlashDrafter::set_prompt(const int64_t* ids, int64_t reused, int64_t n) {
     // the ring's positions the prompt shares with the conversation it holds: its tokens the same up to there (a
     // parked conversation the prompt cache brought back shares only what its tokens share)
     int64_t same = 0;
-    const int64_t upto = std::min<int64_t>({hi_, n, (int64_t) ctx_.size()});
-    while (same < upto && ctx_[(size_t) same] == (int32_t) ids[same]) ++same;
-    hi_ = std::min({hi_, same, reused});
-    lo_ = std::min(lo_, hi_);
-    ctx_.resize((size_t) n);
-    for (int64_t i = 0; i < n; ++i) ctx_[(size_t) i] = (int32_t) ids[i];
+    const int64_t upto = std::min<int64_t>({ctx_.hi, n, (int64_t) ctx_.tokens.size()});
+    while (same < upto && ctx_.tokens[(size_t) same] == (int32_t) ids[same]) ++same;
+    ctx_.hi = std::min({ctx_.hi, same, reused});
+    ctx_.lo = std::min(ctx_.lo, ctx_.hi);
+    ctx_.tokens.resize((size_t) n);
+    for (int64_t i = 0; i < n; ++i) ctx_.tokens[(size_t) i] = (int32_t) ids[i];
     // the batched prompt path's rows: the positions the first block's window reaches, those this request computes
     ptaps_.first = std::max(reused, n - window_);
 }
 
 bool DFlashDrafter::inject_prompt(int64_t end, std::string& err) {
-    for (int64_t p = std::max(ptaps_.first, hi_); p < end;) {
+    for (int64_t p = std::max(ptaps_.first, ctx_.hi); p < end;) {
         const int T = (int) std::min<int64_t>(max_t_, end - p);
         if (!capture_prompt(T, err)) return false;
         io_.args.h->inject = (int32_t) p;
@@ -561,8 +579,8 @@ int DFlashDrafter::draft(const Round& r, int32_t* drafts, float* probs, std::str
     }
     // the accepted rows' tokens (row t's pick is the token at p + t + 1; the last, the anchor, is the block's first)
     const int64_t n = r.p + T;
-    if ((int64_t) ctx_.size() < n + 1) ctx_.resize((size_t) (n + 1));
-    for (int t = 0; t < T; ++t) ctx_[(size_t) (r.p + 1 + t)] = r.tokens[t];
+    if ((int64_t) ctx_.tokens.size() < n + 1) ctx_.tokens.resize((size_t) (n + 1));
+    for (int t = 0; t < T; ++t) ctx_.tokens[(size_t) (r.p + 1 + t)] = r.tokens[t];
     if (r.lookup) {   // the lookup's drafts go next: the rows alone
         if (!catch_up(r.tokens, r.p, T, err)) return -1;
         return 0;
@@ -573,7 +591,7 @@ int DFlashDrafter::draft(const Round& r, int32_t* drafts, float* probs, std::str
     args.inject = (int32_t) r.p;
     args.n = (int32_t) n;
     wrote(r.p, T);
-    args.lo = (int32_t) lo_;
+    args.lo = (int32_t) ctx_.lo;
     args.anchor = r.tokens[a];
     if (!launch(round_exec_[T], "a round", err)) return -1;
     // the drafts kept: those up to the first below the floor (or outside the vocabulary: a non-finite row's)

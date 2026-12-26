@@ -12,9 +12,9 @@
 // The context's K and V live in a ring of kRing positions a layer.  A window's accepted rows go in once it is
 // committed, from the rows the verifier wrote of them (tap_rows); a prompt's last `window` positions from the rows the
 // batched prompt path wrote (prompt_taps, inject_prompt), the rest of its tail through the feed windows (catch_up).
-// Positions [lo_, hi_) hold the conversation's: a request keeps those its prompt shares with them, and a parked
-// conversation the prompt cache brings back brings none (the drafter's ring is no part of its state).  Its drafts
-// only shape the windows: the verify window decides every token.
+// Positions [lo, hi) hold the conversation's (Context): a request keeps those its prompt shares with them, and a
+// parked conversation the prompt cache brings back brings none (the drafter's ring is no part of its state).  Its
+// drafts only shape the windows: the verify window decides every token.
 #pragma once
 
 #include "lamina/core/cuda_owners.hpp"
@@ -84,6 +84,15 @@ public:
 
     uint64_t vram_bytes() const override { return vram_; }
     int block_rows() const { return R_; }
+
+    /// Several sessions (session_bank.hpp): the ring is the selected one's, `ring_bytes` at `ring`, which the bank
+    /// exchanges; what the host knows of it goes with `select`
+    void* ring() const { return ring_.get(); }
+    uint64_t ring_bytes() const { return ring_bytes_; }
+    void make_sessions(int n) { contexts_.resize((size_t) n); }
+    void select(int s);
+    /// Session `from`'s context, whose ring is at `rows`, copied to the selected one (a start it lent)
+    void take_context(int from, const void* rows);
 
 private:
     /// A projection: its ggml type and blocks
@@ -163,10 +172,16 @@ private:
     GraphExec inject_exec_[lamina::kernels::kVerifyMaxT + 1];   // a catch-up's of T rows
     GraphExec prompt_exec_[lamina::kernels::kVerifyMaxT + 1];   // T prompt rows'
 
-    // the ring's positions of this conversation, [lo_, hi_), and its tokens from position 0 on (a request keeps the
-    // positions its prompt shares)
-    int64_t lo_ = 0, hi_ = 0;
-    std::vector<int32_t> ctx_;
+    /// The ring's positions of a conversation, [lo, hi), and its tokens from position 0 on (a request keeps the
+    /// positions its prompt shares)
+    struct Context {
+        int64_t lo = 0, hi = 0;
+        std::vector<int32_t> tokens;
+    };
+    Context ctx_;
+    std::vector<Context> contexts_{1};   // the sessions' (the selected one's: ctx_)
+    int session_ = 0;
+    uint64_t ring_bytes_ = 0;
 };
 
 }   // namespace lamina::core

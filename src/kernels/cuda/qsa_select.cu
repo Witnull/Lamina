@@ -70,11 +70,18 @@ __device__ __forceinline__ void group_scores(const float4 (&k)[SCORE_KB][4], con
     }
 }
 
+// The pooled keys' floats before the current sequence's (QsaIndexerBuffers::row0)
+__device__ __forceinline__ int64_t first_key(const int32_t* row0) {
+    return row0 != nullptr ? (int64_t) *row0 * IDX_DIM : 0;
+}
+
 // 8-lane groups of SCORE_KB consecutive key blocks each, read once for all the queries, which go through shared
 // memory SCORE_QC at a time.  Block n_bid of a query is its incomplete tail: the `dead` key, +1e9 when it has cells.
 __global__ void __launch_bounds__(SCORE_WARPS * 32)
-block_scores_kernel(const float* __restrict__ pooled, const float* __restrict__ dead, const float* __restrict__ q_idx,
-                    const int32_t* __restrict__ steps, int nq, int64_t max_blocks, float* __restrict__ out) {
+block_scores_kernel(const float* __restrict__ keys, const int32_t* __restrict__ row0, const float* __restrict__ dead,
+                    const float* __restrict__ q_idx, const int32_t* __restrict__ steps, int nq, int64_t max_blocks,
+                    float* __restrict__ out) {
+    const float* __restrict__ pooled = keys + first_key(row0);
     __shared__ __align__(16) float qs[SCORE_QC * IDX_HEADS * IDX_DIM];
     __shared__ int s_nkv[SCORE_QC], s_nbid[SCORE_QC];
     const int t = threadIdx.x, lane = t & 31, j = lane & 7;
@@ -138,9 +145,10 @@ block_scores_kernel(const float* __restrict__ pooled, const float* __restrict__ 
 // from shared memory every block, its limit; one query is bound by the keys' reads either way (and 1.03x as long here).
 template <int QG>
 __global__ void __launch_bounds__(SCORE_WARPS * 32, 2)
-block_scores_reg_kernel(const float* __restrict__ pooled, const float* __restrict__ dead,
-                        const float* __restrict__ q_idx, const int32_t* __restrict__ steps, int nq, int64_t max_blocks,
-                        float* __restrict__ out) {
+block_scores_reg_kernel(const float* __restrict__ keys, const int32_t* __restrict__ row0,
+                        const float* __restrict__ dead, const float* __restrict__ q_idx,
+                        const int32_t* __restrict__ steps, int nq, int64_t max_blocks, float* __restrict__ out) {
+    const float* __restrict__ pooled = keys + first_key(row0);
     constexpr int V = 4 * QG, LV = QG == 2 ? 3 : 4, SH = 5 - LV;
     constexpr int REG_UB = 4;   // key blocks a warp a round (8: slower)
     static_assert(QG == 2 || QG == 4, "QG");
@@ -242,8 +250,10 @@ __device__ __forceinline__ int key_at(int r, int c) { return r * IDX_DIM + 4 * (
 // leaves once this unit is done with them, then the odd ones, so the copies run while it computes.  A query's tail
 // block scores the `dead` key in the warp form.
 __global__ void __launch_bounds__(BATCH_T, 1)
-batch_scores_kernel(const float* __restrict__ pooled, const float* __restrict__ dead, const float* __restrict__ q_idx,
-                    const int32_t* __restrict__ steps, int nq, int64_t max_blocks, float* __restrict__ out) {
+batch_scores_kernel(const float* __restrict__ keys, const int32_t* __restrict__ row0, const float* __restrict__ dead,
+                    const float* __restrict__ q_idx, const int32_t* __restrict__ steps, int nq, int64_t max_blocks,
+                    float* __restrict__ out) {
+    const float* __restrict__ pooled = keys + first_key(row0);
     extern __shared__ __align__(16) float smem[];
     __shared__ int s_top;
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
@@ -861,7 +871,8 @@ int64_t qsa_score_grid_blocks() {
 }
 
 void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
-                      int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t grid_blocks) {
+                      int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t grid_blocks,
+                      const int32_t* row0) {
     if (nq <= 0) return;
     if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R) {
         refuse("qsa_block_scores: unsupported indexer geometry");
@@ -879,20 +890,20 @@ void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx
         const int sms = device_sms("qsa_block_scores");
         const int64_t units = ((covered + BATCH_TILE - 1) / BATCH_TILE) * ((nq + BATCH_QC - 1) / BATCH_QC);
         const unsigned grid = (unsigned) (units < sms ? units : sms);
-        batch_scores_kernel<<<grid, BATCH_T, smem, (cudaStream_t) stream>>>(pooled, dead, q_idx, steps, (int) nq,
+        batch_scores_kernel<<<grid, BATCH_T, smem, (cudaStream_t) stream>>>(pooled, row0, dead, q_idx, steps, (int) nq,
                                                                             max_blocks, scores);
     } else {
         const unsigned grid = (unsigned) ((covered + SCORE_TILE - 1) / SCORE_TILE);
         const cudaStream_t st = (cudaStream_t) stream;
         if (nq == 2)
             block_scores_reg_kernel<2>
-                <<<grid, SCORE_WARPS * 32, 0, st>>>(pooled, dead, q_idx, steps, 2, max_blocks, scores);
+                <<<grid, SCORE_WARPS * 32, 0, st>>>(pooled, row0, dead, q_idx, steps, 2, max_blocks, scores);
         else if (nq >= 3 && nq <= 8)
             block_scores_reg_kernel<4>
-                <<<grid, SCORE_WARPS * 32, 0, st>>>(pooled, dead, q_idx, steps, (int) nq, max_blocks, scores);
+                <<<grid, SCORE_WARPS * 32, 0, st>>>(pooled, row0, dead, q_idx, steps, (int) nq, max_blocks, scores);
         else
-            block_scores_kernel<<<grid, SCORE_WARPS * 32, 0, st>>>(pooled, dead, q_idx, steps, (int) nq, max_blocks,
-                                                                   scores);
+            block_scores_kernel<<<grid, SCORE_WARPS * 32, 0, st>>>(pooled, row0, dead, q_idx, steps, (int) nq,
+                                                                   max_blocks, scores);
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {

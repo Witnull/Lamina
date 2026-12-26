@@ -37,6 +37,10 @@ static_assert(D == lamina::core::kCompiledGeometry.idx_key_dim && R == lamina::c
                   ROT == lamina::core::kCompiledGeometry.n_rot,
               "the indexer is compiled for core/geometry.hpp");
 // SET_ROWS stores F16; GET_ROWS expands those exact values to F32.
+// The pooled keys from the current sequence's first row on (QsaIndexerBuffers::row0)
+__device__ __forceinline__ float* own_keys(float* keys, const int32_t* row0) {
+    return keys + (row0 != nullptr ? std::size_t(*row0) * D : 0);
+}
 __device__ __forceinline__ float cell_value(float raw) { return __half2float(__float2half_rn(raw)); }
 // The four cells' sum of the block that `pos` completes, thread d's value (d < D): `cell(j)` the block's cell j, the
 // last one `incoming`.  The spare's four gather indices all name cell zero (pos 0); completed blocks use chronological
@@ -105,8 +109,10 @@ __device__ void append_one(const float* __restrict__ raw, const int pos, const f
 template <bool SCALED>
 __global__ void append(const float* __restrict__ raw, const int32_t* __restrict__ pos_dev, int pos_stride, int n_tok,
                        const float* __restrict__ gamma, float epsilon, float* __restrict__ tail,
-                       float* __restrict__ dead, float* __restrict__ pooled, int max_cells,
-                       const int32_t* __restrict__ mtab, float* __restrict__ tail_snap, RopeKernelArgs k) {
+                       float* __restrict__ dead, float* __restrict__ keys, const int32_t* __restrict__ row0,
+                       int max_cells, const int32_t* __restrict__ mtab, float* __restrict__ tail_snap,
+                       RopeKernelArgs k) {
+    float* __restrict__ const pooled = own_keys(keys, row0);
     if (tail_snap != nullptr) {
         for (int i = threadIdx.x; i < (R - 1) * D; i += blockDim.x) tail_snap[i] = tail[i];
         __syncthreads();
@@ -123,8 +129,8 @@ __global__ void append(const float* __restrict__ raw, const int32_t* __restrict_
 template <bool SCALED>
 __global__ void __launch_bounds__(THREADS)
 append_run_blocks(const float* __restrict__ raw, int pos0, const float* __restrict__ gamma, float epsilon,
-                  const float* __restrict__ tail, float* __restrict__ dead, float* __restrict__ pooled,
-                  const int32_t* __restrict__ mtab, RopeKernelArgs k) {
+                  const float* __restrict__ tail, float* __restrict__ dead, float* __restrict__ keys,
+                  const int32_t* __restrict__ row0, const int32_t* __restrict__ mtab, RopeKernelArgs k) {
     const int d = threadIdx.x, zero = pos0 == 0 ? 1 : 0;
     const int pos = blockIdx.x < zero ? 0 : pos0 + (R - 1 - pos0 % R) + R * (int(blockIdx.x) - zero);
     float sum = 0.0f;
@@ -138,7 +144,7 @@ append_run_blocks(const float* __restrict__ raw, int pos0, const float* __restri
     const float y = pooled_key<SCALED>(sum, pos, gamma, epsilon, mtab, k);
     if (d < D) {
         if (pos == 0) dead[d] = y;
-        else pooled[std::size_t(pos / R) * D + d] = y;
+        else own_keys(keys, row0)[std::size_t(pos / R) * D + d] = y;
     }
 }
 // The tail the run's cells after its last completed block leave: a thread a value
@@ -207,10 +213,10 @@ void native_qsa_indexer_append_multi(const float* raw, const int32_t* pos_device
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
     if (rope_scaled(scaling))
         append<true><<<1, THREADS, 0, st>>>(raw, pos_device, pos_stride, n_tok, gamma, epsilon, b.tail, b.dead,
-                                            b.pooled, int(max_cells), mrope_table(), tail_snap, k);
+                                            b.pooled, b.row0, int(max_cells), mrope_table(), tail_snap, k);
     else
         append<false><<<1, THREADS, 0, st>>>(raw, pos_device, pos_stride, n_tok, gamma, epsilon, b.tail, b.dead,
-                                             b.pooled, int(max_cells), mrope_table(), tail_snap, k);
+                                             b.pooled, b.row0, int(max_cells), mrope_table(), tail_snap, k);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) cuda_failed("native_qsa_indexer_append_multi: %s", cudaGetErrorString(error));
 }
@@ -227,10 +233,10 @@ void native_qsa_indexer_append_run(const float* raw, int32_t pos0, int n_tok, co
     const unsigned blocks = (unsigned) run_blocks(pos0, n_tok);
     if (blocks > 0 && rope_scaled(scaling))
         append_run_blocks<true>
-            <<<blocks, THREADS, 0, st>>>(raw, pos0, gamma, epsilon, b.tail, b.dead, b.pooled, mrope_table(), k);
+            <<<blocks, THREADS, 0, st>>>(raw, pos0, gamma, epsilon, b.tail, b.dead, b.pooled, b.row0, mrope_table(), k);
     else if (blocks > 0)
         append_run_blocks<false>
-            <<<blocks, THREADS, 0, st>>>(raw, pos0, gamma, epsilon, b.tail, b.dead, b.pooled, mrope_table(), k);
+            <<<blocks, THREADS, 0, st>>>(raw, pos0, gamma, epsilon, b.tail, b.dead, b.pooled, b.row0, mrope_table(), k);
     append_run_tail<<<1, D, 0, st>>>(raw, pos0, n_tok, b.tail);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) cuda_failed("native_qsa_indexer_append_run: %s", cudaGetErrorString(error));

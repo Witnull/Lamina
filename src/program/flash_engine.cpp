@@ -110,12 +110,13 @@ struct ProcessConfig {
     lamina::core::KvFormat kv = lamina::core::KvFormat::F16;   // --kv
     bool kv_elastic = false;                                   // --kv-grow, where it can run
     int64_t kv_elastic_init = 16384;                           // its first cells (LAMINA_KV_GROW_INIT)
+    int sessions = 1;                                          // --batch, each with cells of its own
     bool hc_q8 = false;                                        // --hc-q8
     lamina::kernels::RopeScaling rope;                         // --rope-scaling and its knobs, validated
 };
 void apply_process_config(const ProcessConfig& c) {
     lamina::core::qsa_set_kv_format(c.kv);
-    lamina::core::qsa_set_kv_elastic(c.kv_elastic, c.kv_elastic_init);
+    lamina::core::qsa_set_kv_elastic(c.kv_elastic, c.kv_elastic_init, c.sessions);
     lamina::prefill::set_hc_q8(c.hc_q8);
     lamina::kernels::rope_scaling_set(c.rope);
 }
@@ -191,6 +192,7 @@ int FlashEngine::start() {
     if (const int rc = open_ple(); rc != 0) return rc;
     if (const int rc = place_experts(); rc != 0) return rc;
     if (const int rc = load_drafter(); rc != 0) return rc;
+    if (const int rc = make_sessions(); rc != 0) return rc;
     if (const int rc = probe_tiers(); rc != 0) return rc;
     if (const int rc = make_host(); rc != 0) return rc;
     if (const int rc = size_cache(); rc != 0) return rc;
@@ -630,9 +632,13 @@ int FlashEngine::make_session() {
                                  : lamina::core::KvFormat::F16;
         pc.kv_elastic = kv_elastic;
         pc.kv_elastic_init = kv_elastic_init;
+        pc.sessions = o.serve && o.dump_draft_data.empty() ? o.sessions : 1;
         pc.hc_q8 = o.hc_q8;
         pc.rope = rope_cfg;
         apply_process_config(pc);
+        if (pc.sessions > lamina::core::qsa_kv_sessions())
+            std::fprintf(stderr, "lamina: --batch %d: one session, since the K/V does not grow here (--kv-grow)\n",
+                         pc.sessions);
     }
     if (!sbuf.alloc(lamina::core::session_bytes(g, rv.max_context))) {
         std::fprintf(stderr, "lamina: session state allocation failed\n");
@@ -833,6 +839,25 @@ int FlashEngine::place_experts() {
 }
 
 // the drafter: the MTP draft layer or a DFlash2 block drafter
+int FlashEngine::make_sessions() {
+    for (int64_t i = 0; i < g.n_qsa_layers(); ++i) kv_states.push_back(&ss.qsa_states[i]);
+    if (!rv.mtp.empty()) kv_states.push_back(&mtp.kv_state());
+    std::vector<lamina::core::SessionBank::Region> more;
+    const int n = lamina::core::qsa_kv_sessions();
+    if (!rv.dflash.empty()) {
+        more.push_back({dflash.ring(), dflash.ring_bytes()});
+        dflash.make_sessions(n);
+    }
+    if (!bank.init(g, ss, kv_states, more, n, main_cs, err)) {
+        std::fprintf(stderr, "lamina: --batch: %s\n", err.c_str());
+        return 1;
+    }
+    if (n > 1)
+        std::fprintf(stderr, "lamina: %d sessions, up to %lld cells of context each (%.2f GiB of states)\n", n,
+                     (long long) rv.max_context, (double) bank.vram_bytes() / kGiB);
+    return 0;
+}
+
 int FlashEngine::load_drafter() {
     // The drafter, loaded before the VRAM expert tier is sized from what is left: the one named (its kind checked by
     // read_model), else the model file's own MTP block (Qwen4-35B-A3B's; not with --no-mtp)

@@ -72,7 +72,8 @@ int main() {
         a.push_back(t);
     }
     c.poison(sb);
-    check(c.live_cells() == 0, "the poisoned session's conversation is forgotten at once");
+    check(c.state().live_cells == (int64_t) (a.size() + d.size()),
+          "the poisoned session's conversation is forgotten at once");
     // the next request, while A still decodes: the rest is forgotten, but for A's conversation
     const std::vector<int64_t> e = tokens(60000, 300);
     int se = -1;

@@ -312,8 +312,8 @@ struct PromptSplit::Impl::St final : public SplitOut {
                 if (back_to_main)
                     cell_runs(c0, c1, s.page_size, s.n_head_kv, a2[k].row_bytes, a2[k].data, 0, am[k].data, 0, runs);
                 else cell_runs(c0, c1, s.page_size, s.n_head_kv, am[k].row_bytes, am[k].data, 0, a2[k].data, 0, runs);
-            const uint8_t* px = (const uint8_t*) qsa2[i].idx_pooled + (uint64_t) r0 * row;
-            const uint8_t* pm = (const uint8_t*) main_qsa(i).idx_pooled + (uint64_t) r0 * row;
+            const uint8_t* px = (const uint8_t*) core::qsa_pooled(qsa2[i], g) + (uint64_t) r0 * row;
+            const uint8_t* pm = (const uint8_t*) core::qsa_pooled(main_qsa(i), g) + (uint64_t) r0 * row;
             const uint64_t n = (uint64_t) (r1 - r0) * row;
             runs.push_back(back_to_main ? Run{px, (uint8_t*) pm, n} : Run{pm, (uint8_t*) px, n});
         }

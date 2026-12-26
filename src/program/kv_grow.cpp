@@ -4,6 +4,7 @@
 
 #include "lamina/core/device_memory.hpp"
 #include "lamina/core/layer.hpp"
+#include "lamina/core/sessions.hpp"
 #include "lamina/platform/units.hpp"
 
 #include <cuda_runtime.h>
@@ -18,6 +19,9 @@ bool KvGrow::init(const Home& home, int64_t bound, int64_t pins, int64_t max_con
                   bool fit_auto) {
     home_ = home;
     max_context_ = max_context;
+    reserve_ = (uint64_t) std::max(vram_reserve_mib, 0) << 20;
+    const int sessions = lamina::core::qsa_kv_sessions();
+    short_.assign((size_t) sessions, 0);
     lamina::core::ExpertCache& xcache = *home.cache;
     if (const char* v = std::getenv("LAMINA_KV_GROW_STEP"); v != nullptr && std::atoll(v) > 0) step = std::atoll(v);
     // tests: the cache keeps this many slots (at or above the bound: the K/V grows into new VRAM only)
@@ -84,15 +88,19 @@ bool KvGrow::init(const Home& home, int64_t bound, int64_t pins, int64_t max_con
             (long long) cells, (long long) max_context, (double) lamina::core::qsa_kv_elastic_mapped_bytes() / kGiB,
             (double) lamina::core::qsa_kv_elastic_full_bytes() / kGiB, (long long) xcache.slots(), (long long) bound);
     } else if (lamina::core::qsa_kv_elastic()) {
-        // nothing can grow it later: the whole context now, in new VRAM; without a --max-context the longest the VRAM
-        // free past the reserve holds, in whole steps
+        // nothing can grow it later: the whole context now, every session's, in new VRAM; without a --max-context the
+        // longest the VRAM free past the reserve holds, in whole steps
         if (fit_auto) {
             const uint64_t G = lamina::core::vmm_granularity();
             size_t free_b = 0, total_b = 0;
             lamina::core::device_mem_info(&free_b, &total_b);
             const int64_t room =
                 std::max<int64_t>((int64_t) free_b - ((int64_t) vram_reserve_mib << 20), 0) / (int64_t) G;
-            auto need = [](int64_t c) { return lamina::core::qsa_kv_elastic_need(c + 64); };
+            auto need = [&](int64_t c) {
+                int64_t n = 0;
+                for (int s = 0; s < sessions; ++s) n += lamina::core::qsa_kv_elastic_need(c + 64, s);
+                return n;
+            };
             if (need(max_context) > room) {
                 int64_t fit = 0;
                 for (int64_t c = step; c < max_context && need(c) <= room; c += step) fit = c;
@@ -111,24 +119,50 @@ bool KvGrow::init(const Home& home, int64_t bound, int64_t pins, int64_t max_con
                 max_context_ = max_context = fit;
             }
         }
-        if (!lamina::core::qsa_kv_elastic_grow(max_context + 64, [] { return (lamina::core::VmmChunk) 0; })) {
+        bool all = true;
+        for (int s = 0; s < sessions && all; ++s)
+            all = lamina::core::qsa_kv_elastic_grow(max_context + 64, [] { return (lamina::core::VmmChunk) 0; }, s);
+        if (!all) {
             std::fprintf(stderr, "lamina serve: elastic K/V: the cache cannot give slots up here and the whole K/V "
                                  "does not fit; start without --kv-grow\n");
             return false;
         }
         std::fprintf(stderr,
                      "lamina serve: elastic K/V: the cache cannot give slots up here; the whole K/V is mapped (%lld "
-                     "cells)\n",
-                     (long long) lamina::core::qsa_kv_elastic_cells());
+                     "cells%s)\n",
+                     (long long) lamina::core::qsa_kv_elastic_cells(), lamina::core::sessions_note(sessions).c_str());
     }
     return true;
 }
 
-int64_t KvGrow::freeable() const {
+void KvGrow::select(int s) {
+    session_ = s;
+    if (on) cells = lamina::core::qsa_kv_elastic_cells(s);
+}
+
+bool KvGrow::room(int64_t want) const {
+    if (!on || want <= cells) return true;
+    size_t free_b = 0, total_b = 0;
+    lamina::core::device_mem_info(&free_b, &total_b);
+    const int64_t fresh = free_b > reserve_ ? (int64_t) ((free_b - reserve_) / lamina::core::vmm_granularity()) : 0;
+    return lamina::core::qsa_kv_elastic_need(target(want), session_) <=
+           (int64_t) spare_.size() + mapped_from(floor) + fresh;
+}
+
+void KvGrow::empty() {
+    if (!on || cells == 0) return;
+    home_.quiesce();
+    lamina::core::qsa_kv_elastic_shrink(0, [&](lamina::core::VmmChunk h) { spare_.give(h); }, session_);
+    cells = 0;
+    emptied_ = true;
+    std::fprintf(stderr, "lamina serve: session %d gave its K/V's VRAM up for another's\n", session_);
+}
+
+int64_t KvGrow::mapped_from(int64_t slot) const {
     lamina::core::ExpertCache& xcache = *home_.cache;   // (vmm_range has no const form)
     const lamina::core::VmmRange& r = *xcache.vmm_range();
     const uint64_t G = lamina::core::vmm_granularity();
-    const int64_t c0 = (int64_t) ((xcache.slot_offset(lo) + G - 1) / G);
+    const int64_t c0 = (int64_t) ((xcache.slot_offset(slot) + G - 1) / G);
     const int64_t c1 = (int64_t) (xcache.slot_offset(top) / G);
     int64_t k = 0;
     for (int64_t c = c0; c < c1; ++c) k += r.mapped(c) ? 1 : 0;
@@ -292,24 +326,24 @@ bool KvGrow::take_slots(int64_t n, const std::function<lamina::core::VmmChunk()>
 
 bool KvGrow::ensure(int64_t want) {
     if (!on || want <= cells) return true;
-    const int64_t target = std::min<int64_t>(max_context_ + 64, (want + step - 1) / step * step);
-    const int64_t need = lamina::core::qsa_kv_elastic_need(target);
+    const int64_t to = target(want), need = lamina::core::qsa_kv_elastic_need(to, session_);
     if (need == 0) {
-        cells = lamina::core::qsa_kv_elastic_cells();
+        cells = lamina::core::qsa_kv_elastic_cells(session_);
         return true;
     }
     home_.quiesce();
     int64_t gave = 0, moved = 0;
     if (!give_slots(need, gave, moved)) return false;
     int64_t fresh = 0;
-    const bool ok = lamina::core::qsa_kv_elastic_grow(target, [&]() -> lamina::core::VmmChunk {
+    const auto take = [&]() -> lamina::core::VmmChunk {
         if (spare_.empty()) {
             ++fresh;
             return 0;
         }   // the cache is at its floor: new memory
         return spare_.take();
-    });
-    cells = lamina::core::qsa_kv_elastic_cells();
+    };
+    const bool ok = lamina::core::qsa_kv_elastic_grow(to, take, session_);
+    cells = lamina::core::qsa_kv_elastic_cells(session_);
     const lamina::core::ExpertCache& xcache = *home_.cache;
     std::fprintf(stderr,
                  "lamina serve: K/V grown to %lld cells (%.2f GiB); the expert cache gave %lld slots for it, %lld "
@@ -318,25 +352,31 @@ bool KvGrow::ensure(int64_t want) {
                  (long long) moved, (long long) (lo + (xcache.slots() - top)), (long long) xcache.slots(),
                  fresh > 0 ? " - and new VRAM, the cache being at its floor" : "");
     if (!ok)
-        std::fprintf(stderr, "lamina serve: the K/V could not grow to %lld cells (%s)\n", (long long) target,
+        std::fprintf(stderr, "lamina serve: the K/V could not grow to %lld cells (%s)\n", (long long) to,
                      cudaGetErrorString(cudaGetLastError()));
     return ok;
 }
 
 bool KvGrow::trim(int64_t want) {
     if (!on) return true;
-    const int64_t target = std::max<int64_t>(step, (want + step - 1) / step * step);
-    if (cells < target + 2 * step || lo >= top) return true;
+    const int64_t keep = std::max<int64_t>(step, (want + step - 1) / step * step);
+    if (cells < keep + 2 * step || lo >= top) return true;
     home_.quiesce();
-    lamina::core::qsa_kv_elastic_shrink(target, [&](lamina::core::VmmChunk h) { spare_.give(h); });
-    cells = lamina::core::qsa_kv_elastic_cells();
-    int64_t back = 0, mapped = 0;
-    if (!take_slots(spare_.size(), [&] { return spare_.take(); }, back, mapped)) return false;
-    spare_.release_all();   // new ones, if any
+    lamina::core::qsa_kv_elastic_shrink(keep, [&](lamina::core::VmmChunk h) { spare_.give(h); }, session_);
+    cells = lamina::core::qsa_kv_elastic_cells(session_);
+    int64_t back = 0;
+    if (!spare_back(back)) return false;
     std::fprintf(stderr,
                  "lamina serve: K/V trimmed to %lld cells; %lld slots back to the expert cache, refilled with the "
                  "hottest experts\n",
                  (long long) cells, (long long) back);
+    return true;
+}
+
+bool KvGrow::spare_back(int64_t& back) {
+    int64_t mapped = 0;
+    if (!take_slots(spare_.size(), [&] { return spare_.take(); }, back, mapped)) return false;
+    spare_.release_all();   // new ones, if any
     return true;
 }
 
@@ -370,18 +410,24 @@ bool KvGrow::take_vram(uint64_t bytes, uint64_t& got, int64_t& slots) {
     return true;
 }
 
-const char* KvGrow::fit(int64_t n, int64_t live) {
+const char* KvGrow::fit(int64_t n) {
     if (!on) return nullptr;
+    constexpr const char* kNoReturn = "the K/V could not give its VRAM back to the expert cache";
+    int& shorter = short_[(size_t) session_];
     if (n + 256 > cells) {
-        short_ = 0;
+        shorter = 0;
         if (!ensure(n + 256)) return "the K/V cannot grow to this prompt: no VRAM is left";
     } else if (cells >= std::max<int64_t>(step, (n + 256 + step - 1) / step * step) + 2 * step) {
-        // never below the live sequence: the prompt cache may stash all of its cells next
-        if (++short_ >= 2 && !trim(std::max<int64_t>(n, live) + 256))
-            return "the K/V could not give its VRAM back to the expert cache";
+        if (++shorter >= 2 && !trim(n + 256)) return kNoReturn;
     } else {
-        short_ = 0;
+        shorter = 0;
     }
+    if (emptied_ && !spare_.empty() && lo < top) {   // what this session did not take of the emptied one's
+        home_.quiesce();
+        int64_t back = 0;
+        if (!spare_back(back)) return kNoReturn;
+    }
+    emptied_ = false;
     return nullptr;
 }
 

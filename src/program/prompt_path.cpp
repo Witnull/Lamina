@@ -270,13 +270,14 @@ bool PromptPath::setup(const Options& o, const Resolved& rv, const Inputs& in, s
     return true;
 }
 
-bool PromptPath::take_for(int64_t part, int64_t end, std::string& err) {
+bool PromptPath::take_for(int64_t part, int64_t end, std::string& err, int64_t most) {
     const Options& o = *o_;
     const Resolved& rv = *rv_;
-    halves = buf.split != nullptr && o.prompt_split_from > 0 && part <= rv.prefill_chunk &&
-             part >= (int64_t) o.prompt_split_from;
+    const bool stages = buf.split != nullptr && most == 0;
+    halves = stages && o.prompt_split_from > 0 && part <= rv.prefill_chunk && part >= (int64_t) o.prompt_split_from;
     chunk = halves ? half_chunk(part) : prompt_chunk(part, rv.prefill_chunk, buf.offload != nullptr);
-    split_try = buf.split != nullptr && (part > rv.prefill_chunk || halves);
+    if (most > 0) chunk = std::min(chunk, most);
+    split_try = stages && (part > rv.prefill_chunk || halves);
     buf.use_helper(!(split_try && buf.mid));   // (that tier runs a stage of its own then)
     std::vector<uint64_t> split_need;
     for (int st = 0; split_try && st < split.stages(); ++st) split_need.push_back(split.bytes_for(st, chunk, end));

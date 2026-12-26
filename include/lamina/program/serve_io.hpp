@@ -149,6 +149,8 @@ struct ServeLines {
     std::function<void(int slot)> stop{};
 };
 int serve_lines(ServeInput& in, const ServeLines& h);
+/// A BSTOP line's slot (-1: another line)
+int stopped_slot(const std::string& line);
 
 /// A picture of a GENI request's embeddings file: its rows (n = nx x ny) and where they start in the rows read.
 struct VisionImage {

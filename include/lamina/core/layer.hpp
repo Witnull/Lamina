@@ -44,7 +44,10 @@ struct QsaState {
     uint16_t* k_q4s = nullptr;
     uint16_t* v_q4s = nullptr;
     int32_t* page_table = nullptr;   ///< (n_pages,) logical page -> physical page
-    int64_t n_pages = 0;
+    int64_t n_pages = 0;             ///< logical pages
+    /// The physical page of logical page 0: with several sessions (qsa_set_kv_elastic) each one's cells and pooled keys
+    /// are a region of the pools, and this is the current one's (qsa_state_select)
+    int64_t first_page = 0;
     int64_t max_cells = 0;
     /// The elastic K/V (qsa_set_kv_elastic): this state's pools are in a VMM range mapped only as far as the context
     /// needs - its index in layer.cpp's registry; -1: carved from the arena as before.
@@ -83,12 +86,19 @@ uint64_t qsa_state_prompt_init(const ModelGeometry& g, int64_t max_cells, int64_
 lamina::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st);
 /// The indexer kernels' view of the state's indexer buffers (qsa.hpp).
 lamina::kernels::QsaIndexerBuffers qsa_indexer_buffers(const QsaState& st);
+/// The current session's pooled keys: its block 0's row
+float* qsa_pooled(const QsaState& st, const ModelGeometry& g);
+/// `st` as session `s` sees it (its cells through qsa_kv_arrays and qsa_pooled), selected or not
+QsaState qsa_state_of(const QsaState& st, int s);
+/// Session `s`'s cells and pooled keys are the state's from here on: the page table rewritten on `stream`, which the
+/// kernels reading it follow.  The pointers stay, and with them every captured graph.  False, said: it was not written.
+bool qsa_state_select(QsaState& st, int s, void* stream);
 /// Appends n_tok cells in the state's format (graph-capturable): token t's step record at step + t * step_stride,
 /// its K and V rows at kcur/vcur + t * n_head_kv * head_dim (4-bit sides rotated and quantized here).
 void qsa_kv_append_steps(const QsaState& st, const ModelGeometry& g, const int32_t* step, int step_stride,
                          const float* kcur, const float* vcur, int n_tok, void* stream);
-/// The state's K/V arrays, laid out [page][kv_head][page_size][...] (with an identity page table the first cells
-/// are one prefix of each), and their bytes per cell and KV head.
+/// The current session's K/V arrays, laid out [page][kv_head][page_size][...] (its pages follow each other: the first
+/// cells are one prefix of each), and their bytes per cell and KV head.
 struct KvArray {
     void* data;
     uint64_t row_bytes;
@@ -101,18 +111,20 @@ uint64_t qsa_kv_cell_bytes(const ModelGeometry& g, KvFormat kv);
 /// keys get addresses for every cell of the context but physical memory only for the first `init_cells`;
 /// `qsa_kv_elastic_grow` maps more as the context grows (from chunks the expert cache gives up) and
 /// `qsa_kv_elastic_shrink` hands them back.  The addresses never move, so the captured graphs stay valid.  Set before
-/// sizing and initializing the session and the drafter.
-void qsa_set_kv_elastic(bool enabled, int64_t init_cells);
+/// sizing and initializing the session and the drafter.  With `sessions` above 1 the pools have a region of addresses
+/// for each, the first `init_cells` cells of session 0's mapped; without virtual memory there is one.
+void qsa_set_kv_elastic(bool enabled, int64_t init_cells, int sessions = 1);
 bool qsa_kv_elastic();
-/// Cells every elastic state can hold now (INT64_MAX when none is elastic).
-int64_t qsa_kv_elastic_cells();
-/// Chunks still to map for every elastic state to hold `cells` cells.
-int64_t qsa_kv_elastic_need(int64_t cells);
+int qsa_kv_sessions();
+/// Cells every elastic state can hold now of session `s` (INT64_MAX when none is elastic).
+int64_t qsa_kv_elastic_cells(int s = 0);
+/// Chunks still to map for every elastic state to hold `cells` cells of session `s`.
+int64_t qsa_kv_elastic_need(int64_t cells, int s = 0);
 /// Maps them, each from `take()` (0: a new chunk), the new memory zeroed.  Synchronous; nothing may be running on
 /// the device.  false: out of memory.
-bool qsa_kv_elastic_grow(int64_t cells, const std::function<VmmChunk()>& take);
-/// Unmaps the chunks past `cells` cells, each handed to `give`.  Returns how many.
-int64_t qsa_kv_elastic_shrink(int64_t cells, const std::function<void(VmmChunk)>& give);
+bool qsa_kv_elastic_grow(int64_t cells, const std::function<VmmChunk()>& take, int s = 0);
+/// Unmaps the chunks past `cells` cells of session `s` (0: all of them), each handed to `give`.  Returns how many.
+int64_t qsa_kv_elastic_shrink(int64_t cells, const std::function<void(VmmChunk)>& give, int s = 0);
 /// Physical bytes the elastic pools hold, and what all of them would at the full context.
 uint64_t qsa_kv_elastic_mapped_bytes();
 uint64_t qsa_kv_elastic_full_bytes();

@@ -64,6 +64,7 @@ struct Drive {
     Clock::time_point tail_at{};                 // the last window's CPU rows done
     std::vector<Clock::time_point> copies_end;   // per paced tier: the gap's queued copies end
     bool gap_open = false;                       // no pool since the tail
+    bool lent = false;                           // slots are out on a loan: no update until they are back
     bool adapt_next = false;                     // an update is ranked at this window's tail
     bool flush_next = false;                     // the next window's tail ranks one: this gap takes the rest
     std::string tier_err;

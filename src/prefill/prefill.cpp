@@ -1107,8 +1107,8 @@ bool Prefill::ChunkRun::qsa_mixer(int64_t t0) {
         const int64_t nb = std::min(SEL_BATCH, P - q0);
         // the batch's last query has completed the most blocks
         const int64_t grid_blocks = m.steps_host[(size_t) (t0 + q0 + nb - 1) * SC + lamina::kernels::kStepNBid] + 1;
-        lamina::kernels::qsa_block_scores(st.idx_pooled, st.idx_dead, b.q_idx + q0 * IQ * ID, steps + q0 * SC, nb,
-                                          m.max_blocks, s, b.sel_scores, m.cs, grid_blocks);
+        lamina::kernels::qsa_block_scores(ib.pooled, ib.dead, b.q_idx + q0 * IQ * ID, steps + q0 * SC, nb, m.max_blocks,
+                                          s, b.sel_scores, m.cs, grid_blocks, ib.row0);
         lamina::kernels::qsa_block_topk(b.sel_scores, steps + q0 * SC, nb, m.max_blocks, m.cap, s,
                                         b.sel_ids + q0 * m.cap, m.cs);
     }

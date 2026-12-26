@@ -27,10 +27,6 @@ void DecodeRound::begin(int64_t p0, int32_t x0, int64_t max_out, const DecodeRul
     first_window = true;
     produced = 0;
     lk = 0;
-    if (drafter_ != nullptr)
-        drafter_->on_draft = [this](int j, int32_t tok, bool keeps) {   // the drafts the next window will verify
-            if (lk == 0 && keeps) ver_.ple_ahead(j + 1, tok);
-        };
 }
 
 bool DecodeRound::is_eos(int64_t id) const { return std::find(eos_ids_.begin(), eos_ids_.end(), id) != eos_ids_.end(); }
@@ -40,8 +36,9 @@ DecodeRound::Fail DecodeRound::run_window(int T, int64_t pos, bool prompt, std::
     if (!prompt) drive_.pos = pos;
     drive_window(&drive_, T, prompt);
     // an update of the adaptive tiers ranked at this window's tail; the next window's tail ranks one: this gap the rest
-    drive_.adapt_next = !prompt && !drive_.d.usage.empty() && ((rounds_ + 1) % adapt_every_) == 0;
-    drive_.flush_next = !prompt && !drive_.d.usage.empty() && ((rounds_ + 2) % adapt_every_) == 0;
+    const bool adapts = !prompt && !drive_.lent && !drive_.d.usage.empty();
+    drive_.adapt_next = adapts && ((rounds_ + 1) % adapt_every_) == 0;
+    drive_.flush_next = adapts && ((rounds_ + 2) % adapt_every_) == 0;
     if (!ver_.run(T, window.data(), pos, &drive_pool_multi, &drive_, outv.data(), err)) return Fail::Run;
     return drive_.d.failed ? Fail::Pool : Fail::None;
 }
@@ -52,6 +49,10 @@ DecodeRound::Step DecodeRound::step(std::string& err) {
         fail = f;
         return Step::Failed;
     };
+    if (drafter_ != nullptr)   // (this decode's: another one's windows may have run since)
+        drafter_->on_draft = [this](int j, int32_t tok, bool keeps) {   // the drafts the next window will verify
+            if (lk == 0 && keeps) ver_.ple_ahead(j + 1, tok);
+        };
     int T = drafter_ != nullptr ? 1 + kept : r_.bare_T;
     if (lk > 0) T = 1 + lk;
     if (first_window) T = r_.first_T;

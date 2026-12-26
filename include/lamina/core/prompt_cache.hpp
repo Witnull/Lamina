@@ -107,8 +107,6 @@ public:
     /// An engine that cuts its live state this many cells back without a checkpoint (state_rewind): a prompt that
     /// leaves the live conversation within them continues from where it leaves it.  0: none.
     int64_t free_rewind = 0;
-    /// Cells the live sequence holds (a later park reads all of them): the session's the last begin() chose.
-    int64_t live_cells() const { return (int64_t) live().tokens.size(); }
     uint64_t ckpt_bytes() const { return ckpt_bytes_; }
     /// Whether the live conversation holds a checkpoint at `pos` (a read's marks skip one it has).
     bool has_checkpoint(int64_t pos) const { return live().find(pos) != nullptr; }
@@ -498,10 +496,16 @@ private:
 /// Qwen3.8-Flash-Next's: the session state and the cells of `kv`.
 class PromptCache : public SequenceCache {
 public:
-    /// `kv`: every state whose cells a parked conversation keeps (the QSA layers and the draft layer).  The rest:
-    /// SequenceCache's.
+    /// `kv`: every state whose cells a parked conversation keeps (the QSA layers and the draft layer); `sessions`: the
+    /// sequences that take turns in them (session_bank.hpp).  The rest: SequenceCache's.
     PromptCache(const ModelGeometry& g, SessionState& ss, std::vector<QsaState*> kv, void* stream,
-                const CacheOptions& o);
+                const CacheOptions& o, int sessions = 1);
+
+    /// With several sessions, the engine's: session `s` into the state, the selected one's cells given up, and a start
+    /// lent by session `from` whose cells have been copied
+    std::function<void(int s)> select_session;
+    std::function<void()> empty_session;
+    std::function<void(int from)> lent;
 
     /// While a split prompt path runs (prefill/split.hpp): a checkpoint saves the layers below `split_from`
     /// itself and hands its buffer to `split_save`, whose stage writes the rest once that chunk is through it (the
@@ -521,6 +525,10 @@ protected:
     void kv_pack(int64_t lo, int64_t hi, const uint8_t* copy, int64_t held, uint8_t* out) const override;
     int64_t kv_unit() const override;
     std::vector<KvSpan> kv_spans(int64_t cells, int64_t held, uint8_t* host, bool to_host) override;
+    void session_select(int s) override;
+    bool session_holds(int s) const override { return qsa_kv_elastic_cells(s) > 0; }
+    void session_emptied() override;
+    bool kv_from(int from, int64_t cells) override;
 
 private:
     std::vector<KvSpan> range_spans(int64_t lo, int64_t hi, int64_t held, uint8_t* host) const;
@@ -531,8 +539,8 @@ private:
     };
     /// The device regions of cells [lo, hi) of every K/V state, stored back to back in a parked conversation's
     /// buffer (lo 0) and in the disk tier's blocks: each state's pages of them in every K/V array, then its
-    /// indexer's pooled rows (and two past a range's last, as for its end).
-    std::vector<Part> kv_parts(int64_t lo, int64_t hi) const;
+    /// indexer's pooled rows (and two past a range's last, as for its end).  `session`: whose (-1: the selected one's).
+    std::vector<Part> kv_parts(int64_t lo, int64_t hi, int session = -1) const;
 
     const ModelGeometry& g_;
     SessionState& ss_;

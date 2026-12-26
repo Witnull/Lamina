@@ -72,8 +72,9 @@ struct PromptPath {
     bool split_on() const { return !buf.split_regions.empty(); }
     /// After setup, before a batched part of `part` tokens that ends at position `end`: its chunk and its buffers in
     /// each GPU's lent slots (the stages' regions too, when their caches can lend them; halves that cannot run as one
-    /// chunk).  False with the reason in `err`.
-    bool take_for(int64_t part, int64_t end, std::string& err);
+    /// chunk).  `most` above 0: a part read beside decoding slots, in chunks of so many tokens at most and no stages.
+    /// False with the reason in `err`.
+    bool take_for(int64_t part, int64_t end, std::string& err, int64_t most = 0);
     /// Whether the lent slots go back through the GPUs' adaptive tiers (an adapting run, not --deterministic-adapt),
     /// else refilled at once.
     bool through_tiers() const { return rv_->adapt_every > 0 && !o_->deterministic_adapt; }

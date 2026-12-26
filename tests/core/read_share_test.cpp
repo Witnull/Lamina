@@ -34,6 +34,9 @@ int main() {
               "a longer chunk's piece, by the kind of model");
         check(dense.rows(100) == 100, "a prompt's last rows are one piece");
         check(ram.rows(4096) == 4096, "a chunk that brings experts from RAM stays whole");
+        const auto rows = [](double s) { return ReadShare::streamed(s).rows(16384); };
+        check(rows(0.0) == ReadShare::kMoeRows && rows(0.6) == 2 * ReadShare::kMoeRows && rows(4.0) == 16384,
+              "the longer a chunk's experts take to come, the longer the pieces");
     }
     {
         ReadShare share(false);

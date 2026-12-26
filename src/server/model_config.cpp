@@ -1666,12 +1666,10 @@ ModelCheck check_model(const json& c, const std::vector<GpuInfo>& gpus) {
 
 namespace {
 /// The sessions the config's "parallel" or --batch has a path keep whose slots decode in turns, each with cells and
-/// states of its own (another path: 1, its report counts one)
+/// states of its own (qwen35, whose slots share a pass: 1, its report counts one)
 int turn_sessions(const json& cfg, const ModelFacts& m) {
     const ModelFamily f = model_family_from_arch(m.arch);
-    if (f != ModelFamily::Gemma4 && f != ModelFamily::NemoChonk && f != ModelFamily::HyV4Flash &&
-        f != ModelFamily::Inkling2)
-        return 1;
+    if (f == ModelFamily::Qwen35 || f == ModelFamily::Qwen35Moe) return 1;
     const std::optional<std::string> n = EngineArgs(engine_args(cfg)).value_of({"--batch", "--slots"});
     return n ? core::session_count(*n) : 1;
 }
