@@ -22,6 +22,7 @@
 #include "lamina/core/run_owned.hpp"
 #include "lamina/core/state_copy.hpp"
 #include "lamina/core/warm_up.hpp"
+#include "lamina/program/batch_slots.hpp"
 #include "lamina/program/encoder_loan.hpp"
 #include "lamina/program/gpu_cards.hpp"
 #include "lamina/program/head_sampler.hpp"
@@ -565,14 +566,13 @@ template <class E> struct SplitServe {
         long long produced = 0;
         const char* finish = proto::kFinishLength;
     };
-    std::vector<std::unique_ptr<Request>> slots;   // the answers in the batch slots (null: a free slot)
-    size_t last_slot = 0;                          // the one that decoded last
+    TurnSlots<Request> slots;
 
     SplitServe(E& engine, const lamina::core::CacheOptions& co, const DraftArgs& da, lamina::core::WarmUp* w)
         : e(engine), copt(co), warm(w), share(engine.m->g.n_expert > 0, engine.ram.on()),
-          loan(engine.m->weights, engine.m->devs(), w), slots((size_t) engine.n_sessions()) {
+          loan(engine.m->weights, engine.m->devs(), w), slots(engine.n_sessions()) {
         for (int s = 0; s < e.n_sessions(); ++s) lookups.emplace_back(da.lookup, e.ctx);
-        for (size_t b = 0; b <= slots.size(); ++b) biases.push_back(std::make_unique<BiasRow>());
+        for (int b = 0; b <= slots.count(); ++b) biases.push_back(std::make_unique<BiasRow>());
         if (copt.chain <= 0) {
             lamina::core::log_cache_off();
             return;
@@ -590,9 +590,6 @@ template <class E> struct SplitServe {
     }
     void print_cache() {
         if (cache) serve_print("%s\n", cache->cache_line().c_str());
-    }
-    bool decoding() const {
-        return std::any_of(slots.begin(), slots.end(), [](const auto& r) { return r != nullptr; });
     }
 
     void request(const std::string& line) {
@@ -625,7 +622,7 @@ template <class E> struct SplitServe {
     /// A request's end: the next pause counts from now, and the locks go once none runs
     void rest() {
         if (warm) warm->end();
-        if (clocks && !at_request && !decoding()) clocks->release_after(clocks_hold);
+        if (clocks && !at_request && !slots.decoding()) clocks->release_after(clocks_hold);
     }
 
     /// "" where the request's pictures go into the prompt, else why not
@@ -643,8 +640,8 @@ template <class E> struct SplitServe {
         const GenHead head = *gen_head(line);   // (serve_lines sends no other line)
         r.geni = head.geni;
         r.slot = head.slot;
-        if (head.batch && (r.slot < 0 || r.slot >= (int) slots.size() || slots[(size_t) r.slot] != nullptr)) {
-            print_no_slot((int) slots.size());
+        if (head.batch && !slots.free(r.slot)) {
+            print_no_slot(slots.count());
             return false;
         }
         std::string bad = parse_gen(head.rest, r.geni, r.rq);
@@ -676,9 +673,7 @@ template <class E> struct SplitServe {
     /// The session and the cells the request continues from.  False, the ERR line sent: every session decodes in a slot
     bool resume(Request& r) {
         std::vector<int32_t>& ids = r.rq.ids;
-        uint64_t busy = 0;
-        for (const auto& other : slots)
-            if (other) busy |= (uint64_t) 1 << other->session;
+        const uint64_t busy = slots.sessions();
         int64_t held = 0;
         if (cache) {
             std::vector<lamina::core::ImgKey> keys;
@@ -689,7 +684,7 @@ template <class E> struct SplitServe {
             held = r.session;   // (-1: none)
         }
         if (held < 0) {
-            serve_print("ERR every session is busy (batch slots decoding)\n");
+            print_sessions_busy();
             return false;
         }
         e.select(r.session);
@@ -727,7 +722,7 @@ template <class E> struct SplitServe {
     /// Where the read's piece from cell `at` ends, `to` at most: there while no slot decodes, else after the share's
     /// rows, no picture cut that the engine reads whole
     int64_t piece_end(const Request& r, int64_t at, int64_t to) const {
-        if (!decoding()) return to;
+        if (!slots.decoding()) return to;
         int64_t end = std::min<int64_t>(to, at + share.rows(e.tmax));
         if constexpr (E::kPictures && E::kWholePictures)
             for (const auto& pc : r.ir.pictures)
@@ -780,7 +775,7 @@ template <class E> struct SplitServe {
                 ++mark;
             }
             if (at < n && in->stop.load()) break;
-            if (at < n && decoding()) {
+            if (at < n && slots.decoding()) {
                 share.beside(lamina::core::ms_since(piece_from), [this] { return slot_turn(); });
                 e.select(r.session);
             }
@@ -791,7 +786,7 @@ template <class E> struct SplitServe {
             if (cache) cache->shed();
             print_cache();
             print_read_ended(ids.size(), r.reuse, r.prompt_ms, (long long) (at - (int64_t) r.reuse));
-            if (r.slot >= 0) print_admitted(r, false);
+            if (r.slot >= 0) print_admitted(r.slot, false);
             if (cache) cache->spare();
             return false;
         }
@@ -823,8 +818,7 @@ template <class E> struct SplitServe {
 
     /// A token of the answer sent: false, `finish` said, where the answer ends after it
     bool emit(Request& r, int32_t t) {
-        if (r.admitted) serve_print("BT %d %d\n", r.slot, t);
-        else serve_print("T %d\n", t);
+        print_token(r.admitted ? r.slot : -1, t);
         ++r.produced;
         const std::vector<int32_t>& ends = e.m->end_ids;
         const bool eos = std::find(ends.begin(), ends.end(), t) != ends.end();
@@ -858,26 +852,18 @@ template <class E> struct SplitServe {
         r.decode_ms = lamina::core::ms_since(r.decode_from);
     }
 
-    /// A window of the next decoding slot, the slots in turn: false, none decodes
+    /// A window of the slot whose turn it is: false, none decodes
     bool slot_turn() {
-        if (decoding()) loan.await_weights(*in);
-        in->take_slot_stops([this](int b) { stop_slot(b); });
-        for (size_t k = 1; k <= slots.size(); ++k) {
-            const size_t b = (last_slot + k) % slots.size();
-            if (!slots[b]) continue;
-            last_slot = b;
-            turn(*slots[b]);
-            if (!slots[b]->going) slot_done(b);
-            if (warm) warm->end();   // (no pause while a slot decodes)
-            return true;
-        }
-        return false;
-    }
-    void stop_slot(int b) {
-        if (b < (int) slots.size() && slots[(size_t) b]) slots[(size_t) b]->stop = true;
+        if (slots.decoding()) loan.await_weights(*in);
+        in->take_slot_stops([this](int b) { slots.stop(b); });
+        Request* const r = slots.next();
+        if (r == nullptr) return false;
+        turn(*r);
+        if (!r->going) slot_done(*r);
+        if (warm) warm->end();   // (no pause while a slot decodes)
+        return true;
     }
 
-    void print_admitted(const Request& r, bool going) { serve_print("BADM %d %d\n", r.slot, going ? 1 : 0); }
     void print_done_line(const Request& r) {
         const Answered& a = r.answer->tally();
         print_done({r.produced, r.rq.ids.size(), r.prompt_ms, r.decode_ms, r.finish, a.kept, a.offered, r.reuse, 0, 0,
@@ -894,23 +880,21 @@ template <class E> struct SplitServe {
         if (cache) cache->shed();
         print_cache();
         print_done_line(*r);
-        print_admitted(*r, r->going);
+        print_admitted(r->slot, r->going);
         if (cache) cache->spare();
-        const auto b = (size_t) r->slot;
         r->admitted = true;
-        slots[b] = std::move(r);
-        if (!slots[b]->going) slot_ended(b);
+        const Request& in_slot = slots.put(std::move(r));
+        if (!in_slot.going) slot_ended(in_slot.slot);
     }
-    void slot_done(size_t b) {
-        const Request& r = *slots[b];
+    void slot_done(const Request& r) {
         const Answered& a = r.answer->tally();
-        serve_print("BDONE %d %lld %s %.1f %lld %lld\n", r.slot, r.produced, r.finish, r.decode_ms, a.kept, a.offered);
-        slot_ended(b);
+        print_slot_done(r.slot, r.produced, r.finish, r.decode_ms, a.kept, a.offered);
+        slot_ended(r.slot);
     }
     /// The slot is free, its session's conversation the cache's.  Beside a prompt's read, whose checkpoints may still
     /// be on their way into the cache's buffers, those wait for that request's end.
-    void slot_ended(size_t b) {
-        const std::unique_ptr<Request> r = std::move(slots[b]);
+    void slot_ended(int b) {
+        const std::unique_ptr<Request> r = slots.take(b);
         log_request(*r, "; slot " + std::to_string(r->slot) + ", session " + std::to_string(r->session));
         rest();
         if (!cache) return;
@@ -936,14 +920,11 @@ template <class E> struct SplitServe {
     }
 
     int run() {
-        const bool batch = slots.size() > 1;
         if (cache) cache->warm = warm;
-        std::string words;   // (the server's batch slots': the tokens an answer ends with, a turn's first)
-        if (batch) {
-            serve_print("INFO %s=%zu %s=%d %s=1\n", proto::kInfoSlots, slots.size(), proto::kInfoSlotCache,
-                        cache ? 1 : 0, proto::kInfoSlotTurns);
-            for (const int32_t id : e.m->end_ids) words += (words.empty() ? " eos=" : ",") + std::to_string(id);
-            if (e.m->chat.on()) words += " turn=" + std::to_string(e.m->chat.starts.front());
+        std::string words;
+        if (slots.on()) {
+            print_turn_slots(slots.count(), cache != nullptr);
+            words = slot_words(e.m->end_ids, e.m->chat.on() ? e.m->chat.starts.front() : -1);
         }
         serve_print("READY %lld stop%s\n", (long long) (e.ctx - E::kWindow), words.c_str());
         print_cache();
@@ -954,9 +935,9 @@ template <class E> struct SplitServe {
         lines.lend = [this](const std::string& line) { loan.lend(line); };
         lines.unlend = [this] { loan.back(); };
         lines.idle = [this] { return cache && cache->write_ahead(); };
-        if (batch) {
+        if (slots.on()) {
             lines.turn = [this] { return slot_turn(); };
-            lines.stop = [this](int b) { stop_slot(b); };
+            lines.stop = [this](int b) { slots.stop(b); };
         }
         return serve_lines(input, lines);
     }

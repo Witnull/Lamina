@@ -1,0 +1,94 @@
+// include/lamina/program/batch_slots.hpp - the answers in an engine's batch slots that decode in turns, a window each:
+// the window the request alone would run, in its own session (every serve loop's with slots but the qwen35 path's,
+// whose slots share a pass).  CPU only.
+#pragma once
+
+#include "lamina/program/serve_io.hpp"
+#include "lamina/program/serve_protocol.hpp"
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace lamina::program {
+
+/// `Request`, a serve loop's: `slot` and `session` (its place), `stop` (set by a BSTOP)
+template <class Request> class TurnSlots {
+public:
+    /// `n` slots, a session each (1: GEN alone, no slot named)
+    explicit TurnSlots(int n) : at_((size_t) std::max(1, n)) {}
+    int count() const { return (int) at_.size(); }
+    /// The engine takes BGEN
+    bool on() const { return at_.size() > 1; }
+    bool free(int slot) const { return slot >= 0 && slot < count() && at_[(size_t) slot] == nullptr; }
+    /// An answer decodes in a slot
+    bool decoding() const {
+        return std::any_of(at_.begin(), at_.end(), [](const auto& r) { return r != nullptr; });
+    }
+    /// The sessions the slots decode in (bit s: session s)
+    uint64_t sessions() const {
+        uint64_t busy = 0;
+        for (const auto& r : at_)
+            if (r) busy |= (uint64_t) 1 << r->session;
+        return busy;
+    }
+    /// `r` into its slot, which is free
+    Request& put(std::unique_ptr<Request> r) {
+        std::unique_ptr<Request>& slot = at_[(size_t) r->slot];
+        slot = std::move(r);
+        return *slot;
+    }
+    /// The slot's answer out of it: the slot is free
+    std::unique_ptr<Request> take(int slot) { return std::move(at_[(size_t) slot]); }
+    /// The answer whose turn it is, the slots one after another (null: none decodes)
+    Request* next() {
+        for (size_t k = 1; k <= at_.size(); ++k) {
+            const size_t b = (last_ + k) % at_.size();
+            if (!at_[b]) continue;
+            last_ = b;
+            return at_[b].get();
+        }
+        return nullptr;
+    }
+    /// BSTOP: the slot's answer ends at its next window
+    void stop(int slot) {
+        if (slot >= 0 && slot < count() && at_[(size_t) slot]) at_[(size_t) slot]->stop = true;
+    }
+
+private:
+    std::vector<std::unique_ptr<Request>> at_;
+    size_t last_ = 0;   // the one that decoded last
+};
+
+/// The slots' INFO line, before READY: their number, whether the conversation cache spans their sessions
+inline void print_turn_slots(int slots, bool cache) {
+    serve_print("%.*s %s=%d %s=%d %s=1\n", (int) proto::kInfo.size(), proto::kInfo.data(), proto::kInfoSlots, slots,
+                proto::kInfoSlotCache, cache ? 1 : 0, proto::kInfoSlotTurns);
+}
+/// READY's words of an engine with slots: the tokens an answer ends with, a turn's first (-1: none)
+inline std::string slot_words(const std::vector<int32_t>& ends, int32_t turn) {
+    std::string words;
+    for (const int32_t id : ends) words += (words.empty() ? " eos=" : ",") + std::to_string(id);
+    if (turn >= 0) words += " turn=" + std::to_string(turn);
+    return words;
+}
+/// An answer's token: a slot's (`slot` >= 0) or the control lines'
+inline void print_token(int slot, int32_t t) {
+    if (slot >= 0) serve_print("BT %d %d\n", slot, t);
+    else serve_print("T %d\n", t);
+}
+/// Whether a BGEN's answer goes on in its slot (false: it ended before)
+inline void print_admitted(int slot, bool going) { serve_print("BADM %d %d\n", slot, going ? 1 : 0); }
+/// The end of a slot's answer
+inline void print_slot_done(int slot, long long produced, const char* finish, double ms, long long kept,
+                            long long offered) {
+    serve_print("BDONE %d %lld %s %.1f %lld %lld\n", slot, produced, finish, ms, kept, offered);
+}
+/// The refusal of a request that finds every session decoding
+inline void print_sessions_busy() { serve_print("ERR every session is busy (batch slots decoding)\n"); }
+
+}   // namespace lamina::program

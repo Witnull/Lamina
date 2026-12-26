@@ -1,13 +1,16 @@
 // tests/core/serve_input_test.cpp - the serve loop's input (program/serve_io.hpp, ServeInput): a STOP read while a
 // request's line waits in the queue is that request's at its start; one read before the line, between requests, is
 // stale; a line taken out of turn changes neither. The batch slots' lines: a request line's start, BSTOPs out of
-// turn, the slots' windows between the lines and after the input's end, a loop without idle steps. CPU only.
+// turn, the slots' windows between the lines and after the input's end, a loop without idle steps; the slots' answers
+// in turn (program/batch_slots.hpp). CPU only.
+#include "lamina/program/batch_slots.hpp"
 #include "lamina/program/serve_io.hpp"
 
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -141,6 +144,31 @@ int main() {
         };
         check(lamina::program::serve_lines(in, lines) == 0 && ran[0] == 5 && ran[1] == 1,
               "slot 0 decodes to its end past the input's, slot 1 until its BSTOP");
+    }
+    {   // the slots' answers in turn, their sessions, a slot freed and taken again
+        struct Answer {
+            int slot = 0, session = 0;
+            bool stop = false;
+        };
+        lamina::program::TurnSlots<Answer> slots(3);
+        check(slots.on() && !lamina::program::TurnSlots<Answer>(1).on(), "one slot alone takes no BGEN");
+        check(!slots.decoding() && slots.next() == nullptr && slots.sessions() == 0, "no answer: no turn");
+        const auto put = [&](int slot, int session) {
+            return slots.put(std::make_unique<Answer>(Answer{slot, session})).slot;
+        };
+        put(0, 2);
+        put(2, 0);
+        check(slots.sessions() == 0b101 && slots.free(1) && !slots.free(0) && !slots.free(3) && !slots.free(-1),
+              "the sessions that decode; a slot past the last is not free");
+        const int first = slots.next()->slot, second = slots.next()->slot, third = slots.next()->slot;
+        check(first == 2 && second == 0 && third == 2, "the turns pass over the empty slot");
+        put(1, 1);
+        const int fourth = slots.next()->slot, fifth = slots.next()->slot;
+        check(fourth == 0 && fifth == 1, "an answer that joins has its turn in the slots' order");
+        slots.stop(1);
+        slots.stop(7);
+        const std::unique_ptr<Answer> done = slots.take(1);
+        check(done->stop && slots.free(1) && slots.sessions() == 0b101, "a BSTOP reaches its slot; taken, it is free");
     }
     {   // a loop without idle steps, at an input that ends while it waits
         Script script;
