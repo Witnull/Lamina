@@ -79,6 +79,7 @@ END_TEXTS = {"gpt2": ("<|endoftext|>", "<|im_end|>"), "gemma4": ("<eos>", "<turn
 SPACE_MARK = "▁"
 LINES_PATTERN = r"[^\n]+|\n+"
 TYPE_BYTE = 6
+TYPE_LITERALS = (3, 4)   # CONTROL, USER_DEFINED: a token's text as written
 
 
 class Tokenizer:
@@ -129,7 +130,7 @@ class Tokenizer:
         self.special_tokens: dict[str, int] = {}
         if token_types:
             for i, ty in enumerate(token_types):
-                if ty in (3, 4):
+                if ty in TYPE_LITERALS:
                     self.special_tokens[tokens[i]] = i
         always = [t for t, i in self.special_tokens.items() if token_types and token_types[i] == 4]
         self.control_tokens = [t for t, i in self.special_tokens.items() if token_types and token_types[i] == 3]
@@ -356,6 +357,8 @@ class Tokenizer:
                 raise IndexError("token id %d is outside the vocabulary (%d)" % (i, len(self.tokens)))
             if self.chars:
                 return cache.setdefault(i, self._chars_bytes(i))
+            if self.token_types and self.token_types[i] in TYPE_LITERALS:
+                return cache.setdefault(i, self.tokens[i].encode("utf-8"))
             raw = bytearray()
             for ch in self.tokens[i]:
                 v = UNICODE_TO_BYTE.get(ch)
@@ -371,7 +374,7 @@ class Tokenizer:
         ty = self.token_types[i] if self.token_types else 1
         if ty == TYPE_BYTE:
             return bytes([int(text[3:5], 16)])
-        return (text if ty in (3, 4) else text.replace(SPACE_MARK, " ")).encode("utf-8")
+        return (text if ty in TYPE_LITERALS else text.replace(SPACE_MARK, " ")).encode("utf-8")
 
     def decode(self, ids: list[int], errors: str = "replace") -> str:
         return b"".join(self.token_bytes(i) for i in ids).decode("utf-8", errors=errors)

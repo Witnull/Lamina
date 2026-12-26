@@ -243,6 +243,14 @@ class ByteCache(unittest.TestCase):
                     t.token_bytes(i)
             self.assertEqual(t.token_bytes(65), b"A")
 
+    def test_a_literal_is_its_text(self):
+        # Hy4's `<｜...｜>` and a space are outside the byte alphabet, and an `é` in it would be the byte E9
+        literals = ["<｜hy｜>", "<a b>", "<é>"]
+        t = ST.Tokenizer([ST.BYTE_TO_UNICODE[b] for b in range(256)] + literals, [], [1] * 256 + [3, 4, 4])
+        for i, text in enumerate(literals, 256):
+            self.assertEqual(t.token_bytes(i), text.encode("utf-8"))
+            self.assertEqual(t.decode(t.encode(text, parse_special=True), errors="strict"), text)
+
     def test_instances_with_different_vocabularies_stay_independent(self):
         tokens = [ST.BYTE_TO_UNICODE[b] for b in range(256)]
         a, b = ST.Tokenizer(tokens, []), ST.Tokenizer(tokens[::-1], [])

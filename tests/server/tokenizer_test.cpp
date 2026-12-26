@@ -95,18 +95,30 @@ int main() {
     const int32_t ab = 256, abc = 257, a = 'a', c = 'c', d = 'd', space = ' ';
     tokens.push_back("ab");
     tokens.push_back("abc");
+    // a literal is its text as written: Hy4's <U+FF5C> is outside the alphabet, an e with an acute the byte E9 in it
+    std::vector<int32_t> types(tokens.size(), 1);
+    const std::vector<std::string> literals = {"<\xEF\xBD\x9Chy\xEF\xBD\x9C>", "<\xC3\xA9>"};
+    for (const std::string& t : literals) {
+        tokens.push_back(t);
+        types.push_back(3);
+    }
     const std::filesystem::path dir = std::filesystem::temp_directory_path();
     for (const char* name : {"inkling2", "qwen4", "qwen35"}) {
         const std::string pre = name;
         const std::filesystem::path path = dir / ("lamina_tokenizer_test_" + pre + ".gguf");
         fixture::write(path,
                        {fixture::str("tokenizer.ggml.model", "gpt2"), fixture::str("tokenizer.ggml.pre", pre),
-                        fixture::strs("tokenizer.ggml.tokens", tokens),
+                        fixture::strs("tokenizer.ggml.tokens", tokens), i32s("tokenizer.ggml.token_type", types),
                         fixture::strs("tokenizer.ggml.merges", {"a b"})},
                        {});
         const auto tok = lamina::Tokenizer::from_gguf(path.string());
         std::filesystem::remove(path);
         const bool whole = pre != "qwen35";
+        for (size_t i = 0; i < literals.size(); ++i)
+            if (tok->token_bytes(abc + 1 + (int32_t) i) != literals[i]) {
+                std::printf("%s: the literal %zu is not its text\n", pre.c_str(), i);
+                ++failures;
+            }
         expect(pre + " \"ab\"", tok->encode("ab"), {ab});
         expect(pre + " \"abc\"", tok->encode("abc"), whole ? std::vector<int32_t>{abc} : std::vector<int32_t>{ab, c});
         expect(pre + " \"abc\" again", tok->encode("abc"),

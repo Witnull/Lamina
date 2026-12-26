@@ -186,14 +186,11 @@ std::unique_ptr<Tokenizer> Tokenizer::from_gguf(const std::string& path) {
     std::string raw;
     for (size_t i = 0; i < n_tok; ++i) {
         if (literal(types[i])) t->add_literal((int32_t) i, texts[i], types[i]);
-        // a literal's text is in the byte alphabet as well (ASCII), so its bytes come the same way
         const bool decoded = alphabet_to_bytes(texts[i], raw);
-        if (!decoded) {
-            if (literal(types[i])) raw = texts[i];
-            else raw.clear();   // not decodable: such a token decodes to nothing (none in these vocabularies)
-        }
+        if (literal(types[i])) raw = texts[i];
+        else if (!decoded) raw.clear();   // such a token decodes to nothing (none in these vocabularies)
         t->bytes_[i] = raw;
-        if (whole_pieces && decoded && !raw.empty()) t->whole_.emplace(t->bytes_[i], (int32_t) i);
+        if (whole_pieces && decoded && !raw.empty()) t->whole_.emplace(t->bytes_[i], (int32_t) i);   // (a view)
     }
     t->index_literals();
 
