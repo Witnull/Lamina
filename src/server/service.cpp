@@ -1227,8 +1227,7 @@ json Service::metrics(bool all_requests) {
             std::lock_guard<std::mutex> lk(status_mu);
             running = live_reqs_.size();
         }
-        // #465: the requests running together, slot by slot; the ones not in a slot run alone on the solo path or
-        // wait their turn
+        // #465: the requests running together, slot by slot; the ones not in a slot wait their turn
         json slots = engine->slots_view();
         if (!slots.is_array()) slots = json::array();
         const size_t in_slots = (size_t) std::count_if(slots.begin(), slots.end(),

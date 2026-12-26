@@ -917,7 +917,7 @@ struct Serve {
     }
 
     int run() {
-        if (slots.on()) lamina::program::print_turn_slots(slots.count(), cache != nullptr);
+        if (slots.on()) lamina::program::print_slots(slots.count());
         for (size_t a = 0; a < E.m->loras.size(); ++a) {   // the adapters, for the server's /lora-adapters
             const LoraAdapter& ad = E.m->loras[a];
             serve_print("ADAPTER {\"id\":%zu,\"path\":\"%s\",\"scale\":%.9g,\"alpha\":%.9g,\"rank\":%d,\"pairs\":%d,"

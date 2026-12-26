@@ -1,13 +1,10 @@
 // src/server/engine_batch.cpp - --batch: several requests at once in the engine's batch slots
 // (LaminaEngine::generate_batched and its helpers).
 //
-// Alone (no slot busy, nobody waiting) a request takes the solo path (GEN, with MTP drafts: the fastest stream); when
-// another arrives meanwhile it is STOPped and continues in a slot (BGEN with its prompt and what it generated: the
-// engine reuses that prefix). Slots that decode in turns (INFO slot_turns) draft as the solo path does: every request
-// takes one. BGEN admits a request into a free slot, whose own BT lines follow until BDONE. The
-// control lines (prompt reading, admission) are one request's at a time, and a free slot one request's: each is a line
-// in the order the requests came (fifo.hpp). A consumer that stops early leaves the engine in step: a solo request is
-// STOPped and read to its DONE, an admission to its BADM, a slot is BSTOPped and freed at its BDONE.
+// BGEN admits a request into a free slot, whose own BT lines follow until BDONE: a request alone takes one too, where
+// it decodes as without slots. The control lines (prompt reading, admission) are one request's at a time, and a free
+// slot one request's: each is a line in the order the requests came (fifo.hpp). A consumer that stops early leaves the
+// engine in step: an admission is read to its BADM, a slot is BSTOPped and freed at its BDONE.
 #include "engine.hpp"
 
 #include "lamina/program/serve_protocol.hpp"
@@ -30,8 +27,6 @@ using Clock = std::chrono::steady_clock;
 
 double wall() { return std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count(); }
 
-constexpr int kSoloAgainMax = 2;   // how often a request left alone in a slot goes back to solo
-constexpr int64_t kSoloAgainMinLeft = 32;
 constexpr int kBgenRefusalsMax = 6;   // #1994: tries of other slots after the engine refused a BGEN
 constexpr double kSlotParkS = 2.0;
 constexpr double kOrphanSlotS = 3.0;                          // #1603: a busy flag nobody owns this long is a leak
@@ -71,29 +66,15 @@ std::string join_ids(const std::vector<int32_t>& v) {
     return out;
 }
 
-/// #1869: a request that decoded in a slot and went back to the solo path ends with the solo DONE, which replaces the
-/// figures: the slot leg's decode time, tokens and prompt figures are kept to add to it
-struct Carry {
-    bool any = false;
-    double decode_ms = 0;
-    int64_t generated = 0;
-    std::optional<double> prompt_ms;      ///< the first leg's
-    std::optional<int64_t> prompt_read;   ///< the first leg's that had one
-};
-
-void carry_leg(Carry& carry, const DoneFigures& leg) {
-    carry.any = true;
-    carry.decode_ms += leg.decode_ms.value_or(0.0);
-    carry.generated += leg.generated.value_or(0);
-    if (!carry.prompt_ms) carry.prompt_ms = leg.prompt_ms.value_or(0.0);
-    if (leg.prompt_read && !carry.prompt_read) carry.prompt_read = leg.prompt_read;
+/// a BADM line's answer: the request is in its slot
+bool admitted(const std::string& line) {
+    const std::vector<std::string> f = split_ws(line);
+    return f.size() > proto::kBadmAdmitted && f[proto::kBadmAdmitted] == "1";
 }
 
-void add_carry(const Carry& carry, DoneFigures& last) {
-    last.decode_ms = last.decode_ms.value_or(0.0) + carry.decode_ms;
-    last.generated = last.generated.value_or(0) + carry.generated;
-    last.prompt_ms = std::max(last.prompt_ms.value_or(0.0), carry.prompt_ms.value_or(0.0));
-    if (carry.prompt_read) last.prompt_read = carry.prompt_read;
+/// a BDONE's finish
+bool ended(const std::vector<std::string>& f, std::string_view finish) {
+    return f.size() > proto::kBdoneFinish && f[proto::kBdoneFinish] == finish;
 }
 
 }   // namespace
@@ -106,12 +87,11 @@ void LaminaEngine::count_done() {
 DoneFigures LaminaEngine::last_figures() const { return batch_ ? tl_last : last; }
 uint64_t LaminaEngine::done_count() const { return batch_ ? tl_dones : dones.load(); }
 
-void LaminaEngine::start_batch(int n, bool turns) {
+void LaminaEngine::start_batch(int n) {
     // the count with the slots' state, under slot_mu_: a request waiting for a slot claims from the new run's state,
     // never half of it, and the slots' view reads the slots of the count it reads
     std::lock_guard<std::mutex> lk(slot_mu_);
     batch_ = n;
-    slot_turns_ = n > 0 && turns;
     if (!n) return;
     slot_order_.clear();
     for (int b = 0; b < batch_; ++b) slot_order_.push_back(b);
@@ -242,11 +222,10 @@ bool LaminaEngine::take_control(Cancel& cancel, size_t plen, Hold& ctl, bool re_
     return true;
 }
 
-void LaminaEngine::control(Cancel& cancel, const std::function<void(int32_t)>& on_token,
-                           const std::function<bool()>& stop_when, const std::function<void()>& on_quiet,
-                           const std::function<void()>& beat) {
-    // the control lines of the request on them (GEN / BGEN) up to its DONE (solo) or BADM (an admission); `stop_when`
-    // true sends STOP once; `on_quiet` whenever the engine has been quiet for half a second
+bool LaminaEngine::control(Cancel& cancel, const std::function<void(int32_t)>& on_token,
+                           const std::function<void()>& on_quiet, const std::function<void()>& beat) {
+    // the control lines of the request on them (BGEN) up to its BADM: whether its slot goes on; `on_quiet` whenever the
+    // engine has been quiet for half a second
     bool stopped = false;
     double beat_at = mono();
     for (;;) {
@@ -258,7 +237,7 @@ void LaminaEngine::control(Cancel& cancel, const std::function<void(int32_t)>& o
                 send("STOP");
                 stopped = true;
             }
-            if (on_quiet) on_quiet();
+            on_quiet();
             if (mono() - beat_at >= kBeatS) {
                 beat_at = mono();
                 beat();
@@ -272,7 +251,7 @@ void LaminaEngine::control(Cancel& cancel, const std::function<void(int32_t)>& o
         }
         if (proto::has_fields(line, proto::kToken)) {
             on_token((int32_t) std::atoi(line.c_str() + proto::kToken.size() + 1));
-            if (!stopped && (cancel.is_set() || (stop_when && stop_when()))) {
+            if (!stopped && cancel.is_set()) {
                 send("STOP");
                 stopped = true;
             }
@@ -287,9 +266,7 @@ void LaminaEngine::control(Cancel& cancel, const std::function<void(int32_t)>& o
             parse_done(line);
             last_done_ = line;
         } else if (proto::has_fields(line, proto::kBAdmit)) {
-            const std::vector<std::string> f = split_ws(line);
-            ctl_result_ = f.size() > proto::kBadmAdmitted && f[proto::kBadmAdmitted] == "1";
-            return;
+            return admitted(line);
         } else if (proto::has_fields(line, proto::kCache)) {   // the prompt cache's state: the Monitor's Conversation
                                                                // cache card
             cache_line(line);
@@ -299,10 +276,6 @@ void LaminaEngine::control(Cancel& cancel, const std::function<void(int32_t)>& o
         } else {
             note_line(line);
         }
-        if (proto::is_line(line, proto::kDone) && ctl_solo_) {
-            ctl_result_ = false;
-            return;
-        }
     }
 }
 
@@ -311,22 +284,22 @@ std::string LaminaEngine::done_finish() const {
     return f.size() > proto::kDoneFinish ? f[proto::kDoneFinish] : "";
 }
 
-std::string LaminaEngine::drain_control(std::string_view until, int born, double timeout_s) {
-    // after a consumer left early: the control lines up to the next `until` line, so the next request does not read
-    // this one's leftovers; "" when the engine ended (or is another one: #1012) or never answered
+bool LaminaEngine::drain_admission(int born, double timeout_s) {
+    // after a consumer left early: the control lines up to the BADM, so the next request does not read this one's
+    // leftovers: whether the slot goes on (false too when the engine ended, is another one - #1012 - or never answered)
     const double end = mono() + timeout_s;
     while (mono() < end) {
-        if (gen_ != born || !alive()) return "";
+        if (gen_ != born || !alive()) return false;
         std::string line;
         const int got = ctl_lines_->pop(line, std::max(kPopFloorS, std::min(kPopSliceS, end - mono())));
         if (got == 0) continue;
-        if (got < 0) return "";
+        if (got < 0 || proto::is_line(line, proto::kErr)) return false;
         if (proto::is_line(line, proto::kDone)) parse_done(line);
         if (proto::has_fields(line, proto::kCache))
             cache_line(line);   // the card keeps the state a left-early request left
-        if (proto::is_line(line, until) || proto::is_line(line, proto::kErr)) return line;
+        if (proto::has_fields(line, proto::kBAdmit)) return admitted(line);
     }
-    return "";
+    return false;
 }
 
 void LaminaEngine::apply_bdone(const std::vector<std::string>& f) {
@@ -343,8 +316,8 @@ void LaminaEngine::apply_bdone(const std::vector<std::string>& f) {
 }
 
 std::string LaminaEngine::bdone_after_eos(int slot, double wait_s) {
-    // #1869: a slot whose consumer left at the stop token has its BDONE right behind it: read here, so the figures are
-    // the slot leg's; "" when it does not come in wait_s (the background wait takes over)
+    // #1869: a slot whose consumer left at the stop token has its BDONE right behind it: read here, for the request's
+    // figures; "" when it does not come in wait_s (the background wait takes over)
     if (slot >= (int) slot_q_.size()) return "";
     const double end = mono() + wait_s;
     while (mono() < end) {
@@ -390,8 +363,7 @@ void LaminaEngine::release_slot_when_done(int slot, std::optional<std::vector<in
             }
             if (proto::has_fields(line, proto::kBDone)) {
                 const std::vector<std::string> f = split_ws(line);
-                if (f.size() > proto::kBdoneFinish && f[proto::kBdoneFinish] == proto::kFinishNonfinite)
-                    tail.clear();   // #879: the engine dropped the slot's state
+                if (ended(f, proto::kFinishNonfinite)) tail.clear();   // #879: the engine dropped the slot's state
                 break;
             }
         }
@@ -544,37 +516,20 @@ void LaminaEngine::free_slot(int b) {
     slot_cv_.notify_all();
 }
 
-bool LaminaEngine::may_go_solo(int64_t left, int times, const std::string& embeddings) {
-    // a request decoding in a slot that is alone now goes back to the solo path with its MTP drafts (the engine
-    // continues it from the slot's sessions: INFO slot_cache=1); LAMINA_PARALLEL_SOLO=0 keeps it in the slot
-    const char* off = std::getenv("LAMINA_PARALLEL_SOLO");
-    if (slot_turns() || !embeddings.empty() || times >= kSoloAgainMax || left < kSoloAgainMinLeft ||
-        !truthy(jget(info(), proto::kInfoSlotCache)) || (off != nullptr && std::string(off) == "0"))
-        return false;
-    std::lock_guard<std::mutex> lk(slot_mu_);
-    return std::count(slot_busy_->begin(), slot_busy_->end(), true) == 1 && ctl_.depth() + slots_.depth() == 0;
-}
-
-/// One request through the batch slots: its state, and its steps - the solo leg while it is alone (GEN), a free slot
-/// claimed, its admission (BGEN), the slot's tokens up to its BDONE, and the cleanup that keeps the engine and this
-/// server in step when it ends early. The engine's state it reads and changes is its LaminaEngine's (`eng`).
+/// One request through the batch slots: its state, and its steps - a free slot claimed, its admission (BGEN), the
+/// slot's tokens up to its BDONE, and the cleanup that keeps the engine and this server in step when it ends early. The
+/// engine's state it reads and changes is its LaminaEngine's (`eng`).
 class LaminaEngine::BatchRequest {
 public:
     BatchRequest(LaminaEngine& e, const std::vector<int32_t>& ids_, int64_t max_new_, const json& sampling,
                  Cancel& cancel_, const std::string& embeddings_, const std::function<bool(int32_t)>& on_token_,
                  const std::function<bool()>& on_beat_)
         : eng(e), ids(ids_), max_new(max_new_), cancel(cancel_), embeddings(embeddings_), on_token(on_token_),
-          on_beat(on_beat_), born(e.gen_), keys(sampling_keys(sampling)), prompt(ids_), left(max_new_) {}
+          on_beat(on_beat_), born(e.gen_), keys(sampling_keys(sampling)) {}
     void run();
 
 private:
-    enum class Phase {
-        kNone,
-        kSolo,
-        kAdmit,
-        kSlot
-    };   // solo -> (admit -> slot); none once the engine has finished
-         // with this request
+    enum class Phase { kNone, kAdmit, kSlot };   // (none: before the engine has this request, and after)
     LaminaEngine& eng;
     const std::vector<int32_t>& ids;
     const int64_t max_new;
@@ -584,31 +539,25 @@ private:
     const std::function<bool()>& on_beat;
     int born;
     const std::string keys;
-    std::vector<int32_t> out, prompt;
-    int64_t left;
-    std::optional<int64_t> reused0;   // the first read's reused tokens (a continued
-                                      // leg's count includes this request's own output)
-    Carry carry;                      // #1869: the legs that ended in a hand-back to the solo path
-    Hold ctl;                         // the control lines, while this request has them
+    std::vector<int32_t> out;
+    Hold ctl;   // the control lines, while this request has them
     std::optional<int> slot;
     int slot_run = 0;           // the engine run the slot is of (a restart's slots are new ones)
     bool slot_rejoin = false;   // it waited for a slot before: it comes back
-    std::optional<size_t> gen0;
     Phase phase = Phase::kNone;
-    bool stop_sent = false, cont = false;
-    int solo_again = 0, refused = 0;
+    bool stop_sent = false;
+    int refused = 0;
     json* live = nullptr;   // the slot's record (slot_live_) while this request has one
 
     void beat();
     void emit(int32_t t);
-    void mark_sent();
     void check_deadline();
+    std::vector<int32_t> held() const;
     void cleanup();
     void body();
-    bool solo_leg();     // false: the request has ended
     bool claim_slot();   // false: it was cancelled while it waited
     bool admit();        // false: the engine refused the slot (parked), another one is tried
-    bool decode();       // true: alone now, it goes back to the solo path
+    void decode();
 };
 
 void LaminaEngine::BatchRequest::beat() {
@@ -620,13 +569,16 @@ void LaminaEngine::BatchRequest::emit(int32_t t) {
     if (!on_token(t)) throw ConsumerLeft();
 }
 
-void LaminaEngine::BatchRequest::mark_sent() {
-    cancel.queue_deadline.reset();
-    if (cancel.queue_started) cancel.queue_started();
-}
-
 void LaminaEngine::BatchRequest::check_deadline() {
     if (cancel.queue_deadline && mono() >= *cancel.queue_deadline) throw QueueWaitExpired();
+}
+
+/// What its slot's session holds at its end: the prompt and every token fed (all but the last one)
+std::vector<int32_t> LaminaEngine::BatchRequest::held() const {
+    if (out.empty()) return {};
+    std::vector<int32_t> h = ids;
+    h.insert(h.end(), out.begin(), out.end() - 1);
+    return h;
 }
 
 void LaminaEngine::BatchRequest::cleanup() {
@@ -635,22 +587,10 @@ void LaminaEngine::BatchRequest::cleanup() {
         std::lock_guard<std::mutex> lk(eng.slot_mu_);
         if (slot && slot_run != eng.gen_) slot.reset();   // #1012: its slot ended with the engine run it was of
     }
-    try {
-        if ((phase == Phase::kSolo || phase == Phase::kAdmit) && (eng.gen_ != born || !eng.alive()))
-            phase = Phase::kNone;   // #1012: gone
-        if ((phase == Phase::kSolo || phase == Phase::kAdmit) && eng.ctl_erred_)
-            phase = Phase::kNone;   // #1059: no DONE follows an ERR
-        if (phase == Phase::kSolo) {
-            eng.send("STOP");
-            eng.drain_control(proto::kDone, born);
-        } else if (phase == Phase::kAdmit) {
-            const std::string line = eng.drain_control(proto::kBAdmit, born);
-            const std::vector<std::string> f = split_ws(line);
-            if (proto::has_fields(line, proto::kBAdmit) && f.size() > proto::kBadmAdmitted &&
-                f[proto::kBadmAdmitted] == "1")
-                phase = Phase::kSlot;
-        }
-    } catch (const EngineDied&) {}
+    if (phase == Phase::kAdmit) {   // (#1012: the engine is gone; #1059: no DONE follows an ERR)
+        const bool answers = eng.gen_ == born && eng.alive() && !eng.ctl_erred_;
+        phase = answers && eng.drain_admission(born) ? Phase::kSlot : Phase::kNone;
+    }
     bool bdone_in = false;
     if (phase == Phase::kSlot && slot && !out.empty() && eng.end_ids_.count(out.back()) && eng.gen_ == born) {
         const std::string bd = eng.bdone_after_eos(*slot);   // (#1869) the slot's figures, not the admission's
@@ -659,94 +599,35 @@ void LaminaEngine::BatchRequest::cleanup() {
             bdone_in = true;
         }
     }
-    if (reused0) tl_last.reused = reused0;
-    if (carry.any) add_carry(carry, tl_last);
     ctl.release();
-    if (slot) {
-        std::optional<std::vector<int32_t>> stream;
-        if (gen0 && out.size() > *gen0) {
-            std::vector<int32_t> s = prompt;
-            s.insert(s.end(), out.begin() + (ptrdiff_t) *gen0, out.end());
-            stream = std::move(s);
-        }
-        {
-            std::lock_guard<std::mutex> lk(eng.slot_mu_);
-            eng.slot_live_[(size_t) *slot] = nullptr;
-            eng.slot_used_[(size_t) *slot] = wall();
-        }
-        if (phase == Phase::kSlot && bdone_in) {
-            {
-                std::lock_guard<std::mutex> lk(eng.slot_mu_);   // as the BDONE wait leaves it
-                (*eng.slot_held_)[(size_t) *slot] = stream && !stream->empty()
-                                                        ? std::vector<int32_t>(stream->begin(), stream->end() - 1)
-                                                        : std::vector<int32_t>{};
-            }
-            eng.free_slot(*slot);
-        } else if (phase == Phase::kSlot) {
-            {
-                std::lock_guard<std::mutex> lk(eng.slot_mu_);
-                (*eng.slot_held_)[(size_t) *slot].clear();
-                eng.slot_claims_.erase(*slot);   // the BDONE wait owns it now
-            }
-            eng.release_slot_when_done(*slot, stream);
-        } else {
-            eng.free_slot(*slot);
+    if (!slot) return;
+    {
+        std::lock_guard<std::mutex> lk(eng.slot_mu_);
+        eng.slot_live_[(size_t) *slot] = nullptr;
+        eng.slot_used_[(size_t) *slot] = wall();
+        if (phase == Phase::kSlot) {   // as the BDONE leaves it, here or in the background
+            (*eng.slot_held_)[(size_t) *slot] = bdone_in ? held() : std::vector<int32_t>{};
+            if (!bdone_in) eng.slot_claims_.erase(*slot);   // the BDONE wait owns it now
         }
     }
+    if (phase != Phase::kSlot || bdone_in) {
+        eng.free_slot(*slot);
+        return;
+    }
+    std::optional<std::vector<int32_t>> stream;
+    if (!out.empty()) {
+        stream = ids;
+        stream->insert(stream->end(), out.begin(), out.end());
+    }
+    eng.release_slot_when_done(*slot, std::move(stream));
 }
 
 void LaminaEngine::BatchRequest::body() {
-    for (;;) {   // a request in a slot that is left alone goes back to the solo path
-        if (!ctl) {
-            if (!eng.take_control(cancel, prompt.size(), ctl, true, on_beat)) return;
-            born = eng.gen_;
-        }
-        bool alone;
-        {
-            std::lock_guard<std::mutex> lk(eng.slot_mu_);
-            alone = std::none_of(eng.slot_busy_->begin(), eng.slot_busy_->end(), [](bool b) { return b; }) &&
-                    eng.ctl_.depth() + eng.slots_.depth() == 0;
-        }
-        if (alone && left > 1 && !eng.slot_turns() && !solo_leg()) return;
-        live = nullptr;
-        for (;;) {
-            if (!slot && !claim_slot()) return;
-            if (admit()) break;
-        }
-        ctl.release();
-        if (!cont) return;
-        if (!decode()) return;
-    }
-}
-
-bool LaminaEngine::BatchRequest::solo_leg() {
-    const std::string head = embeddings.empty() ? "GEN " + std::to_string(left) + keys
-                                                : "GENI " + std::to_string(left) + keys + " " + embeddings;
-    eng.last_done_.clear();   // (#879: this request's DONE decides below)
-    check_deadline();
-    eng.send(head + " " + join_ids(prompt));
-    mark_sent();
-    phase = Phase::kSolo;
-    eng.ctl_solo_ = true;
-    eng.ctl_result_.reset();
-    eng.ctl_erred_ = false;
-    auto others = [&] {
-        std::lock_guard<std::mutex> lk(eng.slot_mu_);
-        return eng.ctl_.depth() + eng.slots_.depth() > 0;
-    };
-    eng.control(cancel, [this](int32_t t) { emit(t); }, others, nullptr, [this] { beat(); });
-    phase = Phase::kNone;   // its DONE is read
-    if (eng.done_finish() == proto::kFinishNonfinite) throw EngineNonFinite();
-    const std::string finish = tl_last.finish;
-    left = max_new - (int64_t) out.size();
-    if (cancel.is_set() || left <= 0 || finish == proto::kFinishStop || finish == proto::kFinishLength ||
-        (!out.empty() && eng.end_ids_.count(out.back())))
-        return false;
-    if (!reused0) reused0 = tl_last.reused;
-    carry_leg(carry, tl_last);   // #1869: the slot's admission and BDONE replace these figures
-    prompt = ids;                // promoted: it continues in a batch slot from here
-    prompt.insert(prompt.end(), out.begin(), out.end());
-    return true;
+    do {
+        if (!claim_slot()) return;
+    } while (!admit());
+    ctl.release();
+    if (phase == Phase::kSlot) decode();
 }
 
 bool LaminaEngine::BatchRequest::claim_slot() {
@@ -754,13 +635,13 @@ bool LaminaEngine::BatchRequest::claim_slot() {
     // control lines are given back while it waits, for the others' prompt reads and admissions, and taken again for
     // the BGEN
     for (;;) {
-        const std::optional<SlotClaim> claim = eng.wait_for_slot(cancel, ctl, prompt, slot_rejoin, on_beat);
+        const std::optional<SlotClaim> claim = eng.wait_for_slot(cancel, ctl, ids, slot_rejoin, on_beat);
         slot_rejoin = true;
         if (!claim) return false;
         slot = claim->slot;
         slot_run = claim->run;
         if (!ctl) {
-            if (!eng.take_control(cancel, prompt.size(), ctl, true, on_beat)) return false;
+            if (!eng.take_control(cancel, ids.size(), ctl, true, on_beat)) return false;
             born = eng.gen_;
         }
         std::lock_guard<std::mutex> lk(eng.slot_mu_);
@@ -772,27 +653,26 @@ bool LaminaEngine::BatchRequest::claim_slot() {
 bool LaminaEngine::BatchRequest::admit() {
     eng.slot_q_[(size_t) *slot]->clear();
     const std::string head =
-        embeddings.empty() ? "BGEN " + std::to_string(*slot) + " " + std::to_string(left) + keys
-                           : "BGENI " + std::to_string(*slot) + " " + std::to_string(left) + keys + " " + embeddings;
+        embeddings.empty() ? "BGEN " + std::to_string(*slot) + " " + std::to_string(max_new) + keys
+                           : "BGENI " + std::to_string(*slot) + " " + std::to_string(max_new) + keys + " " + embeddings;
     check_deadline();
     {
         std::lock_guard<std::mutex> lk(eng.slot_mu_);
         eng.slot_live_[(size_t) *slot] = {{"slot", *slot},         {"request_id", cancel.request_id},
-                                          {"state", kSlotReading}, {"prompt_tokens", prompt.size()},
+                                          {"state", kSlotReading}, {"prompt_tokens", ids.size()},
                                           {"prompt_read", 0},      {"generated", 0},
                                           {"started", wall()},     {"first_token", nullptr}};
         live = &eng.slot_live_[(size_t) *slot];
     }
     eng.last_done_.clear();   // (#879: this admission's DONE decides below)
-    eng.send(head + " " + join_ids(prompt));
-    mark_sent();
+    eng.send(head + " " + join_ids(ids));
+    cancel.queue_deadline.reset();
+    if (cancel.queue_started) cancel.queue_started();
     {
         std::lock_guard<std::mutex> lk(eng.slot_mu_);
         (*eng.slot_held_)[(size_t) *slot].clear();   // the admission overwrites what the slot held
     }
     phase = Phase::kAdmit;
-    eng.ctl_solo_ = false;
-    eng.ctl_result_.reset();
     eng.ctl_erred_ = false;
     auto note_progress = [&] {   // the live prompt counter of the admission
         std::lock_guard<std::mutex> lk(eng.slot_mu_);
@@ -800,16 +680,17 @@ bool LaminaEngine::BatchRequest::admit() {
         if (read && live != nullptr && (*live)["state"] == kSlotReading) (*live)["prompt_read"] = read->first;
     };
     try {
-        eng.control(
-            cancel, [this](int32_t t) { emit(t); }, nullptr, note_progress,
+        const bool goes_on = eng.control(
+            cancel, [this](int32_t t) { emit(t); }, note_progress,
             [&] {
                 note_progress();
                 beat();
             });
+        phase = goes_on ? Phase::kSlot : Phase::kNone;
     } catch (const EngineError& e) {
         // #1994: the engine says the slot is not free (its view and ours differ for a moment): nothing was read, so
         // the slot is parked and another one tried - never a 400 for the conversation
-        if (!(eng.ctl_erred_ && starts_with(e.what(), "BGEN:") && left >= 1 && !cancel.is_set())) throw;
+        if (!(eng.ctl_erred_ && starts_with(e.what(), "BGEN:") && max_new >= 1 && !cancel.is_set())) throw;
         ++refused;
         log_line("parallel: the engine refused slot " + std::to_string(*slot) + " (" + e.what() +
                  "); trying another slot (" + std::to_string(refused) + "/" + std::to_string(kBgenRefusalsMax) +
@@ -828,13 +709,11 @@ bool LaminaEngine::BatchRequest::admit() {
         slot.reset();
         return false;
     }
-    cont = eng.ctl_result_.value_or(false);
-    phase = cont ? Phase::kSlot : Phase::kNone;
-    if (!cont && eng.done_finish() == proto::kFinishNonfinite) throw EngineNonFinite();
+    if (phase == Phase::kNone && eng.done_finish() == proto::kFinishNonfinite) throw EngineNonFinite();
     return true;
 }
 
-bool LaminaEngine::BatchRequest::decode() {
+void LaminaEngine::BatchRequest::decode() {
     {
         std::lock_guard<std::mutex> lk(eng.slot_mu_);
         if (live != nullptr) {
@@ -843,8 +722,6 @@ bool LaminaEngine::BatchRequest::decode() {
             (*live)["generated"] = out.size();
         }
     }
-    gen0 = out.empty() ? 0 : out.size() - 1;   // the admission's own token: the slot feeds it first
-    bool going_solo = false;
     for (;;) {
         std::string line;
         const int got = eng.slot_q_[(size_t) *slot]->pop(line, kBeatS);
@@ -877,58 +754,23 @@ bool LaminaEngine::BatchRequest::decode() {
                 continue;
             }
             emit(t);
-            if (!going_solo && !stop_sent && eng.may_go_solo(max_new - (int64_t) out.size(), solo_again, embeddings)) {
-                eng.send("BSTOP " + std::to_string(*slot));   // alone now: on with the drafts (below)
-                going_solo = true;
-            }
         } else if (proto::has_fields(line, proto::kBDone)) {
             phase = Phase::kNone;
             const std::vector<std::string> f = split_ws(line);
             eng.apply_bdone(f);
+            const bool dropped = ended(f, proto::kFinishNonfinite);
             {
-                // what the slot's sessions hold now: the prompt and every token fed (all but the last one)
                 std::lock_guard<std::mutex> lk(eng.slot_mu_);
-                std::vector<int32_t> h;
-                if (out.size() > *gen0) {
-                    h = prompt;
-                    h.insert(h.end(), out.begin() + (ptrdiff_t) *gen0, out.end() - 1);
-                }
-                (*eng.slot_held_)[(size_t) *slot] =
-                    f.size() > proto::kBdoneFinish && f[proto::kBdoneFinish] == proto::kFinishNonfinite
-                        ? std::vector<int32_t>{}
-                        : h;
+                (*eng.slot_held_)[(size_t) *slot] = dropped ? std::vector<int32_t>{} : held();
             }
-            if (f.size() > proto::kBdoneFinish && f[proto::kBdoneFinish] == proto::kFinishNonfinite)
-                throw EngineNonFinite();
-            if (going_solo && f.size() > proto::kBdoneFinish && f[proto::kBdoneFinish] == proto::kFinishCancel &&
-                !cancel.is_set() && (int64_t) out.size() < max_new &&
-                !(!out.empty() && eng.end_ids_.count(out.back()))) {
-                // the solo path continues it: the engine copies
-                // the slot's sessions back and decodes with drafts
-                carry_leg(carry, tl_last);   // #1869: the solo DONE replaces these figures
-                {
-                    std::lock_guard<std::mutex> lk(eng.slot_mu_);
-                    eng.slot_live_[(size_t) *slot] = nullptr;
-                    eng.slot_used_[(size_t) *slot] = wall();
-                }
-                live = nullptr;
-                eng.free_slot(*slot);
-                slot.reset();
-                gen0.reset();
-                if (!reused0) reused0 = tl_last.reused;
-                prompt = ids;
-                prompt.insert(prompt.end(), out.begin(), out.end());
-                left = max_new - (int64_t) out.size();
-                ++solo_again;
-                return true;
-            }
-            return false;
+            if (dropped) throw EngineNonFinite();
+            return;
         }
     }
 }
 
 void LaminaEngine::BatchRequest::run() {
-    if (!eng.take_control(cancel, prompt.size(), ctl, false, on_beat)) return;
+    if (!eng.take_control(cancel, ids.size(), ctl, false, on_beat)) return;
     born = eng.gen_;
     try {
         body();

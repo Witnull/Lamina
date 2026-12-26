@@ -871,7 +871,7 @@ template <class E> struct SplitServe {
         overlap_passes();
         std::string words;
         if (slots.on()) {
-            print_turn_slots(slots.count(), cache != nullptr);
+            print_slots(slots.count());
             words = slot_words(e.m->end_ids, e.m->chat.on() ? e.m->chat.starts.front() : -1);
         }
         serve_print("READY %lld stop%s\n", (long long) (e.ctx - E::kWindow), words.c_str());

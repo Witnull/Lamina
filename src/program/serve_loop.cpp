@@ -286,7 +286,7 @@ int ServeLoop::start() {
                     o.spec, o.spec, o.spec_lookup, (long long) (free_b >> 20), (long long) (xlay.total >> 20),
                     pool.workers(), rv.pcie_frac, o.spec_min_p, rv.second_gpu, (long long) o.cache.tail_role);
     }
-    if (slots.on()) print_turn_slots(slots.count(), pcache->enabled());
+    if (slots.on()) print_slots(slots.count());
     print_cache();
     // --ple-io ram: READY only once the table is in RAM.  While it loads, its 28.8 GB of reads compete with the
     // requests and the rows still come from the SSD: a first chat right after READY decoded at ~21 tok/s instead

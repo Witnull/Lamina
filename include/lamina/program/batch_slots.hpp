@@ -116,10 +116,9 @@ template <class Engine> int idle_session(const Engine& e, const std::vector<int3
     return best;
 }
 
-/// The slots' INFO line, before READY: their number, whether the conversation cache spans their sessions
-inline void print_turn_slots(int slots, bool cache) {
-    serve_print("%.*s %s=%d %s=%d %s=1\n", (int) proto::kInfo.size(), proto::kInfo.data(), proto::kInfoSlots, slots,
-                proto::kInfoSlotCache, cache ? 1 : 0, proto::kInfoSlotTurns);
+/// The slots' INFO line, before READY: their number
+inline void print_slots(int slots) {
+    serve_print("%.*s %s=%d\n", (int) proto::kInfo.size(), proto::kInfo.data(), proto::kInfoSlots, slots);
 }
 /// READY's words of an engine with slots: the tokens an answer ends with, a turn's first (-1: none)
 inline std::string slot_words(const std::vector<int32_t>& ends, int32_t turn) {

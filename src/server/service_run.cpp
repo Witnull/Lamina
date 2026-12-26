@@ -695,7 +695,7 @@ Service::Generation::Generation(Service& svc, const Prepared& p, const json& too
         sampling = std::move(merged);
     }
     // the file's never-sampled tokens, the client's bias first
-    if (!s.tok.suppress.empty() && (s.engine->batch() == 0 || s.engine->slot_turns())) {
+    if (!s.tok.suppress.empty()) {
         if (!sampling.is_object()) sampling = json::object();
         json& bias = sampling[LaminaEngine::kBiasKey];
         if (!bias.is_object()) bias = json::object();

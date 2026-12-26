@@ -936,7 +936,7 @@ struct Serve {
     int run() {
         overlap_passes();
         print_cache();
-        if (slots.on()) lamina::program::print_turn_slots(slots.count(), cache != nullptr);
+        if (slots.on()) lamina::program::print_slots(slots.count());
         const std::string words = slots.on() ? lamina::program::slot_words({eos}, -1) : std::string();
         serve_print("READY %lld stop%s\n", (long long) E.ctx, words.c_str());
         const lamina::program::ServeIo& io = lamina::program::serve_io();

@@ -168,8 +168,6 @@ public:
     virtual bool starting() const { return starting_.load(); }
     /// the requests that run at once (the engine's batch slots; 0: one at a time, behind the service's turn)
     virtual int batch() const { return batch_; }
-    /// whether those slots decode in turns, each as a request alone does (its drafts, its logit_bias)
-    virtual bool slot_turns() const { return slot_turns_; }
     /// the engine's own words on why it ended
     virtual std::string death_note() { return ""; }
     /// why no engine may start again in this process (a CUDA fault), else ""
@@ -231,7 +229,6 @@ protected:
     int32_t turn_id_ = -1;        // READY's turn=: a turn's first token, where the engine's turn checkpoint sits
     std::atomic<bool> starting_{false};
     int batch_ = 0;
-    bool slot_turns_ = false;
 
 private:
     mutable std::mutex progress_mu_;
@@ -331,22 +328,21 @@ private:
                           const std::string& embeddings, const std::function<bool(int32_t)>& on_token,
                           const std::function<bool()>& on_beat);
     /// after READY: the batch slots' state and their count (0: none), together; then, the engine alive, the line pump
-    void start_batch(int n, bool turns);
+    void start_batch(int n);
     void start_pump();
     void pump();
     /// LAMINA_ADMIT_SHORT_FIRST's order of the two lines (none: the arrival order alone)
     static FifoGate::Tier admit_tier();
-    void control(Cancel& cancel, const std::function<void(int32_t)>& on_token, const std::function<bool()>& stop_when,
-                 const std::function<void()>& on_quiet, const std::function<void()>& beat);
-    static constexpr double kDrainWaitS = 300.0;     ///< drain_control's wait for its line
+    bool control(Cancel& cancel, const std::function<void(int32_t)>& on_token, const std::function<void()>& on_quiet,
+                 const std::function<void()>& beat);
+    static constexpr double kDrainWaitS = 300.0;     ///< drain_admission's wait for its line
     static constexpr double kBdoneAfterEosS = 2.0;   ///< a slot's BDONE right behind its stop token
-    std::string drain_control(std::string_view until, int born, double timeout_s = kDrainWaitS);
+    bool drain_admission(int born, double timeout_s = kDrainWaitS);
     std::string bdone_after_eos(int slot, double wait_s = kBdoneAfterEosS);
     void release_slot_when_done(int slot, std::optional<std::vector<int32_t>> stream);
     void park_slot(int slot);
     std::vector<int> reap_orphan_slots();
     std::optional<int> pick_slot(const std::vector<int32_t>& prompt);
-    bool may_go_solo(int64_t left, int times, const std::string& embeddings);
     std::string done_finish() const;
 
     int gen_ = 0;
@@ -371,9 +367,7 @@ private:
     std::thread pump_;
     std::atomic<int> bg_{0};   ///< the slots' background waits still running (close() waits for them)
     bool ctl_erred_ = false;
-    bool ctl_solo_ = false;   ///< the control lines carry a solo request (its DONE answers it), else an admission
     std::string last_done_;
-    std::optional<bool> ctl_result_;   ///< the control lines' answer: the admission's (admitted or not), a DONE's false
 
     std::vector<std::string> args_;
     std::string log_;

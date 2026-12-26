@@ -629,7 +629,7 @@ struct Serve {
     int run() {
         std::string words;
         if (slots.on()) {
-            lamina::program::print_turn_slots(slots.count(), cache != nullptr);
+            lamina::program::print_slots(slots.count());
             words = lamina::program::slot_words({eos}, E.m->turn_start);
         }
         serve_print("READY %lld stop%s\n", (long long) (E.ctx - kMaxT), words.c_str());

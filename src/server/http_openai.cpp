@@ -115,11 +115,7 @@ void post_openai(std::shared_ptr<Exchange> xp, json req) {
     int64_t max_new = max_req;
     check_fields(svc, req);   // a bad one is a 400 before the model loads
     svc.load();
-    if (!bias.empty()) {   // the engine's to add; a window's batch slots share one sampler chain
-        if (svc.engine->batch() && !svc.engine->slot_turns())
-            throw RequestError("logit_bias: continuous batching is not supported; run without --batch");
-        req[LaminaEngine::kBiasKey] = std::move(bias);
-    }
+    if (!bias.empty()) req[LaminaEngine::kBiasKey] = std::move(bias);       // the engine's to add
     bool use_mcp = jget(req, "lamina_mcp") == true && svc.mcp != nullptr;   // the web app's opt-in
     std::set<std::string> own;                                              // #592: a second line of defence
     if (tools.is_array())

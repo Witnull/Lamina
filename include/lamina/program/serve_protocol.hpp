@@ -69,12 +69,9 @@ enum DoneField : size_t {
 };
 /// BDONE's fields by position; the drafts accepted and offered where the path's slots draft
 enum BdoneField : size_t { kBdoneSlot = 1, kBdoneProduced, kBdoneFinish, kBdoneMs, kBdoneAccepted, kBdoneOffered };
-/// INFO's keys of the batch slots: their number; whether the conversation cache spans their sessions; whether they
-/// decode in turns or share passes, each as a request alone does (its drafts, its logit_bias), so that a request alone
-/// needs no GEN
+/// INFO's key of the batch slots' number: a request in one decodes as a request alone does (its drafts, its
+/// logit_bias), so none needs GEN
 inline constexpr const char* kInfoSlots = "batch_slots";
-inline constexpr const char* kInfoSlotCache = "slot_cache";
-inline constexpr const char* kInfoSlotTurns = "slot_turns";
 /// BT's and BADM's
 enum BtField : size_t { kBtSlot = 1, kBtToken };
 enum BadmField : size_t { kBadmSlot = 1, kBadmAdmitted };
