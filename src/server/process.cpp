@@ -63,7 +63,7 @@ struct LineSplitter {
                 start = i + 1;
             }
         }
-        part.erase(0, start);
+        if (start > 0) part.erase(0, start);   // (erasing nothing would still move a long line's start)
         seen = i - start;
     }
     void end(LineChannel& out) {
