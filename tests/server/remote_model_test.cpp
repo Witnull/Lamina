@@ -594,11 +594,11 @@ void test_hub(const fs::path& dir) {
 
     // a file's URL: its split model's shards; a folder's
     l = lamina::list_remote(hub.url() + "/o/r/blob/main/Q8/m-00002-of-00002.gguf", "", hub.url());
-    CHECK(l.focus == "Q8/m-00002-of-00002.gguf" && l.scope == "Q8" && l.files.size() == 2);
+    CHECK(l.focus == "Q8/m-00002-of-00002.gguf" && l.files.size() == 2);
     const std::vector<lamina::RemoteModel> one = lamina::remote_models(l);
     CHECK(one.size() == 1 && one[0].path == "Q8/m-00001-of-00002.gguf" && one[0].missing.empty());
     l = lamina::list_remote(hub.url() + "/o/r/tree/main/Q4", "", hub.url());
-    CHECK(l.focus.empty() && l.scope == "Q4" && l.files.size() == 3);
+    CHECK(l.focus.empty() && l.files.size() == 3);
     bool threw = false;
     try {
         lamina::list_remote(hub.url() + "/o/r/blob/main/Q4/none.gguf", "", hub.url());
@@ -705,13 +705,13 @@ void test_found(const fs::path& dir) {
         CHECK(tensors == 2);
     }
     const lamina::RemoteFound* e = by["engram.gguf"];
-    CHECK(e != nullptr && e->kind == "engram" && !e->read && e->notes.size() == 2 &&
+    CHECK(e != nullptr && e->kind == "engram" && !e->problem.empty() && e->notes.size() == 2 &&
           e->notes[0] == "shard 2 of 2 of A/m-00001-of-00002.gguf");
     const lamina::RemoteFound* c = by["C/n-00001-of-00003.gguf"];
     CHECK(c != nullptr && c->kind == "model" &&
           c->error.find("missing model shard C/n-00002-of-00003.gguf") != std::string::npos);
     const lamina::RemoteFound* v = by["direction.gguf"];
-    CHECK(v != nullptr && v->kind == "control vector" && v->read &&
+    CHECK(v != nullptr && v->kind == "control vector" && v->problem.empty() &&
           v->what.find("a model it does not name") != std::string::npos);
     CHECK(hub.cdn_with_token == 0 && hub.hub_without_token == 0);
 }

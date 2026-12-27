@@ -65,8 +65,7 @@ struct RemoteListing {
     std::string repo;                ///< the Hub's owner/name
     std::string base;                ///< the download URL `RemoteFile::path` is relative to, ending in '/'
     std::string focus;               ///< the path of the file the URL names, "" for a folder
-    std::string scope;               ///< the folder of the files listed ("": the base itself)
-    std::vector<RemoteFile> files;   ///< the scope's files and its subfolders', by path
+    std::vector<RemoteFile> files;   ///< the files of the folder it names (the file's) and its subfolders', by path
     const RemoteFile* find(const std::string& path) const;
 };
 
@@ -144,8 +143,8 @@ struct RemoteFound {
                                       ///< "LoRA", "control vector", "engram", ...
     std::string what;                 ///< what it is (GgufRole's)
     std::string use;                  ///< how Lamina reads it, where it does
-    std::string problem;              ///< why Lamina does not read it ("" where it does)
-    bool read = false;                ///< Lamina reads it (a projector's and a LoRA's model aside)
+    std::string problem;              ///< why Lamina does not read it ("" where it does, a projector's and a LoRA's
+                                      ///< model aside)
     std::vector<std::string> notes;   ///< a split model's shard found under another name, and the like
     std::string error;                ///< why its files could not be read (a model's: a shard missing or refused)
 };

@@ -204,9 +204,6 @@ RemoteListing list_hub(const HfTarget& t, const std::string& url, const std::str
         if (l.find(t.path) == nullptr)
             throw RemoteError(what + ": no file " + t.path + " at " + (t.revision == "main" ? "main" : t.revision));
         l.focus = t.path;
-        l.scope = parent_of(t.path);
-    } else {
-        l.scope = t.path;
     }
     return l;
 }
@@ -715,7 +712,6 @@ std::string gguf_kind(const std::string& local, RemoteFound& found) {
     found.what = role.what;
     found.use = role.use;
     found.problem = role.problem;
-    found.read = role.problem.empty();
     return role.kind;
 }
 
