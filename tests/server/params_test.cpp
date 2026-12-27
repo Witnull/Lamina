@@ -119,6 +119,14 @@ int main() {
     CHECK((s["aliases"] == json{"a", "b", "c"}));
     CHECK((s["env"] == json{{"A", "1"}, {"B", "x=y"}}));
     CHECK((s["gpu"] == json{0, 2}));
+    {   // an engine option's values end at the next option, one of a single dash too; a negative number is a value
+        const lamina::CommandLine c =
+            parse({"serve", "--max-context", "65536", "-m", "x.gguf", "--second-gpu", "-1", "-h"});
+        CHECK(c.settings.contains("model") && c.help);
+        CHECK((c.engine == std::vector<lamina::EngineOption>{{"--max-context", "65536"}, {"--second-gpu", "-1"}}));
+        const lamina::CommandLine b = parse({"bench", "--compare", "old", "-m", "x.gguf"});
+        CHECK(b.bench_compare.size() == 1 && b.settings.contains("model"));
+    }
     {   // --gpu again for each card, a card's settings after its name: one item each, in order
         const char* argv2[] = {"lamina", "serve",       "--gpu", "GPU-75af3083",
                                "--gpu",  "RTX 5070 Ti", "--gpu", "GPU-f26e9ba6,clocks=1395-2100/9751,sleep=55us"};

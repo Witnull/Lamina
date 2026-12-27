@@ -380,6 +380,13 @@ const std::vector<Command> kCommands = {
     {"help", "these commands; help COMMAND: its options (also -h, --help)"},
 };
 
+namespace {
+/// `word` begins an option (a value may begin with one dash: -1)
+bool is_option(std::string_view word) {
+    return starts_with(word, "--") || word == "-h" || word == "-v" || find_param(word) != nullptr;
+}
+}   // namespace
+
 CommandLine parse_command_line(int argc, char** argv) {
     CommandLine cl;
     const std::string first = argc > 1 ? argv[1] : "";
@@ -460,7 +467,7 @@ CommandLine parse_command_line(int argc, char** argv) {
             }
             if (o == "--compare") {   // OLD, and NEW when the next word is no option
                 cl.bench_compare.push_back(absolute(value()));
-                if (!inline_value && i + 1 < argc && !starts_with(argv[i + 1], "--"))
+                if (!inline_value && i + 1 < argc && !is_option(argv[i + 1]))
                     cl.bench_compare.push_back(absolute(argv[++i]));
                 if (cl.bench_compare.size() > 2) bad(o, "takes one report (OLD) or two (OLD NEW)");
                 continue;
@@ -494,7 +501,7 @@ CommandLine parse_command_line(int argc, char** argv) {
             EngineOption eo{o};
             if (inline_value) eo.push_back(v);
             else
-                while (i + 1 < argc && !starts_with(argv[i + 1], "--")) eo.push_back(argv[++i]);
+                while (i + 1 < argc && !is_option(argv[i + 1])) eo.push_back(argv[++i]);
             cl.engine.push_back(std::move(eo));
             continue;
         }
