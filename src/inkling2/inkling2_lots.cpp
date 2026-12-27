@@ -366,7 +366,9 @@ bool Engine::host_xfer(const std::vector<Xfer>& xfers) {
     }
     std::map<int, std::vector<const Xfer*>> by;
     for (const Xfer& j : xfers) by[j.dev].push_back(&j);
-    if (xfer_mode == 2)
+    // (into one card alone the driver's staging is the faster one)
+    const bool staged = xfer_mode == 2 && (by.size() > 1 || xfers.front().to_host);
+    if (staged)
         for (const auto& [dev, list] : by)
             if (xfer_pin.count(dev) == 0) {
                 void* p = nullptr;
@@ -426,8 +428,7 @@ bool Engine::host_xfer(const std::vector<Xfer>& xfers) {
             if (e != nullptr) (void) cudaEventDestroy(e);
     };
     std::vector<std::thread> th;
-    for (const auto& [dev, list] : by)
-        th.emplace_back(work, dev, std::cref(list), xfer_mode == 2 ? xfer_pin[dev] : nullptr);
+    for (const auto& [dev, list] : by) th.emplace_back(work, dev, std::cref(list), staged ? xfer_pin[dev] : nullptr);
     for (std::thread& t : th) t.join();
     return ok.load();
 }

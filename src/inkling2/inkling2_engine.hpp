@@ -1023,8 +1023,8 @@ struct Engine : CardState, Session, lamina::core::Sessions<Engine, Session, Card
     void units_to_copy(const std::vector<int>& units, int l, int64_t a, int64_t b, const CellCopy& copy);
     // ---- copies between the cards and host buffers in RAM (a parked conversation's): each card's on a thread of its
     // own, all at once - a copy from pageable memory holds the thread that issues it - and through a pinned stage of
-    // two halves (xfer_mode 2), the card's copy of one half beside the host's of the other (LAMINA_INK_XFER=0: one
-    // copy after the other on this thread; =1: the threads without the stage)
+    // two halves (xfer_mode 2; not into one card alone), the card's copy of one half beside the host's of the other
+    // (LAMINA_INK_XFER=0: one copy after the other on this thread; =1: the threads without the stage)
     struct Xfer {
         int dev;
         cudaStream_t s;
