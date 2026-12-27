@@ -1,7 +1,5 @@
-// src/server/runconfig.cpp - the Settings view of the run config (a port of upstream's serve/runconfig.py): the
-// editable keys and their checks, a change made to a copy that keeps every other key, and the file written as the
-// Python writes it (json.dumps with indent 1, ASCII only, the platform's line ends, no newline at the end; the earlier
-// file kept as <name>.bak). Paths are read as pathlib reads them, and the messages quote values with Python's repr().
+// src/server/runconfig.cpp - the Settings view of the run config: the editable keys and their checks, a change made to
+// a copy that keeps every other key, and the file written over the earlier one (kept as <name>.bak).
 #include "runconfig.hpp"
 
 #include "config.hpp"
@@ -16,15 +14,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <limits>
 #include <optional>
-
-#ifdef _WIN32
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#endif
 
 namespace lamina::runconfig {
 
@@ -144,131 +136,7 @@ bool py_eq(const json& a, const json& b) {
     return a == b;   // null, string
 }
 
-// ---------------------------------------------------------------------------------------------- pathlib
-#ifdef _WIN32
-constexpr std::string_view kSep = "\\";
-constexpr std::string_view kPathClass = "WindowsPath";
-#else
-constexpr std::string_view kSep = "/";
-constexpr std::string_view kPathClass = "PosixPath";
-#endif
-
-/// a path as PurePath parses it: the drive, the root, the parts (no empty ones, no ".")
-struct PathParts {
-    std::string drv, root;
-    std::vector<std::string> tail;
-};
-
-#ifdef _WIN32
-/// the "X:" drive at the start of a Windows path (any first character): its length, or 0
-size_t drive_len(std::string_view s) {
-    if (s.empty()) return 0;
-    size_t n = 1;
-    utf8_at(s, 0, &n);
-    return s.size() > n && s[n] == ':' ? n + 1 : 0;
-}
-#endif
-
-PathParts parse_path(std::string p) {
-    PathParts out;
-    std::string rel;
-#ifdef _WIN32
-    std::replace(p.begin(), p.end(), '/', '\\');
-    // ntpath.splitroot
-    if (starts_with(p, "\\\\")) {   // UNC drives (\\server\share, \\?\UNC\server\share), device drives (\\.\device)
-        const size_t start = lower(p.substr(0, 8)) == "\\\\?\\unc\\" ? 8 : 2;
-        const size_t i = p.find('\\', start);
-        const size_t j = i == npos ? npos : p.find('\\', i + 1);
-        if (j == npos) {
-            out.drv = p;
-        } else {
-            out.drv = p.substr(0, j);
-            out.root = "\\";
-            rel = p.substr(j + 1);
-        }
-    } else if (starts_with(p, "\\")) {
-        out.root = "\\";
-        rel = p.substr(1);
-    } else if (const size_t d = drive_len(p)) {
-        out.drv = p.substr(0, d);
-        if (p.size() > d && p[d] == '\\') out.root = "\\";
-        rel = p.substr(d + out.root.size());
-    } else {
-        rel = p;
-    }
-    if (out.root.empty() && starts_with(out.drv, "\\") && !ends_with(out.drv, "\\")) {   // a share has a root
-        const auto parts = split(out.drv, "\\");
-        if ((parts.size() == 4 && parts[2] != "" && parts[2] != "?" && parts[2] != "." && parts[2] != "?.") ||
-            parts.size() == 6)
-            out.root = "\\";
-    }
-#else
-    // posixpath.splitroot: two leading slashes stay two, more are one
-    if (!starts_with(p, "/")) {
-        rel = p;
-    } else if (!starts_with(p, "//") || starts_with(p, "///")) {
-        out.root = "/";
-        rel = p.substr(1);
-    } else {
-        out.root = "//";
-        rel = p.substr(2);
-    }
-#endif
-    std::vector<std::string> parts = split(rel, kSep);
-    for (auto& x : parts)
-        if (!x.empty() && x != ".") out.tail.push_back(std::move(x));
-    return out;
-}
-
-/// str(PurePath)
-std::string format_path(const PathParts& pp) {
-    std::string out = pp.drv + pp.root;
-    std::vector<std::string> tail = pp.tail;
-#ifdef _WIN32
-    if (out.empty() && !tail.empty() && drive_len(tail[0]) != 0) tail.insert(tail.begin(), ".");   // not a drive
-#endif
-    for (size_t i = 0; i < tail.size(); ++i) {
-        if (i) out += kSep;
-        out += tail[i];
-    }
-    return out.empty() ? "." : out;
-}
-
-std::string path_name(const PathParts& pp) { return pp.tail.empty() ? "" : pp.tail.back(); }
-
-/// path.with_name(name), as a string
-std::string with_name(PathParts pp, const std::string& name) {
-    pp.tail.back() = name;
-    return format_path(pp);
-}
-
 // ---------------------------------------------------------------------------------------------- files
-#ifdef _WIN32
-
-/// a Windows error's text as Python's OSError words it (FormatMessage without its trailing dot and line end)
-std::string win_text(DWORD code) {
-    wchar_t* buf = nullptr;
-    const DWORD n =
-        FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
-                       nullptr, code, MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT), (LPWSTR) &buf, 0, nullptr);
-    if (n == 0 || buf == nullptr) {
-        char b[32];
-        std::snprintf(b, sizeof b, "Windows Error 0x%lx", (unsigned long) code);
-        return b;
-    }
-    int len = (int) n;
-    while (len > 0 && (buf[len - 1] <= L' ' || buf[len - 1] == L'.')) --len;
-    std::string out;
-    if (len > 0) {
-        const int m = WideCharToMultiByte(CP_UTF8, 0, buf, len, nullptr, 0, nullptr, nullptr);
-        out.resize((size_t) m);
-        WideCharToMultiByte(CP_UTF8, 0, buf, len, out.data(), m, nullptr, nullptr);
-    }
-    LocalFree(buf);
-    return out;
-}
-#endif
-
 /// an OSError from errno: "[Errno 2] No such file or directory: 'path'"
 [[noreturn]] void os_error(int err, const std::string& filename = "") {
     std::string msg = "[Errno " + std::to_string(err) + "] " + std::strerror(err);
@@ -321,29 +189,20 @@ void copy_file(const std::string& src, const std::string& dst) {
     out.close();
 }
 
-/// Path.write_text: a text file, so the platform's line ends ("\r\n" on Windows)
 void write_text(const std::string& path, const std::string& text) {
     File out(open_file(path, true));
     if (std::fwrite(text.data(), 1, text.size(), out.f) != text.size()) os_error(errno);
     out.close();
 }
 
-/// os.replace: `src` moved over `dst`
+/// `src` moved over `dst`
 void replace_file(const std::string& src, const std::string& dst) {
-#ifdef _WIN32
-    if (!MoveFileExW(widen(src).c_str(), widen(dst).c_str(), MOVEFILE_REPLACE_EXISTING)) {
-        const DWORD code = GetLastError();
-        throw ConfigFileError("[WinError " + std::to_string(code) + "] " + win_text(code) + ": " + py_repr_str(src) +
-                              " -> " + py_repr_str(dst));
-    }
-#else
-    if (std::rename(src.c_str(), dst.c_str()) != 0) {
-        const int err = errno;
-        throw ConfigFileError("[Errno " + std::to_string(err) + "] " + std::strerror(err) + ": " + py_repr_str(src) +
-                              " -> " + py_repr_str(dst));
-    }
-#endif
+    std::error_code ec;
+    std::filesystem::rename(u8_path(src), u8_path(dst), ec);
+    if (ec) throw ConfigFileError(ec.message() + ": " + py_repr_str(src) + " -> " + py_repr_str(dst));
 }
+
+std::string file_name(const std::string& path) { return u8_str(u8_path(path).filename()); }
 
 // ---------------------------------------------------------------------------------------------- the keys
 /// the position of `flag` in args but the last item (Python's `flag in a[:-1]`, then a.index(flag)), or npos
@@ -401,25 +260,6 @@ json arg_or_card(const json& cfg, const Editable& e) {
     return arg_value(cfg, e.rule);
 }
 
-/// list(x or []): a list as it is, a string's characters, an object's keys; anything else reads as an empty list
-/// (a number or a bool that is not 0: Python's TypeError)
-json list_of(const json& x) {
-    if (x.is_array()) return x;
-    json a = json::array();
-    if (x.is_string()) {
-        const std::string& s = x.get_ref<const std::string&>();
-        for (size_t i = 0; i < s.size();) {
-            size_t n = 1;
-            utf8_at(s, i, &n);
-            a.push_back(s.substr(i, n));
-            i += n;
-        }
-    } else if (x.is_object()) {
-        for (auto it = x.begin(); it != x.end(); ++it) a.push_back(it.key());
-    }
-    return a;
-}
-
 /// int(d) of a whole float: beyond 64 bits it stays a float, as json.hpp holds such an integer
 json whole_value(double d) {
     if (d >= -kTwoPow63 && d < kTwoPow63) return (int64_t) d;
@@ -427,38 +267,11 @@ json whole_value(double d) {
     return d;
 }
 
-/// _number: v when it is a number in range (an int for `whole`), else what is expected
-json number(const std::string& name, const json& v, bool whole = false, std::optional<double> lo = 0.0,
-            std::optional<double> hi = std::nullopt, bool lo_open = false) {
-    bool bad = !v.is_number();                    // a bool too
-    if (!bad && whole && v.is_number_float()) {   // int(v) first
-        const double d = v.get<double>();
-        if (std::isnan(d)) throw RequestError("cannot convert float NaN to integer");
-        if (std::isinf(d)) throw std::overflow_error("cannot convert float infinity to integer");
-        bad = d != std::trunc(d);
-    }
-    if (!bad) {
-        const double d = v.get<double>();   // exact against these bounds (0, 1, 64)
-        bad = (lo && (lo_open ? d <= *lo : d < *lo)) || (hi && d > *hi);
-    }
-    if (bad) {
-        std::string rng;
-        char b[40];
-        if (lo) {
-            std::snprintf(b, sizeof b, "%s %g", lo_open ? "more than" : "at least", *lo);
-            rng = std::string(", ") + b;
-        }
-        if (hi) {
-            std::snprintf(b, sizeof b, "at most %g", *hi);
-            rng += (rng.empty() ? ", " : " and ") + std::string(b);
-        }
-        throw RequestError(name + ": expected a " + (whole ? "whole " : "") + "number" + rng + ", not " +
-                           py_repr_value(v));
-    }
-    return whole && v.is_number_float() ? whole_value(v.get<double>()) : v;
+/// `v` when `rule` takes it (a whole float as the integer), else a RequestError that calls it `name`
+json number(const std::string& name, const json& v, const SettingRule& rule) {
+    if (!setting_ok(rule, v)) throw RequestError(name + ": expected " + rule.says + ", not " + py_repr_value(v));
+    return rule.integer && v.is_number_float() ? whole_value(v.get<double>()) : v;
 }
-
-json as_float(const json& v) { return v.get<double>(); }
 
 /// `e`'s entry in `cfg` (a null one too), or nullptr when it has none; not for an engine option
 const json* entry(const json& cfg, const Editable& e) {
@@ -475,7 +288,7 @@ bool put(json& cfg, const Editable& e, const json& v, bool keep_null) {
     const std::string key(e.key);
     if (e.kind == "arg") {
         if (py_eq(arg_or_card(cfg, e), v)) return false;
-        json a = list_of(jget(cfg, "args"));
+        json a = jget(cfg, "args").is_array() ? cfg["args"] : json::array();
         const size_t i = flag_at(a, e.rule);
         if (std::optional<std::vector<json>> cards = main_cards(cfg, e)) {   // the card's setting, the flag out
             json& m = cards->front();
@@ -551,7 +364,7 @@ json view(const json& live, const json& started, const std::vector<std::string>&
         if (e.kind == "enum") k["choices"] = e.choices;
         keys.push_back(std::move(k));
     }
-    return {{"file", file != nullptr ? json(path_name(parse_path(file->path))) : json(nullptr)},
+    return {{"file", file != nullptr ? json(file_name(file->path)) : json(nullptr)},
             {"keys", std::move(keys)},
             {"note", file != nullptr
                          ? "Apply uses a change in this session at once; a start-up setting waits for the server's "
@@ -610,12 +423,15 @@ json checked(const Editable& e, const json& v, const std::string& name) {
         if (!ok) throw RequestError(name + ": expected a list of model names, not " + py_repr_value(names));
         return names.empty() ? json(nullptr) : names;
     }
-    if (k == "arg") return number(name, v, true);
+    if (k == "arg") {   // (every engine option listed is a size in MiB)
+        static const SettingRule mib{"", true, 0.0, std::nullopt, false, "a whole number of MiB >= 0"};
+        return number(name, v, mib);
+    }
     const bool sampling = k == "sampling";   // a sampling key (a float as Python's float() makes it) or a "rule" one
     const std::string_view key = sampling ? after_prefix(e.key, "sampling.").value_or(e.key) : e.key;
     const SettingRule& rule = *(sampling ? sampling_rule(key) : setting_rule(key));
-    const json n = number(name, v, rule.integer, rule.lo, rule.hi, rule.lo_open);
-    return sampling && !rule.integer ? as_float(n) : n;
+    const json n = number(name, v, rule);
+    return sampling && !rule.integer ? json(n.get<double>()) : n;
 }
 
 json check(const std::string& key, const json& v, const json& cfg) {
@@ -642,38 +458,27 @@ std::pair<json, std::vector<std::string>> apply(const json& cfg, const json& cha
 }
 
 std::string save(const std::string& path, const json& cfg) {
-    const PathParts pp = parse_path(path);
-    const std::string target = format_path(pp);
-    if (pp.tail.empty()) {   // with_name() on a path without a name; its repr shows as_posix()
-        std::string posix = target;
-#ifdef _WIN32
-        std::replace(posix.begin(), posix.end(), '\\', '/');
-#endif
-        throw RequestError(std::string(kPathClass) + "(" + py_repr_str(posix) + ") has an empty name");
-    }
     // "args" in the file's form: a list into an object when the file has one
     json out = cfg;
     if (jget(out, "args").is_array()) {
         json was;
         std::string text;
         try {
-            text = read_file(target);
+            text = read_file(path);
         } catch (const std::exception&) {}
         if (starts_with(text, "\xEF\xBB\xBF")) text.erase(0, 3);
         if (py_loads(text, was) && jget(was, "args").is_object())
             if (const std::optional<json> obj = args_as_object(out["args"])) out["args"] = *obj;
     }
-    const std::string bak = with_name(pp, pp.tail.back() + ".bak");
-    copy_file(target, bak);
-    const std::string tmp = with_name(pp, pp.tail.back() + ".tmp");
+    const std::string bak = path + ".bak", tmp = path + ".tmp";
+    copy_file(path, bak);
     write_text(tmp, py_dumps(out, true, false, 2) + "\n");   // the form write-config writes: LF, a final line end
-    replace_file(tmp, target);
+    replace_file(tmp, path);
     return bak;
 }
 
 json load(const std::string& path) {
-    const PathParts pp = parse_path(path);
-    std::string text = read_file(format_path(pp));
+    std::string text = read_file(path);
     constexpr std::string_view bom = "\xEF\xBB\xBF";
     if (starts_with(text, bom)) text.erase(0, bom.size());   // utf-8-sig
     if (starts_with(text, bom))                              // json.loads' own check
@@ -681,7 +486,7 @@ json load(const std::string& path) {
     json cfg;
     std::string err;
     if (!py_loads(text, cfg, &err)) throw RequestError(err);   // the parser's words, not CPython's json module's
-    if (!cfg.is_object()) throw RequestError(path_name(pp) + " is not a JSON object");
+    if (!cfg.is_object()) throw RequestError(file_name(path) + " is not a JSON object");
     args_to_list(cfg);
     return cfg;
 }

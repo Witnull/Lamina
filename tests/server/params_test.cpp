@@ -12,6 +12,7 @@
 #include "service.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <set>
@@ -256,6 +257,21 @@ int main() {
     CHECK(says(flag_help("--shutdown-timeout"), "0.." + std::to_string(lamina::kShutdownTimeoutMaxS)));
     const std::string kept = "last " + std::to_string(lamina::kApiMonitorKeep) + " requests";
     CHECK(says(flag_help("--api-monitor"), kept) && says(view_help("api_monitor"), kept));
+
+    {   // a value of a config or the Settings view is checked by its setting's one rule: NaN is no number of seconds
+        const auto checked = [](const char* key, const json& v) {
+            try {
+                return lamina::runconfig::checked(*lamina::runconfig::editable(key), v, key);
+            } catch (const lamina::RequestError& e) {
+                return json(e.what());
+            }
+        };
+        CHECK(checked("idle_unload_s", std::nan("")).is_string() && checked("idle_unload_s", -1).is_string());
+        CHECK(checked("reasoning_budget_tokens", 2.0) == json(2) &&
+              checked("reasoning_budget_tokens", 2.0).is_number_integer());
+        CHECK(checked("vram_reserve_mib", 1.5).is_string() && checked("vram_reserve_mib", 700) == json(700));
+        CHECK(checked("sampling.top_p", 1).is_number_float());
+    }
 
     // the Settings view's keys (runconfig::kEditable) are the command line's options, of a kind that agrees; an
     // engine option ("arg") is one the engine takes; the help says the defaults the code holds

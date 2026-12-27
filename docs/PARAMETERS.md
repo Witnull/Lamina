@@ -69,7 +69,7 @@ concise command reference, and return here for defaults and trade-offs.
 | `--vision-cuda-device UUID` | `vision.cuda_device` | with `lend`, the engine's main GPU; else the card with the least VRAM that drives no display | The encoder's GPU (`nvidia-smi -L` lists the UUIDs). |
 | `--vision-lend` | `vision.lend` | on with `-m` (Gemma 4: where the encoder shares the engine's main GPU; Mistral 5 Nano: off) | Release the encoder's VRAM between pictures and borrow engine VRAM when needed. `--no-vision-lend` keeps 0.7-1.2 GB allocated and starts each image slightly sooner. |
 | `--vision-q8 mmq\|fp16` | `vision.q8` | `mmq` | Multiply a Q8_0 projector with quantized inputs (`mmq`) or FP16 inputs. FP16 is closer to the unquantized projector; answers measured the same. Pixtral's (Mistral 5 Nano's) ignore `fp16`: its activations pass FP16's range. |
-| `--vision-threads N` | `vision.threads` | with `-m`: the logical cores | The encoder's threads on the CPU. |
+| `--vision-threads N` | `vision.threads` | a physical core each, 16 at most | The encoder's threads on the CPU. |
 | `--vision-max-tokens N` | `vision.max_tokens` | projector's limit; most presets 1,024; Gemma 4: 280 | Maximum tokens per picture. Larger images are scaled down; more tokens preserve detail but take longer. |
 | `--vision-min-tokens N` | `vision.min_tokens` | the projector's own | A picture's tokens at least. |
 | `--vision-ffmpeg FILE` | `vision.ffmpeg` | the PATH's `ffmpeg` | Videos: the ffmpeg program (5.1 or newer) that reads their frames ([USING.md](USING.md#videos)). |
