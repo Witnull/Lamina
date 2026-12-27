@@ -65,6 +65,48 @@ void responses_ready(std::shared_ptr<Exchange> xp, const json& req, std::vector<
         [](httplib::DataSink&, const Failure& f) { return responses::error_body(f.told, "server_error")["error"]; });
 }
 
+/// The hosted tools a request names and this server cannot run, said once each
+void note_skipped_tools(Service& svc, const std::vector<std::string>& skipped) {
+    std::vector<std::string> fresh;
+    {
+        std::lock_guard<std::mutex> lk(svc.status_mu);
+        for (const auto& s : skipped)
+            if (svc.hosted_tools_noted.insert(s).second) fresh.push_back(s);
+    }
+    if (fresh.empty()) return;
+    std::sort(fresh.begin(), fresh.end());
+    log_line("/v1/responses: left out the hosted tools " + joined(fresh, ", ") + " (this server cannot run them)");
+}
+
+/// The request's prompt with the tools `shown`, or where it is too long with those a compaction request keeps, with
+/// its `tools` (`shown` then); what the request itself is refused for is its "input"'s error
+Prepared prepare_input(Exchange& x, json& req, json& messages, const json& tools, json& shown, const json& kw,
+                       Cancel& cancel) {
+    const json& asked = jget(req, "max_output_tokens");
+    const int64_t max_out = truthy(asked) ? py_int(asked) : 0;
+    const auto prepare = [&] { return x.svc.prepare(messages, shown, kw, max_out, std::nullopt, &req, &cancel); };
+    try {
+        try {
+            return prepare();
+        } catch (const RequestError&) {
+            if (shown == tools) throw;
+        }
+        shown = tools;
+        return prepare();
+    } catch (const responses::ResponsesError&) {
+        throw;
+    } catch (const std::invalid_argument& e) {   // too long for the context, an image without vision
+        throw responses::ResponsesError(e.what(), "input", current_failure().code);
+    }
+}
+
+/// The request asks for its reasoning as the encrypted item
+bool wants_encrypted(const json& req) {
+    const json& include = jget(req, "include");
+    return include.is_array() &&
+           std::find(include.begin(), include.end(), "reasoning.encrypted_content") != include.end();
+}
+
 }   // namespace
 
 void post_responses(std::shared_ptr<Exchange> xp, json req) {
@@ -105,18 +147,7 @@ void post_responses(std::shared_ptr<Exchange> xp, json req) {
         } catch (const std::invalid_argument& e) {
             throw responses::ResponsesError(replace_all(e.what(), "response_format", "text.format"), "text.format");
         }
-        std::vector<std::string> fresh;
-        {
-            std::lock_guard<std::mutex> lk(svc.status_mu);
-            for (const auto& s : rt.skipped)
-                if (svc.hosted_tools_noted.insert(s).second) fresh.push_back(s);
-        }
-        if (!fresh.empty()) {
-            std::sort(fresh.begin(), fresh.end());
-            std::string list;
-            for (const auto& s : fresh) list += (list.empty() ? "" : ", ") + s;
-            log_line("/v1/responses: left out the hosted tools " + list + " (this server cannot run them)");
-        }
+        note_skipped_tools(svc, rt.skipped);
         if (const json shared = svc.shared(); jget(req, "max_output_tokens").is_null() && shared.contains("max_tokens"))
             req["max_output_tokens"] = shared["max_tokens"];   // the shared Chat settings
         try {   // the request is also the sampling dict; a bad field is the error's param
@@ -129,29 +160,11 @@ void post_responses(std::shared_ptr<Exchange> xp, json req) {
         // opt-in: a Codex compaction request is rendered with its conversation's tools, so its prompt starts as
         // the cached one did; the parser and the response keep the request's own tools
         json shown = svc.opt.codex_compaction_cache ? responses::prompt_tools(req, tools) : tools;
-        const json& mo = jget(req, "max_output_tokens");
-        const int64_t max_out = truthy(mo) ? py_int(mo) : 0;
-        try {
-            try {
-                p = svc.prepare(messages, shown, kw, max_out, std::nullopt, &req, &cancel);
-            } catch (const RequestError&) {
-                if (shown == tools) throw;
-                shown = tools;   // too long with the kept tools: the request as sent
-                p = svc.prepare(messages, shown, kw, max_out, std::nullopt, &req, &cancel);
-            }
-        } catch (const responses::ResponsesError&) {
-            throw;
-        } catch (const std::invalid_argument& e) {   // too long for the context, an image without vision
-            throw responses::ResponsesError(e.what(), "input", current_failure().code);
-        }
+        p = prepare_input(x, req, messages, tools, shown, kw, cancel);
         if (svc.opt.codex_compaction_cache) responses::prompt_made(req, shown);
         debug_request("responses", req, messages, tools, p.max_new, p.thinking, p.ids.size());
-        const json& include = jget(req, "include");
-        bool encrypted = false;
-        if (include.is_array())
-            for (const auto& i : include) encrypted = encrypted || i == "reasoning.encrypted_content";
         asm_ = std::make_shared<responses::Assembler>(req, svc.model_for(req), (int64_t) p.ids.size(), rt.names,
-                                                      encrypted, validator != nullptr);
+                                                      wants_encrypted(req), validator != nullptr);
     } catch (...) {
         const std::optional<ErrorAnswer> a = answer_of(x.failure(), false);
         if (!a) throw;
