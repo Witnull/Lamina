@@ -594,14 +594,10 @@ int64_t Service::wait_for_drain(double timeout_s) {
 }
 
 int64_t Service::cancel_owned_requests() {
-    // only the requests this server admitted, never other GPU work
-    std::vector<Cancel*> active;
-    {
-        std::lock_guard<std::mutex> lk(status_mu);
-        active.assign(active_cancels.begin(), active_cancels.end());
-    }
-    for (Cancel* c : active) c->set();
-    return (int64_t) active.size();
+    // only the requests this server admitted, never other GPU work; under the lock, so that none ends meanwhile
+    std::lock_guard<std::mutex> lk(status_mu);
+    for (Cancel* c : active_cancels) c->stop();
+    return (int64_t) active_cancels.size();
 }
 
 void Service::set_aliases(const json& value) {

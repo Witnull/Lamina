@@ -25,7 +25,7 @@ inline double since(std::chrono::steady_clock::time_point t0) {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
 
-/// a request's cancellation: set by the HTTP side (the client left) or the server (shutdown, unload)
+/// a request's cancellation: set where its client left, stopped where the server ends it (its shutdown)
 class Cancel {
 public:
     void set() {
@@ -34,6 +34,12 @@ public:
         cv_.notify_all();
     }
     bool is_set() const { return flag_.load(); }
+    void stop() {
+        stopped_.store(true);
+        set();
+    }
+    /// the server ended the request: its client is still there, and is told
+    bool stopped() const { return stopped_.load(); }
     /// sleeps up to `seconds`, waking when set; true when set
     bool wait(double seconds) {
         std::unique_lock<std::mutex> lk(mu_);
@@ -63,7 +69,7 @@ public:
     }
 
 private:
-    std::atomic<bool> flag_{false};
+    std::atomic<bool> flag_{false}, stopped_{false};
     std::mutex mu_;
     std::condition_variable cv_;
 };

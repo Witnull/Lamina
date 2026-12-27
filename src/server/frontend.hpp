@@ -32,6 +32,10 @@ struct TemplateRequestError : std::invalid_argument {
 struct RequestError : std::invalid_argument {
     using std::invalid_argument::invalid_argument;
 };
+/// a prompt, or a prompt and its answer, longer than the context
+struct ContextTooLong : RequestError {
+    using RequestError::RequestError;
+};
 /// a tool call the model wrote that does not parse (tool_call_recovery off): the server's failure, never a 400
 struct ToolCallError : std::invalid_argument {
     using std::invalid_argument::invalid_argument;

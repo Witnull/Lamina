@@ -81,7 +81,7 @@ struct DoneFigures {
 struct QueueWaitExpired : std::runtime_error {
     QueueWaitExpired() : std::runtime_error("the inference queue wait deadline expired; retry later") {}
 };
-/// the client hung up while its request was prepared
+/// the request was cancelled: nobody waits for its answer
 struct ClientGone : std::runtime_error {
     ClientGone() : std::runtime_error("the client left") {}
 };

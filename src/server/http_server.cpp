@@ -570,6 +570,7 @@ void post_images(Exchange& x, const json& req) {
     try {
         policy = image_turn(svc, gen, job, &cancel, [&] { std::tie(pictures, figures) = gen.run(job, &cancel); });
     } catch (const images::ImageJobFailed& e) {
+        if (cancel.is_set()) throw ClientGone();
         x.reply(500, error_json(e.what(), "server_error", "image_generation_failed"));
         return;
     }
@@ -748,13 +749,10 @@ void post_config(Exchange& x) {
     x.reply(200, view);
 }
 
-json error_for(const std::string& path, const std::string& message, const char* kind, const char* code) {
-    if (path == "/v1/responses")
-        return responses::error_body(message, kind, nullptr, code != nullptr ? json(code) : json(nullptr));
-    json e = {{"type", kind}};
-    if (code != nullptr) e["code"] = code;
-    e["message"] = message;
-    return {{"error", e}};
+json error_for(const std::string& path, const std::string& message, const char* kind, const std::string& code = {}) {
+    return path == "/v1/responses"
+               ? responses::error_body(message, kind, nullptr, code.empty() ? json(nullptr) : json(code))
+               : error_json(message, kind, code);
 }
 
 /// a failure before the response started, in llama-server's form ({"error": {"type", "code", "message"}}): every
@@ -764,25 +762,25 @@ ErrorAnswer server_error_answer(const Failure& f, const std::string& path) {
     using K = Failure::Kind;
     switch (f.kind) {
         case K::kNonFinite:   // twice: not the request's fault
-            return {503, error_for(path, f.what, "server_error", nullptr), std::nullopt, "503: " + f.what};
+            return {503, error_for(path, f.what, "server_error"), std::nullopt, "503: " + f.what};
         case K::kToolCall:   // the model's output, not the request
-            return {502, error_for(path, f.what, "server_error", "tool_call_failed"), std::nullopt, "502: " + f.what};
+            return {502, error_for(path, f.what, "server_error", f.code), std::nullopt, "502: " + f.what};
         case K::kInvalid:   // Python's ValueError
         case K::kResponses:
-            return {400, error_for(path, f.what, "invalid_request_error", nullptr), std::nullopt,
+            return {400, error_for(path, f.what, "invalid_request_error", f.code), std::nullopt,
                     "400 invalid request: " + f.what};
         case K::kMalformed:   // a body that is JSON but of the wrong shape: a 400 that says so, not a dropped
                               // connection
-            return {400, error_for(path, "the request is malformed (" + f.what + ")", "invalid_request_error", nullptr),
+            return {400, error_for(path, "the request is malformed (" + f.what + ")", "invalid_request_error"),
                     std::nullopt, "400 malformed request (" + f.what + ")"};
         case K::kModelBusy: return {409, error_json(f.what, "model_busy")};
         case K::kQueueWait: {
-            const json error = error_json(f.what, "rate_limit_error", "queue_wait_timeout");
-            return {429,
-                    path == "/v1/responses" ? error_for(path, f.what, "server_error", "queue_wait_timeout") : error, 1,
-                    "", error};
+            const json error = error_json(f.what, "rate_limit_error", f.code);
+            return {429, path == "/v1/responses" ? error_for(path, f.what, "server_error", f.code) : error,
+                    f.retry_after, "", error};
         }
-        case K::kStructured: return {502, error_json(f.what, "structured_output_failed", "structured_output_failed")};
+        case K::kStopping: return {503, error_for(path, f.what, "server_error", f.code), f.retry_after};
+        case K::kStructured: return {502, error_json(f.what, "structured_output_failed", f.code)};
         case K::kGpuBusy:   // a refusal worth retrying
             return {503, error_json(f.what, "server_error"),
                     f.retry_after ? std::optional<int>(f.retry_after) : std::nullopt};
@@ -790,7 +788,7 @@ ErrorAnswer server_error_answer(const Failure& f, const std::string& path) {
         case K::kStarting:
         case K::kStuck:   // an unload or restart that could not end the engine
             return {503, error_json(f.what, "server_error")};
-        case K::kGone:   // the client left while the request was prepared
+        case K::kGone:
         case K::kOther: break;
     }
     return {0, nullptr, std::nullopt, "", {{"outcome", "disconnected"}}};
@@ -919,10 +917,7 @@ void do_post(Service& svc, HttpServer& server, const httplib::Request& req, http
         if (path == "/v1/chat/completions" || path == "/v1/messages" || path == "/v1/responses") {
             const auto r = svc.reserve_inference();
             if (!r) {
-                x.reply(503,
-                        error_for(path, "this instance is draining; retry against the next instance", "server_error",
-                                  "server_draining"),
-                        json::object(), 1);
+                x.fail(server_error_answer(server_stopping(), path));
                 return;
             }
             if (!*r) {
@@ -991,7 +986,7 @@ void do_post(Service& svc, HttpServer& server, const httplib::Request& req, http
         else if (path == "/v1/images/generations") post_images(x, body);
         else x.reply(404, error_json("not found"));
     } catch (...) {
-        const Failure f = current_failure();
+        const Failure f = x.failure();
         if (f.kind == Failure::Kind::kOther || (f.kind == Failure::Kind::kMalformed && x.streaming)) throw;
         x.fail(server_error_answer(f, path));
     }

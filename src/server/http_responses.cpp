@@ -15,7 +15,7 @@ constexpr double kCodexBeatS = 15;   // a Responses stream's in_progress while a
 
 /// a failure before the response started, in the API's form, {"error": {"message", "type", "param", "code"}}: the
 /// route's own answers while it prepares the request (`collecting` false) and while it collects an answer that is
-/// not streamed, as Python's server answered them; nullopt: do_post's (server_error_answer)
+/// not streamed; nullopt: do_post's (server_error_answer)
 std::optional<ErrorAnswer> answer_of(const Failure& f, bool collecting) {
     using K = Failure::Kind;
     const auto server = [](int status, const std::string& message, const char* code) {
@@ -23,7 +23,6 @@ std::optional<ErrorAnswer> answer_of(const Failure& f, bool collecting) {
     };
     if (!collecting) {
         switch (f.kind) {
-            case K::kGone: return ErrorAnswer{0, nullptr, std::nullopt, "", {{"outcome", "disconnected"}}};
             case K::kResponses: return ErrorAnswer{f.status, f.body};
             case K::kModelBusy: return server(409, f.what, "model_busy");
             case K::kGpuBusy:
@@ -33,32 +32,24 @@ std::optional<ErrorAnswer> answer_of(const Failure& f, bool collecting) {
         }
     }
     switch (f.kind) {
-        case K::kStructured: return server(502, f.what, "structured_output_failed");
+        case K::kStructured: return server(502, f.what, f.code.c_str());
         case K::kQueueWait: {
-            ErrorAnswer a = server(429, f.what, "queue_wait_timeout");
-            a.retry_after = 1;
+            ErrorAnswer a = server(429, f.what, f.code.c_str());
+            a.retry_after = f.retry_after;
             return a;
         }
         case K::kDied: return server(503, f.told, "server_error");
         case K::kNonFinite: return server(503, f.what, "server_error");   // twice: not the request's fault
-        case K::kToolCall: return server(502, f.what, "tool_call_failed");
+        case K::kToolCall: return server(502, f.what, f.code.c_str());
         case K::kInvalid:
         case K::kResponses: return server(500, f.what, "server_error");   // the engine's ERR line
         default: return std::nullopt;
     }
 }
 
-/// a failure after the response started: response.failed's message and code (nullopt: the stream ends, its console
-/// line says why)
-std::optional<std::pair<std::string, std::string>> stream_error(const Failure& f) {
-    switch (f.kind) {
-        case Failure::Kind::kDied: return std::pair<std::string, std::string>{f.told, "server_error"};
-        case Failure::Kind::kQueueWait: return std::pair<std::string, std::string>{f.what, "queue_wait_timeout"};
-        case Failure::Kind::kStructured: return std::pair<std::string, std::string>{f.what, "structured_output_failed"};
-        default:   // the engine's ERR after the stream started
-            if (f.invalid()) return std::pair<std::string, std::string>{f.what, "server_error"};
-            return std::nullopt;
-    }
+/// an event of a streamed answer; false: the client is gone
+bool send_event(httplib::DataSink& sink, const json& e) {
+    return write(sink, "event: " + jstr(e, "type") + "\ndata: " + py_dumps(e, false) + "\n\n");
 }
 
 void responses_ready(std::shared_ptr<Exchange> xp, const json& req, std::vector<json> events) {
@@ -66,13 +57,12 @@ void responses_ready(std::shared_ptr<Exchange> xp, const json& req, std::vector<
         xp->reply(200, responses::collect(events));
         return;
     }
-    stream(xp, [xp, events](httplib::DataSink& sink) {
-        for (const auto& e : events)
-            if (!write(sink, "event: " + jstr(e, "type") + "\ndata: " + py_dumps(e, false) + "\n\n")) {
-                xp->note({{"outcome", "disconnected"}});
-                return;
-            }
-    });
+    stream(
+        xp,
+        [events](httplib::DataSink& sink) {
+            return std::all_of(events.begin(), events.end(), [&](const json& e) { return send_event(sink, e); });
+        },
+        [](httplib::DataSink&, const Failure& f) { return responses::error_body(f.told, "server_error")["error"]; });
 }
 
 }   // namespace
@@ -152,9 +142,7 @@ void post_responses(std::shared_ptr<Exchange> xp, json req) {
         } catch (const responses::ResponsesError&) {
             throw;
         } catch (const std::invalid_argument& e) {   // too long for the context, an image without vision
-            const std::string m = e.what();
-            throw responses::ResponsesError(m, "input",
-                                            m.find("context") != std::string::npos ? "context_length_exceeded" : "");
+            throw responses::ResponsesError(e.what(), "input", current_failure().code);
         }
         if (svc.opt.codex_compaction_cache) responses::prompt_made(req, shown);
         debug_request("responses", req, messages, tools, p.max_new, p.thinking, p.ids.size());
@@ -165,7 +153,7 @@ void post_responses(std::shared_ptr<Exchange> xp, json req) {
         asm_ = std::make_shared<responses::Assembler>(req, svc.model_for(req), (int64_t) p.ids.size(), rt.names,
                                                       encrypted, validator != nullptr);
     } catch (...) {
-        const std::optional<ErrorAnswer> a = answer_of(current_failure(), false);
+        const std::optional<ErrorAnswer> a = answer_of(x.failure(), false);
         if (!a) throw;
         x.fail(*a);
         return;
@@ -190,7 +178,8 @@ void post_responses(std::shared_ptr<Exchange> xp, json req) {
             }
             return true;
         });
-        if (gone || done.is_null() || jstr(done, "finish") == "cancel" || x.cancel->is_set()) return;
+        if (gone) return;
+        if (done.is_null() || jstr(done, "finish") == "cancel") throw ClientGone();
         std::function<std::string(const std::string&, const std::string&)> check;
         if (validator != nullptr)
             check = [validator](const std::string& text, const std::string& finish) {
@@ -207,7 +196,7 @@ void post_responses(std::shared_ptr<Exchange> xp, json req) {
                 return true;
             });
         } catch (...) {
-            const std::optional<ErrorAnswer> a = answer_of(current_failure(), true);
+            const std::optional<ErrorAnswer> a = answer_of(x.failure(), true);
             if (!a) throw;
             x.fail(*a);
             return;
@@ -215,47 +204,28 @@ void post_responses(std::shared_ptr<Exchange> xp, json req) {
         x.reply(200, responses::collect(items));
         return;
     }
-    stream(xp, [xp, produce, asm_](httplib::DataSink& sink) {
-        Exchange& x = *xp;
-        double last = mono_s();
-        bool gone = false;
-        auto send = [&](const json& e) {
-            return write(sink, "event: " + jstr(e, "type") + "\ndata: " + py_dumps(e, false) + "\n\n");
-        };
-        auto failed = [&](const std::string& message, const std::string& code) {
-            const json e = asm_->failed(message, code);
-            x.note({{"error", e["response"]["error"]}});
-            send(e);
-        };
-        try {
+    stream(
+        xp,
+        [produce, asm_](httplib::DataSink& sink) {
+            double last = mono_s();
+            bool there = true;
             produce([&](const json* e) {
-                bool ok;
-                if (e == nullptr) {
-                    // Codex's idle timeout counts events, not SSE comments: while a long prompt is read, a
-                    // response.in_progress every kCodexBeatS tells it the server is still working
-                    if (mono_s() - last >= kCodexBeatS) {
-                        ok = send(asm_->in_progress());
-                        last = mono_s();
-                    } else {
-                        ok = write(sink, ": keep-alive\n\n");
-                    }
-                } else {
-                    ok = send(*e);
-                    last = mono_s();
-                }
-                if (!ok) gone = true;
-                return ok;
+                // Codex's idle timeout counts events, not SSE comments: while a long prompt is read, a
+                // response.in_progress every kCodexBeatS tells it the server is still working
+                const bool beat = e == nullptr && mono_s() - last >= kCodexBeatS;
+                there = e != nullptr ? send_event(sink, *e)
+                        : beat       ? send_event(sink, asm_->in_progress())
+                                     : write(sink, ": keep-alive\n\n");
+                if (e != nullptr || beat) last = mono_s();
+                return there;
             });
-            if (gone) {
-                x.note({{"outcome", "disconnected"}});
-                x.svc.note_client_disconnect(*x.cancel);
-            }
-        } catch (...) {   // mid-stream: response.failed, then the stream ends
-            const auto err = stream_error(current_failure());
-            if (!err) throw;
-            failed(err->first, err->second);
-        }
-    });
+            return there;
+        },
+        [asm_](httplib::DataSink& sink, const Failure& f) {   // response.failed, then the stream ends
+            const json e = asm_->failed(f.told, f.code.empty() ? "server_error" : f.code);
+            send_event(sink, e);
+            return e["response"]["error"];
+        });
 }
 
 }   // namespace lamina::http

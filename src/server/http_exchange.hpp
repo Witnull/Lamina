@@ -65,13 +65,15 @@ struct Failure {
         kStarting,     ///< the engine is (re)starting
         kDied,         ///< the engine ended, or is unavailable
         kStuck,        ///< the engine did not end when asked
-        kGone,         ///< the client left while the request was prepared
-        kOther,        ///< none a route answers (the HTTP library's 500, a stream's console line)
+        kStopping,     ///< the server is ending: this request too
+        kGone,         ///< the client left
+        kOther,        ///< none a route answers (the HTTP library's 500, a stream's error event)
     };
     Kind kind = Kind::kOther;
     std::string what;      ///< the exception's text
     std::string told;      ///< what a client is told of it (an engine that ended: died_text), else `what`
-    int retry_after = 0;   ///< kGpuBusy's Retry-After seconds (0: none)
+    std::string code;      ///< the error's "code" (empty: none)
+    int retry_after = 0;   ///< the Retry-After seconds (0: none)
     int status = 0;        ///< kResponses: its status and body
     json body = nullptr;
     /// a std::invalid_argument: a stream answers them alike (the engine's ERR after the response started)
@@ -82,6 +84,8 @@ struct Failure {
 };
 /// the exception being handled, sorted (call it in a catch block)
 Failure current_failure();
+/// a request the ending server refuses, or ends itself
+Failure server_stopping();
 
 /// an error answer before the response started: its status and body, a Retry-After, its console line, its monitor
 /// record's fields (status 0: nothing is answered - the client left)
@@ -142,6 +146,8 @@ public:
     bool control_body();
     /// the request is cancelled as soon as its client hangs up (checked every 0.5 s)
     Cancel& watch_client();
+    /// current_failure(), with a cancelled request told apart: the server is ending, or its client left
+    Failure failure() const;
     /// the end of a POST (Python's finally): what this request held is given back, its record closed
     void finish();
     /// what the monitor keeps of the answer, without changing it
@@ -152,8 +158,10 @@ public:
     void fail(const ErrorAnswer& a);
 };
 
-/// a streamed answer (text/event-stream): `body` writes it on the connection's thread after the route returned
-void stream(std::shared_ptr<Exchange> x, std::function<void(httplib::DataSink&)> body);
+/// a streamed answer (text/event-stream): `body` writes it on the connection's thread after the route returned (false:
+/// the client is gone); a failure by then ends it with `failed`'s event, the API's error (-> what the record keeps)
+void stream(std::shared_ptr<Exchange> x, std::function<bool(httplib::DataSink&)> body,
+            std::function<json(httplib::DataSink&, const Failure&)> failed);
 /// false: the client is gone
 bool write(httplib::DataSink& sink, const std::string& data);
 

@@ -16,6 +16,7 @@ namespace lamina::http {
 namespace {
 constexpr const char* kCorsMaxAge = "600";   // a CORS preflight's answer is cached this long (s)
 constexpr size_t kControlBodyMax = 65536;
+constexpr int kQueueRetryS = 1;   // the Retry-After of a request the queue or the ending server sends away
 }   // namespace
 
 /// stops a request's disconnect watcher
@@ -76,10 +77,11 @@ std::string given_key(const httplib::Request& req) {
 
 Failure current_failure() {
     using K = Failure::Kind;
-    const auto of = [](K kind, const std::exception& e) {
+    const auto of = [](K kind, const std::exception& e, const char* code = "") {
         Failure f;
         f.kind = kind;
         f.what = f.told = e.what();
+        f.code = code;
         return f;
     };
     try {
@@ -92,15 +94,19 @@ Failure current_failure() {
     } catch (const EngineNonFinite& e) {
         return of(K::kNonFinite, e);
     } catch (const ToolCallError& e) {
-        return of(K::kToolCall, e);
+        return of(K::kToolCall, e, "tool_call_failed");
+    } catch (const ContextTooLong& e) {
+        return of(K::kInvalid, e, "context_length_exceeded");
     } catch (const std::invalid_argument& e) {   // Python's ValueError
         return of(K::kInvalid, e);
     } catch (const ModelBusy& e) {
         return of(K::kModelBusy, e);
     } catch (const QueueWaitExpired& e) {
-        return of(K::kQueueWait, e);
+        Failure f = of(K::kQueueWait, e, "queue_wait_timeout");
+        f.retry_after = kQueueRetryS;
+        return f;
     } catch (const StructuredOutputError& e) {
-        return of(K::kStructured, e);
+        return of(K::kStructured, e, "structured_output_failed");
     } catch (const GpuBusy& e) {
         Failure f = of(K::kGpuBusy, e);
         f.retry_after = e.retry_after;
@@ -122,6 +128,15 @@ Failure current_failure() {
     } catch (...) {
         return {};
     }
+}
+
+Failure server_stopping() {
+    Failure f;
+    f.kind = Failure::Kind::kStopping;
+    f.what = f.told = "this instance is draining; retry against the next instance";
+    f.code = "server_draining";
+    f.retry_after = kQueueRetryS;
+    return f;
 }
 
 // ============================================================================================ one request
@@ -292,6 +307,11 @@ Cancel& Exchange::watch_client() {
     return *cancel;
 }
 
+Failure Exchange::failure() const {
+    Failure f = current_failure();
+    return f.kind == Failure::Kind::kGone && cancel != nullptr && cancel->stopped() ? server_stopping() : f;
+}
+
 void Exchange::finish() {
     if (finished) return;
     finished = true;
@@ -362,22 +382,47 @@ void Exchange::fail(const ErrorAnswer& a) {
     if (a.status != 0) reply(a.status, a.body, json::object(), a.retry_after);
 }
 
+namespace {
+/// a failure of the kinds the console has not named: the engine and the queue say theirs themselves
+bool unsaid(Failure::Kind k) {
+    using K = Failure::Kind;
+    return k == K::kGpuBusy || k == K::kStarting || k == K::kStuck || k == K::kMalformed || k == K::kOther;
+}
+
 /// a streamed answer: the provider runs the generation on the connection's thread after the route returned; the
 /// Exchange's state outlives the route through this
 struct Stream {
     std::shared_ptr<Exchange> x;
-    std::function<void(httplib::DataSink&)> body;
-};
+    std::function<bool(httplib::DataSink&)> body;
+    std::function<json(httplib::DataSink&, const Failure&)> failed;
 
-void stream(std::shared_ptr<Exchange> x, std::function<void(httplib::DataSink&)> body) {
+    void run(httplib::DataSink& sink) const {
+        bool there = true;
+        try {
+            there = body(sink);
+        } catch (...) {
+            const Failure f = x->failure();
+            there = f.kind != Failure::Kind::kGone;
+            if (there) x->note({{"error", failed(sink, f)}});
+            if (unsaid(f.kind)) throw;
+        }
+        if (there) return;
+        x->note({{"outcome", "disconnected"}});
+        if (x->cancel != nullptr) x->svc.note_client_disconnect(*x->cancel);   // the engine stops
+    }
+};
+}   // namespace
+
+void stream(std::shared_ptr<Exchange> x, std::function<bool(httplib::DataSink&)> body,
+            std::function<json(httplib::DataSink&, const Failure&)> failed) {
     x->streaming = true;
     x->sse_headers();
-    auto s = std::make_shared<Stream>(Stream{x, std::move(body)});
+    auto s = std::make_shared<Stream>(Stream{x, std::move(body), std::move(failed)});
     x->res.set_chunked_content_provider(
         "text/event-stream",
         [s](size_t, httplib::DataSink& sink) {
             try {
-                s->body(sink);
+                s->run(sink);
             } catch (const std::exception& e) {   // nothing may escape into the HTTP library
                 log_line(std::string("the stream ended with an error: ") + e.what());
             }

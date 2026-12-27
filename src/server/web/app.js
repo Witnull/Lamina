@@ -934,7 +934,7 @@ async function send() {
                                                    signal: controller.signal});
     if (!r.ok) throw new Error(await failure(r));
     const reader = r.body.getReader(), dec = new TextDecoder();
-    let buf = "";
+    let buf = "", finished = false;
     for (;;) {
       const {value, done} = await reader.read();
       if (done) break;
@@ -951,6 +951,7 @@ async function send() {
         if (j.error) throw new Error(j.error.message || "the engine reported an error");
         if (j.usage) usage = j.usage;
         if (j.lamina_mcp) onTool(m, j.lamina_mcp);
+        if (j.choices && j.choices[0] && j.choices[0].finish_reason) finished = true;
         const d = (j.choices && j.choices[0] && j.choices[0].delta) || {};
         const lastTool = m.tools && m.tools.length ? m.tools[m.tools.length - 1] : null;   // a new round after a tool
         if (d.reasoning_content) {
@@ -968,6 +969,7 @@ async function send() {
         if (!frame) frame = requestAnimationFrame(paint);
       }
     }
+    if (!finished) throw new Error("the answer was cut off: the server closed the connection");
   } catch (e) {
     if (e.name === "AbortError") m.stopped = true;
     else { m.error = e.message || String(e); toast("error", "The request failed", m.error, 6000); }

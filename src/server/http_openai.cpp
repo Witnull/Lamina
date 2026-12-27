@@ -17,17 +17,12 @@ namespace {
 constexpr double kMcpStartWaitS = 10;   // the MCP servers still starting, waited for once
 
 /// a failure after the response started: the event before [DONE], data: {"error": {"type", "code", "message"}}
-/// (nullopt: the stream ends, its console line says why)
-std::optional<json> stream_error(const Failure& f) {
-    switch (f.kind) {
-        case Failure::Kind::kDied: return error_json(f.told, "server_error");
-        case Failure::Kind::kQueueWait: return error_json(f.what, "rate_limit_error", "queue_wait_timeout");
-        case Failure::Kind::kStructured:
-            return error_json(f.what, "structured_output_failed", "structured_output_failed");
-        default:   // the engine's ERR after the stream started: no 400 now
-            if (f.invalid()) return error_json(f.what, "server_error");
-            return std::nullopt;
-    }
+json stream_error(const Failure& f) {
+    using K = Failure::Kind;
+    const char* const type = f.kind == K::kQueueWait    ? "rate_limit_error"
+                             : f.kind == K::kStructured ? "structured_output_failed"
+                                                        : "server_error";
+    return error_json(f.told, type, f.code);
 }
 
 // ---- logit_bias (upstream's serve/logit_bias.py's checks), refused before streaming where it is wrong: {"<id>":
@@ -174,32 +169,22 @@ void post_openai(std::shared_ptr<Exchange> xp, json req) {
         x.reply(200, openai_collect(chunks));
         return;
     }
-    stream(xp, [xp, produce](httplib::DataSink& sink) {
-        Exchange& x = *xp;
-        bool gone = false;
-        auto fail = [&](const json& err) {
-            x.note({{"error", err["error"]}});
-            write(sink, "data: " + py_dumps(err) + "\n\ndata: [DONE]\n\n");
-        };
-        try {
+    stream(
+        xp,
+        [produce](httplib::DataSink& sink) {
+            bool there = true;
             produce([&](const json* c) {
-                const bool ok = write(sink, c == nullptr ? std::string(": keep-alive\n\n")   // an SSE comment
-                                                         : "data: " + py_dumps(*c, false) + "\n\n");
-                if (!ok) gone = true;
-                return ok;
+                there = write(sink, c == nullptr ? std::string(": keep-alive\n\n")   // an SSE comment
+                                                 : "data: " + py_dumps(*c, false) + "\n\n");
+                return there;
             });
-            if (gone) {
-                x.note({{"outcome", "disconnected"}});
-                x.svc.note_client_disconnect(*x.cancel);   // the client went away: the engine stops
-                return;
-            }
-            write(sink, "data: [DONE]\n\n");
-        } catch (...) {   // mid-stream: said, then the stream ends properly
-            const std::optional<json> err = stream_error(current_failure());
-            if (!err) throw;
-            fail(*err);
-        }
-    });
+            return there && write(sink, "data: [DONE]\n\n");
+        },
+        [](httplib::DataSink& sink, const Failure& f) {
+            const json err = stream_error(f);
+            write(sink, "data: " + py_dumps(err) + "\n\ndata: [DONE]\n\n");
+            return err["error"];
+        });
 }
 
 void post_tokenize(Exchange& x, const json& req) {

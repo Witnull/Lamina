@@ -7,19 +7,12 @@
 namespace lamina::http {
 namespace {
 /// a failure after the response started: Anthropic's error event, {"type": "error", "error": {"type", "code",
-/// "message"}} (nullopt: the stream ends, its console line says why)
-std::optional<json> stream_error(const Failure& f) {
-    json error;
-    if (f.kind == Failure::Kind::kDied) {
-        error = error_json(f.told, "api_error");
-    } else if (f.kind == Failure::Kind::kQueueWait) {
-        error = error_json(f.what, "rate_limit_error", "queue_wait_timeout");
-    } else if (f.invalid()) {   // the engine's ERR after the stream started
-        error = error_json(f.what, "api_error");
-    } else {
-        return std::nullopt;
-    }
-    return json{{"type", "error"}, {"error", error["error"]}};
+/// "message"}}
+json stream_error(const Failure& f) {
+    using K = Failure::Kind;
+    const bool later = f.kind == K::kGpuBusy || f.kind == K::kStarting || f.kind == K::kStuck || f.kind == K::kStopping;
+    const char* const type = f.kind == K::kQueueWait ? "rate_limit_error" : later ? "overloaded_error" : "api_error";
+    return {{"type", "error"}, {"error", error_json(f.told, type, f.code)["error"]}};
 }
 }   // namespace
 
@@ -59,31 +52,22 @@ void post_anthropic(std::shared_ptr<Exchange> xp, json req) {
         x.reply(200, anthropic_collect(events));
         return;
     }
-    stream(xp, [xp, produce](httplib::DataSink& sink) {
-        Exchange& x = *xp;
-        bool gone = false;
-        auto fail = [&](const json& err) {
-            x.note({{"error", err["error"]}});
-            write(sink, "event: error\ndata: " + py_dumps(err) + "\n\n");
-        };
-        try {
+    stream(
+        xp,
+        [produce](httplib::DataSink& sink) {
+            bool there = true;
             produce([&](const std::string* name, const json* e) {
-                const bool ok =
-                    write(sink, name == nullptr ? std::string(": keep-alive\n\n")
-                                                : "event: " + *name + "\ndata: " + py_dumps(*e, false) + "\n\n");
-                if (!ok) gone = true;
-                return ok;
+                there = write(sink, name == nullptr ? std::string(": keep-alive\n\n")
+                                                    : "event: " + *name + "\ndata: " + py_dumps(*e, false) + "\n\n");
+                return there;
             });
-            if (gone) {
-                x.note({{"outcome", "disconnected"}});
-                x.svc.note_client_disconnect(*x.cancel);
-            }
-        } catch (...) {   // mid-stream: Anthropic's error event
-            const std::optional<json> err = stream_error(current_failure());
-            if (!err) throw;
-            fail(*err);
-        }
-    });
+            return there;
+        },
+        [](httplib::DataSink& sink, const Failure& f) {
+            const json err = stream_error(f);
+            write(sink, "event: error\ndata: " + py_dumps(err) + "\n\n");
+            return err["error"];
+        });
 }
 
 void post_count_tokens(Exchange& x, json req) {

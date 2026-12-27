@@ -341,22 +341,22 @@ Prepared Service::prepare(json& messages, const json& tools, const json& kwargs,
     if (max_new <= 0 || (fit_max_tokens && room < 1)) {
         if (room < 1) {
             forget_prompt(encoded_ids);   // a prompt refused for the context is not kept
-            throw RequestError("request exceeds the context window: prompt (" + std::to_string(ids.size()) +
-                               " tokens) leaves no room to answer in the context (" + std::to_string(ctx) +
-                               "); requests are never truncated");
+            throw ContextTooLong("request exceeds the context window: prompt (" + std::to_string(ids.size()) +
+                                 " tokens) leaves no room to answer in the context (" + std::to_string(ctx) +
+                                 "); requests are never truncated");
         }
         max_new = room;
     } else if (max_new > room) {
         if (!fit_max_tokens) {
             forget_prompt(encoded_ids);
-            throw RequestError("request exceeds the context window: prompt (" + std::to_string(ids.size()) +
-                               " tokens) + max tokens (" + std::to_string(max_new) + ") exceeds the context (" +
-                               std::to_string(ctx) +
-                               "); requests are never truncated. Send a smaller max_tokens (at "
-                               "most " +
-                               std::to_string(std::max<int64_t>(0, room)) +
-                               " here), or add \"fit_max_tokens\": "
-                               "true to the config to shorten it to the room left");
+            throw ContextTooLong("request exceeds the context window: prompt (" + std::to_string(ids.size()) +
+                                 " tokens) + max tokens (" + std::to_string(max_new) + ") exceeds the context (" +
+                                 std::to_string(ctx) +
+                                 "); requests are never truncated. Send a smaller max_tokens (at "
+                                 "most " +
+                                 std::to_string(std::max<int64_t>(0, room)) +
+                                 " here), or add \"fit_max_tokens\": "
+                                 "true to the config to shorten it to the room left");
         }
         log_line("max_tokens " + std::to_string(max_new) + " shortened to " +
                  std::to_string(std::max<int64_t>(1, room)) + ": the prompt (" + std::to_string(ids.size()) +
@@ -519,8 +519,8 @@ json Service::choose(const json& req, Cancel& cancel) {
     const std::vector<int32_t> pre = tok.encode(header + prefix, false);
     p.ids.insert(p.ids.end(), pre.begin(), pre.end());
     if ((int64_t) p.ids.size() + 1 + kCtxSlack > engine->max_context())
-        throw RequestError("choose: the prompt (" + std::to_string(p.ids.size()) +
-                           " tokens) does not fit the context (" + std::to_string(engine->max_context()) + ")");
+        throw ContextTooLong("choose: the prompt (" + std::to_string(p.ids.size()) +
+                             " tokens) does not fit the context (" + std::to_string(engine->max_context()) + ")");
     const double t0 = now_s();
     json done = json::object();
     json score = json::array();
@@ -531,12 +531,11 @@ json Service::choose(const json& req, Cancel& cancel) {
         if (kind == SinkKind::kDone) done = value;
         return true;
     });
+    if (jstr(done, "finish") == "cancel") throw ClientGone();
     const json& lp = jget(done, "scores");
     bool all = lp.is_object();
     for (const int32_t t : cand) all = all && lp.contains(std::to_string(t));
-    if (jstr(done, "finish") == "cancel" || !all)
-        throw RequestError(std::string("choose: the engine returned no log-probabilities for the options") +
-                           (jstr(done, "finish") == "cancel" ? " (cancelled)" : ""));
+    if (!all) throw RequestError("choose: the engine returned no log-probabilities for the options");
     json logprobs = json::object(), probs = json::object();
     double top = -INFINITY;
     for (size_t k = 0; k < cand.size(); ++k) {
@@ -762,7 +761,6 @@ Service::Generation::Generation(Service& svc, const Prepared& p, const json& too
                                        {"queued_at", now_s()},
                                        {"admitted_at", nullptr},
                                        {"prompt_tokens", ids.size()}};
-    s.active_cancels.insert(&cancel);
 }
 
 std::string Service::Generation::to_model(const std::string& text) {
@@ -792,7 +790,6 @@ void Service::Generation::outer_finally() {
     std::lock_guard<std::mutex> lk(s.status_mu);
     if (queued_counted) --s.status.queued;
     s.terminal_requests.erase(request_id);
-    s.active_cancels.erase(&cancel);
     if (!emb.empty()) std::remove(emb.c_str());
     if (!emb_parts.empty()) s.vision->release(emb_parts);
     emb_parts.clear();

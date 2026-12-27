@@ -136,11 +136,12 @@ void openai_chunks(Service& svc, const json& req, const Prepared& p, const json&
             }
             return true;
         }
+        const std::string f = jstr(x, "finish");
+        if (f == "cancel") throw ClientGone();   // (a cut answer, never told as a whole one)
         // done: a streamed call without its final tool_call is one the output ended inside, not "tool_calls"
         bool whole = calls > 0;
         for (const auto& [id, i] : streamed) whole = whole && finished.count(id);
-        const std::string f = jstr(x, "finish");
-        const std::string finish = whole && f == "stop" ? "tool_calls" : f == "cancel" ? "stop" : f;
+        const std::string finish = whole && f == "stop" ? "tool_calls" : f;
         json last = chunk(json::object(), finish);
         const int64_t pt =
             jget(x, "prompt_tokens").is_number() ? x["prompt_tokens"].get<int64_t>() : (int64_t) p.ids.size();
@@ -313,14 +314,15 @@ void anthropic_events(Service& svc, const json& req, const Prepared& p, const js
                  {"delta", {{"type", "input_json_delta"}, {"partial_json", py_dumps(ev->call->arguments, false)}}}});
         }
         if (kind != SinkKind::kDone) return true;
+        const std::string f = jstr(x, "finish");
+        if (f == "cancel") throw ClientGone();   // (a cut answer, never told as a whole one)
         if (!open_kind.empty() && !close()) return false;
         bool all_finished = true;
         for (const auto& id : streamed) all_finished = all_finished && finished.count(id);
-        const std::string f = jstr(x, "finish");
         std::string stop;
         if (!jget(x, "stop_sequence").is_null()) stop = "stop_sequence";
         else if (used_tool && all_finished && f == "stop") stop = "tool_use";
-        else if (f == "stop" || f == "cancel") stop = "end_turn";
+        else if (f == "stop") stop = "end_turn";
         else if (f == "length") stop = "max_tokens";
         else throw std::out_of_range(f);
         // Anthropic's counts: input_tokens leaves out what the conversation cache held (cache_read_input_tokens). At
