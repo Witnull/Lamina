@@ -92,6 +92,7 @@ namespace K = lamina::kernels;
 namespace C = lamina::kernels::cpu;
 namespace proto = lamina::program::proto;
 using lamina::GgmlType;
+using lamina::kGiB;
 using lamina::kQ8_0Bytes;
 using lamina::kQ8_1Bytes;
 using lamina::core::ms_since;
@@ -161,7 +162,6 @@ struct CopyQueue {
     int stage_at = 0;
     bool bounce = true;   // the staging buffers made
     // a copy in pieces: a small transfer of a forward (a tier's routed input) waits behind one piece, not an expert
-    // (the edit text's tiers' rows 8.3 ms a forward after the CPU's at 512 KB, 2.6 at 128, 0.8-1.0 without copies)
     static constexpr size_t piece = (size_t) 256 << 10;
     /// dst <- src in pieces on the queue's stream
     bool copy(uint8_t* dst, const uint8_t* src, size_t n);
@@ -346,9 +346,7 @@ struct Engine : CardSession, Session, lamina::core::Sessions<Engine, Session, Ca
     bool kv_q8 = false;   // --kv q8_0: the sparse layers' cells in q8_0 rows (Layer::kv_q8)
     static constexpr int64_t kKvStep = 16384;
     // the main GPU's VRAM left free (the K/V's first cells, the prompt path's buffers, the slots and the K/V's growth
-    // stop there), set by init: 1.5 GiB on a GPU a display or a graphics program uses (NVML; also when it cannot say),
-    // 700 MiB on one without (a session's requests left 40 MiB of the 1.5 GiB used: graphs, the prompt path's first
-    // run)
+    // stop there): init sets core::gpu_default_reserve's, less on a GPU no display uses
     size_t kReserve = (size_t) 1536 << 20;
     lamina::core::VmmPool spare;                     // chunks out of every range for now
     std::vector<std::reference_wrapper<Layer>> cl;   // the layers with caches: the trunk, then the MTP block
@@ -529,6 +527,8 @@ struct Engine : CardSession, Session, lamina::core::Sessions<Engine, Session, Ca
     void engram_in(size_t e, int T);
 
     void run_segment(int s, int T);
+    /// The graph of T rows' work at `at` (a segment, a layer)
+    static int graph_key(int at, int T) { return at * (kMaxT + 1) + T; }
 
     void enqueue_segment(int s, int T);
 
@@ -539,7 +539,7 @@ struct Engine : CardSession, Session, lamina::core::Sessions<Engine, Session, Ca
     /// q8_1 rows (out null: those alone)
     void rms_rows(const float* x, const float* w, float* out, uint8_t* image, int n, int rows, int ld = 0);
 
-    /// A layer's attention over T rows: its input normed in xn, its output (wo, the post-attention norm) in y
+    /// A layer's attention over T rows: its input normed in xn, its output (wo, the post-attention norm) in y.
     /// `xq_made`: xn's q8_1 rows are in xq already; `post_fused`: y left before the post-attention norm (the caller's
     /// k_rms_post does it with iHC's post)
     void attend(Layer& l, int T, bool xq_made = false, bool post_fused = false);
@@ -563,8 +563,8 @@ struct Engine : CardSession, Session, lamina::core::Sessions<Engine, Session, Ca
     /// expert added, the FFN's norm, iHC's post.
     void moe_end(Layer& l, int T);
     /// iHC's pre-mix of the decode's T rows from X into xh (and xn with `wn`), `m_mix` mixes (2 hc for a layer: post
-    /// weights into `post_out`; hc for the head), over many blocks
-    /// With `with_q`, xn's q8_1 rows into xq as well (true: made; else the caller quantizes)
+    /// weights into `post_out`; hc for the head), over many blocks.  With `with_q`, xn's q8_1 rows into xq as well
+    /// (true: made; else the caller quantizes).
     bool hc_pre(const float* fn, const float* scale, const float* base, int m_mix, float mag, float* post_out,
                 const float* wn, int T, bool with_q = false);
     /// The entries the slots hold grouped by expert (expert_groups.cuh's scan form, or the serial one for more)
@@ -574,7 +574,7 @@ struct Engine : CardSession, Session, lamina::core::Sessions<Engine, Session, Ca
     /// iHC's post of the decode's T rows: X += y * post, a thread a column of every stream
     void hc_post(int T);
     /// The MoE layer's output in y: the CPU's rows merged, the weighted sum, routed_up, the shared expert added, the
-    /// norm `post_fused`: y left as routed_up's (the caller adds the shared expert's and norms it with iHC's post)
+    /// norm.  `post_fused`: y left as routed_up's (the caller adds the shared expert's and norms it with iHC's post).
     void moe_out(Layer& l, int T, bool post_fused = false);
 
     // ---- the MTP block (blk.<n_layers>): row t takes token toks[t] at position p0 + t and the state src[t] (the
@@ -583,12 +583,6 @@ struct Engine : CardSession, Session, lamina::core::Sessions<Engine, Session, Ca
     // the shared head's norm.  Its attention runs over every row (their K/V, pooled keys and tail); the FFN over the
     // last row alone (`drafting`: its output state into mtp_h row 0, for pick_draft).
     void mtp_forward(const int32_t* toks, const int32_t* src, int T, int64_t p0, bool drafting);
-    /// DFly's greedy drafts after `bonus`, the token at `anchor` (the state's end): one pass of its layers over
-    /// the block [bonus, masks] at anchor .., its first rows fused with the trunk's state of anchor - 1, each layer's
-    /// cells the trunk layer's picks of that row and the block's own (its K/V written into the trunk layer's cells past
-    /// the state); then draft k from the state of row first_row + k through the trunk's head, corrected by the token
-    /// before it (draft k - 1, the bonus token for the first).  None when the last pass did not end at anchor - 1 (a
-    /// restored state), fewer than n past --spec-min-p.
     // the block pass's window values on the device ([0] the source row, [1] the anchor, [2] the ring's row), the
     // trunk's state row copied out of the ring; the pass's graphs by block size (LAMINA_HY4_DFLY_GRAPH=0: none)
     int32_t *dfly_prm_d = nullptr, *h_dfly_prm = nullptr;
@@ -609,6 +603,12 @@ struct Engine : CardSession, Session, lamina::core::Sessions<Engine, Session, Ca
         return spec_min_p <= 0.f || joint >= spec_min_p;
     }
 
+    /// DFly's greedy drafts after `bonus`, the token at `anchor` (the state's end): one pass of its layers over
+    /// the block [bonus, masks] at anchor .., its first rows fused with the trunk's state of anchor - 1, each layer's
+    /// cells the trunk layer's picks of that row and the block's own (its K/V written into the trunk layer's cells past
+    /// the state); then draft k from the state of row first_row + k through the trunk's head, corrected by the token
+    /// before it (draft k - 1, the bonus token for the first).  None when the last pass did not end at anchor - 1 (a
+    /// restored state), fewer than n past --spec-min-p.
     std::vector<int32_t> dfly_draft(int32_t bonus, int64_t anchor, int n);
     // LAMINA_HY4_DFLY_DUMP=FILE: DFly's first pass written for a check against a reference from the BF16 weights: the
     // sizes, the trunk's state, the block's embeddings, each layer's picks and its trunk layer's K/V rows
@@ -620,18 +620,12 @@ struct Engine : CardSession, Session, lamina::core::Sessions<Engine, Session, Ca
 
     /// The state source of position p's MTP row: the ring's slot of p - 1, zeros at 0
     static int32_t ring_src(int64_t p) { return p == 0 ? hy4k::kNoState : (int32_t) ((p - 1) % kHRing); }
-    /// The MTP block caught up with the trunk over n tokens at
-    /// positions p0 .. (their states in the ring): its attention
+    /// The MTP block caught up with the trunk over n tokens at positions p0 .. (their states in the ring): its
+    /// attention
     void mtp_catch_up(const int32_t* toks, int64_t n, int64_t p0);
     /// Whether an answer goes by windows: a drafter's drafts or the prompt lookup's
     bool windows_on() const { return drafts_on || lookup_min > 0; }
-    /// One drafted window after x, the token at pos() (`rows`: the tokens the MTP block has not caught up with, x
-    /// last): up to n drafts (the lookup's, else the MTP block's or DFly's), the window [x, drafts] through the trunk,
-    /// row k's target token from `pick` (its logits; the history of the tokens kept so far) while it matches draft k;
-    /// the state then ends after the kept drafts. `rows` becomes the window's kept tokens (x and the drafts kept),
-    /// `next` the token after them (the first row's pick that is no draft, or the last row's; -1 where that row's
-    /// logits hold a non-finite one), and `kept` the drafts kept, each passed to `keep` with its row first (false: stop
-    /// there, the state up to it; next -2).
+    /// A drafted window's drafts, those kept and the token after them (drafted)
     struct Window {
         std::vector<int32_t> drafts;
         int kept = 0;
@@ -646,14 +640,21 @@ struct Engine : CardSession, Session, lamina::core::Sessions<Engine, Session, Ca
     std::vector<int32_t> look_up(int32_t x, int n);
     /// The rows' tokens by a request's chain (lamina/program/head_sampler.hpp): row k's at position at + k, after
     /// tail[0..n_tail) and win[0..k] (win null: one row, the tail's last token its win[0]); -1 for a non-finite row
-    lamina::program::HeadSampler sampler{kMaxT};
     void pick_rows(const lamina::kernels::SamplerParams& sp, int row0, int rows, int64_t at, const int32_t* tail,
                    int64_t n_tail, const int32_t* win, int32_t* out);
+    lamina::program::HeadSampler sampler{kMaxT};
     /// The token after the state's last one from the last forward's logits row `row`: at position pos(), after `hist`
     /// (the text before it, its last token last)
     int32_t pick_next(const lamina::kernels::SamplerParams& sp, int row, const std::vector<int32_t>& hist);
     /// A row of logits the host holds (a snapshot's) back into the logits' row 0, for pick_next
     void logits_in(const std::vector<float>& lg);
+    /// One drafted window after x, the token at pos() (`rows`: the tokens the MTP block has not caught up with, x
+    /// last): up to n drafts (the lookup's, else the MTP block's or DFly's), the window [x, drafts] through the trunk,
+    /// row k's target token from `pick` (its logits; the history of the tokens kept so far) while it matches draft k;
+    /// the state then ends after the kept drafts. `rows` becomes the window's kept tokens (x and the drafts kept),
+    /// `next` the token after them (the first row's pick that is no draft, or the last row's; -1 where that row's
+    /// logits hold a non-finite one), and `kept` the drafts kept, each passed to `keep` with its row first (false: stop
+    /// there, the state up to it; next -2).
     /// `sp`: the request's chain; tail[0..n_tail): the text before x (the penalties' history, x not in it)
     template <class Keep>
     Window drafted(std::vector<int32_t>& rows, int n, const lamina::kernels::SamplerParams& sp, const int32_t* tail,
@@ -686,8 +687,6 @@ struct Engine : CardSession, Session, lamina::core::Sessions<Engine, Session, Ca
         return w;
     }
 
-    /// Greedy drafts after `rows` (tokens at positions p0 .., the last the token they follow, every row's state in the
-    /// ring): one pass for the rows and the first draft, then each next draft from the last one's output state.
     /// A draft from a drafter's output state on the device through the trunk's head: its argmax and its probability, 8
     /// bytes to the host; -1 once the drafts' joint probability falls below --spec-min-p (`joint` the product so far)
     int32_t pick_draft(const float* state, double& joint);
@@ -695,6 +694,8 @@ struct Engine : CardSession, Session, lamina::core::Sessions<Engine, Session, Ca
     lamina::core::DraftHead draft_head;   // the head's 2-bit copy; off: its product over every row (draft_lg)
     uint8_t* draft_xq = nullptr;
     float* draft_lg = nullptr;
+    /// Greedy drafts after `rows` (tokens at positions p0 .., the last the token they follow, every row's state in the
+    /// ring): one pass for the rows and the first draft, then each next draft from the last one's output state
     std::vector<int32_t> draft(const std::vector<int32_t>& rows, int64_t p0, int n);
 
     // ---- the routed experts in VRAM: the main GPU's slots (holder 0) and the expert tiers' (the other GPUs, holders
@@ -720,8 +721,8 @@ struct Engine : CardSession, Session, lamina::core::Sessions<Engine, Session, Ca
                                        // reaches that memory: core::PeerLinks), none merged from h_out
         uint32_t** flag_d = nullptr;   // null: native_expert_rows_out raises no flag
         unsigned* counter_d = nullptr;
-        std::map<int, cudaGraphExec_t> graphs;   // layer * 16 + rows
-        // --tier-doorbell: the doorbells (mapped, a segment each), the shares' events, the forward's graphs by rows
+        std::map<int, cudaGraphExec_t> graphs;   // by graph_key(layer, rows)
+        // --tier-doorbell: kDoors doorbells (mapped, a segment each), the shares' events, the forward's graphs by rows
         uint32_t *door = nullptr, *door_d = nullptr;
         std::vector<cudaEvent_t> door_ev;
         std::map<int, cudaGraphExec_t> door_graphs;
@@ -731,8 +732,8 @@ struct Engine : CardSession, Session, lamina::core::Sessions<Engine, Session, Ca
         std::deque<SlotMove> moves;
         std::vector<cudaEvent_t> free_ev;
         std::unique_ptr<CopyQueue> mover;
-        double h2d_gbps = 6.0;   // its copies from the arena (the slots'
-                                 // first fill), for the copies kept in flight
+        double h2d_gbps = 6.0;   // its copies from the arena, for the copies kept in flight: a slow link's until the
+                                 // slots' first fill has timed them
         // slots that lend their chunks (lend_chunks): how many at the start, and the residents a lend displaced, by
         // layer, then as copies back into the slots that returned (queue_restore), which pump() serves ahead of the
         // plan
@@ -748,10 +749,12 @@ struct Engine : CardSession, Session, lamina::core::Sessions<Engine, Session, Ca
     };
     std::vector<Gpu> gpus;   // [0]: the main GPU
     // the moves: when an answer starts, the slots toward the ranking with the prompt's routing counted, every copy it
-    // takes (LAMINA_HY4_ANSWER_MOVE=0: none); every 128 generated tokens up to move_budget copies
+    // takes (LAMINA_HY4_ANSWER_MOVE=0: none); every kRebalance generated tokens up to move_budget copies
+    static constexpr int kManyMoves = 512;   // a plan's copies at most where no forward waits for them
+    static constexpr int64_t kRebalance = 128;
     int move_at_start = [] {
         const char* v = std::getenv("LAMINA_HY4_ANSWER_MOVE");
-        return v ? std::max(0, std::atoi(v)) : 512;
+        return v ? std::max(0, std::atoi(v)) : kManyMoves;
     }();
     int move_budget = [] {
         const char* v = std::getenv("LAMINA_HY4_MOVE_BUDGET");
@@ -784,6 +787,10 @@ struct Engine : CardSession, Session, lamina::core::Sessions<Engine, Session, Ca
     /// leaving its slot when its copy starts, an expert switched in when its copy has landed (settle).  With `halve`
     /// the counts are halved after.
     int plan_moves(int max_copies, bool halve);
+    /// An answer that has gone from `before` tokens to `now`: its plan, once every kRebalance
+    void rebalance(int64_t before, int64_t now) {
+        if (before / kRebalance != now / kRebalance) plan_moves(move_budget, true);
+    }
     /// The planned moves started while each GPU's copies in flight are under about a window's worth of its link
     /// (`kMoveWindowMs`), each checked against the slots as they are now: its resident out of the slot first.  Between
     /// forwards only (the slots it empties are not being read).
@@ -809,6 +816,7 @@ struct Engine : CardSession, Session, lamina::core::Sessions<Engine, Session, Ca
     void tier_enqueue(Gpu& gp, int gi, Layer& l, int T, cudaEvent_t done = nullptr);
     // --tier-doorbell: the forward's segment whose MoE layer the host's part serves (-1: none, or the MTP block's)
     bool tier_doorbell = false;
+    static constexpr int kDoors = 128;
     int door_seg = -1;
     /// Every tier's shares of a forward of T rows queued (a graph a tier and a row count), each behind its doorbell
     void door_launch(int n_seg, int T);
@@ -934,8 +942,7 @@ struct Prompt {
         else p = dalloc<T>(n);
     }
     // a second stage's: its layers' weights (weights_from: the main GPU's; weights_at: where the layers' pointers are),
-    // DFly's picks of its layers (as
-    // Engine::snap_cells) and the positions of pictures' cells
+    // DFly's picks of its layers (as Engine::snap_cells) and the positions of pictures' cells
     uint8_t* weights = nullptr;
     const uint8_t *weights_from = nullptr, *weights_at = nullptr;
     size_t weights_bytes = 0;
@@ -955,9 +962,8 @@ struct Prompt {
     static constexpr int kSub = 512;          // rows a pass of Engram's and the dense FFN's products
     int R = 0;                                // the indexer's rows a pass
     int streamer = 0;                         // the devs index that runs the experts no GPU holds
-    uint8_t* gsc = nullptr;                   // the router product's scratch (a K split's partial
-                                              // sums: few rows fill the card that way, and a chunk's
-                                              // thousands split in three run ~11% sooner)
+    uint8_t* gsc = nullptr;                   // the router product's scratch: a K split's partial sums (few rows fill
+                                              // the card that way, and a chunk's thousands run sooner split too)
     size_t gsc_bytes = 0;
     cudaStream_t st = nullptr;
     cudaEvent_t routed = nullptr, routed2 = nullptr;   // a half's routing on the host (routed2: the second half's)
@@ -1055,8 +1061,8 @@ struct Prompt {
     /// The pass's buffers for a part, mapped from the chunks the main GPU's last slots give up (Engine::lend_chunks)
     /// and its free VRAM; false: no VMM or too few slots (the part runs in --prefill's chunks)
     bool pass_begin();
-    /// The pass's buffers' chunks back to the main GPU's slots
-    /// after a part (they come back empty, the mover fills them)
+    /// The pass's buffers' chunks back to the main GPU's slots after a part (they come back empty, the mover fills
+    /// them)
     void pass_end();
 
     void dense(const Mat& w, const uint8_t* x, int T, float* out, int64_t rows = 0, size_t row0 = 0, int64_t ld = 0);

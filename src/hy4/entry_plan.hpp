@@ -1,4 +1,4 @@
-// src/hy4/prompt_plan.hpp - the prompt path's plan of a layer's routed entries (host only).  An entry is a token's pick
+// src/hy4/entry_plan.hpp - the prompt path's plan of a layer's routed entries (host only).  An entry is a token's pick
 // of an expert, numbered in pick order (entry e: token e / top_k).  Each GPU runs groups of experts of consecutive
 // blobs whose entries (up to kPlanEntries) make one matrix product, and then sums a group's rows into its tokens: a
 // run of rows a token, in pick order.

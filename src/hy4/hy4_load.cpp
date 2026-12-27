@@ -177,11 +177,12 @@ bool load(const std::string& path, const std::string& table_file, Model& m, int 
     if (err.empty()) err = lamina::hy4::find_engram_table(gm, table_file, m.g, m.table);
     if (!err.empty()) return false;
     m.eos = gm.meta().eos_id();
-    m.image_pad = (int32_t) gm.meta().find_string("tokenizer.ggml.tokens", lamina::hy4::kImagePadToken);
-    m.video_pad = (int32_t) gm.meta().find_string("tokenizer.ggml.tokens", "<\xEF\xBD\x9Chy_video\xE2\x96\x81pad");
-    m.turn_start = (int32_t) gm.meta().find_string("tokenizer.ggml.tokens", "<\xEF\xBD\x9Chy_start");
-    m.turn_middle = (int32_t) gm.meta().find_string("tokenizer.ggml.tokens", "<\xEF\xBD\x9Chy_middle");
-    m.turn_end = (int32_t) gm.meta().find_string("tokenizer.ggml.tokens", "<\xEF\xBD\x9Chy_end");
+    const auto token = [&](const char* text) { return (int32_t) gm.meta().find_string("tokenizer.ggml.tokens", text); };
+    m.image_pad = token(lamina::hy4::kImagePadToken);
+    m.video_pad = token(lamina::hy4::kVideoPadToken);
+    m.turn_start = token("<\xEF\xBD\x9Chy_start");
+    m.turn_middle = token("<\xEF\xBD\x9Chy_middle");
+    m.turn_end = token("<\xEF\xBD\x9Chy_end");
     const auto& g = m.g;
     Loader L(gm, m.weights);
     {   // the dense tensors: all but the routed experts, the Engram table and the MTP block when it is not loaded
@@ -342,7 +343,7 @@ bool load(const std::string& path, const std::string& table_file, Model& m, int 
         total += y.stride * (size_t) g.n_expert;
         src.push_back(s);
     }
-    m.arena_gib = (double) total / (double) (1ull << 30);
+    m.arena_gib = (double) total / kGiB;
     {   // the RAM: every routed expert in host memory, weighed before any is taken
         const lamina::platform::RamFit ram = lamina::platform::ram_fit(total);
         const std::string what = "the routed experts (in RAM, every one)";
@@ -373,7 +374,7 @@ bool load(const std::string& path, const std::string& table_file, Model& m, int 
                 per_expert += s.y->stride;
                 ++n_moe;
             }
-        const double budget = pin_gib * (double) (1ull << 30);
+        const double budget = pin_gib * kGiB;
         if (!order.empty() && (int) order.size() == n_moe && (double) trunk > budget && per_expert > 0 &&
             std::getenv("LAMINA_HY4_ARENA_LAYERS") == nullptr)
             hot = std::min<int64_t>(g.n_expert, (int64_t) (((double) trunk - budget) / (double) per_expert) + 1);
@@ -398,7 +399,7 @@ bool load(const std::string& path, const std::string& table_file, Model& m, int 
             cudaHostAllocPortable | (lamina::core::gpu_shares_memory(dev) ? cudaHostAllocMapped : 0u);
         auto pin = [&](size_t bytes) -> uint8_t* {   // pinned within the budget, else null
             void* h = nullptr;
-            if (bytes == 0 || (double) (pinned + bytes) > pin_gib * (double) (1ull << 30)) return nullptr;
+            if (bytes == 0 || (double) (pinned + bytes) > pin_gib * kGiB) return nullptr;
             if (!soft(hmalloc(&h, bytes, pin_flags))) return nullptr;
             pinned += bytes;
             return (uint8_t*) h;
@@ -420,9 +421,8 @@ bool load(const std::string& path, const std::string& table_file, Model& m, int 
             size_t later_cold = 0;
             for (size_t j = i + 1; j < src.size(); ++j)
                 later_cold += src[j].y->stride * (size_t) (g.n_expert - (src[j].y->mtp ? 0 : hot));
-            uint8_t* hotb = n_hot && (double) (pinned + n_hot * st + later_cold) <= pin_gib * (double) (1ull << 30)
-                                ? pin(n_hot * st)
-                                : nullptr;
+            uint8_t* hotb =
+                n_hot && (double) (pinned + n_hot * st + later_cold) <= pin_gib * kGiB ? pin(n_hot * st) : nullptr;
             const bool hot_pinned = hotb != nullptr;
             if (!cold) cold = (uint8_t*) heap_new(std::max<size_t>(n_cold * st, 64));
             if (n_hot && !hotb) hotb = (uint8_t*) heap_new(n_hot * st);
@@ -501,10 +501,10 @@ bool load(const std::string& path, const std::string& table_file, Model& m, int 
                  "(%.1f GiB, %.1f of it pinned%s) in host memory in %.1f s (read %s the file cache at %.1f GiB/s; "
                  "the blocks made in %.1f s beside)\n",
                  (long long) g.n_layers, m.has_mtp ? " and the MTP block" : "", dense_s, m.arena_gib,
-                 (double) m.pinned / (double) (1ull << 30),
+                 (double) m.pinned / kGiB,
                  hot > 0 ? (", each layer's " + std::to_string(hot) + " most used experts pageable").c_str() : "",
                  ms_since(t0) / 1000.0 - dense_s, file_cache ? "through" : "past",
-                 read_s > 0 ? (double) read_bytes / read_s / (double) (1ull << 30) : 0.0, alloc_s);
+                 read_s > 0 ? (double) read_bytes / read_s / kGiB : 0.0, alloc_s);
     return true;
 }
 

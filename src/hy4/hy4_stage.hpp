@@ -3,7 +3,7 @@
 //
 // The stage holds no VRAM while no prompt uses it: its buffers, a copy of its layers' dense weights and their caches
 // are a range a GPU, whose chunks the expert slots lend for the prompt (Engine::lend_chunks).  Its addresses are
-// reserved for the prompt alone too: past ~110 GiB of them in a process, an RTX 3090 has less VRAM.  A part goes
+// reserved for the prompt alone too: a process that holds very many of them has less VRAM.  A part goes
 //   begin    the slots lend, the weights and the state so far go across (on its thread, beside the first chunk);
 //   a chunk  the main GPU's streams go out through pinned memory a sub-chunk at a time, the stage runs its layers over
 //            them, then its new cells go back to the main GPU's caches;

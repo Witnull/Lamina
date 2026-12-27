@@ -492,7 +492,7 @@ void Engine::door_launch(int n_seg, int T) {
     for (size_t gi = 1; gi < gpus.size(); ++gi) {
         Gpu& gp = gpus[gi];
         lamina::core::OnDevice ds(gp.dev);
-        if (!gp.door) gp.door = hmapped<uint32_t>(128, &gp.door_d);
+        if (!gp.door) gp.door = hmapped<uint32_t>(kDoors, &gp.door_d);
         CK(cudaStreamSynchronize(gp.st));   // the last forward's shares done: their doorbells down
         for (int s = 0; s < n_seg; ++s) reinterpret_cast<volatile uint32_t*>(gp.door)[s] = 0u;
         std::atomic_thread_fence(std::memory_order_seq_cst);

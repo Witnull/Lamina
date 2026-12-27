@@ -139,8 +139,7 @@ void Engine::init(Model& model, int64_t max_ctx, int threads) {
     attention_smem();
     drafter_buffers();
     std::fprintf(stderr, "lamina: %lld cells of context%s: K/V (%s) and pooled keys %.2f GiB%s\n", (long long) ctx,
-                 lamina::core::sessions_note(n_sessions()).c_str(), kv_q8 ? "q8_0" : "fp16",
-                 (double) kv_bytes / (double) (1ull << 30),
+                 lamina::core::sessions_note(n_sessions()).c_str(), kv_q8 ? "q8_0" : "fp16", (double) kv_bytes / kGiB,
                  elastic ? ", mapped as the context grows (the main GPU's expert slots give way)" : "");
     pool = std::make_unique<C::ExpertPool>(threads);
     std::string err;
@@ -863,7 +862,7 @@ void Engine::forward(const int32_t* toks, int T) {
         ph_rows = T;
         ph_t = Clock::now();
     }
-    const bool doors = tier_doorbell && use_graphs && trace < 3 && gpus.size() > 1 && n_seg <= 128;
+    const bool doors = tier_doorbell && use_graphs && trace < 3 && gpus.size() > 1 && n_seg <= kDoors;
     if (doors) door_launch(n_seg, T);
     for (int s = 0; s < n_seg; ++s) {
         if (s > 0) {
@@ -903,7 +902,7 @@ void Engine::run_segment(int s, int T) {
         enqueue_segment(s, T);
         return;
     }
-    const int key = s * 16 + T;
+    const int key = graph_key(s, T);
     auto it = graphs.find(key);
     if (it == graphs.end()) it = graphs.emplace(key, graph_capture(st, [&] { enqueue_segment(s, T); })).first;
     CK(cudaGraphLaunch(it->second, st));
@@ -1236,7 +1235,8 @@ void Prompt::base_give() {
     base_mapped = false;
     E.base_lent = true;
     E.slots_back(0);
-    if (E.adapt) E.plan_moves(512, false);   // the new slots filled by the ranking now, not 32 copies per 128 tokens
+    if (E.adapt)
+        E.plan_moves(Engine::kManyMoves, false);   // the new slots filled by the ranking now, not a rebalance at a time
 }
 
 bool Prompt::base_take() {
@@ -1297,7 +1297,7 @@ bool Prompt::init(int rows, const std::vector<int>& tier_devs, int pass_rows) {
         std::snprintf(lend_note, sizeof lend_note,
                       " (a part of two or more: of up to %d, the experts' pass over them "
                       "all, %.2f GiB of the main GPU's slots lent to it)",
-                      pass, (double) lent_range.bytes() / (double) (1ull << 30));
+                      pass, (double) lent_range.bytes() / kGiB);
     std::fprintf(stderr, "lamina: prompts in chunks of up to %d rows%s; the experts no GPU holds on GPU %d%s\n", cap,
                  lend_note, devs[(size_t) streamer].dev,
                  devs.size() > 1 ? (" (" + std::to_string((int) best) + " GB/s from pinned memory)").c_str() : "");
@@ -1722,7 +1722,7 @@ void Prompt::pass_end() {
     std::fprintf(stderr,
                  "lamina: the prompt's pass buffers %.2f GiB lent by the main GPU's slots (%.0f ms, back %.0f "
                  "ms, %d residents queued back)\n",
-                 (double) lent_range.bytes() / (double) (1ull << 30), lend_ms, ms_since(t0), q);
+                 (double) lent_range.bytes() / kGiB, lend_ms, ms_since(t0), q);
 }
 
 void Prompt::dense(const Mat& w, const uint8_t* x, int T, float* out, int64_t rows, size_t row0, int64_t ld) {

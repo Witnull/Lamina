@@ -98,6 +98,7 @@ struct Geometry {
 
 /// The vocabulary's token for a picture's cells, by its prefix (GgufFile::find_string)
 inline constexpr char kImagePadToken[] = "<\xEF\xBD\x9Chy_image\xE2\x96\x81pad";
+inline constexpr char kVideoPadToken[] = "<\xEF\xBD\x9Chy_video\xE2\x96\x81pad";
 
 /// The Engram table's tensor
 inline constexpr char kEngramTensor[] = "per_layer_token_embd.weight";

@@ -541,7 +541,7 @@ struct Serve {
             settle(r);
             return;
         }
-        if (r.produced / 128 != before / 128) E.plan_moves(E.move_budget, true);
+        E.rebalance(before, r.produced);
         if (!reading) E.maybe_lend(r.produced);
         take_next(r);
     }
@@ -621,7 +621,7 @@ struct Serve {
         E.settle(false);
         const long long landed = (long long) (E.moves_landed - r.landed0);
         E.relax();
-        const int queued = E.adapt ? E.plan_moves(512, true) : 0;
+        const int queued = E.adapt ? E.plan_moves(Engine::kManyMoves, true) : 0;
         E.save_profile(false);
         std::fprintf(stderr,
                      "lamina: expert copies: %d planned at the answer's start, %lld landed during it, %d planned "
@@ -923,7 +923,7 @@ int generate(Engine& E, const Model& m, Args& o) {
             if ((int) gen.size() >= o.gen.n_gen) break;
             x = w.next;
             if (ff) E.host_logits(w.kept, lg);   // (the row x came from)
-            if (gen.size() / 128 != before / 128) E.plan_moves(E.move_budget, true);
+            E.rebalance((int64_t) before, (int64_t) gen.size());
             E.maybe_lend((int64_t) gen.size());
         }
     } else {
@@ -936,7 +936,7 @@ int generate(Engine& E, const Model& m, Args& o) {
             E.step_moves();
             E.forward(&nx, 1);
             E.host_logits(0, lg);
-            if ((i + 1) % 128 == 0) E.plan_moves(E.move_budget, true);
+            E.rebalance(i, i + 1);
         }
     }
     const double tg_ms = ms_since(t1);
@@ -961,25 +961,39 @@ int generate(Engine& E, const Model& m, Args& o) {
     return 0;
 }
 
+constexpr int kLoadThreads = 8;   // that read the experts from the file
+
+/// --arena-pin auto, in GiB: where a driver caps the pinned memory - Windows: WDDM gives each GPU half the RAM as
+/// shared memory, and cudaHostAlloc stops a few GiB short of it - half the RAM less those, in whole GiB (0 where the
+/// RAM cannot be read: the experts pageable); elsewhere no cap (every block pinned)
+double pin_budget() {
+#if defined(_WIN32)
+    constexpr double kShortOf = 7.0;
+    uint64_t total = 0;
+    if (!lamina::platform::total_ram(total)) return 0.0;
+    return std::max(0.0, std::floor((double) total / kGiB / 2.0) - kShortOf);
+#else
+    return 1e6;
+#endif
+}
+
+/// The rows of a prompt chunk (`rows` at most) whose buffers `room` bytes of the main GPU hold, by halves; 0: not even
+/// kLeast rows' (prompts then go through the decode's forwards).  The buffers are taken as a fixed part (the products'
+/// scratch, the staging of the experts no GPU holds) and a part a row, a little over what the published quants take.
+int chunk_that_fits(int rows, size_t room) {
+    constexpr size_t kFixed = (size_t) 768 << 20, kRow = (size_t) 368 << 10;
+    constexpr int kLeast = 512;
+    while (rows > 0 && kFixed + (size_t) rows * kRow > room) rows = rows > kLeast ? rows / 2 : 0;
+    return rows;
+}
+
 int run_engine(int argc, char** argv, bool check_only) {
     Args o;
     if (const int rc = parse_args(argc, argv, o); rc != 0) return rc;
     if (check_only) return 0;
     std::string err;
     Model m;
-    // --arena-pin auto: where a driver caps the pinned memory - Windows: WDDM gives each GPU half the RAM as shared
-    // memory and cudaHostAlloc stops a few GiB short of it (~75 GiB of 159.56 here) - half the RAM less 7 GiB, in whole
-    // GiB (72 here); elsewhere no cap (every block pinned)
-    if (o.arena_pin < 0) {
-#if defined(_WIN32)
-        uint64_t total = 0;
-        o.arena_pin = lamina::platform::total_ram(total)
-                          ? std::max(0.0, std::floor((double) total / (double) (1ull << 30) / 2.0) - 7.0)
-                          : 72.0;
-#else
-        o.arena_pin = 1e6;
-#endif
-    }
+    if (o.arena_pin < 0) o.arena_pin = pin_budget();
     int main_dev = 0;
     CK(cudaGetDevice(&main_dev));
     CK(cudaSetDevice(main_dev));   // (chosen: OnDevice's scopes go back to it, not to none)
@@ -989,7 +1003,7 @@ int run_engine(int argc, char** argv, bool check_only) {
         devs.insert(devs.end(), o.tier_devs.begin(), o.tier_devs.end());
         lamina::core::PeerLinks::get().check(devs);
     }
-    if (!load(o.model, o.table_file, m, 8, o.arena_pin, o.use_mtp && o.dfly_path.empty(), o.file_cache,
+    if (!load(o.model, o.table_file, m, kLoadThreads, o.arena_pin, o.use_mtp && o.dfly_path.empty(), o.file_cache,
               {o.profile_save, o.profile}, o.serve, err) ||
         (!o.dfly_path.empty() && !load_dfly(o.dfly_path, m, err))) {
         std::fprintf(stderr, "lamina: %s\n", err.c_str());
@@ -1002,21 +1016,17 @@ int run_engine(int argc, char** argv, bool check_only) {
     const bool mtp_kept = E.drafts_on && m.has_mtp;
     size_t free0 = 0, free1 = 0, total = 0;
     CK(lamina::core::device_mem_info(&free0, &total));
-    // Where the main GPU's VRAM past its reserve does not hold a chunk's buffers, fewer rows, down to 512, then none
-    // (prompts through the decode's forwards): measured with the main GPU streaming the experts no GPU holds, 912 MiB
-    // at 512 rows, 1,452 at 2,048, 2,166 at 4,096 (~0.35 MiB a row beside ~730)
     int prefill = o.prefill;
     {
-        const auto need = [](int rows) { return ((size_t) 768 << 20) + (size_t) rows * ((size_t) 368 << 10); };
         const size_t room = free0 > E.kReserve ? free0 - E.kReserve : 0;
-        while (prefill > 0 && need(prefill) > room) prefill = prefill > 512 ? prefill / 2 : 0;
+        prefill = chunk_that_fits(prefill, room);
         if (prefill != o.prefill)
             std::fprintf(
                 stderr, "lamina: prompts %s: the main GPU has %.0f MiB past its reserve\n",
                 prefill > 0
                     ? ("in chunks of " + std::to_string(prefill) + " rows, not " + std::to_string(o.prefill)).c_str()
                     : "through the decode's forwards",
-                (double) room / (double) (1 << 20));
+                (double) room / lamina::kMiB);
     }
     if (prefill > 0 && P.init(prefill, o.tier_devs, mtp_kept ? 0 : o.prefill_pass)) {
         E.prompt = &P;
@@ -1025,7 +1035,7 @@ int run_engine(int argc, char** argv, bool check_only) {
         E.chunk_min = std::max(1, o.prefill_min);
         CK(lamina::core::device_mem_info(&free1, &total));
         std::fprintf(stderr, "lamina: the prompt path's buffers take %.0f MiB of the main GPU\n",
-                     (double) (free0 > free1 ? free0 - free1 : 0) / (double) (1 << 20));
+                     (double) (free0 > free1 ? free0 - free1 : 0) / lamina::kMiB);
     }
     Stage second(E, P);
     if (o.split > 0 && E.prompt != nullptr &&

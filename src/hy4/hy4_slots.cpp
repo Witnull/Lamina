@@ -68,7 +68,7 @@ void Engine::place_slots(double main_gib, const std::vector<int>& tier_devs) {
     auto slots_for = [&](double gib, size_t reserve) {
         size_t fr = 0, tot = 0;
         CK(lamina::core::device_mem_info(&fr, &tot));
-        const size_t budget = gib >= 0 ? (size_t) (gib * (double) (1ull << 30)) : (fr > reserve ? fr - reserve : 0);
+        const size_t budget = gib >= 0 ? (size_t) (gib * kGiB) : (fr > reserve ? fr - reserve : 0);
         return (int) std::min<size_t>((size_t) g.n_expert, slot_row ? budget / slot_row : 0);
     };
     gpus.clear();
@@ -225,7 +225,7 @@ void Engine::place_slots(double main_gib, const std::vector<int>& tier_devs) {
         std::fprintf(
             stderr, "lamina: GPU %d, %s: %d of %lld routed experts a layer (%.2f GiB)%s\n", gpus[gi].dev,
             gpus[gi].name.c_str(), std::max(gpus[gi].S, 0), (long long) g.n_expert,
-            (double) std::max(gpus[gi].S, 0) * (double) slot_row / (double) (1ull << 30),
+            (double) std::max(gpus[gi].S, 0) * (double) slot_row / kGiB,
             gi == 0 ? (profile_loaded ? ", ranked by " + profile_from : std::string(", in order (no profile)")).c_str()
                     : "");
 }
@@ -300,7 +300,7 @@ void Engine::place_arena(bool dry) {
                  "lamina: --arena-place: %zu pinned places timed in %.1f s (mean %.1f GB/s, slow under %.1f): "
                  "%zu slow (%.1f GiB), %zu of the CPU's %zu experts in them; %zu swapped%s\n",
                  places.size(), ms_since(t0) / 1000.0, sum_gbs / (double) places.size(), cut, slow,
-                 (double) slow * (double) bytes / (double) (1ull << 30), cpu_slow, cpu, swaps, dry ? " (dry)" : "");
+                 (double) slow * (double) bytes / kGiB, cpu_slow, cpu, swaps, dry ? " (dry)" : "");
 }
 
 void Engine::put_slot(Layer& l, int gi, int k, int32_t e) {
@@ -501,7 +501,7 @@ void Engine::tier_launch(int gi, Layer& l, int T) {
         tier_enqueue(gp, gi, l, T);
         return;
     }
-    const int key = l.il * 16 + T;
+    const int key = graph_key(l.il, T);
     auto it = gp.graphs.find(key);
     if (it == gp.graphs.end())
         it = gp.graphs.emplace(key, graph_capture(gp.st, [&] { tier_enqueue(gp, gi, l, T); })).first;

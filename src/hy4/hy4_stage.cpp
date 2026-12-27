@@ -86,8 +86,8 @@ bool Stage::init(int64_t layer, const std::vector<int>& tier_devs, int64_t n_fro
         stderr,
         "lamina: prompt parts of %lld tokens or more in two stages: layers %lld-%lld on GPU %d, %.1f GiB lent by "
         "the GPUs' slots meanwhile, %.1f GiB of pinned memory\n",
-        (long long) from, (long long) layer, (long long) g.n_layers - 1, dev_, (double) lent / (double) (1ull << 30),
-        (double) ((size_t) p.pass * row_ * 4 + back_bytes_) / (double) (1ull << 30));
+        (long long) from, (long long) layer, (long long) g.n_layers - 1, dev_, (double) lent / kGiB,
+        (double) ((size_t) p.pass * row_ * 4 + back_bytes_) / kGiB);
     th_ = std::thread([this] { worker(); });
     return true;
 }
