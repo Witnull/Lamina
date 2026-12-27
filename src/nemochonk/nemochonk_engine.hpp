@@ -147,13 +147,6 @@ struct Card : CardSession {
     float *mcat = nullptr, *mx = nullptr, *hseed = nullptr;
     int32_t* mpos0 = nullptr;
     lamina::core::TokenStage mtok_stage;
-    // pictures (the first card's, and the last's for the MTP block): the request's rows [n][n_embd], a chunk's rows'
-    // picture row (-1: text) on the device and in pinned memory, whether the chunk has any
-    float* d_img = nullptr;
-    size_t img_cap = 0;
-    bool img_held = false;   // d_img holds the request's rows
-    int32_t *d_map = nullptr, *h_map = nullptr;
-    bool map_on = false;
     // a prompt chunk's experts on MMQ: the entries sorted by expert (expert_groups.cuh's sort_entries), MMQ's row
     // map, their up and hidden rows
     int32_t *rcnt = nullptr, *rcur = nullptr, *rbounds = nullptr, *rmax = nullptr, *ident = nullptr, *rinv = nullptr;
@@ -292,7 +285,7 @@ struct Engine : Card,
     void forward(int T, int heads, bool verify = false);
     /// The current card's part of it: its layers (forward_part: through a graph where it takes one)
     void forward_part(int T, int heads);
-    /// The forward runs as a graph: a window's, every row's logits read (a picture's rows run eagerly)
+    /// The forward runs as a graph: a window's, every row's logits read (one with a picture's rows runs eagerly)
     bool graphed(int T, int heads) const;
     cudaGraphExec_t& window_graph(int T);   // ... the current card's part's
     void part_body(int T, int heads);
@@ -338,12 +331,8 @@ struct Engine : Card,
     void draft_vocab(int64_t first, uint64_t reserve);
     /// The draft head on the chain's seed: its pick among `vocab`'s tokens
     void draft_head();
-    /// img's rows for the T rows from position pos on the cards that embed tokens (the first; the last's MTP block):
-    /// d_img (the request's, once), d_map, map_on
-    void stage_pictures(int T);
-    void picture_map(int64_t at, int T);   // ... the current card's, for rows at `at`
-    /// T rows of embeddings that take a picture's row instead where the chunk's map says (map_on: it has one)
-    void picture_rows(float* rows, int T);
+    /// T rows of embeddings from position `at` on take the rows of img's pictures there
+    void picture_rows(float* rows, int64_t at, int T);
     /// The rows `first` .. first + n - 1 of a verify window into the DeltaProduct states (each card's layers:
     /// commit_part)
     void commit(int n, int first);

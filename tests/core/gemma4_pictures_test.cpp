@@ -1,6 +1,8 @@
-// tests/core/gemma4_pictures_test.cpp - a Gemma 4 prompt chunk's pictures (lamina/gemma4/pictures.hpp): the chunk
-// ends before a picture it would split, and each row's picture row and the last cell it sees.  CPU only.
+// tests/core/gemma4_pictures_test.cpp - a prompt chunk's pictures: the runs of rows it takes from a request's
+// (lamina/program/picture_rows.hpp); Gemma 4's chunk ends before a picture it would split, and each row's picture row
+// and the last cell it sees (lamina/gemma4/pictures.hpp).  CPU only.
 #include "lamina/gemma4/pictures.hpp"
+#include "lamina/program/picture_rows.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -27,6 +29,17 @@ int main() {
     lamina::program::ImageCells text;
     text.cell_row.assign(30, -1);
     check(picture_chunk_rows(text, 0, 12) == 12, "no picture");
+
+    using lamina::program::PictureRun;
+    const auto runs = [&](int64_t at, int64_t T) {
+        std::vector<std::vector<int64_t>> out;
+        for (const PictureRun& r : lamina::program::picture_runs(ir, at, T)) out.push_back({r.to, r.from, r.n});
+        return out;
+    };
+    using Runs = std::vector<std::vector<int64_t>>;
+    check(runs(0, 10).empty() && runs(16, 4).empty() && runs(24, 6).empty(), "a chunk of text takes no rows");
+    check(runs(0, 30) == Runs{{10, 0, 6}, {20, 6, 4}}, "both pictures' rows at their cells");
+    check(runs(12, 10) == Runs{{0, 2, 4}, {8, 6, 2}}, "a chunk that cuts both: the rows within it");
 
     std::vector<int32_t> rows(6), sees(6);
     check(lamina::gemma4::picture_rows(ir, 8, 6, rows.data(), sees.data()), "rows 8-13 take a picture's");

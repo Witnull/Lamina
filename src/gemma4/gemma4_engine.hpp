@@ -120,11 +120,10 @@ struct Card : CardSession {
     void* argmax_scratch = nullptr;
     // the decode attention's partials: [rows][heads][chunks] of the widest head
     float *pacc = nullptr, *pm = nullptr, *pl = nullptr;
-    float* d_img = nullptr;     // the request's picture rows [n][n_embd] (the first card's)
-    size_t img_cap = 0;         // floats
-    int32_t* d_map = nullptr;   // [2 tmax] a forward's row -> picture row (-1: text), then the last position each row
-                                // sees in a window layer (its own; a picture row's: its picture's last)
-    int32_t* h_map = nullptr;   // pinned
+    // a forward with pictures (map_on): [T] each row's picture row (-1: text), then [T] the last position it sees in a
+    // window layer (its own; a picture row's: its picture's last), behind an unused word
+    int32_t* d_map = nullptr;
+    lamina::core::TokenStage map_stage;   // its pinned staging
     bool map_on = false;
 
     // ---- a prompt chunk's (T > kMaxT)
@@ -186,7 +185,6 @@ struct Engine : Card,
     // layers a picture's rows see the whole picture, as mtmd decodes it (non-causal, its window kept)
     bool vision = false;
     const lamina::program::ImageCells* img = nullptr;   // the request's pictures (null: none)
-    bool img_held = false;                              // d_img holds them (feed's first chunk uploads them)
 
     // ---- a layer split (SplitCards): the current card's x rows [T][n_embd] to card `to`'s
     void hand(int to, int T) { hand_off(to, cards[(size_t) to].x, x, (size_t) T * m->g.n_embd * sizeof(float)); }
@@ -205,7 +203,8 @@ struct Engine : Card,
     /// ... into split_embd.x (the last card's), the tokens by send(from, bytes)
     template <class Send> void embed_rows(const int32_t* toks, int T, Send send);
     std::vector<lamina::core::PassHand> hands;   // a pass's rows into each card, the first one's the embedding's
-    /// A prompt chunk, forward()'s work; `next`: the rows of the chunk after it, whose tokens follow (0: none)
+    /// A prompt chunk, forward()'s work, its pictures' rows over their cells'; `next`: the rows of the chunk after it,
+    /// whose tokens follow (0: none)
     void chunk(const int32_t* toks, int T, int heads, int next);
 
     // ---- sampling (the last card's)
@@ -250,8 +249,8 @@ struct Engine : Card,
     /// The rows of a prompt chunk from position `at`, `left` rows to read: at most tmax, fewer where a picture of img
     /// would be split (a picture starts the next chunk)
     int chunk_rows(int64_t at, int64_t left) const;
-    /// img's rows for the T rows from position pos: d_img (the request's, once), d_map, map_on
-    void stage_pictures(int T);
+    /// d_map's words for T rows from the position on (none: no picture's among them)
+    std::vector<int32_t> picture_words(int T) const;
     /// T <= kMaxT rows (put_tokens' tokens) at the position `pos` through every layer; the last `heads` rows' logits
     /// (soft-capped) in `logits` and their greedy picks in `pick` (the last card's, current after).  The position does
     /// not move (advance()).

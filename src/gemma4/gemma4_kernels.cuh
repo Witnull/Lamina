@@ -42,13 +42,11 @@ __device__ __forceinline__ float row_rms(const float* row, int n, float eps) {
     return rsqrtf(block_sum(s) / (float) n + eps);
 }
 
-/// The embedding rows scaled (a picture's rows, map[t] >= 0, taken as they are from img), then h = rms(x) * w: one
-/// block a row
-__global__ void k_embed_norm(float* x, const float* img, const int32_t* map, float scale, const float* w, float* h,
-                             int n, float eps) {
+/// The embedding rows scaled (a picture's rows, map[t] >= 0, stay as they are), then h = rms(x) * w: one block a row
+__global__ void k_embed_norm(float* x, const int32_t* map, float scale, const float* w, float* h, int n, float eps) {
     float* xr = x + (size_t) blockIdx.x * n;
-    const int pr = map ? map[blockIdx.x] : -1;
-    for (int i = threadIdx.x; i < n; i += blockDim.x) xr[i] = pr >= 0 ? img[(size_t) pr * n + i] : xr[i] * scale;
+    const bool picture = map && map[blockIdx.x] >= 0;
+    for (int i = threadIdx.x; i < n && !picture; i += blockDim.x) xr[i] *= scale;
     __syncthreads();
     const float r = row_rms(xr, n, eps);
     float* hr = h + (size_t) blockIdx.x * n;

@@ -14,6 +14,7 @@
 #include "lamina/kernels/ram_experts.hpp"
 #include "lamina/kernels/route.cuh"
 #include "lamina/kernels/verify_kernels.hpp"
+#include "lamina/program/picture_rows.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -575,7 +576,7 @@ void Engine::mtp_body(const int32_t* p0, int64_t at, int R, const float* h0, int
     const int64_t n = (int64_t) R * N;
     // x = eh_proj [rms(e) enorm | rms(h) hnorm]; the attention's input rms(x) attn_norm, the routed rms(x) pre_exp_norm
     K::iq_embed_rows(m->embd.type, m->embd.d, m->embd_row, g.n_vocab, p0 + 1, R, N, x, st);
-    picture_rows(x, R);   // (a prompt chunk's rows: mtp_after's)
+    picture_rows(x, at, R);   // (a prompt chunk's rows: mtp_after's)
     nck::k_mtp_in<<<R, nck::kThreads, 0, st>>>(x, h0, nh, h1, M.enorm, M.hnorm, mcat, N, g.eps);
     quant(mcat, 2 * N, R);
     mm(M.eh_proj, mx, R);
@@ -620,12 +621,8 @@ void Engine::draft_head() {
 void Engine::mtp_after(int T) {
     const int N = (int) m->g.n_embd, first = first_half(T);
     mtp_body(pos0, pos, first, hpend, 1, hfin, false);
-    if (first < T) {   // (an expert split's chunk in the passes its buffers hold)
-        int32_t* const map = d_map;
-        if (map != nullptr) d_map += first;
+    if (first < T)   // (an expert split's chunk in the passes its buffers hold)
         mtp_body(half_pos0, pos + first, T - first, hfin + (size_t) (first - 1) * N, T - first, nullptr, false);
-        d_map = map;
-    }
     CK(cudaMemcpyAsync(hpend, hfin + (size_t) (T - 1) * N, (size_t) N * sizeof(float), cudaMemcpyDeviceToDevice, st));
 }
 
@@ -670,7 +667,7 @@ bool Engine::advance(Pass& p, int T, int heads, bool pause) {
         p.li = m->stages.begin(cur);
         if (cur == 0) {   // the embedding's rows as every stream
             K::iq_embed_rows(m->embd.type, m->embd.d, m->embd_row, g.n_vocab, pos0 + 1, T, N, x, st);
-            picture_rows(x, T);
+            picture_rows(x, pos, T);
             const int64_t n = (int64_t) T * N;
             nck::k_streams<<<nck::blocks(n), nck::kThreads, 0, st>>>(x, hs, N, T);
         }
@@ -717,12 +714,12 @@ bool Engine::advance(Pass& p, int T, int heads, bool pause) {
 struct Engine::HalfRows {
     Engine& e;
     float *hs, *o, *hfin, *lsum, *lat, *ewts;
-    int32_t *ids, *pos0, *d_map;
+    int32_t *ids, *pos0;
     int64_t pos;
 
     HalfRows(Engine& en, const Chunk& c, int h, int r0)
         : e(en), hs(en.hs), o(en.o), hfin(en.hfin), lsum(en.lsum), lat(en.lat), ewts(en.ewts), ids(en.ids),
-          pos0(en.pos0), d_map(en.d_map), pos(en.pos) {
+          pos0(en.pos0), pos(en.pos) {
         const Geometry& g = e.m->g;
         const size_t r = (size_t) r0, N = (size_t) g.n_embd;
         e.hs += r * g.hc * N;
@@ -732,7 +729,6 @@ struct Engine::HalfRows {
         e.lat += r * g.n_latent;
         e.ids += r * g.top_k;
         e.ewts += r * g.top_k;
-        if (e.d_map != nullptr) e.d_map += r;
         if (h > 0) e.pos0 = e.half_pos0;
         e.pos = c.at + r0;
         e.half = h;
@@ -746,7 +742,6 @@ struct Engine::HalfRows {
         e.ewts = ewts;
         e.ids = ids;
         e.pos0 = pos0;
-        e.d_map = d_map;
         e.pos = pos;
     }
     HalfRows(const HalfRows&) = delete;
@@ -885,11 +880,14 @@ void Engine::run_chunks(const std::function<bool(Chunk&)>& next, const std::func
     use_card(S - 1);
 }
 
-void Engine::picture_rows(float* rows, int T) {
-    if (map_on) K::put_rows<<<T, nck::kThreads, 0, st>>>(rows, d_img, d_map, (int) m->g.n_embd);
+void Engine::picture_rows(float* rows, int64_t at, int T) {
+    if (img != nullptr) lamina::program::lay_picture_rows(*img, at, T, rows, m->g.n_embd, st);
 }
 
-bool Engine::graphed(int T, int heads) const { return use_graphs && T <= kMaxT && heads == T && !map_on; }
+bool Engine::graphed(int T, int heads) const {
+    return use_graphs && T <= kMaxT && heads == T &&
+           (img == nullptr || lamina::program::picture_runs(*img, pos, T).empty());
+}
 
 cudaGraphExec_t& Engine::window_graph(int T) {   // (one each: the rows, whether the indexer picks)
     const int picked = picks(T) ? 1 : 0;

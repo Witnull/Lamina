@@ -443,11 +443,6 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, const std::vector<
             for (int li = m->stages.begin(s); li < m->stages.end[(size_t) s]; ++li)
                 if (states[(size_t) li].s != nullptr) k[(size_t) li] = new_state(g);
     }
-    each_card([&](int s) {   // pictures' row maps on the cards that embed tokens: the first, the last's MTP block
-        if (!vision || (s != 0 && !(mtp() && s == n_cards() - 1))) return;
-        d_map = lamina::core::dalloc<int32_t>((size_t) tmax);
-        CK(lamina::core::hmalloc(&h_map, (size_t) tmax * sizeof(int32_t), cudaHostAllocDefault));
-    });
     if (mtp()) {   // the MTP block's buffers (split.hpp's mtp_buffer_bytes) with the last card
         use_card(S - 1);
         const size_t N = (size_t) g.n_embd, R = (size_t) kMaxT;
@@ -500,30 +495,6 @@ void Engine::reset() {
     if (mtp()) CK(cudaMemsetAsync(hpend, 0, (size_t) g.n_embd * sizeof(float), st));   // (row 0 reads zeros)
 }
 
-void Engine::picture_map(int64_t at, int T) {
-    map_on = false;
-    if (img == nullptr || img->pictures.empty() || h_map == nullptr) return;
-    CK(cudaStreamSynchronize(st));   // (h_map's last copy read, d_img's last forward done)
-    if (!img_held) {
-        if (img->rows.size() > img_cap) {
-            if (d_img != nullptr) CK(lamina::core::dfree(d_img));
-            img_cap = img->rows.size();
-            d_img = lamina::core::dalloc<float>(img_cap);
-        }
-        CK(cudaMemcpyAsync(d_img, img->rows.data(), img->rows.size() * sizeof(float), cudaMemcpyHostToDevice, st));
-        img_held = true;
-    }
-    for (int t = 0; t < T; ++t) {
-        h_map[t] = img->row(at + t);
-        map_on = map_on || h_map[t] >= 0;
-    }
-    if (map_on) CK(cudaMemcpyAsync(d_map, h_map, (size_t) T * sizeof(int32_t), cudaMemcpyHostToDevice, st));
-}
-
-void Engine::stage_pictures(int T) {
-    each_card([&](int) { picture_map(pos, T); });
-}
-
 void Engine::keep_states(int slot_, bool back) {
     const Geometry& g = m->g;
     const size_t rec = (size_t) g.ssm_recurrence() * sizeof(float), conv = (size_t) g.ssm_conv_rows() * sizeof(float);
@@ -548,10 +519,7 @@ int64_t Engine::feed_split(const int32_t* toks, int64_t n, const std::function<b
             c.heads = begun == n ? 1 : 0;
             return true;
         },
-        [&](const Chunk& c) {
-            put_rows(toks + (c.at - from), c.at, c.T);
-            picture_map(c.at, c.T);
-        },
+        [&](const Chunk& c) { put_rows(toks + (c.at - from), c.at, c.T); },
         [&](const Chunk& c) {
             if (mtp()) mtp_after(c.T);
             seq.insert(seq.end(), toks + done, toks + done + c.T);
@@ -564,13 +532,11 @@ int64_t Engine::feed_split(const int32_t* toks, int64_t n, const std::function<b
 
 int64_t Engine::feed(const int32_t* toks, int64_t n, const std::function<bool(int64_t)>& on_chunk) {
     mtp_settle();
-    each_card([&](int) { img_held = false; });
     ram.begin_feed((n + tmax - 1) / tmax);
     int64_t done = expert_split() ? feed_split(toks, n, on_chunk) : 0;
     while (!expert_split() && done < n) {
         const int T = (int) std::min<int64_t>(tmax, n - done);
         put_tokens(toks + done, T);
-        stage_pictures(T);
         forward(T, done + T == n ? 1 : 0);
         if (mtp()) mtp_after(T);
         seq.insert(seq.end(), toks + done, toks + done + T);
@@ -578,8 +544,7 @@ int64_t Engine::feed(const int32_t* toks, int64_t n, const std::function<bool(in
         done += T;
         if (on_chunk && !on_chunk(done)) break;
     }
-    each_card([&](int) { map_on = false; });   // (the decode's forwards are text)
-    CK(cudaStreamSynchronize(st));             // (the last card's done after the others': the read's time counts them)
+    CK(cudaStreamSynchronize(st));   // (the last card's done after the others': the read's time counts them)
     ram.end_feed();
     return done;
 }

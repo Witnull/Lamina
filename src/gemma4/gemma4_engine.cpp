@@ -352,8 +352,8 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, int prefill_max, c
     const size_t parts = (size_t) kMaxT * g.n_head * std::max(chunks_full, chunks_swa);
     each_card([&](int) {
         if (vision) {
-            d_map = dalloc<int32_t>((size_t) 2 * tmax);
-            CK(lamina::core::hmalloc(&h_map, (size_t) 2 * tmax * sizeof(int32_t), cudaHostAllocDefault));
+            d_map = dalloc<int32_t>((size_t) 2 * tmax + 1);
+            map_stage.alloc(2 * tmax);
         }
         pacc = dzero<float>(parts * w.hd);
         pm = dzero<float>(parts);
@@ -389,33 +389,18 @@ int Engine::chunk_rows(int64_t at, int64_t left) const {
     return T == 0 || img == nullptr ? T : picture_chunk_rows(*img, at, T);
 }
 
-void Engine::stage_pictures(int T) {
-    each_card([&](int s) {   // (the first card's embedding takes the rows, every card's window layers the map)
-        map_on = false;
-        if (img == nullptr || img->pictures.empty()) return;
-        CK(cudaStreamSynchronize(st));   // (h_map's last copy read, d_img's last forward done)
-        if (s == 0 && !img_held) {       // the request's rows
-            if (img->rows.size() > img_cap) {
-                if (d_img != nullptr) CK(lamina::core::dfree(d_img));
-                img_cap = img->rows.size();
-                d_img = dalloc<float>(img_cap);
-            }
-            CK(cudaMemcpyAsync(d_img, img->rows.data(), img->rows.size() * sizeof(float), cudaMemcpyHostToDevice, st));
-            img_held = true;
-        }
-        map_on = picture_rows(*img, pos, T, h_map, h_map + tmax);
-        if (map_on) CK(cudaMemcpyAsync(d_map, h_map, (size_t) 2 * tmax * sizeof(int32_t), cudaMemcpyHostToDevice, st));
-    });
+std::vector<int32_t> Engine::picture_words(int T) const {
+    std::vector<int32_t> words((size_t) 2 * T);
+    if (img == nullptr || !picture_rows(*img, pos, T, words.data(), words.data() + T)) words.clear();
+    return words;
 }
 
 int64_t Engine::feed(const int32_t* toks, int64_t n, const std::function<bool(int64_t)>& on_chunk) {
     int64_t done = 0;
-    img_held = false;
     split_embd.ahead = false;
     ram.begin_feed((n + tmax - 1) / tmax);
     while (done < n) {
         const int T = chunk_rows(pos, n - done);
-        stage_pictures(T);
         chunk(toks + done, T, done + T == n ? 1 : 0, chunk_rows(pos + T, n - done - T));
         seq.insert(seq.end(), toks + done, toks + done + T);
         advance(T);

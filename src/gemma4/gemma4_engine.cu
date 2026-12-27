@@ -17,6 +17,7 @@
 #include "lamina/kernels/session_ref.cuh"
 #include "lamina/kernels/verify_kernels.hpp"
 #include "lamina/kernels/warp.cuh"
+#include "lamina/program/picture_rows.hpp"
 
 #include <cuda_fp16.h>
 
@@ -220,7 +221,7 @@ void Engine::attention(const Layer& L, int li, int T) {
     if (prompt) {
         put_cells(0, T, pos0, cells_of(c));
         const g4fa::Src src{c.k, c.v, c.cap, c.ring, apart ? sk : nullptr, apart ? sv : nullptr};
-        const int32_t* see = map_on && !L.full && g.pictures_see_ahead() ? d_map + tmax : nullptr;
+        const int32_t* see = map_on && !L.full && g.pictures_see_ahead() ? d_map + 1 + T : nullptr;
         at_width(L.hd, [&](auto hd) {
             fa_launch<decltype(hd)::value>(qr, src, c.q8, att, T, L.n_head, L.n_kv, (int) pos, window, see, st);
         });
@@ -439,7 +440,7 @@ void Engine::ple_inputs(int T) {
     const int P = (int) g.n_ple, NL = (int) g.n_layers;
     const int32_t* toks = tok;
     if (map_on) {
-        g4k::k_ple_tokens<<<grid1(T), kThreads, 0, st>>>(tok, d_map, ple_tok, T);
+        g4k::k_ple_tokens<<<grid1(T), kThreads, 0, st>>>(tok, d_map + 1, ple_tok, T);
         toks = ple_tok;
     }
     K::iq_embed_rows(m->ple.type, m->ple.d, m->ple_row, g.n_vocab, toks, T, (int64_t) P * NL, ple_in, st);
@@ -474,7 +475,8 @@ void Engine::part_body(int T, int heads) {
     const int N = (int) g.n_embd, l0 = m->stage_begin(cur), l1 = m->stage_end[(size_t) cur];
     if (l0 == 0) {   // (a split's embedding rows: the last card's, handed to this one by forward)
         if (cards.empty()) K::iq_embed_rows(m->embd.type, m->embd.d, m->embd_row, g.n_vocab, tok, T, g.n_embd, x, st);
-        g4k::k_embed_norm<<<T, kRowThreads, 0, st>>>(x, d_img, map_on ? d_map : nullptr, std::sqrt((float) N),
+        if (map_on) lamina::program::lay_picture_rows(*img, pos, T, x, N, st);
+        g4k::k_embed_norm<<<T, kRowThreads, 0, st>>>(x, map_on ? d_map + 1 : nullptr, std::sqrt((float) N),
                                                      m->layers[0].attn_norm, h, N, g.eps);
         if (m->ple.d != nullptr) ple_inputs(T);
     } else {   // the handed rows' norm for this card's first layer, as the layer before would have made it
@@ -514,8 +516,14 @@ void Engine::embed_ahead(const int32_t* toks, int T) {
 }
 
 void Engine::chunk(const int32_t* toks, int T, int heads, int next) {
+    const std::vector<int32_t> words = picture_words(T);
+    const auto put = [&] {   // the current card's words of the rows
+        tok_stage.put(pos0, pos, toks, T, st);
+        map_on = !words.empty();
+        if (map_on) map_stage.put(d_map, 0, words.data(), (int) words.size(), st);
+    };
     if (cards.empty()) {
-        put_tokens(toks, T);
+        put();
         forward_part(T, heads);
         CK(cudaStreamSynchronize(st));   // (feed's progress counts chunks read; nothing else to run meanwhile)
         return;
@@ -527,7 +535,7 @@ void Engine::chunk(const int32_t* toks, int T, int heads, int next) {
     if (!split_embd.ahead) embed_ahead(toks, T);
     for (int s = 0; s <= last; ++s) {
         use_card(s);
-        tok_stage.put(pos0, pos, toks, T, st);
+        put();
         forward_part(T, heads);
         if (s < last) hand(s + 1, T);
         if (s == 0 && next > 0) embed_ahead(toks + T, next);
