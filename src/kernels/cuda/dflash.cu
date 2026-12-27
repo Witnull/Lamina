@@ -3,6 +3,7 @@
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/kernels/dflash.hpp"
 #include "lamina/kernels/launch.hpp"
+#include "lamina/kernels/warp.cuh"
 
 #include "dequant8.cuh"
 
@@ -29,17 +30,6 @@ void check_launch(const char* what) {
 }
 void need(bool ok, const char* what) {
     if (!ok) refuse("%s", what);
-}
-
-__device__ __forceinline__ float warp_sum(float v) {
-#pragma unroll
-    for (int o = kWarp / 2; o > 0; o >>= 1) v += __shfl_xor_sync(kFull, v, o);
-    return v;
-}
-__device__ __forceinline__ float warp_max(float v) {
-#pragma unroll
-    for (int o = kWarp / 2; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(kFull, v, o));
-    return v;
 }
 
 // ---- the convolutions
@@ -167,8 +157,9 @@ attn_split_kernel(const float* __restrict__ q, const __half* __restrict__ ring_k
     // K by key, a key's chunk c at c ^ (key % kSwizzle): the lanes of a quarter warp read 8 keys' chunk c from 8
     // different banks
     __shared__ uint4 sK[kKeysPerSplit][kChunks];
-    __shared__ __half sV[kKeysPerSplit][kHd];
-    __shared__ float sW[kAttnWarps][ROWS][kKeysPerSplit];   // a warp's FP16 query rows, then its softmax weights
+    __shared__ __align__(16) __half sV[kKeysPerSplit][kHd];
+    __shared__ __align__(16) float sW[kAttnWarps][ROWS][kKeysPerSplit];   // a warp's FP16 query rows, then its softmax
+                                                                          // weights
     const int split = (int) blockIdx.x, h = (int) blockIdx.y, splits = (int) gridDim.x;
     const int group = heads / heads_kv, w = (int) threadIdx.x / kWarp, lane = (int) threadIdx.x % kWarp;
     const int n = args->n, kb = max(args->lo, n - window + 1), nctx = max(0, n - kb), total = nctx + rows;
@@ -449,21 +440,6 @@ walk_kernel(const uint8_t* __restrict__ pred, const uint8_t* __restrict__ succ, 
     }
 }
 
-template <class F> bool with_table_type(int type, F&& f) {
-    switch (type) {
-        case GgmlType::Q4_0: f(std::integral_constant<int, GgmlType::Q4_0>{}); return true;
-        case GgmlType::Q5_0: f(std::integral_constant<int, GgmlType::Q5_0>{}); return true;
-        case GgmlType::Q8_0: f(std::integral_constant<int, GgmlType::Q8_0>{}); return true;
-        case GgmlType::IQ4_NL: f(std::integral_constant<int, GgmlType::IQ4_NL>{}); return true;
-        case GgmlType::Q3_K: f(std::integral_constant<int, GgmlType::Q3_K>{}); return true;
-        case GgmlType::Q4_K: f(std::integral_constant<int, GgmlType::Q4_K>{}); return true;
-        case GgmlType::Q5_K: f(std::integral_constant<int, GgmlType::Q5_K>{}); return true;
-        case GgmlType::Q6_K: f(std::integral_constant<int, GgmlType::Q6_K>{}); return true;
-        case GgmlType::IQ4_XS: f(std::integral_constant<int, GgmlType::IQ4_XS>{}); return true;
-        default: return false;
-    }
-}
-
 // ---- the prompt's rows
 // ------------------------------------------------------------------------------------------------
 constexpr int kCopyThreads = 256;
@@ -570,7 +546,7 @@ void dflash_top_k(const float* logits, int rows, int n_vocab, void* scratch, int
 }
 
 bool dflash_walk_supported(int type) noexcept {
-    return with_table_type(type, [](auto) {});
+    return with_dq8_type(type, [](auto) {});
 }
 
 void dflash_walk(int table_type, const void* pred, const void* succ, const float* gate, const int32_t* cand,
@@ -579,7 +555,7 @@ void dflash_walk(int table_type, const void* pred, const void* succ, const float
     need(pred && succ && gate && cand && cand_logit && args && drafts && probs && stream && steps > 0 && n_vocab > 0,
          "dflash_walk: null buffers or no steps");
     const cudaStream_t s = (cudaStream_t) stream;
-    const bool known = with_table_type(table_type, [&](auto ty) {
+    const bool known = with_dq8_type(table_type, [&](auto ty) {
         walk_kernel<decltype(ty)::value>
             <<<1, kWalkThreads, 0, s>>>(static_cast<const uint8_t*>(pred), static_cast<const uint8_t*>(succ), gate,
                                         cand, cand_logit, args, steps, n_vocab, logit_scale, drafts, probs);

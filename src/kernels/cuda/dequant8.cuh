@@ -10,6 +10,7 @@
 
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/kernels/k_scales.hpp"
+#include "lamina/kernels/launch.hpp"
 
 #include <cuda_fp16.h>
 
@@ -56,6 +57,12 @@ template <> struct Dq8Block<GgmlType::Q6_K> {
 template <> struct Dq8Block<GgmlType::IQ4_XS> {
     static constexpr int values = 256, bytes = 136;
 };
+
+/// f at the format `type` of those the dense prompt and DFlash2's tables read (launch.hpp's with_value)
+template <class F> bool with_dq8_type(int type, F&& f) {
+    return with_value<GgmlType::Q2_0, GgmlType::Q4_0, GgmlType::Q5_0, GgmlType::Q8_0, GgmlType::IQ4_NL, GgmlType::Q3_K,
+                      GgmlType::Q4_K, GgmlType::Q5_K, GgmlType::Q6_K, GgmlType::IQ4_XS>(type, f);
+}
 
 __device__ const int8_t kDq8Iq4nl[16] = LAMINA_IQ4NL_VALUES;
 

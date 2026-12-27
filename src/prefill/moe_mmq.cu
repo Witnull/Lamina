@@ -540,7 +540,7 @@ void quantize_f16_steps(const uint16_t* x, const int32_t* ids, void* xq, int t, 
     const dim3 grid((unsigned) rows, (unsigned) ((ne0 + 4 * B - 1) / (4 * B)));
     const cudaStream_t s = (cudaStream_t) stream;
     const half* h = (const half*) x;
-    const float scale = 1.0f / sqrtf((float) lamina::kernels::cpu::kHadamardBlock);
+    const float scale = lamina::kernels::cpu::hadamard_scale();
 #define LAMINA_QF16(L)                                                                                                 \
     (signs != nullptr ? quantize_mmq_q8_1_f16<L, true>                                                                 \
          <<<grid, B, 0, s>>>(h, ids, xq, cols, ld, ne0, block_step, row_step, signs, scale)                            \
@@ -914,7 +914,7 @@ void swiglu_quantize(const float* gu, void* xq, int t, int64_t rows, int64_t n_f
     constexpr int B = CUDA_QUANTIZE_BLOCK_SIZE_MMQ;
     const dim3 grid((unsigned) rows, (unsigned) ((ne0 + 4 * B - 1) / (4 * B)));
     const cudaStream_t s = (cudaStream_t) stream;
-    const float scale = 1.0f / sqrtf((float) lamina::kernels::cpu::kHadamardBlock);
+    const float scale = lamina::kernels::cpu::hadamard_scale();
 #define LAMINA_SWQ_AS(L, IL, ROT)                                                                                      \
     swiglu_quantize_mmq_q8_1<L, IL, ROT><<<grid, B, 0, s>>>(gu, xq, n_ff, ne0, (int) rows, signs, scale)
 #define LAMINA_SWQ(L)                                                                                                  \

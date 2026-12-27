@@ -384,15 +384,13 @@ __global__ void rows_out_kernel(const float4* __restrict__ src, const int32_t* _
     }
     uint32_t* f = *flag;
     if (f == nullptr) return;
-    __shared__ bool last;
-    __threadfence_system();   // this thread's rows before the block counts as done
     __syncthreads();
-    if (threadIdx.x == 0) last = atomicAdd(counter, 1u) == gridDim.x - 1;
-    __syncthreads();
-    if (last && threadIdx.x == 0) {
-        *counter = 0u;   // for the next launch
-        *(volatile uint32_t*) f = (uint32_t) *ring;
-    }
+    if (threadIdx.x != 0) return;
+    __threadfence_system();   // the block's rows before it counts as done
+    if (atomicAdd(counter, 1u) != gridDim.x - 1) return;
+    *counter = 0u;            // for the next launch
+    __threadfence_system();   // every block's rows, counted, before the flag
+    *(volatile uint32_t*) f = (uint32_t) *ring;
 }
 
 // Activation-contract-aware native expert kernels: --expert-math exact.  The kernels above are --expert-math fast
@@ -736,40 +734,36 @@ template <int TY, typename dst_t> __device__ void dq_shared(const void* vx, int6
     for (int k = 0; k < 8; ++k) y[k] = cvt<dst_t>(v[k]);
 }
 
+template <int TY> constexpr bool kTrellis = lamina::is_trellis(TY);
+
+/// A superblock of format TY; a format of LAMINA_FMTS without a dequantizer does not compile
+template <int TY, typename dst_t>
+__device__ __forceinline__ void dq_format(const void* vx, int64_t ibs, dst_t* y, int tid) {
+    if constexpr (TY == GgmlType::BF16) dq_bf16(vx, ibs, y, tid);
+    else if constexpr (TY == GgmlType::MXFP4) dq_mxfp4(vx, ibs, y, tid);
+    else if constexpr (TY == GgmlType::NVFP4) dq_nvfp4(vx, ibs, y, tid);
+    else if constexpr (kTrellis<TY>) dq_tq<TY>(vx, ibs, y, tid);
+    else if constexpr (TY == GgmlType::IQ2_XXS) dq_iq2_xxs(vx, ibs, y, tid);
+    else if constexpr (TY == GgmlType::IQ2_XS) dq_iq2_xs(vx, ibs, y, tid);
+    else if constexpr (TY == GgmlType::IQ3_XXS) dq_iq3_xxs(vx, ibs, y, tid);
+    else if constexpr (TY == GgmlType::IQ3_S) dq_iq3_s(vx, ibs, y, tid);
+    else if constexpr (TY == GgmlType::IQ2_S) dq_iq2_s(vx, ibs, y, tid);
+    else if constexpr (TY == GgmlType::IQ1_M) dq_iq1_m(vx, ibs, y, tid);
+    else if constexpr (TY == GgmlType::IQ1_S) dq_iq1_s(vx, ibs, y, tid);
+    else if constexpr (TY == GgmlType::Q5_1) dq_q5_1(vx, ibs, y, tid);
+    else dq_shared<TY>(vx, ibs, y, tid);
+}
+
 template <typename dst_t>
 __device__ __forceinline__ void dq_dispatch(int ty, const void* vx, int64_t ibs, dst_t* y, int tid) {
     switch (ty) {
-        case GgmlType::BF16: dq_bf16(vx, ibs, y, tid); break;
-        case GgmlType::MXFP4: dq_mxfp4(vx, ibs, y, tid); break;
-        case GgmlType::NVFP4: dq_nvfp4(vx, ibs, y, tid); break;
-        case GgmlType::TQ2_T: dq_tq<GgmlType::TQ2_T>(vx, ibs, y, tid); break;
-        case GgmlType::TQK6: dq_tq<GgmlType::TQK6>(vx, ibs, y, tid); break;
-        case GgmlType::TQK7: dq_tq<GgmlType::TQK7>(vx, ibs, y, tid); break;
-        case GgmlType::TQP5: dq_tq<GgmlType::TQP5>(vx, ibs, y, tid); break;
-        case GgmlType::TQP6: dq_tq<GgmlType::TQP6>(vx, ibs, y, tid); break;
-        case GgmlType::TQP7: dq_tq<GgmlType::TQP7>(vx, ibs, y, tid); break;
-        case GgmlType::IQ2_XXS: dq_iq2_xxs(vx, ibs, y, tid); break;
-        case GgmlType::IQ2_XS: dq_iq2_xs(vx, ibs, y, tid); break;
-        case GgmlType::IQ3_XXS: dq_iq3_xxs(vx, ibs, y, tid); break;
-        case GgmlType::IQ4_NL: dq_shared<GgmlType::IQ4_NL>(vx, ibs, y, tid); break;
-        case GgmlType::IQ3_S: dq_iq3_s(vx, ibs, y, tid); break;
-        case GgmlType::IQ2_S: dq_iq2_s(vx, ibs, y, tid); break;
-        case GgmlType::IQ1_M: dq_iq1_m(vx, ibs, y, tid); break;
-        case GgmlType::IQ4_XS: dq_shared<GgmlType::IQ4_XS>(vx, ibs, y, tid); break;
-        case GgmlType::Q3_K: dq_shared<GgmlType::Q3_K>(vx, ibs, y, tid); break;
-        case GgmlType::Q2_0: dq_shared<GgmlType::Q2_0>(vx, ibs, y, tid); break;
-        case GgmlType::Q4_K: dq_shared<GgmlType::Q4_K>(vx, ibs, y, tid); break;
-        case GgmlType::Q5_K: dq_shared<GgmlType::Q5_K>(vx, ibs, y, tid); break;
-        case GgmlType::Q4_0: dq_shared<GgmlType::Q4_0>(vx, ibs, y, tid); break;
-        case GgmlType::Q4_1: dq_shared<GgmlType::Q4_1>(vx, ibs, y, tid); break;
-        case GgmlType::Q2_K: dq_shared<GgmlType::Q2_K>(vx, ibs, y, tid); break;
-        case GgmlType::Q5_0: dq_shared<GgmlType::Q5_0>(vx, ibs, y, tid); break;
-        case GgmlType::Q5_1: dq_q5_1(vx, ibs, y, tid); break;
-        case GgmlType::Q8_0: dq_shared<GgmlType::Q8_0>(vx, ibs, y, tid); break;
-        case GgmlType::Q6_K: dq_shared<GgmlType::Q6_K>(vx, ibs, y, tid); break;
-        case GgmlType::IQ1_S: dq_iq1_s(vx, ibs, y, tid); break;
+        // clang-format off
+#define LAMINA_DQ(T) case T: dq_format<T>(vx, ibs, y, tid); break;
+        LAMINA_FMTS(LAMINA_DQ)
+#undef LAMINA_DQ
         default: break;
     }
+    // clang-format on
 }
 
 // flat: superblock i -> y + 256 i
@@ -798,14 +792,7 @@ __global__ void dequant_experts_kernel(int gu_ty, int d_ty, const uint8_t* const
 }
 
 // the formats dq_dispatch dequantizes
-bool is_iq(int t) {
-    return t == GgmlType::IQ2_XXS || t == GgmlType::IQ2_XS || t == GgmlType::IQ3_XXS || t == GgmlType::IQ4_NL ||
-           t == GgmlType::IQ3_S || t == GgmlType::IQ2_S || t == GgmlType::IQ4_XS || t == GgmlType::IQ1_M ||
-           t == GgmlType::Q2_0 || t == GgmlType::Q3_K || t == GgmlType::Q4_K || t == GgmlType::Q5_K ||
-           t == GgmlType::Q6_K || t == GgmlType::IQ1_S || t == GgmlType::Q4_0 || t == GgmlType::Q5_0 ||
-           t == GgmlType::Q5_1 || t == GgmlType::Q8_0 || t == GgmlType::BF16 || t == GgmlType::MXFP4 ||
-           t == GgmlType::Q4_1 || t == GgmlType::Q2_K || t == GgmlType::NVFP4 || lamina::is_trellis(t);
-}
+bool is_iq(int t) { return fmt_qk(t) > 0; }
 
 }   // namespace
 
@@ -889,7 +876,7 @@ bool native_expert_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_
     if ((lamina::is_trellis(gu_type) || lamina::is_trellis(d_type)) && (n_embd != kWide.n_embd || n_ff != kWide.n_ff))
         return false;   // (the folded kernels' shape)
     const int qg = fmt_qk(gu_type), qd = fmt_qk(d_type);
-    return qg > 0 && qd > 0 && is_iq(gu_type) && is_iq(d_type) && n_embd % qg == 0 && n_ff % qd == 0;
+    return qg > 0 && qd > 0 && n_embd % qg == 0 && n_ff % qd == 0;
 }
 void native_exact_dot_rows(int type, const void* rows, size_t row_bytes, int n_rows, const void* x, int64_t n,
                            bool q5k_fma, float* out, void* stream) {

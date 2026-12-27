@@ -55,30 +55,13 @@ __global__ void dequant_wide_kernel(const uint8_t* __restrict__ blocks, int64_t 
     *(uint4*) (out + (int64_t) g * 32 + 8 * piece) = *(const uint4*) h;
 }
 
-// f(std::integral_constant<int, type>) for the formats this file widens; false for another
-template <class F> bool with_type(int type, F&& f) {
-    switch (type) {
-        case GgmlType::Q2_0: f(std::integral_constant<int, GgmlType::Q2_0>{}); return true;
-        case GgmlType::Q4_0: f(std::integral_constant<int, GgmlType::Q4_0>{}); return true;
-        case GgmlType::Q5_0: f(std::integral_constant<int, GgmlType::Q5_0>{}); return true;
-        case GgmlType::Q8_0: f(std::integral_constant<int, GgmlType::Q8_0>{}); return true;
-        case GgmlType::IQ4_NL: f(std::integral_constant<int, GgmlType::IQ4_NL>{}); return true;
-        case GgmlType::Q3_K: f(std::integral_constant<int, GgmlType::Q3_K>{}); return true;
-        case GgmlType::Q4_K: f(std::integral_constant<int, GgmlType::Q4_K>{}); return true;
-        case GgmlType::Q5_K: f(std::integral_constant<int, GgmlType::Q5_K>{}); return true;
-        case GgmlType::Q6_K: f(std::integral_constant<int, GgmlType::Q6_K>{}); return true;
-        case GgmlType::IQ4_XS: f(std::integral_constant<int, GgmlType::IQ4_XS>{}); return true;
-        default: return false;
-    }
-}
-
 void launch(int type, const void* blocks, int64_t row0, int64_t rows, int64_t cols, uint16_t* out, void* stream) {
     int be = 0, bb = 0;
-    if (!with_type(type,
-                   [&](auto ty) {
-                       be = Dq8Block<decltype(ty)::value>::values;
-                       bb = Dq8Block<decltype(ty)::value>::bytes;
-                   }) ||
+    if (!with_dq8_type(type,
+                       [&](auto ty) {
+                           be = Dq8Block<decltype(ty)::value>::values;
+                           bb = Dq8Block<decltype(ty)::value>::bytes;
+                       }) ||
         cols % be != 0 || rows <= 0) {
         refuse("dequant: unsupported type %d or shape %lld x %lld", type, (long long) rows, (long long) cols);
     }
@@ -88,7 +71,7 @@ void launch(int type, const void* blocks, int64_t row0, int64_t rows, int64_t co
     const bool wide = (reinterpret_cast<uintptr_t>(out) & 15) == 0 && 4 * total < (1ll << 31);
     const uint8_t* p = (const uint8_t*) blocks;
     cudaStream_t st = (cudaStream_t) stream;
-    with_type(type, [&](auto ty) {
+    with_dq8_type(type, [&](auto ty) {
         constexpr int TY = decltype(ty)::value;
         if (wide) {
             dequant_wide_kernel<TY><<<(unsigned) ((4 * total + 255) / 256), 256, 0, st>>>(
@@ -108,7 +91,7 @@ void launch(int type, const void* blocks, int64_t row0, int64_t rows, int64_t co
 void dequant_f16(int ggml_type, const void* blocks, int64_t row0, int64_t rows, int64_t cols, uint16_t* out,
                  void* stream) {
     // the dense formats without kernels here: the experts' dequantizers (iq_kernels.cu)
-    if (!with_type(ggml_type, [](auto) {}) && native_mmvq_supported(ggml_type)) {
+    if (!with_dq8_type(ggml_type, [](auto) {}) && native_mmvq_supported(ggml_type)) {
         iq_dequant_f16(ggml_type, (const uint8_t*) blocks + (size_t) row0 * iq_row_bytes(ggml_type, cols), rows * cols,
                        out, stream);
         return;

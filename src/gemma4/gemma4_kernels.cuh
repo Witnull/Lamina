@@ -27,13 +27,7 @@ using lamina::gemma4::sizes::kMaxPicks;
 /// Sum over the block (blockDim.x a multiple of 32, up to 1024): every thread gets it
 __device__ __forceinline__ float block_sum(float v) {
     __shared__ float part[32];
-    v = warp_sum(v);
-    const int w = (int) threadIdx.x / 32, l = (int) threadIdx.x % 32;
-    __syncthreads();   // (part's last use)
-    if (l == 0) part[w] = v;
-    __syncthreads();
-    v = l < (int) blockDim.x / 32 ? part[l] : 0.f;
-    return warp_sum(v);
+    return lamina::kernels::block_sum(v, part);
 }
 /// rsqrt(mean(row^2) + eps) of a row of n
 __device__ __forceinline__ float row_rms(const float* row, int n, float eps) {
@@ -363,8 +357,6 @@ __device__ __forceinline__ void route_pick(float* pr, const float* dscale, int E
     }
     for (int e = lane; e < E; e += 32) pr[e] = expf(pr[e] - mx) / sum;
     __syncwarp();
-    float picked[kMaxPicks];
-    int pid[kMaxPicks];
     float tot = 0.f;
     for (int k = 0; k < K; ++k) {
         float bv = -INFINITY;
@@ -375,19 +367,17 @@ __device__ __forceinline__ void route_pick(float* pr, const float* dscale, int E
                 bi = e;
             }
         lamina::kernels::warp_argmax(bv, bi);
-        picked[k] = bv;
-        pid[k] = bi;
         tot += bv;
         __syncwarp();
-        if (lane == 0) pr[bi] = -INFINITY;
+        if (lane == 0) {
+            pr[bi] = -INFINITY;
+            ids[k] = bi;
+            wts[k] = bv;
+        }
         __syncwarp();
     }
     tot = fmaxf(tot, lamina::kernels::kF16MinNormal);
-    if (lane == 0)
-        for (int k = 0; k < K; ++k) {
-            ids[k] = pid[k];
-            wts[k] = picked[k] / tot * (dscale ? dscale[pid[k]] : 1.f);
-        }
+    for (int k = lane; k < K; k += 32) wts[k] = wts[k] / tot * (dscale ? dscale[ids[k]] : 1.f);
 }
 
 /// The router's logits of T <= kMaxT rows (a decode or verify forward): lg [T][E] = W ri (W [E][n] F32, n a multiple of

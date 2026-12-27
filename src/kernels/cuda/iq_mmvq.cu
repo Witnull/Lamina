@@ -106,13 +106,14 @@ mmvq_il_kernel(const uint8_t* __restrict__ w, size_t row_bytes, const int* __res
 
 constexpr int kFewRows = 2048;   // below it a matrix has too few rows to fill a card at several a warp
 
+/// Whether a format's decode is the most of a product's work: two rows a warp at one column too
+constexpr bool two_at_one_column(int type) { return type == GgmlType::IQ1_S || lamina::is_trellis(type); }
+
 /// The rows a warp of iq_mmvq: the fastest over the models' matrices on an RTX 3090 and an RTX 5070 Ti, whichever the
 /// column count, to a few percent
 int rows_a_warp(int type, int ncols, int n_out) {
     if (n_out < kFewRows) return ncols <= 2 ? 1 : 2;
-    if (ncols == 1) {   // two where the decode is the most of the work
-        return type == GgmlType::IQ1_S || lamina::is_trellis(type) ? 2 : 1;
-    }
+    if (ncols == 1) return two_at_one_column(type) ? 2 : 1;
     const int fours_from = device_cc("iq_mmvq") >= kCcRtx50 ? 2 : type == GgmlType::IQ2_S ? 5 : 4;
     return ncols >= fours_from ? 4 : 2;
 }
@@ -149,7 +150,7 @@ template <int TY> void launch(const Product& p, const block_q8_1* x) {
         };
         // rows_a_warp's answers at this count alone
         if constexpr (NC <= 2) at(std::integral_constant<int, 1>{});
-        at(std::integral_constant<int, 2>{});
+        if constexpr (NC >= 2 || two_at_one_column(TY)) at(std::integral_constant<int, 2>{});
         if constexpr (NC >= 2) at(std::integral_constant<int, 4>{});
     });
 }

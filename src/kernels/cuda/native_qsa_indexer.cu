@@ -36,11 +36,11 @@ constexpr int D = 128, R = 4, ROT = 64, THREADS = 256;   // a key's width, the c
 static_assert(D == lamina::core::kCompiledGeometry.idx_key_dim && R == lamina::core::kCompiledGeometry.idx_block &&
                   ROT == lamina::core::kCompiledGeometry.n_rot,
               "the indexer is compiled for core/geometry.hpp");
-// SET_ROWS stores F16; GET_ROWS expands those exact values to F32.
 // The pooled keys from the current sequence's first row on (QsaIndexerBuffers::row0)
 __device__ __forceinline__ float* own_keys(float* keys, const int32_t* row0) {
     return keys + (row0 != nullptr ? std::size_t(*row0) * D : 0);
 }
+// SET_ROWS stores F16; GET_ROWS expands those exact values to F32.
 __device__ __forceinline__ float cell_value(float raw) { return __half2float(__float2half_rn(raw)); }
 // The four cells' sum of the block that `pos` completes, thread d's value (d < D): `cell(j)` the block's cell j, the
 // last one `incoming`.  The spare's four gather indices all name cell zero (pos 0); completed blocks use chronological

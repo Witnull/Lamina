@@ -70,9 +70,9 @@ __device__ __forceinline__ void group_scores(const float4 (&k)[SCORE_KB][4], con
     }
 }
 
-// The pooled keys' floats before the current sequence's (QsaIndexerBuffers::row0)
-__device__ __forceinline__ int64_t first_key(const int32_t* row0) {
-    return row0 != nullptr ? (int64_t) *row0 * IDX_DIM : 0;
+// The pooled keys from the current sequence's first row on (QsaIndexerBuffers::row0)
+__device__ __forceinline__ const float* own_keys(const float* keys, const int32_t* row0) {
+    return keys + (row0 != nullptr ? (int64_t) *row0 * IDX_DIM : 0);
 }
 
 // 8-lane groups of SCORE_KB consecutive key blocks each, read once for all the queries, which go through shared
@@ -81,7 +81,7 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32)
 block_scores_kernel(const float* __restrict__ keys, const int32_t* __restrict__ row0, const float* __restrict__ dead,
                     const float* __restrict__ q_idx, const int32_t* __restrict__ steps, int nq, int64_t max_blocks,
                     float* __restrict__ out) {
-    const float* __restrict__ pooled = keys + first_key(row0);
+    const float* __restrict__ pooled = own_keys(keys, row0);
     __shared__ __align__(16) float qs[SCORE_QC * IDX_HEADS * IDX_DIM];
     __shared__ int s_nkv[SCORE_QC], s_nbid[SCORE_QC];
     const int t = threadIdx.x, lane = t & 31, j = lane & 7;
@@ -148,7 +148,7 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32, 2)
 block_scores_reg_kernel(const float* __restrict__ keys, const int32_t* __restrict__ row0,
                         const float* __restrict__ dead, const float* __restrict__ q_idx,
                         const int32_t* __restrict__ steps, int nq, int64_t max_blocks, float* __restrict__ out) {
-    const float* __restrict__ pooled = keys + first_key(row0);
+    const float* __restrict__ pooled = own_keys(keys, row0);
     constexpr int V = 4 * QG, LV = QG == 2 ? 3 : 4, SH = 5 - LV;
     constexpr int REG_UB = 4;   // key blocks a warp a round (8: slower)
     static_assert(QG == 2 || QG == 4, "QG");
@@ -253,7 +253,7 @@ __global__ void __launch_bounds__(BATCH_T, 1)
 batch_scores_kernel(const float* __restrict__ keys, const int32_t* __restrict__ row0, const float* __restrict__ dead,
                     const float* __restrict__ q_idx, const int32_t* __restrict__ steps, int nq, int64_t max_blocks,
                     float* __restrict__ out) {
-    const float* __restrict__ pooled = keys + first_key(row0);
+    const float* __restrict__ pooled = own_keys(keys, row0);
     extern __shared__ __align__(16) float smem[];
     __shared__ int s_top;
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;

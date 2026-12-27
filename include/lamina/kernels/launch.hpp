@@ -48,6 +48,12 @@ template <int LO, int HI, class F> bool with_count(int n, F&& f) {
     return launch_detail::with_count<LO>(n, f, std::make_integer_sequence<int, HI - LO + 1>{});
 }
 
+/// f(std::integral_constant<int, V>{}) at the V among VALUES that is `n` (a kernel compiled for each of some formats):
+/// false, nothing called, for another n
+template <int... VALUES, class F> bool with_value(int n, F&& f) {
+    return ((n == VALUES && (f(std::integral_constant<int, VALUES>{}), true)) || ...);
+}
+
 [[noreturn]] inline void refuse(const char* fmt, ...) LAMINA_PRINTF_LIKE(1, 2);
 [[noreturn]] inline void cuda_failed(const char* fmt, ...) LAMINA_PRINTF_LIKE(1, 2);
 
