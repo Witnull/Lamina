@@ -1052,7 +1052,8 @@ struct Engine : CardState, Session, lamina::core::Sessions<Engine, Session, Card
     void chunk_parts(Rows& R, std::vector<void*>& devs);
     /// The chunk's buffers for `rows` rows
     void chunk_alloc(int rows);
-    /// They are freed (the stream idle); a prompt's logits they held move to the decode rows' first
+    /// They are freed (the stream idle); a prompt's logits they held move to the decode rows' first, with the mark of
+    /// a non-finite one
     void chunk_free();
     /// A card's chunk buffers (VRAM and pinned memory, the current card's) out of the run's lists, back to the driver
     static void bufs_free(std::vector<void*>& dev, std::vector<void*>& pin);

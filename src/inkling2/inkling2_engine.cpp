@@ -300,6 +300,7 @@ void Engine::chunk_free() {
     CK(cudaStreamSynchronize(st));
     if (lg_rows == &P || lg_rows == &P2) {
         CK(cudaMemcpy(D.logits, lg_rows->logits, (size_t) m->g.n_vocab * 4, cudaMemcpyDeviceToDevice));
+        CK(cudaMemcpy(D.bad, lg_rows->bad, sizeof *D.bad, cudaMemcpyDeviceToDevice));
         CK(cudaDeviceSynchronize());   // (a copy on the device may return before it ran)
         lg_rows = &D;
     }
