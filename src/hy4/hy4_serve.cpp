@@ -22,7 +22,7 @@ namespace lamina::hy4 {
 /// sessions (--batch N) also BGEN and BGENI <slot>: the answer goes on in the slot after its first token
 /// (lamina/program/batch_slots.hpp), a window in turn with the others'.
 /// --serve's conversation cache (lamina/core/prompt_cache.hpp, the other paths' options): a request continues from the
-/// longest start of its prompt the engine holds - the live conversation's end or a few cells before it (kMaxT: its
+/// longest start of its prompt the engine holds - the live conversation's end or a few cells before it (kRewind: its
 /// rings keep them), one of its checkpoints, or a conversation another request replaced, parked in RAM or on the disk
 /// tier with its sparse layers' cells and pooled keys.
 struct Cache final : lamina::core::SequenceCache {
@@ -123,7 +123,7 @@ struct Serve {
         }
         cache = std::make_unique<Cache>(E, copt);
         cache->whole_prompt = true;   // (a prompt's end is a checkpoint with its logits)
-        cache->free_rewind = kMaxT;   // (the rings keep kMaxT cells to spare)
+        cache->free_rewind = kRewind;
         cache->ensure_kv = [this](int64_t cells) {
             if (!E.room(cells)) return false;
             E.ensure(cells);
