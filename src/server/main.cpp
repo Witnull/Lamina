@@ -47,12 +47,12 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
 #include <set>
 #include <thread>
-#include <tuple>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -432,18 +432,64 @@ int write_config_file(const std::string& path, const json& cfg, const RunConfig&
     return 0;
 }
 
-/// check -m URL where the URL holds several models: this PC, then a row of each model - whether the engine reads its
-/// files, whether it would start here once downloaded (its config built as -m builds one, with the file's and the
-/// command line's settings) - and why not.  0 when one can start.
-int check_table(const RemoteModels& r, const json& file_cfg, const json& given, const CommandLine& cl,
-                std::vector<GpuInfo>& gpus) {
-    const std::vector<std::string> pc_stops = check_pc(gpus, false);   // (said in the verdict alone)
-    const std::vector<const RemoteFound*> models = r.models();
-    say(remote_read(r));
-    json settings = cl.settings, file = file_cfg;   // the model each row's own
-    settings.erase("model");
-    file.erase("model");
-    const bool from_preset = !jget(file_cfg, "args").is_array();
+std::string folder_of(const std::string& path) {
+    const size_t cut = path.rfind('/');
+    return cut == std::string::npos ? std::string() : path.substr(0, cut);
+}
+
+/// GB, MB under one, KB under one of those
+std::string size_text(uint64_t b) {
+    char buf[32];
+    if (b >= 1000000000ull) std::snprintf(buf, sizeof buf, "%.1f GB", (double) b / 1e9);
+    else if (b >= 1000000ull) std::snprintf(buf, sizeof buf, "%.1f MB", (double) b / 1e6);
+    else std::snprintf(buf, sizeof buf, "%.1f KB", (double) b / 1e3);
+    return buf;
+}
+
+/// What build_run_config takes of the settings: `file` and `settings` as they stand, `files` applied to their paths
+RunSources run_sources(const std::string& model, bool from_preset, const json& given, const json& file,
+                       const json& settings, const CommandLine& cl,
+                       const std::function<std::string(const std::string&)>& files) {
+    RunSources s;
+    s.from_preset = from_preset;
+    s.model = from_preset ? files(model) : model;
+    const json& v = jget(given, "vision");
+    s.no_mmproj = v.is_boolean() && !v.get<bool>();
+    s.mmproj = v.is_object() ? files(jstr(v, "mmproj")) : "";
+    s.written = !cl.write_config.empty() ? cl.write_config : cl.config;   // what a run writes goes beside it
+    s.allowed_gpus = gpu_list(given);
+    s.file = &file;
+    s.settings = &settings;
+    s.engine = &cl.engine;
+    return s;
+}
+
+/// The files of a URL that holds several models, a row each: whether Lamina reads one, whether a model would start here
+/// once downloaded (its config built as -m builds one, with the file's and the command line's settings), and why not
+class CheckTable {
+public:
+    CheckTable(const RemoteModels& r, const json& file_cfg, const json& given, const CommandLine& cl,
+               std::vector<GpuInfo>& gpus)
+        : r_(r), given_(given), cl_(cl), gpus_(gpus), pc_stops_(check_pc(gpus, false)), file_(file_cfg),
+          settings_(cl.settings), from_preset_(!jget(file_cfg, "args").is_array()) {
+        settings_.erase("model");   // (each row's own)
+        file_.erase("model");
+    }
+
+    /// The rows, printed with the verdict; 0 when a model can start
+    int run() {
+        say(remote_read(r_));
+        for (const RemoteFound* f : r_.models()) rows_.push_back(model_row(*f));
+        models_ = rows_.size();
+        // the other GGUF files beside them: drafters, projectors, adapters, control vectors, Engram tables ...
+        for (const RemoteFound& f : r_.found)
+            if (f.kind != "model") rows_.push_back(other_row(f));
+        std::sort(rows_.begin(), rows_.end(), [](const Row& a, const Row& b) { return a.path < b.path; });
+        print_rows();
+        return print_verdict();
+    }
+
+private:
     struct Row {
         std::string path, kind, arch;   // the file (a split model's first shard), what it is, its architecture
         size_t shards = 0;
@@ -451,106 +497,110 @@ int check_table(const RemoteModels& r, const json& file_cfg, const json& given, 
         std::string reads = "-";        // "yes", "no": the engine, the drafter's path or the image encoder reads it
         std::string here = "-";         // a model's: "can start", "would not start"
         std::vector<std::string> why;   // said with --verbose
+        std::string local;              // its copy here; "": none
     };
-    // a file's general.architecture, from its copy
-    auto arch_of = [&](const std::string& local) -> std::string {
+    struct ReadModel {
+        std::string arch, local, path;
+    };
+
+    /// A row of the file's name, size and general.architecture
+    Row row_of(const RemoteFound& f, const std::string& kind) const {
+        Row row{f.model.path, kind, "-", f.model.shards.size(), f.model.bytes};
+        row.local = r_.copies->local(f.model.path);
+        if (row.local.empty()) return row;
         try {
-            const GgufFile g(local);
+            const GgufFile g(row.local);
             const MetaValue* a = g.get("general.architecture");
-            return a != nullptr && a->type == MetaType::STRING && !a->s.empty() ? a->s : "-";
-        } catch (const std::exception&) {
-            return "-";
-        }
-    };
-    std::vector<Row> rows;
-    size_t can = 0, models_n = 0;
-    std::set<int64_t> widths;                                                     // the models' that the engine reads
-    std::set<std::string> folders;                                                // their folders
-    std::vector<std::tuple<std::string, std::string, std::string>> read_models;   // their architectures, copies, paths
-    for (const RemoteFound* f : models) {
-        Row row;
-        row.path = f->model.path;
-        row.kind = "model";
-        row.shards = f->model.shards.size();
-        row.bytes = f->model.bytes;
-        ++models_n;
-        const std::string local = r.copies->local(f->model.path);
-        row.arch = local.empty() ? "-" : arch_of(local);
-        auto plain = [&](std::string why) {   // without the copy's path before it, the download's paths in it
-            if (!local.empty() && starts_with(why, local + ": ")) why = why.substr(local.size() + 2);
-            return shown_remote(r, why);
-        };
-        if (!f->error.empty() || local.empty()) {
-            row.reads = "no";
-            row.why.push_back(plain(f->error.empty() ? "not read" : f->error));
-            rows.push_back(std::move(row));
-            continue;
-        }
-        std::string why;
-        ModelCheck mc;
-        {
-            // the model's lines: none, its verdict in the row (an error's line, a usage error's before it exits, said)
-            const SayRedirect quiet([](std::string_view text, bool err) {
-                if (err) print_line(stderr, text);
-            });
-            try {
-                RunSources s;
-                s.from_preset = from_preset;
-                s.model = local;
-                const json& v = jget(given, "vision");
-                s.no_mmproj = v.is_boolean() && !v.get<bool>();
-                s.mmproj = v.is_object() ? jstr(v, "mmproj") : "";
-                s.written = cl.config;
-                s.allowed_gpus = gpu_list(given);
-                s.file = &file;
-                s.settings = &settings;
-                s.engine = &cl.engine;
-                RunConfig rc = build_run_config(s, gpus);
-                if (!rc.options_ok) {
-                    why = "the engine of this model does not take an option of the command line";
-                } else {
-                    std::string lend_no;
-                    settle_vision_gpu(rc.cfg, gpus, read_model(local).arch, lend_no, false);
-                    mc = check_model(rc.cfg, gpus);
-                }
-            } catch (const std::exception& e) {   // (ConfigError: a model no preset is for, one the guard refuses)
-                mc.refused = e.what();
-            }
-        }
-        const bool reads = mc.refused.empty();
-        row.reads = reads ? "yes" : "no";
-        if (reads) {   // (its width and folder: which projectors are made for it, and beside it; its LoRAs)
-            try {
-                widths.insert(read_model(local).n_embd);
-            } catch (const std::exception&) {}
-            read_models.emplace_back(row.arch, local, f->model.path);
-            folders.insert(f->model.path.rfind('/') == std::string::npos
-                               ? std::string()
-                               : f->model.path.substr(0, f->model.path.rfind('/')));
-        }
-        for (const std::string& n : f->notes) row.why.push_back(n);
-        if (!reads) {
-            row.why.push_back(plain(mc.refused));
-        } else {
-            if (!why.empty()) mc.stops.push_back(why);
-            const bool starts = mc.stops.empty() && pc_stops.empty();
-            row.here = starts ? "can start" : "would not start";
-            can += starts;
-            for (const std::string& s : mc.stops) row.why.push_back(plain(s));
-        }
-        rows.push_back(std::move(row));
+            if (a != nullptr && a->type == MetaType::STRING && !a->s.empty()) row.arch = a->s;
+        } catch (const std::exception&) {}
+        return row;
     }
-    // the other GGUF files beside them in the table: drafters, projectors, adapters, control vectors, Engram tables ...
-    // (what each is, how Lamina reads it or why not: --verbose)
-    for (const RemoteFound& f : r.found) {
-        if (f.kind == "model") continue;
-        Row row;
-        row.path = f.model.path;
-        row.kind = f.kind;
-        row.shards = f.model.shards.size();
-        row.bytes = f.model.bytes;
-        const std::string local = r.copies->local(f.model.path);
-        row.arch = local.empty() ? "-" : arch_of(local);
+
+    /// What the check of the model's copy says; an option of the command line its engine does not take is a stop
+    ModelCheck check_copy(const std::string& local) {
+        // the model's lines: none, its verdict in the row (an error's line, a usage error's before it exits, said)
+        const SayRedirect quiet([](std::string_view text, bool err) {
+            if (err) print_line(stderr, text);
+        });
+        ModelCheck mc;
+        try {
+            const auto as_given = [](const std::string& path) { return path; };
+            RunConfig rc =
+                build_run_config(run_sources(local, from_preset_, given_, file_, settings_, cl_, as_given), gpus_);
+            if (!rc.options_ok) {
+                mc.stops.push_back("the engine of this model does not take an option of the command line");
+                return mc;
+            }
+            std::string lend_no;
+            settle_vision_gpu(rc.cfg, gpus_, read_model(local).arch, lend_no, false);
+            mc = check_model(rc.cfg, gpus_);
+        } catch (const std::exception& e) {   // (ConfigError: a model no preset is for, one the guard refuses)
+            mc.refused = e.what();
+        }
+        return mc;
+    }
+
+    Row model_row(const RemoteFound& f) {
+        Row row = row_of(f, "model");
+        const auto plain = [&](std::string why) {   // without the copy's path before it, the download's paths in it
+            if (!row.local.empty() && starts_with(why, row.local + ": ")) why = why.substr(row.local.size() + 2);
+            return shown_remote(r_, why);
+        };
+        row.reads = "no";
+        if (!f.error.empty() || row.local.empty()) {
+            row.why.push_back(plain(f.error.empty() ? "not read" : f.error));
+            return row;
+        }
+        const ModelCheck mc = check_copy(row.local);
+        row.why = f.notes;
+        if (!mc.refused.empty()) {
+            row.why.push_back(plain(mc.refused));
+            return row;
+        }
+        row.reads = "yes";
+        try {   // which projectors are made for it, and beside it; its LoRAs
+            widths_.insert(read_model(row.local).n_embd);
+        } catch (const std::exception&) {}
+        read_.push_back({row.arch, row.local, row.path});
+        folders_.insert(folder_of(row.path));
+        const bool starts = mc.stops.empty() && pc_stops_.empty();
+        row.here = starts ? "can start" : "would not start";
+        can_ += starts;
+        for (const std::string& s : mc.stops) row.why.push_back(plain(s));
+        return row;
+    }
+
+    /// The models a projector `width` values wide in `folder` is made for
+    std::string projector_for(int64_t width, const std::string& folder) const {
+        const std::string wide = std::to_string(width) + " wide";
+        if (widths_.empty()) return "made for a model " + wide;
+        if (widths_.count(width) == 0) {
+            std::vector<std::string> list;
+            for (const int64_t each : widths_) list.push_back(std::to_string(each));
+            return "made for another model, " + wide + "; these are " + joined(list, ", ");
+        }
+        return (widths_.size() == 1 ? std::string("made for these models") : "made for the models " + wide) +
+               (folders_.count(folder) == 0 ? "; in no model's folder: pictures take one beside the model" : "");
+    }
+
+    /// An adapter against a model here of its architecture: the message, or the model added to `what`
+    std::string lora_problem(const Row& row, std::string& what) const {
+        const auto m = std::find_if(read_.begin(), read_.end(), [&](const ReadModel& x) { return x.arch == row.arch; });
+        if (m == read_.end()) return "";
+        try {
+            const GgufModel model = GgufModel::open(m->local);
+            const std::string problem = core::lora_file_problem(GgufFile(row.local), &model);
+            if (!problem.empty()) return "for " + m->path + ": " + problem;
+            what += "; made for " + m->path;
+            return "";
+        } catch (const std::exception& e) {
+            return e.what();
+        }
+    }
+
+    /// A file that is no model: what it is, how Lamina reads it or why not
+    Row other_row(const RemoteFound& f) const {
+        Row row = row_of(f, f.kind);
         std::string what = f.what, problem = f.problem, use = f.use;
         if (f.kind == "drafter") {   // (its architecture is the row's own column: "DFly drafter")
             if (const std::string tail = ", architecture " + row.arch; ends_with(what, tail)) {
@@ -559,102 +609,99 @@ int check_table(const RemoteModels& r, const json& file_cfg, const json& given, 
             }
         } else if (f.kind == "projector") {   // the image encoder's verdict, and the models it is made for
             int64_t width = 0;
-            problem = local.empty() ? (f.error.empty() ? "not read" : f.error) : projector_check(local, &width);
+            if (row.local.empty()) problem = f.error.empty() ? "not read" : f.error;
+            else problem = projector_check(row.local, &width);
             if (problem.empty()) {
-                const std::string folder = f.model.path.rfind('/') == std::string::npos
-                                               ? std::string()
-                                               : f.model.path.substr(0, f.model.path.rfind('/'));
-                std::string list;   // the models' widths
-                for (const int64_t each : widths) list += (list.empty() ? "" : ", ") + std::to_string(each);
-                what = widths.empty() ? "made for a model " + std::to_string(width) + " wide"
-                       : widths.count(width) == 0
-                           ? "made for another model, " + std::to_string(width) + " wide; these are " + list
-                       : widths.size() == 1 ? "made for these models"
-                                            : "made for the models " + std::to_string(width) + " wide";
-                if (widths.count(width) != 0 && folders.count(folder) == 0)
-                    what += "; in no model's folder: pictures take one beside the model";
+                what = projector_for(width, folder_of(row.path));
                 use.clear();
             }
-        } else if (f.kind == "LoRA" && problem.empty() && !local.empty()) {   // against a model here
-                                                                              // of its architecture
-            for (const auto& [arch, model_local, model_path] : read_models) {
-                if (arch != row.arch) continue;
-                try {
-                    const GgufModel model = GgufModel::open(model_local);
-                    problem = core::lora_file_problem(GgufFile(local), &model);
-                    what += problem.empty() ? "; made for " + model_path : "";
-                    if (!problem.empty()) problem = "for " + model_path + ": " + problem;
-                } catch (const std::exception& e) {
-                    problem = e.what();
-                }
-                break;
-            }
+        } else if (f.kind == "LoRA" && problem.empty() && !row.local.empty()) {
+            problem = lora_problem(row, what);
         }
-        const bool judged = f.kind == "drafter" || f.kind == "projector" || f.kind == "LoRA" ||
-                            f.kind == "control vector" || f.kind == "engram";
-        if (judged) row.reads = problem.empty() ? "yes" : "no";
-        row.why.push_back(what + (!problem.empty() ? "; Lamina does not read it: " + problem
-                                  : !use.empty()   ? "; Lamina reads it: " + use
-                                                   : ""));
-        for (const std::string& n : f.notes) row.why.push_back(n);
-        rows.push_back(std::move(row));
+        for (const char* judged : {"drafter", "projector", "LoRA", "control vector", "engram"})
+            if (f.kind == judged) row.reads = problem.empty() ? "yes" : "no";
+        if (!problem.empty()) what += "; Lamina does not read it: " + problem;
+        else if (!use.empty()) what += "; Lamina reads it: " + use;
+        row.why = {what};
+        row.why.insert(row.why.end(), f.notes.begin(), f.notes.end());
+        return row;
     }
-    std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) { return a.path < b.path; });
-    // the table: a file a row, by path
-    size_t w_path = 4, w_kind = 4, w_arch = 12;
-    for (const Row& row : rows) {
-        w_path = std::max(w_path, row.path.size());
-        w_kind = std::max(w_kind, row.kind.size());
-        w_arch = std::max(w_arch, row.arch.size());
+
+    /// The table, a file a row, an empty line before and after it
+    void print_rows() const {
+        const auto pad = [](std::string s, size_t n) {
+            if (s.size() < n) s.append(n - s.size(), ' ');
+            return s;
+        };
+        const Row head{"file", "kind", "architecture", 0, 0, "Lamina", "this PC"};
+        size_t w_path = head.path.size(), w_kind = head.kind.size(), w_arch = head.arch.size(),
+               w_here = head.here.size();
+        for (const Row& row : rows_) {
+            w_path = std::max(w_path, row.path.size());
+            w_kind = std::max(w_kind, row.kind.size());
+            w_arch = std::max(w_arch, row.arch.size());
+            w_here = std::max(w_here, row.here.size());
+        }
+        const auto line = [&](const Row& row, const std::string& shards, const std::string& size) {
+            constexpr size_t kShards = 6;   // "shards"
+            say("  " + pad(row.path, w_path) + "  " + pad(row.kind, w_kind) + "  " + pad(row.reads, head.reads.size()) +
+                "  " + pad(row.here, w_here) + "  " + pad(row.arch, w_arch) + "  " +
+                std::string(kShards - std::min(kShards, shards.size()), ' ') + shards + "  " + size);
+        };
+        say("");
+        line(head, "shards", "size");
+        for (const Row& row : rows_) {
+            line(row, std::to_string(row.shards), size_text(row.bytes));
+            if (cl_.verbose)
+                for (const std::string& y : row.why) say("      " + y);
+        }
+        say("");
     }
-    auto pad = [](std::string s, size_t n) {
-        if (s.size() < n) s.append(n - s.size(), ' ');
-        return s;
-    };
-    auto gb = [](uint64_t b) {   // GB, MB under one, KB under one of those
-        char buf[32];
-        if (b >= 1000000000ull) std::snprintf(buf, sizeof buf, "%.1f GB", (double) b / 1e9);
-        else if (b >= 1000000ull) std::snprintf(buf, sizeof buf, "%.1f MB", (double) b / 1e6);
-        else std::snprintf(buf, sizeof buf, "%.1f KB", (double) b / 1e3);
-        return std::string(buf);
-    };
-    size_t w_here = 7;   // "this PC"
-    for (const Row& row : rows) w_here = std::max(w_here, row.here.size());
-    say("");   // (an empty line before the table and after it)
-    say("  " + pad("file", w_path) + "  " + pad("kind", w_kind) + "  Lamina  " + pad("this PC", w_here) + "  " +
-        pad("architecture", w_arch) + "  shards  size");
-    bool why_models = false, what_files = false;   // what --verbose would add
-    for (const Row& row : rows) {
-        const std::string shards = std::to_string(row.shards);
-        say("  " + pad(row.path, w_path) + "  " + pad(row.kind, w_kind) + "  " + pad(row.reads, 6) + "  " +
-            pad(row.here, w_here) + "  " + pad(row.arch, w_arch) + "  " +
-            std::string(shards.size() < 6 ? 6 - shards.size() : 0, ' ') + shards + "  " + gb(row.bytes));
-        if (cl.verbose)
-            for (const std::string& y : row.why) say("      " + y);
-        else if (!row.why.empty()) (row.kind == "model" ? why_models : what_files) = true;
+
+    /// What --verbose would add, as a sentence
+    std::string more() const {
+        if (cl_.verbose) return "";
+        const auto untold = [&](bool model) {
+            return std::any_of(rows_.begin(), rows_.end(),
+                               [&](const Row& row) { return (row.kind == "model") == model && !row.why.empty(); });
+        };
+        const bool models = untold(true), files = untold(false);
+        if (models && files) return " --verbose says why the rest cannot, and what the other files are.";
+        if (models) return " --verbose says why the rest cannot.";
+        if (!files) return "";
+        return models_ == 0 ? " --verbose says what each is." : " --verbose says what the other files are.";
     }
-    say("");
-    const std::string more = why_models && what_files
-                                 ? " --verbose says why the rest cannot, and what the other files are."
-                             : !why_models && what_files && models_n == 0 ? " --verbose says what each is."
-                             : why_models                                 ? " --verbose says why the rest cannot."
-                             : what_files                                 ? " --verbose says what the other files are."
-                                                                          : "";
-    if (models_n == 0) {   // the files a model is run with: 0 where Lamina reads one
-        const bool any = std::any_of(rows.begin(), rows.end(), [](const Row& row) { return row.reads == "yes"; });
-        say(std::string("No model here; Lamina reads ") +
-            (any ? "the files marked yes beside one." : "none of these files.") + more);
-        return any ? 0 : 1;
+
+    int print_verdict() const {
+        if (models_ == 0) {   // the files a model is run with: 0 where Lamina reads one
+            const bool any = std::any_of(rows_.begin(), rows_.end(), [](const Row& row) { return row.reads == "yes"; });
+            say(std::string("No model here; Lamina reads ") +
+                (any ? "the files marked yes beside one." : "none of these files.") + more());
+            return any ? 0 : 1;
+        }
+        if (!pc_stops_.empty()) {
+            say("This PC would start none of them:");
+            for (const std::string& s : pc_stops_) say("  - " + s);
+        } else {
+            say(std::to_string(can_) + " of the " + std::to_string(models_) + " models can start once downloaded." +
+                more() + " lamina check -m <a model's URL> says more of one.");
+        }
+        return can_ > 0 ? 0 : 1;
     }
-    if (!pc_stops.empty()) {
-        say("This PC would start none of them:");
-        for (const std::string& s : pc_stops) say("  - " + s);
-    } else {
-        say(std::to_string(can) + " of the " + std::to_string(models_n) + " models can start once downloaded." + more +
-            " lamina check -m <a model's URL> says more of one.");
-    }
-    return can > 0 ? 0 : 1;
-}
+
+    const RemoteModels& r_;
+    const json& given_;
+    const CommandLine& cl_;
+    std::vector<GpuInfo>& gpus_;
+    const std::vector<std::string> pc_stops_;   // (said in the verdict alone)
+    json file_, settings_;
+    const bool from_preset_;
+    std::vector<Row> rows_;
+    size_t models_ = 0, can_ = 0;
+    std::set<int64_t> widths_;        // of the models the engine reads
+    std::set<std::string> folders_;   // ... their folders
+    std::vector<ReadModel> read_;
+};
 
 // ============================================================================================ a run's steps
 /// lamina's end after what ended it was said: run() returns its code
@@ -776,7 +823,7 @@ std::optional<int> read_url_models(const std::string& url, CommandLine& cl, json
     const bool others = std::any_of(remote->found.begin(), remote->found.end(), [](const RemoteFound& f) {
         return f.kind != "model" && f.kind != "projector" && f.kind != "drafter";
     });
-    if (found.size() != 1 || others) return check_table(*remote, file_cfg, given, cl, gpus);
+    if (found.size() != 1 || others) return CheckTable(*remote, file_cfg, given, cl, gpus).run();
     const RemoteFound& one = *found.front();
     const std::string local = remote->copies->local(one.model.path);
     if (!one.error.empty() || local.empty())
@@ -1316,6 +1363,76 @@ int serve(Service& svc, const json& cfg, const ServerOptions& so, const CommandL
     return drained ? 0 : kExitNotDrained;
 }
 
+/// The pictures' card in the config, and with "lend" why this model's engine cannot lend ("": it can); `say_it`: the
+/// card said (the check's pictures line names it)
+std::string place_vision(json& cfg, std::string arch, std::vector<GpuInfo>& gpus, bool mock, bool say_it) {
+    const json& v = jget(cfg, "vision");
+    if (!mock && arch.empty() && v.is_object() && truthy(jget(v, "lend"))) {
+        try {
+            arch = read_model(model_file(cfg), true).arch;
+        } catch (const std::exception&) {}   // (the start says what is wrong with the file)
+    }
+    std::string lend_no;
+    settle_vision_gpu(cfg, gpus, arch, lend_no, say_it);
+    return lend_no;
+}
+
+/// The vision section's files from where the config's paths start, for the check and the start
+void root_vision_files(json& cfg) {
+    if (!cfg.contains("vision") || !cfg["vision"].is_object()) return;
+    json& v = cfg["vision"];
+    for (const char* key : {"mmproj", "model", "ffmpeg", "ffprobe", "temp_dir", "cache_dir"})
+        if (const std::string f = jstr(v, key); !f.empty()) v[key] = config_path(cfg, f);
+}
+
+/// The config made this benchmark's server's: this PC only, on a port of its own (not the one the user's clients use),
+/// loaded at once and kept loaded, the expert profile saved into a copy (`scratch`).  False, said, where a Lamina
+/// server has the GPUs
+bool bench_server(json& cfg, const CommandLine& cl, RemovedAtEnd& scratch) {
+    const int64_t listed = jget(cfg, "port").is_number_integer() ? cfg["port"].get<int64_t>() : kDefaultPort;
+    const std::string port = std::to_string(listed);
+    if (listed > 0 && bench::lamina_answers("http://127.0.0.1:" + port)) {
+        log_err("a Lamina server answers on port " + port +
+                ": the benchmark needs the GPUs to itself. Stop that server, or measure it as it runs:  lamina bench "
+                "--url http://127.0.0.1:" +
+                port);
+        return false;
+    }
+    cfg["host"] = kDefaultHost;
+    if (!cl.settings.contains("port")) cfg["port"] = 0;
+    cfg["lazy_load"] = false;
+    cfg["idle_unload_s"] = 0;
+    cfg["open_browser"] = false;
+    for (const char* unused : {"ready_file", "mcp_servers", "mcpServers", "mcp_config"}) cfg.erase(unused);
+    scratch.path = u8_str(u8_path(temp_dir()) / ("lamina-bench-" + std::to_string(self_pid()) + ".profile.bin"));
+    cfg = bench::without_profile_save(cfg, scratch.path);
+    return true;
+}
+
+/// "offline" with what would reach the network: a usage error
+void refuse_offline(const json& cfg, bool mcp_servers) {
+    if (jget(cfg, "offline") != true) return;
+    if (mcp_servers || truthy(jget(cfg, "before_load")))
+        usage_error("offline (--offline) requires MCP servers and before_load commands to be disabled in this profile");
+    if (const std::vector<std::string> blocked = offline_blockers(cfg); !blocked.empty())
+        usage_error("offline (--offline) cannot be strict for this profile: " + joined(blocked, "; "));
+}
+
+/// The config's chat_template_file in place of the GGUF's template; false, said, where it cannot be read
+bool read_chat_template(const json& cfg, Tokenizer& tok) {
+    const std::string file = jstr(cfg, "chat_template_file");
+    if (file.empty()) return true;
+    const std::filesystem::path path = u8_path(config_path(cfg, file));
+    std::string text;
+    if (!lamina::platform::read_whole_file(path, text)) {
+        log_err("config \"chat_template_file\": cannot read " + u8_str(path));
+        return false;
+    }
+    tok.set_chat_template(text);
+    log_line("chat template: " + u8_str(path));
+    return true;
+}
+
 int run(int argc, char** argv) {
     no_throttle_self();   // a minimized console window must not slow the engine down
     if (const std::optional<int> early = answer_early(argc, argv)) return *early;
@@ -1373,19 +1490,8 @@ int run(int argc, char** argv) {
     RunConfig rc;
     try {
         // a relative path of the file's starts from its folder or its cwd (the command line's are absolute already)
-        auto files = [&](const std::string& p) { return config_path(file_cfg, p); };
-        RunSources s;
-        s.from_preset = from_preset;
-        s.model = from_preset ? files(model) : model;
-        const json& v = jget(given, "vision");
-        s.no_mmproj = v.is_boolean() && !v.get<bool>();
-        s.mmproj = v.is_object() ? files(jstr(v, "mmproj")) : "";
-        s.written = !cl.write_config.empty() ? cl.write_config : cl.config;   // what a run writes goes beside it
-        s.allowed_gpus = gpu_list(given);
-        s.file = &file_cfg;
-        s.settings = &cl.settings;
-        s.engine = &cl.engine;
-        rc = build_run_config(s, gpus);
+        const auto files = [&](const std::string& p) { return config_path(file_cfg, p); };
+        rc = build_run_config(run_sources(model, from_preset, given, file_cfg, cl.settings, cl, files), gpus);
     } catch (const ConfigError& e) {
         if (cl.check) return check_report(nullptr, gpus, e.what()) ? 0 : 1;
         log_err(e.what());
@@ -1400,25 +1506,9 @@ int run(int argc, char** argv) {
             say("[lamina] the engine's log: " + log);
         say_main_gpu(cfg, gpus);
     }
-    // the pictures' card, and with "lend" whether this model's engine can lend (the model's architecture)
-    std::string lend_no;
-    {
-        const json& v = jget(cfg, "vision");
-        std::string arch = rc.model_arch;
-        if (!mock && v.is_object() && truthy(jget(v, "lend"))) {
-            try {
-                if (arch.empty()) arch = read_model(model_file(cfg), true).arch;
-            } catch (const std::exception&) {   // (the start says what is wrong with the file)
-            }
-        }
-        settle_vision_gpu(cfg, gpus, arch, lend_no, !cl.check);   // (check: its pictures line names the card)
-    }
+    const std::string lend_no = place_vision(cfg, rc.model_arch, gpus, mock, !cl.check);
     if (!cl.write_config.empty()) return write_config_file(cl.write_config, cfg, rc);
-    // the vision section's files from where the config's paths start, for the check and the start (a config written
-    // above keeps them as given)
-    if (cfg.contains("vision") && cfg["vision"].is_object())
-        for (const char* key : {"mmproj", "model", "ffmpeg", "ffprobe", "temp_dir", "cache_dir"})
-            if (const std::string f = jstr(cfg["vision"], key); !f.empty()) cfg["vision"][key] = config_path(cfg, f);
+    root_vision_files(cfg);   // (a config written above keeps them as given)
     if (cl.check) {
         say_parallel_limit(cfg);
         return check_report(cl.config.empty() && model.empty() ? nullptr : &cfg, gpus, "",
@@ -1426,29 +1516,11 @@ int run(int argc, char** argv) {
                    ? 0
                    : 1;
     }
-    // bench: the config as the report shows it, then this run's own server: this PC only, on a port of its own (not
-    // the one the user's clients use), loaded at once and kept loaded, the expert profile saved into a copy
-    json bench_cfg;
+    json bench_cfg;   // bench: the config as the report shows it
     RemovedAtEnd bench_scratch;
     if (cl.bench) {
         bench_cfg = cfg;
-        const int64_t listed = jget(cfg, "port").is_number_integer() ? cfg["port"].get<int64_t>() : kDefaultPort;
-        if (listed > 0 && bench::lamina_answers("http://127.0.0.1:" + std::to_string(listed))) {
-            log_err("a Lamina server answers on port " + std::to_string(listed) +
-                    ": the benchmark needs the GPUs "
-                    "to itself. Stop that server, or measure it as it runs:  lamina bench --url http://127.0.0.1:" +
-                    std::to_string(listed));
-            return 2;
-        }
-        cfg["host"] = kDefaultHost;
-        if (!cl.settings.contains("port")) cfg["port"] = 0;
-        cfg["lazy_load"] = false;
-        cfg["idle_unload_s"] = 0;
-        cfg["open_browser"] = false;
-        for (const char* unused : {"ready_file", "mcp_servers", "mcpServers", "mcp_config"}) cfg.erase(unused);
-        bench_scratch.path =
-            u8_str(u8_path(temp_dir()) / ("lamina-bench-" + std::to_string(self_pid()) + ".profile.bin"));
-        cfg = bench::without_profile_save(cfg, bench_scratch.path);
+        if (!bench_server(cfg, cl, bench_scratch)) return 2;
     }
     const ServerOptions so = server_options(cfg, cl);
     // the model's file: its tokenizer and chat template (and, for the engine, its weights)
@@ -1474,14 +1546,7 @@ int run(int argc, char** argv) {
         log_err(e.what());
         return 1;
     }
-    const bool offline = jget(cfg, "offline") == true;
-    if (offline && (hub != nullptr || truthy(jget(cfg, "before_load"))))
-        usage_error("offline (--offline) requires MCP servers and before_load commands to be disabled in this profile");
-    if (offline) {
-        const std::vector<std::string> blocked = offline_blockers(cfg);
-        if (!blocked.empty())
-            usage_error("offline (--offline) cannot be strict for this profile: " + joined(blocked, "; "));
-    }
+    refuse_offline(cfg, hub != nullptr);
     Started st;
     try {
         st = start_engine(cfg, file_cfg, so, *tok, gpus, lend_no, mock, cl.bench);
@@ -1492,16 +1557,7 @@ int run(int argc, char** argv) {
         log_err(e.what());
         return 1;
     }
-    if (const std::string file = jstr(cfg, "chat_template_file"); !file.empty()) {   // in place of the GGUF's
-        const std::filesystem::path path = u8_path(config_path(cfg, file));
-        std::string text;
-        if (!lamina::platform::read_whole_file(path, text)) {
-            log_err("config \"chat_template_file\": cannot read " + u8_str(path));
-            return 1;
-        }
-        tok->set_chat_template(text);
-        log_line("chat template: " + u8_str(path));
-    }
+    if (!read_chat_template(cfg, *tok)) return 1;
     auto tpl = std::make_shared<ChatTemplate>(tok->chat_template, tok->form);
     const bool fit = jget(cfg, "fit_max_tokens") != false;
     Service svc(st.engine, *tok, tpl, default_model_name(cfg, family_key(tok->architecture, tok->embedding_length)),
