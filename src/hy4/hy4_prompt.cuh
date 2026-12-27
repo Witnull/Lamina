@@ -185,9 +185,9 @@ k_attn_prompt(float* qa, const float* __restrict__ qg, const void* __restrict__ 
 /// The decode's latent attention in splits (flash decoding): block (s, g, t) takes row t's head group g of kQRows heads
 /// (queries q [T][H][576]: absorbed 512 | roped 64) over cells [s * per, min((s + 1) * per, n[t])) of the row's list
 /// cells[t][..] (halves, or Q8 q8_0 rows widened as they are stashed), k_attn_prompt's tiles with the online softmax
-/// from nothing (the sink is k_mla_merge's): each head's m, l and unnormalized acc[512] into part[t][s][h] (514 floats,
-/// k_mla_chunk's layout; m = -inf for a split without cells).  Block 256, shared sizeof(AttnSmem); `per` a multiple of
-/// kTileCells.
+/// from nothing (the sink is k_mla_merge's): each head's max m, sum l of exp(s - m) and acc[512] = sum exp(s - m) V_c
+/// into part[t][s][h] (514 floats; m = -inf for a split without cells).  Block 256, shared sizeof(AttnSmem); `per` a
+/// multiple of kTileCells.
 template <bool Q8>
 __global__ void __launch_bounds__(kAttnThreads, 1)
 k_attn_dec(const float* __restrict__ q, const void* __restrict__ kv_, const int32_t* __restrict__ cells,

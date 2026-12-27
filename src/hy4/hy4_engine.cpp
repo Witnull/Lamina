@@ -1874,11 +1874,9 @@ void Prompt::start_moe(Layer& l, int T, int r0, int hf) {
 
 void Prompt::moe_b(Layer& l, int T, bool shared_done) {
     route_out(l, T, 0, 0);
-    const auto t0 = Clock::now();
     start_moe(l, T, 0, 0);
     if (!shared_done) shared_expert(l, T, sy);
     finish_moe(l, T, 0, 0);
-    ms_moe += ms_since(t0);
 }
 
 }   // namespace lamina::hy4

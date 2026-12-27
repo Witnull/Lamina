@@ -43,7 +43,6 @@ using lamina::kernels::q8_widen4;
 using lamina::kernels::sigmoid_fast;
 using lamina::kernels::silu_fast;
 static_assert(kThreads == lamina::kernels::kRouteBlock, "k_route_w's launches take kThreads");
-using lamina::kernels::warp_max;
 using lamina::kernels::warp_sum;
 
 /// The sum of v over the block (blockDim.x a multiple of 32, at most 1024): every thread gets it.
@@ -286,44 +285,14 @@ __global__ void k_q_split(const float* q, float* qnope, float* qabs, int H, int 
 }
 
 /// Per-head Q8_0 x q8_1 products (llama.cpp's batched MMVQ arithmetic, vec_dot_q8_0_q8_1: d_w d_x sum(int8 * int8) a
-/// block): y[t][h][j] = W_h[j] . x[t][h] for j < n_out; W_h's rows at w + (h * n_out + j) * n_in / 32 blocks of 34
-/// bytes, x[t][h] at xq + (t * H + h) * n_in / 32 blocks of 36; y rows at y + ((t * H + h) * ldy + j).  A thread per
-/// output row.
-__global__ void k_head_q8_0(const uint8_t* w, const uint8_t* xq, float* y, int H, int n_in, int n_out, int ldy,
-                            int ld_head_y) {
-    const int t = blockIdx.y;
-    const int r = blockIdx.x * blockDim.x + threadIdx.x;   // h * n_out + j
-    if (r >= H * n_out) return;
-    const int h = r / n_out, j = r % n_out;
-    const int nb = n_in / 32;
-    const uint8_t* wr = w + (size_t) r * nb * kQ8_0Bytes;
-    const uint8_t* xr = xq + ((size_t) t * H + h) * nb * kQ8_1Bytes;
-    float acc = 0.f;
-    for (int b = 0; b < nb; ++b) {
-        const uint8_t* wb = wr + b * kQ8_0Bytes;
-        const uint8_t* xb = xr + b * kQ8_1Bytes;
-        const float dw = __half2float(*reinterpret_cast<const __half*>(wb));
-        const float dx = __half2float(*reinterpret_cast<const __half*>(xb));
-        int sumi = 0;
-#pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            int a, c;
-            memcpy(&a, wb + 2 + 4 * k, 4);
-            memcpy(&c, xb + 4 + 4 * k, 4);
-            sumi = __dp4a(a, c, sumi);
-        }
-        acc += dw * dx * (float) sumi;
-    }
-    y[(size_t) t * ldy + (size_t) h * ld_head_y + j] = acc;
-}
-
-/// The per-head Q8_0 x q8_1 products of k_head_q8_0 for T <= 8 rows at once: a warp two output rows of one head (rows
-/// r, r + 1; grid ceil(H * n_out / 16) of 256, n_out even), the weights read once, the input shared by both; eight
-/// lanes a 32-value block, each lane's int8 sum scaled by the block's d_w d_x into its own float partial, the lanes'
-/// partials summed once at the end.
-__global__ void __launch_bounds__(kThreads) k_head_q8_0_w2(const uint8_t* __restrict__ w,
-                                                           const uint8_t* __restrict__ xq, float* __restrict__ y, int H,
-                                                           int n_in, int n_out, int ldy, int ld_head_y, int T) {
+/// block) for T <= 8 rows at once: y[t][h][j] = W_h[j] . x[t][h] for j < n_out; W_h's rows at w + (h * n_out + j) *
+/// n_in / 32 blocks of 34 bytes, x[t][h] at xq + (t * H + h) * n_in / 32 blocks of 36; y rows at y + (t * ldy + h *
+/// ld_head_y + j).  A warp two output rows of one head (rows r, r + 1; grid ceil(H * n_out / 16) of 256, n_out even),
+/// the weights read once, the input shared by both; eight lanes a 32-value block, each lane's int8 sum scaled by the
+/// block's d_w d_x into its own float partial, the lanes' partials summed once at the end.
+__global__ void __launch_bounds__(kThreads) k_head_q8_0(const uint8_t* __restrict__ w, const uint8_t* __restrict__ xq,
+                                                        float* __restrict__ y, int H, int n_in, int n_out, int ldy,
+                                                        int ld_head_y, int T) {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int r = (blockIdx.x * kRowWarps + warp) * 2;
     if (r >= H * n_out) return;
@@ -423,96 +392,8 @@ __global__ void k_swa_cells(const int32_t* pos, int n_swa, int ring, int32_t* ce
     if (threadIdx.x == 0) n[t] = p - a + 1;
 }
 
-/// The latent attention of T rows over their cell lists (cells[t][0 .. n[t]) of the cache: halves, or with Q8 q8_0 rows
-/// widened into halves as they are read), split in chunks of kAttnChunk cells: block (chunk, t) scores its cells for
-/// every head (s = q_h . K_c * scale), and writes per head the chunk's max m, sum l of exp(s - m) and acc[512] = sum
-/// exp(s - m) V_c (V the latent, a row's first 512) to part[t][chunk][h] (514 floats).  A warp per head in turn, lane =
-/// cell.
-template <bool Q8>
-__global__ void __launch_bounds__(kThreads) k_mla_chunk(const float* q, const void* cache, const int32_t* cells,
-                                                        const int32_t* n, int ld_cells, int H, float scale, float* part,
-                                                        int n_chunks) {
-    extern __shared__ __half kt[];   // [kAttnChunk][kKvRowPad]
-    const int t = blockIdx.y, ch = blockIdx.x;
-    const int cnt = n[t];
-    const int c0 = ch * kAttnChunk;
-    float* pt = part + ((size_t) t * n_chunks + ch) * H * (kLatent + 2);
-    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, nw = blockDim.x >> 5;
-    if (c0 >= cnt) {   // an empty chunk: m = -inf, l = 0 for every head
-        for (int h = warp; h < H; h += nw)
-            if (lane == 0) {
-                pt[(size_t) h * (kLatent + 2)] = -INFINITY;
-                pt[(size_t) h * (kLatent + 2) + 1] = 0.f;
-            }
-        return;
-    }
-    const int nc = min(kAttnChunk, cnt - c0);
-    // the chunk's rows into shared memory, 4 bytes at a time (Q8: 4 values, times their block's scale)
-    if constexpr (Q8) {
-        const uint8_t* cb = reinterpret_cast<const uint8_t*>(cache);
-        for (int i = threadIdx.x; i < kAttnChunk * (kKvRow / 4); i += blockDim.x) {
-            const int c = i / (kKvRow / 4), w = i % (kKvRow / 4);
-            __half2 lo = __float2half2_rn(0.f), hi = lo;
-            if (c < nc) {
-                const uint8_t* r = cb + (size_t) cells[(size_t) t * ld_cells + c0 + c] * kKvQ8Row;
-                q8_widen4(*reinterpret_cast<const uint32_t*>(r + 4 * w),
-                          __half2half2(reinterpret_cast<const __half*>(r + kKvRow)[w >> 3]), lo, hi);
-            }
-            __half2* dst = reinterpret_cast<__half2*>(kt + (size_t) c * kKvRowPad + 4 * w);
-            dst[0] = lo;
-            dst[1] = hi;
-        }
-    } else {
-        const __half* hc = reinterpret_cast<const __half*>(cache);
-        for (int i = threadIdx.x; i < kAttnChunk * (kKvRow / 2); i += blockDim.x) {
-            const int c = i / (kKvRow / 2), d2 = i % (kKvRow / 2);
-            __half2 v = __float2half2_rn(0.f);
-            if (c < nc)
-                v = reinterpret_cast<const __half2*>(hc + (size_t) cells[(size_t) t * ld_cells + c0 + c] * kKvRow)[d2];
-            reinterpret_cast<__half2*>(kt + (size_t) c * kKvRowPad)[d2] = v;
-        }
-    }
-    __syncthreads();
-    for (int h = warp; h < H; h += nw) {
-        const float* qh = q + ((size_t) t * H + h) * kKvRow;
-        float s = -INFINITY;
-        if (lane < nc) {
-            const __half2* kr = reinterpret_cast<const __half2*>(kt + (size_t) lane * kKvRowPad);
-            const float2* q2 = reinterpret_cast<const float2*>(qh);
-            float acc = 0.f;
-#pragma unroll 8
-            for (int d = 0; d < kKvRow / 2; ++d) {
-                const float2 kv = __half22float2(kr[d]);
-                const float2 qq = q2[d];
-                acc = fmaf(qq.x, kv.x, acc);
-                acc = fmaf(qq.y, kv.y, acc);
-            }
-            s = acc * scale;
-        }
-        const float m = warp_max(s);
-        const float p = lane < nc ? expf(s - m) : 0.f;
-        const float l = warp_sum(p);
-        float* ph = pt + (size_t) h * (kLatent + 2);
-        if (lane == 0) {
-            ph[0] = m;
-            ph[1] = l;
-        }
-        float acc[kLatent / 32];
-#pragma unroll
-        for (int j = 0; j < kLatent / 32; ++j) acc[j] = 0.f;
-        for (int c = 0; c < nc; ++c) {
-            const float pc = __shfl_sync(0xffffffffu, p, c);
-            const __half* vr = kt + (size_t) c * kKvRowPad;
-#pragma unroll
-            for (int j = 0; j < kLatent / 32; ++j) acc[j] = fmaf(pc, __half2float(vr[lane + 32 * j]), acc[j]);
-        }
-#pragma unroll
-        for (int j = 0; j < kLatent / 32; ++j) ph[2 + lane + 32 * j] = acc[j];
-    }
-}
-
-/// The chunks merged with the sink: out[t][h] = (sum_k acc_k e^(m_k - M)) / (e^(sink_h - M) + sum_k l_k e^(m_k - M)),
-/// M = max(sink_h, m_k), written as floats or (Q) quantized into q8_1 rows ([t][h] rows of 512).  A block per
+/// k_attn_dec's splits merged with the sink: out[t][h] = (sum_k acc_k e^(m_k - M)) / (e^(sink_h - M) + sum_k l_k e^(m_k
+/// - M)), M = max(sink_h, m_k), written as floats or (Q) quantized into q8_1 rows ([t][h] rows of 512).  A block per
 /// (h, t), 128 threads (4 values of 512 each).
 template <bool Q>
 __global__ void k_mla_merge(const float* part, const float* sinks, std::conditional_t<Q, BlockQ8_1, float>* out, int H,
@@ -935,19 +816,10 @@ __global__ void k_gather_states(const float* ring, const float* own, const int32
 
 // ------------------------------------------------------------------------------------------------ DFly
 /// A DFly layer's cells for block row r (blockIdx.x): the trunk layer's n picks of the row before the block (every one
-/// before it), then the block's positions anchor .. anchor + r
-__global__ void k_dfly_cells(const int32_t* picks, const int32_t* n_picks, int anchor, int32_t* cells, int32_t* n_out,
-                             int ld) {
-    const int r = blockIdx.x, n = *n_picks;
-    int32_t* row = cells + (size_t) r * ld;
-    for (int i = threadIdx.x; i < n; i += blockDim.x) row[i] = picks[i];
-    for (int i = threadIdx.x; i <= r; i += blockDim.x) row[n + i] = anchor + i;
-    if (threadIdx.x == 0) n_out[r] = n + r + 1;
-}
-/// k_dfly_cells with the window's values on the device: prm[0] the trunk's source row of its picks (DFly layer i's
-/// slot of snap_cells / snap_n, kmax rows a slot), prm[1] the anchor
-__global__ void k_dfly_cells_d(const int32_t* snap_cells, const int32_t* snap_n, const int32_t* prm, int i, int kmax,
-                               int top_k, int32_t* cells, int32_t* n_out, int ld) {
+/// before it), then the block's positions anchor .. anchor + r.  prm[0]: the trunk's source row of the picks (DFly
+/// layer i's slot of snap_cells / snap_n, kmax rows a slot), prm[1]: the anchor.
+__global__ void k_dfly_cells(const int32_t* snap_cells, const int32_t* snap_n, const int32_t* prm, int i, int kmax,
+                             int top_k, int32_t* cells, int32_t* n_out, int ld) {
     const int src = prm[0], anchor = prm[1], r = blockIdx.x;
     const int32_t* picks = snap_cells + ((size_t) i * kmax + src) * top_k;
     const int n = snap_n[(size_t) i * kmax + src];

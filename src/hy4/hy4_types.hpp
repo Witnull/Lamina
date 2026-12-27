@@ -19,7 +19,6 @@ constexpr int kAttnChunk = 32;              // cells a block of the latent atten
 constexpr int kLatent = sizes::kLatent;
 constexpr int kRot = sizes::kRot;        // a head's rotated values (n_rot)
 constexpr int kKvRow = kLatent + kRot;   // halves of a cached latent row: the kernels' fixed width
-constexpr int kKvRowPad = kKvRow + 2;    // in shared memory: 289 words, so lane c's word d / 2 is bank-conflict free
 constexpr int kHead = sizes::kHead;      // a query head's values before absorption (k_head: its nope, then kRot)
 /// A cached latent row in q8_0 (--kv q8_0): its 576 values in int8, then its eighteen 32-value blocks' scales in FP16
 /// (llama.cpp's q8_0 rounding: d = amax / 127, q = round(x / d)), padded to whole 16-byte pieces: 624 bytes against

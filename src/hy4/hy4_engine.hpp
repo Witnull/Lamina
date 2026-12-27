@@ -68,7 +68,6 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <climits>
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
@@ -82,9 +81,6 @@
 #include <map>
 #include <memory>
 #include <mutex>
-#include <new>
-#include <numeric>
-#include <random>
 #include <string>
 #include <thread>
 #include <vector>
@@ -95,7 +91,6 @@ namespace K = lamina::kernels;
 namespace C = lamina::kernels::cpu;
 namespace proto = lamina::program::proto;
 using lamina::GgmlType;
-using lamina::kMiB;
 using lamina::kQ8_0Bytes;
 using lamina::kQ8_1Bytes;
 using lamina::core::ms_since;
@@ -961,7 +956,6 @@ struct Prompt {
     bool lent_live = false;
     int rows_now = 0;                         // the running set's rows
     int64_t pass_p0 = 0;                      // the running pass's first position
-    int min_rows = 32;                        // a shorter part goes through the decode's forwards
     static constexpr int kG = hy4p::kQRows;   // heads a pass
     static constexpr int kStage = 32;         // experts a staging buffer
     static constexpr int kSub = 512;          // rows a pass of Engram's and the dense FFN's products
@@ -976,7 +970,7 @@ struct Prompt {
     // the main GPU's rows
     float *X = nullptr, *xh = nullptr, *xn = nullptr, *y = nullptr, *sy = nullptr, *emb = nullptr, *post = nullptr;
     uint8_t *xq = nullptr, *qrq = nullptr, *hdq = nullptr, *oq = nullptr, *ikq = nullptr, *subq = nullptr,
-            *fhq = nullptr, *shq = nullptr, *mq = nullptr, *eraw = nullptr;
+            *shq = nullptr, *mq = nullptr, *eraw = nullptr;
     float *qa = nullptr, *kva = nullptr, *qg = nullptr, *ql = nullptr, *gt = nullptr;
     float *iq = nullptr, *ik = nullptr, *iv = nullptr, *ig = nullptr, *iw = nullptr, *scores = nullptr;
     float *erows = nullptr, *ekv = nullptr, *evalid = nullptr, *fg = nullptr, *fu = nullptr, *fh = nullptr;
@@ -1010,7 +1004,6 @@ struct Prompt {
     size_t snap0 = 0, snap1 = 0;   // the bytes that a second stage's layers fill (its buffers hold those alone)
     size_t stage_bytes = 0;
     bool ok = false;
-    double ms_moe = 0, ms_copy = 0;
     // LAMINA_HY4_PP_TRACE=1: every GPU waited for after each phase, the phases' sums printed after a chunk
     const bool trace = std::getenv("LAMINA_HY4_PP_TRACE") != nullptr;
     double ph[6] = {};

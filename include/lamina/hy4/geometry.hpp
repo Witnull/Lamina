@@ -86,7 +86,6 @@ struct Geometry {
     int64_t eng_heads() const { return (ngram - 1) * heads_per_ngram; }   ///< a module's rows a token (16)
     int64_t nope() const { return k_head - n_rot; }                       ///< 192
     int64_t kv_row() const { return kv_lora + n_rot; }                    ///< 576: a cached latent row
-    bool sparse(int64_t l) const { return !swa[(size_t) l]; }
     bool has_indexer(int64_t l) const { return l >= n_layers || idx[(size_t) l]; }
     /// Layer l's Engram module, or -1
     int engram_index(int64_t l) const {

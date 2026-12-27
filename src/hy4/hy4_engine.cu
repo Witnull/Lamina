@@ -145,12 +145,12 @@ void Engine::attend(Layer& l, int T, bool xq_made, bool post_fused) {
                                                      l.theta, mr);
         quant(qnope, (int64_t) T * H, g.nope(), qnq);
     }
-    hy4k::k_head_q8_0_w2<<<(unsigned) ((H * hy4k::kLatent + (2 * hy4k::kRowWarps - 1)) / (2 * hy4k::kRowWarps)),
-                           hy4k::kThreads, 0, st>>>(l.k_b.d, qnq, qabs, H, (int) g.nope(), hy4k::kLatent,
-                                                    H * hy4k::kKvRow, hy4k::kKvRow, T);
+    hy4k::k_head_q8_0<<<(unsigned) ((H * hy4k::kLatent + (2 * hy4k::kRowWarps - 1)) / (2 * hy4k::kRowWarps)),
+                        hy4k::kThreads, 0, st>>>(l.k_b.d, qnq, qabs, H, (int) g.nope(), hy4k::kLatent, H * hy4k::kKvRow,
+                                                 hy4k::kKvRow, T);
     if (br) join(sb1, sb2);
     ph(4);
-    if (H % hy4p::kQRows == 0) {   // on the tensor cores, the cells in splits of `per`
+    {   // on the tensor cores, the cells in splits of `per`
         const int per = std::max(64, (ld / 16 + 31) / 32 * 32), n_split = (ld + per - 1) / per;
         (l.kv_q8 ? hy4p::k_attn_dec<true>
                  : hy4p::k_attn_dec<
@@ -160,19 +160,12 @@ void Engine::attend(Layer& l, int T, bool xq_made, bool post_fused) {
             hy4k::k_mla_merge<true>
                 <<<dim3(H, T), 128, 0, st>>>(part, l.sinks, reinterpret_cast<K::BlockQ8_1*>(attq), H, n_split);
         else hy4k::k_mla_merge<false><<<dim3(H, T), 128, 0, st>>>(part, l.sinks, att, H, n_split);
-    } else {
-        const int n_chunks = (ld + hy4k::kAttnChunk - 1) / hy4k::kAttnChunk;
-        const size_t smem = (size_t) hy4k::kAttnChunk * hy4k::kKvRowPad * sizeof(__half);
-        (l.kv_q8 ? hy4k::k_mla_chunk<true>
-                 : hy4k::k_mla_chunk<false>) <<<dim3(n_chunks, T), hy4k::kThreads, smem, st>>>(
-            qabs, l.kv, cells, counts, ld, H, 1.0f / sqrtf((float) g.k_head), part, n_chunks);
-        hy4k::k_mla_merge<false><<<dim3(H, T), 128, 0, st>>>(part, l.sinks, att, H, n_chunks);
     }
     ph(6);
-    if (!fz || H % hy4p::kQRows != 0) quant(att, (int64_t) T * H, hy4k::kLatent, attq);
-    hy4k::k_head_q8_0_w2<<<(unsigned) ((H * g.v_head + (2 * hy4k::kRowWarps - 1)) / (2 * hy4k::kRowWarps)),
-                           hy4k::kThreads, 0, st>>>(l.v_b.d, attq, o, H, hy4k::kLatent, (int) g.v_head,
-                                                    H * (int) g.v_head, (int) g.v_head, T);
+    if (!fz) quant(att, (int64_t) T * H, hy4k::kLatent, attq);
+    hy4k::k_head_q8_0<<<(unsigned) ((H * g.v_head + (2 * hy4k::kRowWarps - 1)) / (2 * hy4k::kRowWarps)), hy4k::kThreads,
+                        0, st>>>(l.v_b.d, attq, o, H, hy4k::kLatent, (int) g.v_head, H * (int) g.v_head, (int) g.v_head,
+                                 T);
     if (fz && (H * g.v_head) % 32 == 0) {
         hy4k::k_gate_mul_q<<<blocks((int64_t) T * H * g.v_head), hy4k::kThreads, 0, st>>>(
             o, gt, reinterpret_cast<K::BlockQ8_1*>(oq), (int64_t) T * H * g.v_head);
@@ -353,9 +346,9 @@ void Engine::dfly_block(int W, bool dump) {
     const auto& d = m->dfly;
     const int N = (int) g.n_embd;
     for (size_t i = 0; i < d.layers.size(); ++i)
-        hy4k::k_dfly_cells_d<<<W, hy4k::kThreads, 0, st>>>(
-            snap_cells, snap_n, dfly_prm_d, (int) i, kMaxT, (int) g.idx_top_k,
-            dfly_cells + i * d.width * (size_t) dfly_ld, dfly_n + i * d.width, dfly_ld);
+        hy4k::k_dfly_cells<<<W, hy4k::kThreads, 0, st>>>(snap_cells, snap_n, dfly_prm_d, (int) i, kMaxT,
+                                                         (int) g.idx_top_k, dfly_cells + i * d.width * (size_t) dfly_ld,
+                                                         dfly_n + i * d.width, dfly_ld);
     // the block's rows; the first ones += gate * eh_proj([enorm(row 0) | hnorm(the trunk's state of anchor - 1)])
     K::iq_embed_rows(m->embd_type, m->embd, m->embd_row, g.n_vocab, tok_d, W, N, dfly_h, st);
     if (dump) {
