@@ -23,8 +23,12 @@ inline bool one_card(const Geometry& g) { return g.n_ple > 0 || g.n_kv_layers < 
 /// Why their start refuses --layer-split
 inline constexpr const char* kOneCardSplit = "--layer-split: Gemma 4 E2B's and E4B's layers stay on one GPU";
 
-/// A window layer's cells: its window and a decode or verify forward's rows past it
-inline int64_t ring_cells(const Geometry& g) { return g.n_swa + sizes::kMaxT; }
+/// The cells the state goes back without a checkpoint (the conversation cache's free rewind)
+inline constexpr int64_t kRewind = sizes::kMaxT;
+
+/// A window layer's cells: its window, a decode or verify forward's rows past it (rejected drafts' stay written) and
+/// the cells a rewind goes back
+inline int64_t ring_cells(const Geometry& g) { return g.n_swa + sizes::kMaxT + kRewind; }
 
 /// Whether layer l keeps its cells in q8_0 rows with `q8` (--kv q8_0): a full layer whose heads are the 512-wide ones
 /// the attention kernels read q8_0 rows for (every Gemma 4 size's); the window layers' rings stay FP16

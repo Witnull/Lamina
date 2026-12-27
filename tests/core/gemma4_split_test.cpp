@@ -104,10 +104,13 @@ int main() {
     g.dim_full = 256;
     g.dim_swa = 128;
     g.n_swa = 512;
-    const int64_t ring = 512 + lamina::gemma4::sizes::kMaxT;
-    check(lamina::gemma4::ring_cells(g) == ring, "a window layer's ring: its window and a window's rows");
+    const int64_t ring = lamina::gemma4::ring_cells(g);
+    // a forward of kMaxT rows that keeps one, then a rewind: the first row after it still finds its window's cells
+    const int64_t length = 4096, written = length - 1 + lamina::gemma4::sizes::kMaxT;
+    check(length - lamina::gemma4::kRewind - (g.n_swa - 1) >= written - ring,
+          "a window layer's ring: a rewound row's window outlives a forward's rejected drafts");
     check(lamina::gemma4::cell_bytes(g, 2, false) == 2 * 2 * 256 * 2 &&
-              lamina::gemma4::cell_bytes(g, 0, false) == 2 * 2 * 128 * 2 * ring,
+              lamina::gemma4::cell_bytes(g, 0, false) == 2 * 2 * 128 * 2 * (uint64_t) ring,
           "a full layer's K and V a cell, a window layer's over its ring");
     lamina::gemma4::Geometry wide = g;
     wide.dim_full = 512;

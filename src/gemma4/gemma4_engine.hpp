@@ -36,6 +36,7 @@
 #include "lamina/core/split_cards.hpp"
 #include "lamina/core/token_stage.hpp"
 #include "lamina/gemma4/engine.hpp"
+#include "lamina/gemma4/split.hpp"
 #include "lamina/kernels/gemm.hpp"
 #include "lamina/kernels/q8_rows.hpp"
 #include "lamina/kernels/sampler.hpp"
@@ -165,14 +166,14 @@ struct Engine : Card,
                 lamina::core::SplitCards<Engine, Card>,
                 lamina::core::Sessions<Engine, Session, CardSession> {
     // what lamina/program/split_serve.hpp's templates read: the family, a window's rows, the cells the state goes back
-    // without a checkpoint (the rings keep kMaxT to spare), drafts, pictures
+    // without a checkpoint (the rings keep them), drafts, pictures
     static constexpr ModelFamily kFamily = ModelFamily::Gemma4;
     static constexpr int kWindow = kMaxT;
-    static constexpr int64_t kRewind = kMaxT;
+    static constexpr int64_t kRewind = lamina::gemma4::kRewind;
     static constexpr bool kDrafts = true, kPictures = true, kWholePictures = true, kShares = true, kOverlaps = true;
     const Model* m = nullptr;
     int64_t ctx = 0;    // the full layers' cells
-    int64_t ring = 0;   // a window layer's ring: the window and a window's rows
+    int64_t ring = 0;   // a window layer's ring (ring_cells)
     int tmax = kMaxT;   // rows a forward takes: a prompt chunk's (--prefill), at least a window's
     bool use_graphs = true;
     bool use_mmq = false;        // a prompt chunk's products on MMQ (every matrix's format and width takes it, on every
