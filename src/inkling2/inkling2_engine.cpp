@@ -36,7 +36,7 @@ std::vector<Engine::Seg>& Engine::segs_of(const GraphKey& key) {
 
 void Engine::card_lock(const Card& c) {
     if (!(sat && (c.dev == main_dev || c.dev == sat->dev)) && !(xc && c.dev == xc->dev))
-        clocks.sleep(c.dev, c.cells == 0);
+        clocks.sleep(c.dev, (n_sessions() > 1 ? card_held(c) : c.cells) == 0);
 }
 
 void Engine::homes_sync() {

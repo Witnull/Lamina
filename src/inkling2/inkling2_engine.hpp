@@ -547,7 +547,8 @@ struct Engine : CardState, Session, lamina::core::Sessions<Engine, Session, Card
     /// A visit's own card and its stream, between forwards (the first card is then the current one)
     int home_dev(size_t v) const { return on_sat((int) v) ? sat->dev : main_dev; }
     cudaStream_t home_st(size_t v) const { return on_sat((int) v) ? sat->st : st; }
-    /// A cell card's lock sleeps while the card holds no cells (a card that runs layers keeps its own awake)
+    /// A cell card's lock sleeps while the card holds no cells of the live sequence, with several sessions of any: they
+    /// decode in turns (a card that runs layers keeps its own awake)
     void card_lock(const Card& c);
     /// The cards that run layers have run what was queued (between forwards)
     void homes_sync();
