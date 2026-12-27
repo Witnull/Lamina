@@ -55,7 +55,7 @@ constexpr int32_t kFar = 1 << 30;          // a row's position as a card sees it
 constexpr float kSparkWhole = 0.35f;       // the drafter's head in one product from this share of
                                            // blocks whose first draft goes on (the two products'
                                            // 0.5 + 0.7 p ms against one's 0.76: even at 0.37)
-/// A window visit's ring: its window and a forward's rows, in whole tiles
+/// A window visit's ring, in whole tiles (its state goes back by checkpoints alone)
 int64_t ring_cells(const Geometry& g);
 // The checkpoints a prompt chunk takes inside it at most, and the device buffers of a window visit's ring their parts
 // go out through (Engine::MarkBufs)

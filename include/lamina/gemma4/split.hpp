@@ -4,6 +4,7 @@
 #pragma once
 
 #include "lamina/core/layer_split.hpp"
+#include "lamina/core/state_ring.hpp"
 #include "lamina/gemma4/geometry.hpp"
 #include "lamina/gemma4/kernel_sizes.hpp"
 #include "lamina/kernels/q8_rows.hpp"
@@ -26,9 +27,8 @@ inline constexpr const char* kOneCardSplit = "--layer-split: Gemma 4 E2B's and E
 /// The cells the state goes back without a checkpoint (the conversation cache's free rewind)
 inline constexpr int64_t kRewind = sizes::kMaxT;
 
-/// A window layer's cells: its window, a decode or verify forward's rows past it (rejected drafts' stay written) and
-/// the cells a rewind goes back
-inline int64_t ring_cells(const Geometry& g) { return g.n_swa + sizes::kMaxT + kRewind; }
+/// A window layer's cells
+inline int64_t ring_cells(const Geometry& g) { return lamina::core::ring_cells(g.n_swa, sizes::kMaxT, kRewind); }
 
 /// Whether layer l keeps its cells in q8_0 rows with `q8` (--kv q8_0): a full layer whose heads are the 512-wide ones
 /// the attention kernels read q8_0 rows for (every Gemma 4 size's); the window layers' rings stay FP16

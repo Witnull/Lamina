@@ -123,7 +123,7 @@ void Engine::init(Model& model, int64_t max_ctx, int threads) {
         dfly_ld = (int) ((m->g.idx_top_k + m->dfly.width + hy4k::kAttnChunk - 1) / hy4k::kAttnChunk * hy4k::kAttnChunk);
     const auto& g = m->g;
     ctx = (max_ctx + g.idx_pool - 1) / g.idx_pool * g.idx_pool;
-    ring = g.n_swa + kPast;
+    ring = lamina::core::ring_cells(g.n_swa, kMaxT, kRewind);
     make_streams();
     make_buffers();
     const size_t kv_bytes = make_caches();

@@ -15,6 +15,7 @@
 #include "lamina/core/model_check.hpp"
 #include "lamina/core/run_owned.hpp"
 #include "lamina/core/safetensors.hpp"
+#include "lamina/core/state_ring.hpp"
 #include "lamina/inkling2/kernel_limits.hpp"
 #include "lamina/kernels/native_mmvq.hpp"
 #include "lamina/platform/memory.hpp"
@@ -55,7 +56,7 @@ using lamina::core::hmalloc;
 using lamina::core::OnDevice;
 using lamina::core::soft;
 
-int64_t ring_cells(const Geometry& g) { return (g.n_swa + kMaxT + kRingSub - 1) / kRingSub * kRingSub; }
+int64_t ring_cells(const Geometry& g) { return lamina::core::ring_cells(g.n_swa, kMaxT, 0, kRingSub); }
 
 uint64_t mark_bytes(const Geometry& g, bool q8) {
     return (uint64_t) kMarkRings * 2 * (uint64_t) ring_cells(g) * (uint64_t) g.cell_bytes(q8) +

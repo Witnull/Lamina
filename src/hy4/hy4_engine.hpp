@@ -34,6 +34,7 @@
 #include "lamina/core/run_owned.hpp"
 #include "lamina/core/sessions.hpp"
 #include "lamina/core/state_copy.hpp"
+#include "lamina/core/state_ring.hpp"
 #include "lamina/core/vmm.hpp"
 #include "lamina/core/warm_up.hpp"
 #include "lamina/hy4/engine.hpp"
@@ -110,11 +111,10 @@ using lamina::core::hmapped;
 using lamina::core::soft;
 using lamina::core::stream_new;
 
-constexpr int kRewind = kMaxT;           // the cells the state goes back without a checkpoint (Engine::cut)
-constexpr int kPast = kMaxT + kRewind;   // the cells the rings keep past what a row reads: a forward's rows
-                                         // (rejected drafts' stay written) and a rewind's
-constexpr int kTail = kPast + lamina::hy4::sizes::kIdxPool;   // the indexer's per-cell value / gate rows kept
-static_assert(kTail % lamina::hy4::sizes::kIdxPool == 0, "a pooled group's rows lie in one run of the tail");
+constexpr int kRewind = kMaxT;   // the cells the state goes back without a checkpoint (Engine::cut)
+/// The indexer's per-cell value / gate rows kept: a pooled group's, read in one run
+constexpr int kTail =
+    (int) lamina::core::ring_cells(lamina::hy4::sizes::kIdxPool, kMaxT, kRewind, lamina::hy4::sizes::kIdxPool);
 constexpr int kScoreBlocks = 256;              // a window's indexer scores' grid (every kScoreBlocks-th tile a block)
 constexpr float kEngramEps = 1.1920929e-07f;   // the reference's unset RMSNorm eps: FLT_EPSILON
 using lamina::kWeightPad;                      // zero bytes after each dense weight
@@ -358,7 +358,7 @@ struct Engine : CardSession, Session, lamina::core::Sessions<Engine, Session, Ca
     std::vector<std::reference_wrapper<Layer>> cl;   // the layers with caches: the trunk, then the MTP block
     // ---- the drafters' buffers: the MTP block's and DFly's
     // the drafters' input's rows (CardSession::hring); the MTP block's buffers
-    static constexpr int kHRing = 16;
+    static constexpr int kHRing = (int) lamina::core::ring_cells(2, kMaxT, kRewind);   // (a row reads the one before)
     float *mtp_cat = nullptr, *mtp_x = nullptr, *mtp_hs = nullptr, *mtp_h = nullptr;
     uint8_t* mtp_catq = nullptr;
     int32_t *mtp_src = nullptr, *h_src = nullptr;
@@ -457,7 +457,7 @@ struct Engine : CardSession, Session, lamina::core::Sessions<Engine, Session, Ca
     // ---- the state the conversation cache keeps (Cache, Serve).  The sparse layers' cells and the pooled keys are by
     // position: what a shorter state keeps is already right, and a parked conversation keeps a copy of them
     // (cells_range).  The window layers' rings and the indexer's tail hold the last cells only: going back up to
-    // kRewind tokens leaves them whole (kPast: cut(), the cache's free rewind); further back takes a checkpoint of both
+    // kRewind tokens leaves them whole (cut(), the cache's free rewind); further back takes a checkpoint of both
     // taken at or before the point - its bytes (state_out), with a prompt end's logits.
     size_t snap_bytes() const;
     /// A checkpoint's buffer: the snapshot's bytes, a 16-byte header (whether its logits follow), the logits
