@@ -59,6 +59,42 @@ option(LAMINA_WERROR "Treat compiler warnings as errors" OFF)
 # (a check of the build a CUDA toolkit without cuBLAS gets, on a PC whose toolkit has it)
 option(LAMINA_CUBLAS_NAMES "ggml-cuda's headers take cuBLAS's names from src/prefill/cublas_names even where the toolkit has cuBLAS" OFF)
 
+# A test: its program and, of the same name, its run:  lamina_test(name source ... [CPU] [SKIPS] [NO_TEST]
+#   [INCLUDES folder ...] [LIBS library ...] [ARGS argument ...])
+#   CPU: it needs no GPU nor a CUDA driver (`ctest -L cpu`, what CI runs: .github/workflows/build.yml)
+#   SKIPS: its exit code 77 says that what it needs is not there (a GPU, ffmpeg): skipped, not failed
+#   NO_TEST: the program alone
+function(lamina_test name)
+  cmake_parse_arguments(PARSE_ARGV 1 T "CPU;SKIPS;NO_TEST" "" "INCLUDES;LIBS;ARGS")
+  add_executable(${name} ${T_UNPARSED_ARGUMENTS})
+  target_include_directories(${name} PRIVATE ${T_INCLUDES})
+  target_link_libraries(${name} PRIVATE ${T_LIBS})
+  if(T_NO_TEST)
+    return()
+  endif()
+  add_test(NAME ${name} COMMAND ${name} ${T_ARGS})
+  if(T_CPU)
+    set_tests_properties(${name} PROPERTIES LABELS cpu)
+  endif()
+  if(T_SKIPS)
+    set_tests_properties(${name} PROPERTIES SKIP_RETURN_CODE 77)
+  endif()
+endfunction()
+
+# ... of a program that calls the CUDA runtime, linked with lamina_kernels (and LIBS). A host .cpp gets the toolkit's
+# headers and cudart explicitly: enabling the CUDA language gives them to .cu sources only.
+function(lamina_kernel_test name)
+  cmake_parse_arguments(PARSE_ARGV 1 T "CPU;SKIPS;NO_TEST" "" "LIBS;ARGS")
+  set(flags)
+  foreach(f CPU SKIPS NO_TEST)
+    if(T_${f})
+      list(APPEND flags ${f})
+    endif()
+  endforeach()
+  lamina_test(${name} ${T_UNPARSED_ARGUMENTS} ${flags} INCLUDES ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES}
+              LIBS lamina_kernels ${T_LIBS} CUDA::cudart_static ARGS ${T_ARGS})
+endfunction()
+
 if(LAMINA_ENABLE_CUDA)
   include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/lamina_cuda.cmake)
   # nvcc compiles host code with the C++ compiler (CXX=g++-14 makes it nvcc's too; CUDAHOSTCXX names another); on
@@ -224,20 +260,16 @@ add_executable(lamina-dequant src/artifact/dequant.cpp)
 target_link_libraries(lamina-dequant PRIVATE lamina_artifact)
 # this file is now nothing but the CLI entry point, and its inherited guard spells that as a "selftest"
 target_compile_definitions(lamina-dequant PRIVATE LAMINA_DEQUANT_SELFTEST)
-# the GGUF reader on synthetic files (CPU only; against ggml's type table where ggml is built: below)
-add_executable(gguf_reader_test tests/core/gguf_reader_test.cpp)
-target_link_libraries(gguf_reader_test PRIVATE lamina_artifact)
-add_test(NAME gguf_reader_test COMMAND gguf_reader_test)
+# the GGUF reader on synthetic files (against ggml's type table where ggml is built: below)
+lamina_test(gguf_reader_test tests/core/gguf_reader_test.cpp CPU LIBS lamina_artifact ggml-base)
 
 # ---- lamina_platform -------------------------------------------------------
 # The system's parts that need no CUDA: a control group's limits (platform/cgroup.hpp), for lamina_core's RAM figures
 # and the CPU pool's threads, and paths in UTF-8 (platform/utf8_path.hpp).
 add_library(lamina_platform STATIC src/platform/cgroup.cpp src/platform/utf8_path.cpp)
 target_include_directories(lamina_platform PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-# control groups' limits read from made-up trees (CPU only)
-add_executable(platform_cgroup_test tests/platform/cgroup_test.cpp)
-target_link_libraries(platform_cgroup_test PRIVATE lamina_platform)
-add_test(NAME platform_cgroup_test COMMAND platform_cgroup_test)
+# control groups' limits read from made-up trees
+lamina_test(platform_cgroup_test tests/platform/cgroup_test.cpp CPU LIBS lamina_platform)
 
 # ---- lamina_core (CUDA) ---------------------------------------------------
 # Only built when CUDA is on, so the targets above keep working on a machine with no toolkit.  The arch guard
@@ -368,283 +400,134 @@ if(LAMINA_ENABLE_CUDA)
   add_executable(lamina-engine src/program/main.cpp src/platform/cpu_floor.cpp)
   target_link_libraries(lamina-engine PRIVATE lamina_program)
   # the hyper-connection read's fused up projection + mix against the product + gr_mix_r at every sub-chunk size (--bench)
-  add_executable(gr_upmix_parity tests/prefill/gr_upmix_parity.cu)
-  target_link_libraries(gr_upmix_parity PRIVATE lamina_prefill CUDA::cudart_static)
-  add_test(NAME gr_upmix_parity COMMAND gr_upmix_parity)
-  set_tests_properties(gr_upmix_parity PROPERTIES SKIP_RETURN_CODE 77)
+  lamina_test(gr_upmix_parity tests/prefill/gr_upmix_parity.cu SKIPS LIBS lamina_prefill CUDA::cudart_static)
 
-  add_executable(adaptive_policy_test tests/core/adaptive_policy_test.cpp)
-  add_executable(transfer_policy_test tests/prefill/transfer_policy_test.cpp)
-  # the layers a --prompt-split stage may start at (lamina/prefill/split.hpp; CPU only)
-  add_executable(split_stages_test tests/prefill/split_stages_test.cpp)
-  target_link_libraries(split_stages_test PRIVATE lamina_prefill)
-  # Gemma 4's layer split over GPUs (lamina/gemma4/split.hpp; CPU only)
-  add_executable(gemma4_split_test tests/core/gemma4_split_test.cpp)
-  target_include_directories(gemma4_split_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-  # the length of a state's rings by position (lamina/core/state_ring.hpp; CPU only)
-  add_executable(state_ring_test tests/core/state_ring_test.cpp)
-  target_include_directories(state_ring_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-  # which experts lie on the card, a prompt chunk's between the link and the CPU (lamina/core/expert_places.hpp; CPU only)
-  add_executable(expert_places_test tests/core/expert_places_test.cpp src/core/expert_places.cpp)
-  target_include_directories(expert_places_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-  # a model over several GPUs by its experts: the cards' shares (lamina/core/expert_split.hpp; CPU only)
-  add_executable(expert_split_test tests/core/expert_split_test.cpp)
-  target_include_directories(expert_split_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-  # a prompt chunk's pictures (lamina/program/picture_rows.hpp, lamina/gemma4/pictures.hpp; CPU only)
-  add_executable(gemma4_pictures_test tests/core/gemma4_pictures_test.cpp)
-  target_link_libraries(gemma4_pictures_test PRIVATE lamina_engine)
-  # peer_link's choice of peer access between two GPUs on times measured (lamina/core/peer_link.hpp; CPU only)
-  add_executable(peer_pick_test tests/core/peer_pick_test.cpp src/core/peer_rules.cpp)
-  target_include_directories(peer_pick_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  lamina_test(adaptive_policy_test tests/core/adaptive_policy_test.cpp CPU INCLUDES include LIBS lamina_artifact)
+  lamina_test(transfer_policy_test tests/prefill/transfer_policy_test.cpp CPU INCLUDES include)
+  # the layers a --prompt-split stage may start at (lamina/prefill/split.hpp)
+  lamina_test(split_stages_test tests/prefill/split_stages_test.cpp CPU LIBS lamina_prefill)
+  # Gemma 4's layer split over GPUs (lamina/gemma4/split.hpp)
+  lamina_test(gemma4_split_test tests/core/gemma4_split_test.cpp CPU INCLUDES include)
+  # the length of a state's rings by position (lamina/core/state_ring.hpp)
+  lamina_test(state_ring_test tests/core/state_ring_test.cpp CPU INCLUDES include)
+  # which experts lie on the card, a prompt chunk's between the link and the CPU (lamina/core/expert_places.hpp)
+  lamina_test(expert_places_test tests/core/expert_places_test.cpp src/core/expert_places.cpp CPU INCLUDES include)
+  # a model over several GPUs by its experts: the cards' shares (lamina/core/expert_split.hpp)
+  lamina_test(expert_split_test tests/core/expert_split_test.cpp CPU INCLUDES include)
+  # a prompt chunk's pictures (lamina/program/picture_rows.hpp, lamina/gemma4/pictures.hpp)
+  lamina_test(gemma4_pictures_test tests/core/gemma4_pictures_test.cpp CPU LIBS lamina_engine)
+  # peer_link's choice of peer access between two GPUs on times measured (lamina/core/peer_link.hpp)
+  lamina_test(peer_pick_test tests/core/peer_pick_test.cpp src/core/peer_rules.cpp CPU INCLUDES include)
   # the matrix products' planner on cards described by hand (src/kernels/cuda/gemm_plan.hpp, host code alone)
-  add_executable(gemm_plan_test tests/kernels/gemm_plan_test.cpp)
-  target_include_directories(gemm_plan_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda)
-  target_include_directories(transfer_policy_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-  target_include_directories(adaptive_policy_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-  target_link_libraries(adaptive_policy_test PRIVATE lamina_artifact)
-  # the adaptive tier's guard: on for an expert in pageable RAM, not for one only in VRAM (CPU only)
-  add_executable(adaptive_guard_test tests/core/adaptive_guard_test.cpp)
-  target_link_libraries(adaptive_guard_test PRIVATE lamina_engine)
+  lamina_test(gemm_plan_test tests/kernels/gemm_plan_test.cpp CPU INCLUDES src/kernels/cuda)
+  # the adaptive tier's guard: on for an expert in pageable RAM, not for one only in VRAM
+  lamina_test(adaptive_guard_test tests/core/adaptive_guard_test.cpp CPU LIBS lamina_engine)
   # the lent slots' refill through a tier: by window, given up for a new loan, at once (a GPU)
-  add_executable(adaptive_refill_test tests/core/adaptive_refill_test.cpp)
-  target_link_libraries(adaptive_refill_test PRIVATE lamina_engine)
-  # the learned expert profile (--expert-profile-save): its order and make_profile.py's file format (CPU only)
-  add_executable(expert_profile_save_test tests/core/expert_profile_save_test.cpp)
-  target_link_libraries(expert_profile_save_test PRIVATE lamina_engine)
-  # the prompt cache's checkpoint retention (spread_victim) against least recent use (CPU only)
-  add_executable(prompt_cache_spread_test tests/core/prompt_cache_spread_test.cpp)
-  target_link_libraries(prompt_cache_spread_test PRIVATE lamina_engine)
-  # the conversation cache's ownership: retention, the starvation regression, and the park's budgets (CPU only)
-  add_executable(conversation_cache_test tests/core/conversation_cache_test.cpp)
-  target_link_libraries(conversation_cache_test PRIVATE lamina_engine)
+  lamina_test(adaptive_refill_test tests/core/adaptive_refill_test.cpp LIBS lamina_engine)
+  # the learned expert profile (--expert-profile-save): its order and make_profile.py's file format
+  lamina_test(expert_profile_save_test tests/core/expert_profile_save_test.cpp CPU LIBS lamina_engine)
+  # the prompt cache's checkpoint retention (spread_victim) against least recent use
+  lamina_test(prompt_cache_spread_test tests/core/prompt_cache_spread_test.cpp CPU LIBS lamina_engine)
+  # the conversation cache's ownership: retention, the starvation regression, and the park's budgets
+  lamina_test(conversation_cache_test tests/core/conversation_cache_test.cpp CPU LIBS lamina_engine)
   # the prompt cache's pinned buffers for a run's checkpoints inside it, where the chains hold them all (a CUDA device)
-  add_executable(prompt_cache_pinned_test tests/core/prompt_cache_pinned_test.cpp)
-  target_link_libraries(prompt_cache_pinned_test PRIVATE lamina_engine)
+  lamina_test(prompt_cache_pinned_test tests/core/prompt_cache_pinned_test.cpp SKIPS LIBS lamina_engine)
   # a conversation switch that copies both ways at once, and one after the other (a CUDA device)
-  add_executable(prompt_cache_swap_test tests/core/prompt_cache_swap_test.cpp)
-  target_link_libraries(prompt_cache_swap_test PRIVATE lamina_engine)
-  # the prompt cache after non-finite logits: what it forgets, the sessions that decode then (CPU only)
-  add_executable(prompt_cache_poison_test tests/core/prompt_cache_poison_test.cpp)
-  target_link_libraries(prompt_cache_poison_test PRIVATE lamina_engine)
-  # the prompt cache's sessions where the memory does not hold the cells of all: who gives way (CPU only)
-  add_executable(prompt_cache_room_test tests/core/prompt_cache_room_test.cpp)
-  target_link_libraries(prompt_cache_room_test PRIVATE lamina_engine)
+  lamina_test(prompt_cache_swap_test tests/core/prompt_cache_swap_test.cpp SKIPS LIBS lamina_engine)
+  # the prompt cache after non-finite logits: what it forgets, the sessions that decode then
+  lamina_test(prompt_cache_poison_test tests/core/prompt_cache_poison_test.cpp CPU LIBS lamina_engine)
+  # the prompt cache's sessions where the memory does not hold the cells of all: who gives way
+  lamina_test(prompt_cache_room_test tests/core/prompt_cache_room_test.cpp CPU LIBS lamina_engine)
   # a layer split's parked conversations on its cards (program/split_serve.hpp), on an engine stand-in (a CUDA device)
-  add_executable(split_cache_test tests/core/split_cache_test.cpp)
-  target_link_libraries(split_cache_test PRIVATE lamina_engine)
+  lamina_test(split_cache_test tests/core/split_cache_test.cpp SKIPS LIBS lamina_engine)
   # the prompt cache's files written ahead: of the conversations a park would evict, their eviction then writing
-  # nothing, taken back whole from the file or from RAM (CPU only)
-  add_executable(prompt_cache_ahead_test tests/core/prompt_cache_ahead_test.cpp)
-  target_link_libraries(prompt_cache_ahead_test PRIVATE lamina_engine)
+  # nothing, taken back whole from the file or from RAM
+  lamina_test(prompt_cache_ahead_test tests/core/prompt_cache_ahead_test.cpp CPU LIBS lamina_engine)
 
-  # the model families: the guards, the geometry from metadata, the layout tables (synthetic GGUFs, CPU only)
-  add_executable(model_family_test tests/core/model_family_test.cpp)
-  target_link_libraries(model_family_test PRIVATE lamina_artifact)
-  # the native pack's token embedding: every type the engine's embedding reads taken (synthetic GGUFs, CPU only)
-  add_executable(pack_embed_test tests/core/pack_embed_test.cpp)
-  target_link_libraries(pack_embed_test PRIVATE lamina_engine)
+  # the model families: the guards, the geometry from metadata, the layout tables (synthetic GGUFs)
+  lamina_test(model_family_test tests/core/model_family_test.cpp CPU LIBS lamina_artifact)
+  # the native pack's token embedding: every type the engine's embedding reads taken (synthetic GGUFs)
+  lamina_test(pack_embed_test tests/core/pack_embed_test.cpp CPU LIBS lamina_engine)
   # the native pack's prism.hadamard: identity and explicit signs taken, explicit sets short of a width refused
-  # (synthetic GGUFs, CPU only)
-  add_executable(pack_hadamard_test tests/core/pack_hadamard_test.cpp)
-  target_link_libraries(pack_hadamard_test PRIVATE lamina_engine)
+  # (synthetic GGUFs)
+  lamina_test(pack_hadamard_test tests/core/pack_hadamard_test.cpp CPU LIBS lamina_engine)
   # the expert arena's reads of the model's file against its blobs, every expert in it and one only in VRAM (a
-  # synthetic GGUF; CPU only: without a GPU the arena stays in pageable memory)
-  add_executable(arena_read_test tests/core/arena_read_test.cpp)
-  target_link_libraries(arena_read_test PRIVATE lamina_engine)
+  # synthetic GGUF; without a GPU the arena stays in pageable memory)
+  lamina_test(arena_read_test tests/core/arena_read_test.cpp CPU LIBS lamina_engine)
   # the elastic K/V's growth when a new chunk cannot be cleared or filled, its chunks holding other bytes before (a GPU
   # with virtual memory management, else skipped)
-  add_executable(kv_elastic_clear_test tests/core/kv_elastic_clear_test.cpp)
-  target_link_libraries(kv_elastic_clear_test PRIVATE lamina_engine)
+  lamina_test(kv_elastic_clear_test tests/core/kv_elastic_clear_test.cpp SKIPS LIBS lamina_engine)
 
-  add_executable(disk_tier_test tests/core/disk_tier_test.cpp)
-  target_link_libraries(disk_tier_test PRIVATE lamina_core)
-  # a layer's tensors by name, and the QSA shapes core and the kernels derive alike for every compiled shape (CPU only)
-  add_executable(layout_test tests/core/layout_test.cpp)
-  target_link_libraries(layout_test PRIVATE lamina_core)
+  lamina_test(disk_tier_test tests/core/disk_tier_test.cpp CPU LIBS lamina_core)
+  # a layer's tensors by name, and the QSA shapes core and the kernels derive alike for every compiled shape
+  lamina_test(layout_test tests/core/layout_test.cpp CPU LIBS lamina_core)
   # the path loaders' GGUF tensors: by name, read ahead, as floats, an expert's stride; on the device with a GPU
   # (synthetic GGUFs; the device part skipped without one)
-  add_executable(gguf_loader_test tests/core/gguf_loader_test.cpp)
-  target_link_libraries(gguf_loader_test PRIVATE lamina_core)
+  lamina_test(gguf_loader_test tests/core/gguf_loader_test.cpp CPU LIBS lamina_core)
   # the dense weights' loader: the arena from the index, a skip compacting it, every index it refuses unwritten (a GPU)
-  add_executable(weights_test tests/core/weights_test.cpp)
-  target_link_libraries(weights_test PRIVATE lamina_core)
+  lamina_test(weights_test tests/core/weights_test.cpp SKIPS LIBS lamina_core)
   # the weights lent to the image encoder and brought back from their copy (a GPU)
-  add_executable(weight_loan_test tests/core/weight_loan_test.cpp)
-  target_link_libraries(weight_loan_test PRIVATE lamina_engine)
-  # how the options name a GPU: ordinals, UUIDs, bus ids, names whole or in part, and why none is found (CPU only)
-  add_executable(gpu_select_test tests/core/gpu_select_test.cpp)
-  target_link_libraries(gpu_select_test PRIVATE lamina_engine)
-  # a boot's cache file: this boot's lines read, kept or replaced, other boots' dropped, the file named or none (CPU only)
-  add_executable(boot_cache_test tests/core/boot_cache_test.cpp)
-  target_link_libraries(boot_cache_test PRIVATE lamina_engine)
+  lamina_test(weight_loan_test tests/core/weight_loan_test.cpp SKIPS LIBS lamina_engine)
+  # how the options name a GPU: ordinals, UUIDs, bus ids, names whole or in part, and why none is found
+  lamina_test(gpu_select_test tests/core/gpu_select_test.cpp CPU LIBS lamina_engine)
+  # a boot's cache file: this boot's lines read, kept or replaced, other boots' dropped, the file named or none
+  lamina_test(boot_cache_test tests/core/boot_cache_test.cpp CPU LIBS lamina_engine)
   # the sequence state: every compiled shape's carve inside its bytes, a checkpoint loaded and saved alike (a GPU)
-  add_executable(session_test tests/core/session_test.cpp)
-  target_link_libraries(session_test PRIVATE lamina_engine)
+  lamina_test(session_test tests/core/session_test.cpp SKIPS LIBS lamina_engine)
   # several sequences on one session state (--batch): each one's checkpoint, cells and block scores after switches (a
   # GPU with virtual memory management, else skipped)
-  add_executable(session_bank_test tests/core/session_bank_test.cpp)
-  target_link_libraries(session_bank_test PRIVATE lamina_engine)
-  # the projections served in their GGUF blocks, and the shard checks before any upload (synthetic GGUFs, CPU only)
-  add_executable(native_dense_test tests/core/native_dense_test.cpp)
-  target_link_libraries(native_dense_test PRIVATE lamina_engine)
+  lamina_test(session_bank_test tests/core/session_bank_test.cpp SKIPS LIBS lamina_engine)
+  # the projections served in their GGUF blocks, and the shard checks before any upload (synthetic GGUFs)
+  lamina_test(native_dense_test tests/core/native_dense_test.cpp CPU LIBS lamina_engine)
   # the output head's blocks on the device, the rows it keeps, the files it refuses (a synthetic GGUF; a GPU)
-  add_executable(native_head_test tests/core/native_head_test.cpp)
-  target_link_libraries(native_head_test PRIVATE lamina_engine)
-  # Inkling 2: a prompt chunk's rows against the VRAM a split's two cards hold the context in (CPU only)
-  add_executable(prefill_budget_test tests/inkling2/prefill_budget_test.cpp)
-  target_include_directories(prefill_budget_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-  # the stretches its decode forwards score a full visit's cells in (CPU only)
-  add_executable(stretches_test tests/inkling2/stretches_test.cpp)
-  target_include_directories(stretches_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
-                                                    ${CMAKE_CURRENT_SOURCE_DIR}/src/inkling2)
-  # where its weights go, on one card or two (CPU only)
-  add_executable(load_fit_test tests/inkling2/load_fit_test.cpp)
-  target_include_directories(load_fit_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-  # the picture rows' reader: a list of the encoder's files reads as one file of their records (CPU only)
-  add_executable(vision_records_test tests/core/vision_records_test.cpp)
-  target_link_libraries(vision_records_test PRIVATE lamina_serve_io)
-  # --tokens-file's reader, every path's: the file's bytes as --tokens' text (CPU only)
-  add_executable(tokens_file_test tests/core/tokens_file_test.cpp)
-  target_link_libraries(tokens_file_test PRIVATE lamina_serve_io)
-  # the serve loop's input: a STOP read while its request's line waits is the request's, one before it stale (CPU only)
-  add_executable(serve_input_test tests/core/serve_input_test.cpp)
-  target_link_libraries(serve_input_test PRIVATE lamina_serve_io)
+  lamina_test(native_head_test tests/core/native_head_test.cpp SKIPS LIBS lamina_engine)
+  # Inkling 2: a prompt chunk's rows against the VRAM a split's two cards hold the context in
+  lamina_test(prefill_budget_test tests/inkling2/prefill_budget_test.cpp CPU INCLUDES include)
+  # the stretches its decode forwards score a full visit's cells in
+  lamina_test(stretches_test tests/inkling2/stretches_test.cpp INCLUDES include src/inkling2)
+  # where its weights go, on one card or two
+  lamina_test(load_fit_test tests/inkling2/load_fit_test.cpp INCLUDES include)
+  # the picture rows' reader: a list of the encoder's files reads as one file of their records
+  lamina_test(vision_records_test tests/core/vision_records_test.cpp CPU LIBS lamina_serve_io)
+  # --tokens-file's reader, every path's: the file's bytes as --tokens' text
+  lamina_test(tokens_file_test tests/core/tokens_file_test.cpp CPU LIBS lamina_serve_io)
+  # the serve loop's input: a STOP read while its request's line waits is the request's, one before it stale
+  lamina_test(serve_input_test tests/core/serve_input_test.cpp CPU LIBS lamina_serve_io)
   # Flash-Next's command line into its options (no CUDA call)
-  add_executable(flash_args_test tests/core/flash_args_test.cpp)
-  target_include_directories(flash_args_test PRIVATE src/program)
-  target_link_libraries(flash_args_test PRIVATE lamina_program)
-  # a prompt's read beside decoding slots: its pieces and the slots' share of the time (CPU only)
-  add_executable(read_share_test tests/core/read_share_test.cpp)
-  target_include_directories(read_share_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-  # an engine's sessions over its cards: each one's part kept whichever is selected (CPU only)
-  add_executable(sessions_test tests/core/sessions_test.cpp)
-  target_include_directories(sessions_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  lamina_test(flash_args_test tests/core/flash_args_test.cpp CPU INCLUDES src/program LIBS lamina_program)
+  # a prompt's read beside decoding slots: its pieces and the slots' share of the time
+  lamina_test(read_share_test tests/core/read_share_test.cpp CPU INCLUDES include)
+  # an engine's sessions over its cards: each one's part kept whichever is selected
+  lamina_test(sessions_test tests/core/sessions_test.cpp CPU INCLUDES include)
 
-  add_executable(control_vector_test tests/core/control_vector_test.cpp)
-  target_link_libraries(control_vector_test PRIVATE lamina_engine)
-  # Hy4-flash's file check: the widths its kernels are built for passed, others refused (synthetic GGUFs, CPU only)
-  add_executable(hy4_file_check_test tests/core/hy4_file_check_test.cpp)
-  target_link_libraries(hy4_file_check_test PRIVATE lamina_engine)
-  # Hy4-flash's plan of a layer's routed entries: every entry once, each token's rows in pick order (CPU only)
-  add_executable(hy4_entry_plan_test tests/core/hy4_entry_plan_test.cpp)
-  target_include_directories(hy4_entry_plan_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-  # where a read of Hy4-flash's prompts takes its checkpoints (CPU only)
-  add_executable(hy4_snap_places_test tests/core/hy4_snap_places_test.cpp)
-  target_include_directories(hy4_snap_places_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-  # which experts move into its GPU slots (CPU only)
-  add_executable(hy4_slot_moves_test tests/core/hy4_slot_moves_test.cpp)
-  target_include_directories(hy4_slot_moves_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-  add_executable(inkling2_file_check_test tests/core/inkling2_file_check_test.cpp)
-  target_link_libraries(inkling2_file_check_test PRIVATE lamina_engine)
-  add_executable(qwen35_file_check_test tests/core/qwen35_file_check_test.cpp)
-  target_link_libraries(qwen35_file_check_test PRIVATE lamina_engine)
-  # what the Qwen3.6 path plans from plain numbers: its prompt chunks, a read's checkpoints (CPU only)
-  add_executable(qwen35_plan_test tests/core/qwen35_plan_test.cpp)
-  target_include_directories(qwen35_plan_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-  add_executable(gemma4_file_check_test tests/core/gemma4_file_check_test.cpp)
-  target_link_libraries(gemma4_file_check_test PRIVATE lamina_engine)
-  add_executable(nemochonk_file_check_test tests/core/nemochonk_file_check_test.cpp)
-  target_link_libraries(nemochonk_file_check_test PRIVATE lamina_engine)
-  # the draft layer's dense tensors against what the drafter reads: names, kinds and shapes (CPU only)
-  add_executable(mtp_tensors_test tests/core/mtp_tensors_test.cpp)
-  target_link_libraries(mtp_tensors_test PRIVATE lamina_engine)
-  # a sampled request's drafts: the number a position draws with, on the host, and a draft's chance to pass (CPU only)
-  add_executable(draft_pass_test tests/core/draft_pass_test.cpp)
-  target_include_directories(draft_pass_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-  # values of which the ones used last stay, as the shared windows' graphs do (CPU only)
-  add_executable(last_used_test tests/core/last_used_test.cpp)
-  target_include_directories(last_used_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  lamina_test(control_vector_test tests/core/control_vector_test.cpp CPU LIBS lamina_engine)
+  # Hy4-flash's file check: the widths its kernels are built for passed, others refused (synthetic GGUFs)
+  lamina_test(hy4_file_check_test tests/core/hy4_file_check_test.cpp CPU LIBS lamina_engine)
+  # Hy4-flash's plan of a layer's routed entries: every entry once, each token's rows in pick order
+  lamina_test(hy4_entry_plan_test tests/core/hy4_entry_plan_test.cpp CPU INCLUDES src)
+  # where a read of Hy4-flash's prompts takes its checkpoints
+  lamina_test(hy4_snap_places_test tests/core/hy4_snap_places_test.cpp CPU INCLUDES src)
+  # which experts move into its GPU slots
+  lamina_test(hy4_slot_moves_test tests/core/hy4_slot_moves_test.cpp CPU INCLUDES src)
+  lamina_test(inkling2_file_check_test tests/core/inkling2_file_check_test.cpp CPU LIBS lamina_engine)
+  lamina_test(qwen35_file_check_test tests/core/qwen35_file_check_test.cpp CPU LIBS lamina_engine)
+  # what the Qwen3.6 path plans from plain numbers: its prompt chunks, a read's checkpoints
+  lamina_test(qwen35_plan_test tests/core/qwen35_plan_test.cpp CPU INCLUDES include)
+  lamina_test(gemma4_file_check_test tests/core/gemma4_file_check_test.cpp CPU LIBS lamina_engine)
+  lamina_test(nemochonk_file_check_test tests/core/nemochonk_file_check_test.cpp CPU LIBS lamina_engine)
+  # the draft layer's dense tensors against what the drafter reads: names, kinds and shapes
+  lamina_test(mtp_tensors_test tests/core/mtp_tensors_test.cpp CPU LIBS lamina_engine)
+  # a sampled request's drafts: the number a position draws with, on the host, and a draft's chance to pass
+  lamina_test(draft_pass_test tests/core/draft_pass_test.cpp CPU INCLUDES include)
+  # values of which the ones used last stay, as the shared windows' graphs do
+  lamina_test(last_used_test tests/core/last_used_test.cpp CPU INCLUDES include)
   # Inkling 2's checkpoint marks against the rules they had before the shared glue, over generated conversations
-  # (CPU only)
-  add_executable(inkling2_marks_test tests/inkling2/checkpoint_marks_test.cpp src/inkling2/inkling2_marks.cpp)
-  target_include_directories(inkling2_marks_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-  if(LAMINA_BUILD_TESTS)
-    add_test(NAME draft_pass_test COMMAND draft_pass_test)
-    add_test(NAME last_used_test COMMAND last_used_test)
-    add_test(NAME expert_profile_save_test COMMAND expert_profile_save_test)
-    add_test(NAME prompt_cache_spread_test COMMAND prompt_cache_spread_test)
-    add_test(NAME conversation_cache_test COMMAND conversation_cache_test)
-    add_test(NAME prompt_cache_pinned_test COMMAND prompt_cache_pinned_test)
-    set_tests_properties(prompt_cache_pinned_test PROPERTIES SKIP_RETURN_CODE 77)
-    add_test(NAME prompt_cache_swap_test COMMAND prompt_cache_swap_test)
-    set_tests_properties(prompt_cache_swap_test PROPERTIES SKIP_RETURN_CODE 77)
-    add_test(NAME prompt_cache_poison_test COMMAND prompt_cache_poison_test)
-    add_test(NAME prompt_cache_room_test COMMAND prompt_cache_room_test)
-    add_test(NAME split_cache_test COMMAND split_cache_test)
-    set_tests_properties(split_cache_test PROPERTIES SKIP_RETURN_CODE 77)
-    add_test(NAME prompt_cache_ahead_test COMMAND prompt_cache_ahead_test)
-    add_test(NAME disk_tier_test COMMAND disk_tier_test)
-    add_test(NAME layout_test COMMAND layout_test)
-    add_test(NAME gguf_loader_test COMMAND gguf_loader_test)
-    add_test(NAME weights_test COMMAND weights_test)
-    add_test(NAME weight_loan_test COMMAND weight_loan_test)
-    set_tests_properties(weight_loan_test PROPERTIES SKIP_RETURN_CODE 77)
-    add_test(NAME gpu_select_test COMMAND gpu_select_test)
-    add_test(NAME boot_cache_test COMMAND boot_cache_test)
-    add_test(NAME session_test COMMAND session_test)
-    set_tests_properties(session_test PROPERTIES SKIP_RETURN_CODE 77)
-    add_test(NAME session_bank_test COMMAND session_bank_test)
-    set_tests_properties(session_bank_test PROPERTIES SKIP_RETURN_CODE 77)
-    add_test(NAME native_dense_test COMMAND native_dense_test)
-    add_test(NAME native_head_test COMMAND native_head_test)
-    set_tests_properties(native_head_test PROPERTIES SKIP_RETURN_CODE 77)
-    set_tests_properties(weights_test PROPERTIES SKIP_RETURN_CODE 77)
-    add_test(NAME prefill_budget_test COMMAND prefill_budget_test)
-    add_test(NAME load_fit_test COMMAND load_fit_test)
-    add_test(NAME stretches_test COMMAND stretches_test)
-    add_test(NAME vision_records_test COMMAND vision_records_test)
-    add_test(NAME tokens_file_test COMMAND tokens_file_test)
-    add_test(NAME serve_input_test COMMAND serve_input_test)
-    add_test(NAME flash_args_test COMMAND flash_args_test)
-    add_test(NAME read_share_test COMMAND read_share_test)
-    add_test(NAME sessions_test COMMAND sessions_test)
-    add_test(NAME model_family_test COMMAND model_family_test)
-    add_test(NAME pack_embed_test COMMAND pack_embed_test)
-    add_test(NAME pack_hadamard_test COMMAND pack_hadamard_test)
-    add_test(NAME arena_read_test COMMAND arena_read_test)
-    add_test(NAME kv_elastic_clear_test COMMAND kv_elastic_clear_test)
-    set_tests_properties(kv_elastic_clear_test PROPERTIES SKIP_RETURN_CODE 77)
-    add_test(NAME control_vector_test COMMAND control_vector_test)
-    add_test(NAME hy4_file_check_test COMMAND hy4_file_check_test)
-    add_test(NAME hy4_entry_plan_test COMMAND hy4_entry_plan_test)
-    add_test(NAME hy4_snap_places_test COMMAND hy4_snap_places_test)
-    add_test(NAME hy4_slot_moves_test COMMAND hy4_slot_moves_test)
-    add_test(NAME inkling2_file_check_test COMMAND inkling2_file_check_test)
-    add_test(NAME qwen35_file_check_test COMMAND qwen35_file_check_test)
-    add_test(NAME qwen35_plan_test COMMAND qwen35_plan_test)
-    add_test(NAME gemma4_file_check_test COMMAND gemma4_file_check_test)
-    add_test(NAME nemochonk_file_check_test COMMAND nemochonk_file_check_test)
-    add_test(NAME mtp_tensors_test COMMAND mtp_tensors_test)
-    add_test(NAME inkling2_marks_test COMMAND inkling2_marks_test)
-    add_test(NAME adaptive_policy_test COMMAND adaptive_policy_test)
-    add_test(NAME adaptive_guard_test COMMAND adaptive_guard_test)
-    add_test(NAME adaptive_refill_test COMMAND adaptive_refill_test)
-    add_test(NAME transfer_policy_test COMMAND transfer_policy_test)
-    add_test(NAME split_stages_test COMMAND split_stages_test)
-    add_test(NAME gemma4_split_test COMMAND gemma4_split_test)
-    add_test(NAME state_ring_test COMMAND state_ring_test)
-    add_test(NAME expert_places_test COMMAND expert_places_test)
-    add_test(NAME expert_split_test COMMAND expert_split_test)
-    add_test(NAME gemma4_pictures_test COMMAND gemma4_pictures_test)
-    add_test(NAME peer_pick_test COMMAND peer_pick_test)
-    add_test(NAME gemm_plan_test COMMAND gemm_plan_test)
-    add_test(NAME deterministic_adapt_help COMMAND lamina-engine --deterministic-adapt --help-all)
-    set_tests_properties(deterministic_adapt_help PROPERTIES
-                         PASS_REGULAR_EXPRESSION "--deterministic-adapt")
-  endif()
-
-  # A kernel test: a program calling the CUDA runtime, linked with lamina_kernels (and LIBS), and the ctest test
-  # running it with ARGS (none with NO_TEST). A host .cpp gets the toolkit's headers and cudart explicitly: enabling
-  # the CUDA language gives them to .cu sources only.
-  function(lamina_kernel_test name source)
-    cmake_parse_arguments(PARSE_ARGV 2 T "NO_TEST" "" "LIBS;ARGS")
-    add_executable(${name} ${source})
-    target_include_directories(${name} PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
-    target_link_libraries(${name} PRIVATE lamina_kernels ${T_LIBS} CUDA::cudart_static)
-    if(NOT T_NO_TEST)
-      add_test(NAME ${name} COMMAND ${name} ${T_ARGS})
-    endif()
-  endfunction()
+  #
+  lamina_test(inkling2_marks_test tests/inkling2/checkpoint_marks_test.cpp src/inkling2/inkling2_marks.cpp CPU
+              INCLUDES include)
+  add_test(NAME deterministic_adapt_help COMMAND lamina-engine --deterministic-adapt --help-all)
+  set_tests_properties(deterministic_adapt_help PROPERTIES LABELS cpu
+                       PASS_REGULAR_EXPRESSION "--deterministic-adapt")
 
   # every format's FP16 from dequant_f16's wide and narrow kernels and the experts' iq_dequant_f16: the same bytes
   lamina_kernel_test(dequant_identity tests/kernels/dequant_identity.cu)
@@ -680,90 +563,68 @@ if(LAMINA_ENABLE_CUDA)
   lamina_kernel_test(kv_q8_parity tests/kernels/kv_q8_parity.cpp)
   # q8_0_code, the q8_0 K/V cells' quantizer, bitwise against ggml-cuda's from a file of either mode: the test's own
   # without --use_fast_math (the qwen35 path's), q8_0_code_fm.cu with it (Hy4-flash's, Inkling 2's and ggml-cuda's)
-  lamina_kernel_test(q8_0_code_test tests/kernels/q8_0_code_test.cu)
+  lamina_kernel_test(q8_0_code_test tests/kernels/q8_0_code_test.cu SKIPS)
   target_sources(q8_0_code_test PRIVATE tests/kernels/q8_0_code_fm.cu)
   set_source_files_properties(tests/kernels/q8_0_code_fm.cu PROPERTIES COMPILE_OPTIONS "--use_fast_math")
-  set_tests_properties(q8_0_code_test PROPERTIES SKIP_RETURN_CODE 77)   # no device
   # The draft layer's Q2_0 experts (moe_grouped_s2) against FP64 from ggml's reading of the GGUF blocks, stage by stage;
   # a token alone bitwise its window's rows.  Again through SwiGLU's and the quantizer's two launches.
-  lamina_kernel_test(s2_expert_parity tests/kernels/s2_expert_parity.cpp LIBS ggml-base)
+  lamina_kernel_test(s2_expert_parity tests/kernels/s2_expert_parity.cpp SKIPS LIBS ggml-base)
   add_test(NAME s2_expert_parity_two_launches COMMAND s2_expert_parity)
-  set_tests_properties(s2_expert_parity s2_expert_parity_two_launches PROPERTIES SKIP_RETURN_CODE 77)   # no device
-  set_tests_properties(s2_expert_parity_two_launches PROPERTIES ENVIRONMENT "LAMINA_S2_SWIGLU_Q8=0")
+  set_tests_properties(s2_expert_parity_two_launches PROPERTIES SKIP_RETURN_CODE 77
+                       ENVIRONMENT "LAMINA_S2_SWIGLU_Q8=0")
 
   # The control vector's kernel: against FP64, and bitwise against the writes and the norm it stands in for (synthetic)
   lamina_kernel_test(cvec_parity tests/kernels/cvec_parity.cpp LIBS lamina_prefill ARGS --selftest)
 
   # The verify window's batched kernels vs the per-token kernel sequences they replace, bitwise (synthetic data).
-  lamina_kernel_test(verify_parity tests/kernels/verify_parity.cpp LIBS lamina_prefill lamina_kernels_cpu ARGS --selftest)
+  lamina_kernel_test(verify_parity tests/kernels/verify_parity.cpp LIBS lamina_prefill lamina_kernels_cpu
+                     ARGS --selftest)
   # A failed window's release while a GPU tier's share lands after it: the graph runs to its end (release_flags).
-  lamina_kernel_test(flag_release_test tests/kernels/flag_release_test.cu)
-  set_tests_properties(flag_release_test PROPERTIES SKIP_RETURN_CODE 77)   # no device
+  lamina_kernel_test(flag_release_test tests/kernels/flag_release_test.cu SKIPS)
   # copy_from_mapped at every count, a tail of one to three floats too, both ways (the split head's logits)
-  lamina_kernel_test(mapped_copy_test tests/kernels/mapped_copy_test.cu)
-  set_tests_properties(mapped_copy_test PROPERTIES SKIP_RETURN_CODE 77)   # no device
+  lamina_kernel_test(mapped_copy_test tests/kernels/mapped_copy_test.cu SKIPS)
   # the DFlash2 drafter's kernels against host arithmetic of llama.cpp's graph and walk
-  lamina_kernel_test(dflash_test tests/kernels/dflash_test.cu)
-  set_tests_properties(dflash_test PROPERTIES SKIP_RETURN_CODE 77)   # no device
+  lamina_kernel_test(dflash_test tests/kernels/dflash_test.cu SKIPS)
   # the kernels' errors thrown to their callers (a refused argument, a launch's check), the device working after them
-  lamina_kernel_test(kernel_errors_test tests/kernels/kernel_errors_test.cu LIBS lamina_prefill)
-  set_tests_properties(kernel_errors_test PROPERTIES SKIP_RETURN_CODE 77)   # no device
+  lamina_kernel_test(kernel_errors_test tests/kernels/kernel_errors_test.cu SKIPS LIBS lamina_prefill)
   # the prompt path's router against an FP64 reference at each routing: ties, one lane's picks, masked experts
-  lamina_kernel_test(route_parity tests/prefill/route_parity.cpp LIBS lamina_prefill)
-  set_tests_properties(route_parity PROPERTIES SKIP_RETURN_CODE 77)   # no device
+  lamina_kernel_test(route_parity tests/prefill/route_parity.cpp SKIPS LIBS lamina_prefill)
   # a capture's end (graph_capture.hpp): a graph that runs; each failure the step's, no error left for the next launch
-  lamina_kernel_test(graph_capture_test tests/core/graph_capture_test.cpp LIBS lamina_core)
-  set_tests_properties(graph_capture_test PROPERTIES SKIP_RETURN_CODE 77)   # no device
+  lamina_kernel_test(graph_capture_test tests/core/graph_capture_test.cpp SKIPS LIBS lamina_core)
   # a graph written out node by node (graph_dump.hpp): kernels given their argument pointers and a packed buffer
-  lamina_kernel_test(graph_dump_test tests/core/graph_dump_test.cu LIBS lamina_core)
-  set_tests_properties(graph_dump_test PROPERTIES SKIP_RETURN_CODE 77)   # no device
-  lamina_kernel_test(cuda_owners_test tests/core/cuda_owners_test.cpp LIBS lamina_core)
-  set_tests_properties(cuda_owners_test PROPERTIES SKIP_RETURN_CODE 77)   # no device
+  lamina_kernel_test(graph_dump_test tests/core/graph_dump_test.cu SKIPS LIBS lamina_core)
+  lamina_kernel_test(cuda_owners_test tests/core/cuda_owners_test.cpp SKIPS LIBS lamina_core)
   # OnDevice on a thread that chose no GPU, and the fault probe there: no context made on GPU 0
-  lamina_kernel_test(on_device_test tests/core/on_device_test.cpp LIBS lamina_core)
-  set_tests_properties(on_device_test PROPERTIES SKIP_RETURN_CODE 77)   # no device
+  lamina_kernel_test(on_device_test tests/core/on_device_test.cpp SKIPS LIBS lamina_core)
   # the warm-up after a pause: which requests it warms, a sync under its Pause not waiting for it
-  lamina_kernel_test(warm_up_test tests/core/warm_up_test.cpp LIBS lamina_engine)
-  set_tests_properties(warm_up_test PROPERTIES SKIP_RETURN_CODE 77)   # no device
+  lamina_kernel_test(warm_up_test tests/core/warm_up_test.cpp SKIPS LIBS lamina_engine)
   # the experts between a card and RAM (RamExperts): a chunk's and a window's products, every blob whole after the moves
-  lamina_kernel_test(ram_experts_test tests/core/ram_experts_test.cpp LIBS lamina_engine lamina_kernels_cpu)
-  set_tests_properties(ram_experts_test PROPERTIES SKIP_RETURN_CODE 77)   # no device
+  lamina_kernel_test(ram_experts_test tests/core/ram_experts_test.cpp SKIPS LIBS lamina_engine lamina_kernels_cpu)
   # the host's part of a captured graph (HostDoor): its rows and outputs, no wait without an end on either side
-  lamina_kernel_test(host_door_test tests/core/host_door_test.cpp LIBS lamina_engine)
-  set_tests_properties(host_door_test PROPERTIES SKIP_RETURN_CODE 77)   # no device
+  lamina_kernel_test(host_door_test tests/core/host_door_test.cpp SKIPS LIBS lamina_engine)
   # an expert split's cards passing each other a layer's rows and sums: a window's in graphs, a chunk's halves
-  lamina_kernel_test(expert_exchange_test tests/core/expert_exchange_test.cpp LIBS lamina_engine)
-  set_tests_properties(expert_exchange_test PROPERTIES SKIP_RETURN_CODE 77)   # no device
+  lamina_kernel_test(expert_exchange_test tests/core/expert_exchange_test.cpp SKIPS LIBS lamina_engine)
   # a request's logit_bias: the GEN key parsed and checked (gen_fits), BiasRow's device row request after request
   lamina_kernel_test(logit_bias_test tests/core/logit_bias_test.cpp LIBS lamina_serve_io lamina_core)
   # a profile's sized slots: a fill and a read back bounded by their own slot, not by the largest
-  lamina_kernel_test(expert_cache_test tests/core/expert_cache_test.cpp LIBS lamina_engine)
-  set_tests_properties(expert_cache_test PROPERTIES SKIP_RETURN_CODE 77)   # no device
-  # a virtual memory range on its own card whichever card is current at its map
-  lamina_kernel_test(vmm_test tests/core/vmm_test.cpp LIBS lamina_core)
-  set_tests_properties(vmm_test PROPERTIES SKIP_RETURN_CODE 77)   # fewer than two GPUs
+  lamina_kernel_test(expert_cache_test tests/core/expert_cache_test.cpp SKIPS LIBS lamina_engine)
+  # a virtual memory range on its own card whichever card is current at its map (two GPUs)
+  lamina_kernel_test(vmm_test tests/core/vmm_test.cpp SKIPS LIBS lamina_core)
 
   # The QSA block scores and top-k against the kernels they replaced, kept in the test: bitwise (synthetic data).
   lamina_kernel_test(qsa_select_parity tests/kernels/qsa_select_parity.cu)
-  lamina_kernel_test(expert_sort_test tests/kernels/expert_sort_test.cu)
-  set_tests_properties(expert_sort_test PROPERTIES SKIP_RETURN_CODE 77)   # no device
-  lamina_kernel_test(nemochonk_indexer_parity tests/kernels/nemochonk_indexer_parity.cu)
-  set_tests_properties(nemochonk_indexer_parity PROPERTIES SKIP_RETURN_CODE 77)
+  lamina_kernel_test(expert_sort_test tests/kernels/expert_sort_test.cu SKIPS)
+  lamina_kernel_test(nemochonk_indexer_parity tests/kernels/nemochonk_indexer_parity.cu SKIPS)
   # NemoChonk's attention on the tensor cores against FP64 (synthetic cells).
-  lamina_kernel_test(nemochonk_attn_parity tests/kernels/nemochonk_attn_parity.cu)
-  set_tests_properties(nemochonk_attn_parity PROPERTIES SKIP_RETURN_CODE 77)
+  lamina_kernel_test(nemochonk_attn_parity tests/kernels/nemochonk_attn_parity.cu SKIPS)
   # NemoChonk's DeltaProduct against FP64: a window's and a chunk's kernels (synthetic rows).
-  lamina_kernel_test(nemochonk_deltaproduct_parity tests/kernels/nemochonk_deltaproduct_parity.cu)
-  set_tests_properties(nemochonk_deltaproduct_parity PROPERTIES SKIP_RETURN_CODE 77)
+  lamina_kernel_test(nemochonk_deltaproduct_parity tests/kernels/nemochonk_deltaproduct_parity.cu SKIPS)
   # NemoChonk's hyper-connection writes and reads against FP64 (synthetic rows).
-  lamina_kernel_test(nemochonk_hc_parity tests/kernels/nemochonk_hc_parity.cu)
-  set_tests_properties(nemochonk_hc_parity PROPERTIES SKIP_RETURN_CODE 77)
+  lamina_kernel_test(nemochonk_hc_parity tests/kernels/nemochonk_hc_parity.cu SKIPS)
   # Gemma 4's router: its picks and weights against FP64, rows with a NaN or infinite logit (synthetic rows).
-  lamina_kernel_test(gemma4_route_test tests/kernels/gemma4_route_test.cu)
-  set_tests_properties(gemma4_route_test PROPERTIES SKIP_RETURN_CODE 77)   # no device
+  lamina_kernel_test(gemma4_route_test tests/kernels/gemma4_route_test.cu SKIPS)
   # Hy4-flash's row kernels of a window (the norms, the hyper-connections' read and write) against FP64.
-  lamina_kernel_test(hy4_rows_parity tests/kernels/hy4_rows_parity.cu)
-  set_tests_properties(hy4_rows_parity PROPERTIES SKIP_RETURN_CODE 77)   # no device
+  lamina_kernel_test(hy4_rows_parity tests/kernels/hy4_rows_parity.cu SKIPS)
   # The MMVQ of 2..8 tokens from interleaved activations against native_mmvq: bitwise (synthetic matrices); the tensor
   # cores' products (native_mma, native_mma_q8_0's jobs) within their tolerance.
   lamina_kernel_test(mmvq_il_parity tests/kernels/mmvq_il_parity.cu)
@@ -771,127 +632,86 @@ if(LAMINA_ENABLE_CUDA)
   lamina_kernel_test(lora_parity tests/kernels/lora_parity.cu)
   # The qwen35 path's decode kernels (the norms with their q8_1 images, the MoE block's end, the router and grouping in
   # one launch) against the kernels they replace: bitwise (synthetic rows).
-  lamina_kernel_test(q36k_parity tests/kernels/q36k_parity.cu)
-  set_tests_properties(q36k_parity PROPERTIES SKIP_RETURN_CODE 77)   # no device
+  lamina_kernel_test(q36k_parity tests/kernels/q36k_parity.cu SKIPS)
   # The qwen35 path's prompt attention against FP64 (the FP16 cache and q8_0 rows, both models' heads, chunks at the
   # start and deep); --bench times it.
-  lamina_kernel_test(q36_fa_parity tests/kernels/q36_fa_parity.cu)
-  set_tests_properties(q36_fa_parity PROPERTIES SKIP_RETURN_CODE 77)   # no device
+  lamina_kernel_test(q36_fa_parity tests/kernels/q36_fa_parity.cu SKIPS)
   # The decode attention on the tensor cores against FP64 (FP16 cells and q8_0 rows, both head widths, a window's rows
   # and separate sessions').
-  lamina_kernel_test(fa_dec_parity tests/kernels/fa_dec_parity.cu)
-  set_tests_properties(fa_dec_parity PROPERTIES SKIP_RETURN_CODE 77)   # no device
+  lamina_kernel_test(fa_dec_parity tests/kernels/fa_dec_parity.cu SKIPS)
   # The matrix products (halves and BF16 on the tensor cores, floats) against FP64 at shapes that take every form:
   # tiles past the rows and the outputs, K split, ragged and unaligned, the grouped launch; bitwise from run to run.
-  lamina_kernel_test(gemm_parity tests/kernels/gemm_parity.cu)
-  set_tests_properties(gemm_parity PROPERTIES SKIP_RETURN_CODE 77)   # no device, or one before sm_80
+  lamina_kernel_test(gemm_parity tests/kernels/gemm_parity.cu SKIPS)
 
   # native_mmvq's multi_exact contract, bitwise: a T-column call against T single-column calls on the same Q8_1
   # bytes, with the flag off as the negative control (synthetic, GPU, no model; the control assumes 32-lane warps)
   lamina_kernel_test(mmvq_multi_parity tests/kernels/mmvq_multi_parity.cpp)
   # iq_mmvq's formats at 1..8 columns, from q8_1 blocks and from their interleaved copy, against llama.cpp's dots:
   # bitwise (random codes).
-  lamina_kernel_test(iq_mmvq_parity tests/kernels/iq_mmvq_parity.cu)
+  lamina_kernel_test(iq_mmvq_parity tests/kernels/iq_mmvq_parity.cu SKIPS)
   target_include_directories(iq_mmvq_parity PRIVATE third_party/ggml third_party/ggml-tq src/kernels/cuda)
-  set_tests_properties(iq_mmvq_parity PROPERTIES SKIP_RETURN_CODE 77)   # no device
   # Several Q8_0 products in one launch (native_mmvq_jobs) against a launch each: bitwise.
   lamina_kernel_test(mmvq_jobs_parity tests/kernels/mmvq_jobs_parity.cpp)
   # A forward's products of one input in a group (Products::mm_group) against a call each: bitwise.
-  lamina_kernel_test(products_group_parity tests/prefill/products_group_parity.cpp LIBS lamina_mmq)
-  set_tests_properties(products_group_parity PROPERTIES SKIP_RETURN_CODE 77)
+  lamina_kernel_test(products_group_parity tests/prefill/products_group_parity.cpp SKIPS LIBS lamina_mmq)
   # A checkpoint inside an Inkling 2 prompt chunk (its window ring and convolution states at a row) against the state
   # a chunk that ends at that row leaves: bitwise (synthetic cells and rows).
-  lamina_kernel_test(ink_marks_parity tests/inkling2/marks_parity.cu)
-  set_tests_properties(ink_marks_parity PROPERTIES SKIP_RETURN_CODE 77)   # no device
+  lamina_kernel_test(ink_marks_parity tests/inkling2/marks_parity.cu SKIPS)
   # Inkling 2's three kernels that pick a row's experts: the same picks and groups, each expert once on a row of NaN too.
-  lamina_kernel_test(ink_pick_parity tests/inkling2/pick_parity.cu)
-  set_tests_properties(ink_pick_parity PROPERTIES SKIP_RETURN_CODE 77)   # no device
+  lamina_kernel_test(ink_pick_parity tests/inkling2/pick_parity.cu SKIPS)
 
-  # Working-set lock of a host region (CPU only).
-  add_executable(platform_memory_test tests/platform/memory_test.cpp)
-  target_link_libraries(platform_memory_test PRIVATE lamina_core CUDA::cudart_static)
-  add_test(NAME platform_memory_test COMMAND platform_memory_test)
-  set_tests_properties(platform_memory_test PROPERTIES SKIP_RETURN_CODE 77)   # a lock ulimit -l does not allow
+  # Working-set lock of a host region (skipped where `ulimit -l` does not allow it).
+  lamina_test(platform_memory_test tests/platform/memory_test.cpp CPU SKIPS LIBS lamina_core CUDA::cudart_static)
 
-  # The prompt cache's disk tier: a process's folder, the folders of ended ones, unbuffered files (CPU only).
-  add_executable(platform_spill_test tests/platform/spill_test.cpp)
-  target_link_libraries(platform_spill_test PRIVATE lamina_core CUDA::cudart_static)
-  add_test(NAME platform_spill_test COMMAND platform_spill_test)
+  # The prompt cache's disk tier: a process's folder, the folders of ended ones, unbuffered files.
+  lamina_test(platform_spill_test tests/platform/spill_test.cpp CPU LIBS lamina_core CUDA::cudart_static)
 
-  # Threads whose exceptions come back to the caller: the loaders' worker pools (CPU only).
-  add_executable(platform_workers_test tests/platform/workers_test.cpp)
-  target_include_directories(platform_workers_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-  target_link_libraries(platform_workers_test PRIVATE Threads::Threads)
-  add_test(NAME platform_workers_test COMMAND platform_workers_test)
+  # Threads whose exceptions come back to the caller: the loaders' worker pools.
+  lamina_test(platform_workers_test tests/platform/workers_test.cpp CPU INCLUDES include LIBS Threads::Threads)
 
-  # What the engine gives back for Windows' VRAM budget and takes back once it recovers (CPU only).
-  add_executable(vram_budget_test tests/platform/vram_budget_test.cpp)
-  target_include_directories(vram_budget_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-  add_test(NAME vram_budget_test COMMAND vram_budget_test)
+  # What the engine gives back for Windows' VRAM budget and takes back once it recovers.
+  lamina_test(vram_budget_test tests/platform/vram_budget_test.cpp CPU INCLUDES include)
 
   # The n-gram table read straight from the SSD. The selftest needs only the CPU and a temp file.
   add_executable(ple_reader_test tests/ngram/ple_reader_test.cpp)
   target_include_directories(ple_reader_test PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
   target_link_libraries(ple_reader_test PRIVATE lamina_kernels CUDA::cudart_static)
   add_test(NAME ple_reader_selftest COMMAND ple_reader_test --selftest)
-  # Hy4-flash's Engram rows read a chunk ahead, over a small table (CPU and disk only)
-  add_executable(engram_reads_test tests/ngram/engram_reads_test.cpp src/hy4/engram_reads.cpp)
-  target_include_directories(engram_reads_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-  target_link_libraries(engram_reads_test PRIVATE lamina_kernels lamina_engine CUDA::cudart_static)
-  add_test(NAME engram_reads_test COMMAND engram_reads_test)
-  # the settings of Hy4-flash's drafters (CPU only)
-  add_executable(hy4_dfly_file_test tests/core/hy4_dfly_file_test.cpp src/hy4/hy4_dfly_file.cpp)
-  target_include_directories(hy4_dfly_file_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src
-                                                        ${CMAKE_CURRENT_SOURCE_DIR}/include)
-  target_link_libraries(hy4_dfly_file_test PRIVATE nlohmann)
-  add_test(NAME hy4_dfly_file_test COMMAND hy4_dfly_file_test)
-  # The n-gram hash's rules, each against its rival reading (CPU only)
-  add_executable(ngram_rows_test tests/ngram/ngram_rows_test.cpp)
-  target_include_directories(ngram_rows_test PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
-  target_link_libraries(ngram_rows_test PRIVATE lamina_kernels CUDA::cudart_static)
-  add_test(NAME ngram_rows_test COMMAND ngram_rows_test)
+  set_tests_properties(ple_reader_selftest PROPERTIES LABELS cpu)
+  # Hy4-flash's Engram rows read a chunk ahead, over a small table (a disk)
+  lamina_test(engram_reads_test tests/ngram/engram_reads_test.cpp src/hy4/engram_reads.cpp CPU INCLUDES src
+              LIBS lamina_kernels lamina_engine CUDA::cudart_static)
+  # the settings of Hy4-flash's drafters
+  lamina_test(hy4_dfly_file_test tests/core/hy4_dfly_file_test.cpp src/hy4/hy4_dfly_file.cpp CPU INCLUDES src include
+              LIBS nlohmann)
+  # The n-gram hash's rules, each against its rival reading
+  lamina_kernel_test(ngram_rows_test tests/ngram/ngram_rows_test.cpp CPU)
 endif()
 
 # Speculation components that need no GPU.
 add_library(lamina_spec STATIC src/spec/suffix_drafter.cpp)
 target_include_directories(lamina_spec PUBLIC include)
-add_executable(suffix_drafter_test tests/spec/suffix_drafter_test.cpp)
-target_link_libraries(suffix_drafter_test PRIVATE lamina_spec)
-add_test(NAME suffix_drafter_test COMMAND suffix_drafter_test)
+lamina_test(suffix_drafter_test tests/spec/suffix_drafter_test.cpp CPU LIBS lamina_spec)
 if(LAMINA_ENABLE_CUDA AND LAMINA_BUILD_TESTS)
-  # an answer's windows of drafts over an engine stand-in (CPU only)
-  add_executable(answer_test tests/core/answer_test.cpp)
-  target_include_directories(answer_test PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
-  target_link_libraries(answer_test PRIVATE lamina_spec CUDA::cudart_static)
-  add_test(NAME answer_test COMMAND answer_test)
+  # an answer's windows of drafts over an engine stand-in
+  lamina_test(answer_test tests/core/answer_test.cpp CPU INCLUDES ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES}
+              LIBS lamina_spec CUDA::cudart_static)
 endif()
-add_executable(accept_drafts_test tests/spec/accept_drafts_test.cpp)
-target_include_directories(accept_drafts_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-add_test(NAME accept_drafts_test COMMAND accept_drafts_test)
+lamina_test(accept_drafts_test tests/spec/accept_drafts_test.cpp CPU INCLUDES include)
 # --gpu's cards and the model paths' flags of them, the units of the engine's sizes and times and its options' help
 # (the engine's parser and the server's config and help)
 add_library(lamina_cards STATIC src/program/gpu_cards.cpp src/program/card_flags.cpp src/program/options.cpp)
 target_include_directories(lamina_cards PUBLIC include)
-add_executable(gpu_cards_test tests/core/gpu_cards_test.cpp)
-target_link_libraries(gpu_cards_test PRIVATE lamina_cards)
-add_test(NAME gpu_cards_test COMMAND gpu_cards_test)
+lamina_test(gpu_cards_test tests/core/gpu_cards_test.cpp CPU LIBS lamina_cards)
 if(LAMINA_BUILD_TESTS)
-  # the f32 -> bf16 rounding against ggml's, NaN included, over every f32 bit pattern (header-only, CPU)
-  add_executable(bf16_bits_test tests/kernels/bf16_bits_test.cpp)
-  target_include_directories(bf16_bits_test PRIVATE include)
-  add_test(NAME bf16_bits_test COMMAND bf16_bits_test)
-  # Flash-Next's read of a prompt: its batched part, its checkpoints, the first decode window (header-only, CPU)
-  add_executable(prompt_plan_test tests/core/prompt_plan_test.cpp)
-  target_include_directories(prompt_plan_test PRIVATE include)
-  add_test(NAME prompt_plan_test COMMAND prompt_plan_test)
-  # what Flash-Next's lent cache slots take back after a prompt (header-only, CPU)
-  add_executable(refill_plan_test tests/core/refill_plan_test.cpp)
-  target_include_directories(refill_plan_test PRIVATE src/program)
-  add_test(NAME refill_plan_test COMMAND refill_plan_test)
-  # a read's checkpoint marks in the split paths' chat grammars, Gemma 4's and Mistral's (header-only, CPU)
-  add_executable(chat_marks_test tests/core/chat_marks_test.cpp)
-  target_include_directories(chat_marks_test PRIVATE include)
-  add_test(NAME chat_marks_test COMMAND chat_marks_test)
+  # the f32 -> bf16 rounding against ggml's, NaN included, over every f32 bit pattern (header-only)
+  lamina_test(bf16_bits_test tests/kernels/bf16_bits_test.cpp CPU INCLUDES include)
+  # Flash-Next's read of a prompt: its batched part, its checkpoints, the first decode window (header-only)
+  lamina_test(prompt_plan_test tests/core/prompt_plan_test.cpp CPU INCLUDES include)
+  # what Flash-Next's lent cache slots take back after a prompt (header-only)
+  lamina_test(refill_plan_test tests/core/refill_plan_test.cpp CPU INCLUDES src/program)
+  # a read's checkpoint marks in the split paths' chat grammars, Gemma 4's and Mistral's (header-only)
+  lamina_test(chat_marks_test tests/core/chat_marks_test.cpp CPU INCLUDES include)
 endif()
 
 # ---- lamina_kernels_cpu ----
@@ -1053,41 +873,26 @@ target_link_libraries(lamina_kernels_cpu PUBLIC ggml-cpu ggml-base)
 if(TARGET ple_reader_test)   # the PLE table's rows against ggml's to_float
   target_link_libraries(ple_reader_test PRIVATE ggml-base)
 endif()
-target_link_libraries(gguf_reader_test PRIVATE ggml-base)   # ggml's type table
-target_compile_definitions(gguf_reader_test PRIVATE LAMINA_GGUF_TEST_GGML=1)
+target_compile_definitions(gguf_reader_test PRIVATE LAMINA_GGUF_TEST_GGML=1)   # ggml's type table
 if(LAMINA_BUILD_TESTS)   # YaRN's correction dims against ggml's
-  add_executable(rope_scaling_test tests/kernels/rope_scaling_test.cpp)
-  target_include_directories(rope_scaling_test PRIVATE include)
-  target_link_libraries(rope_scaling_test PRIVATE ggml-base)
-  add_test(NAME rope_scaling_test COMMAND rope_scaling_test)
-  add_executable(launch_spans_test tests/kernels/launch_spans_test.cpp)   # the wrappers' buffer checks
-  target_include_directories(launch_spans_test PRIVATE include)
-  add_test(NAME launch_spans_test COMMAND launch_spans_test)
+  lamina_test(rope_scaling_test tests/kernels/rope_scaling_test.cpp CPU INCLUDES include LIBS ggml-base)
+  # the wrappers' buffer checks
+  lamina_test(launch_spans_test tests/kernels/launch_spans_test.cpp CPU INCLUDES include)
 endif()
 if(LAMINA_CPU_X86)
   # the programs' CPU check at their start (src/platform/cpu_floor.cpp): this CPU meets the build's floor, and
   # LAMINA_FORCE_ISA, which caps the engine's own probes, leaves it alone
-  add_executable(cpu_floor_test tests/core/cpu_floor_test.cpp)
-  target_link_libraries(cpu_floor_test PRIVATE lamina_kernels_cpu)
-  add_test(NAME cpu_floor_test COMMAND cpu_floor_test)
+  lamina_test(cpu_floor_test tests/core/cpu_floor_test.cpp CPU LIBS lamina_kernels_cpu)
   # the AVX-2 expert kernels' variants (iq_avx2.cpp, with AVX-VNNI where the CPU has it; q2_avx2.cpp's rows) bit for
   # bit against each other at 1..8 tokens and against ggml-cpu's dot, on random blocks; --bench: ms per expert on one
   # thread, the weights streamed from DRAM
-  add_executable(iq_avx2_parity tests/kernels/cpu/iq_avx2_parity.cpp)
-  target_link_libraries(iq_avx2_parity PRIVATE lamina_kernels_cpu)
-  add_test(NAME iq_avx2_parity COMMAND iq_avx2_parity)
+  lamina_test(iq_avx2_parity tests/kernels/cpu/iq_avx2_parity.cpp CPU LIBS lamina_kernels_cpu)
   # the AVX-2 Q8_K activation quantizer against ggml's, byte for byte (--bench: its time)
-  add_executable(q8k_quant_parity tests/kernels/cpu/q8k_quant_parity.cpp)
-  target_link_libraries(q8k_quant_parity PRIVATE lamina_kernels_cpu)
-  add_test(NAME q8k_quant_parity COMMAND q8k_quant_parity)
+  lamina_test(q8k_quant_parity tests/kernels/cpu/q8k_quant_parity.cpp CPU LIBS lamina_kernels_cpu)
   # the weights' Q8_0 quantizer (kernels/cpu/q8_0_rows) against ggml_quantize_chunk, byte for byte
-  add_executable(q8_0_rows_test tests/kernels/cpu/q8_0_rows_test.cpp)
-  target_link_libraries(q8_0_rows_test PRIVATE lamina_kernels_cpu)
-  add_test(NAME q8_0_rows_test COMMAND q8_0_rows_test)
+  lamina_test(q8_0_rows_test tests/kernels/cpu/q8_0_rows_test.cpp CPU LIBS lamina_kernels_cpu)
   # f16_bits.hpp's conversions against the CPU's F16C over every fp16 and every f32 pattern, and dequant.hpp's
-  add_executable(f16_bits_test tests/kernels/f16_bits_test.cpp)
-  target_include_directories(f16_bits_test PRIVATE include)
-  add_test(NAME f16_bits_test COMMAND f16_bits_test)
+  lamina_test(f16_bits_test tests/kernels/f16_bits_test.cpp CPU INCLUDES include)
 endif()
 if(LAMINA_ENABLE_CUDA)
   # llama.cpp's MMQ kernels (ggml-cuda, MIT) for the prompt path's experts, from the same ggml tree: mmq.cuh's
@@ -1200,31 +1005,21 @@ if(LAMINA_ENABLE_CUDA)
     target_link_libraries(vision_rows PRIVATE lamina_vision)
   endif()
   # the prompt path's routed-expert products by format at the engine's shapes (a bench, not a test)
-  add_executable(mmq_expert_bench tests/prefill/mmq_expert_bench.cpp)
-  target_include_directories(mmq_expert_bench PRIVATE ${_lamina_gg}/include)
-  target_link_libraries(mmq_expert_bench PRIVATE lamina_mmq lamina_kernels CUDA::cudart_static)
+  lamina_test(mmq_expert_bench tests/prefill/mmq_expert_bench.cpp NO_TEST INCLUDES ${_lamina_gg}/include
+              LIBS lamina_mmq lamina_kernels CUDA::cudart_static)
   # the prompt experts' q8_1 inputs in one kernel each, byte for byte the pairs they replace (--bench: both forms)
-  add_executable(mmq_quant_parity tests/prefill/mmq_quant_parity.cu tests/prefill/relu2_rows_fm.cu)
+  lamina_test(mmq_quant_parity tests/prefill/mmq_quant_parity.cu tests/prefill/relu2_rows_fm.cu
+              INCLUDES ${_lamina_gg}/include src/kernels/cuda LIBS lamina_prefill lamina_mmq CUDA::cudart_static)
   set_source_files_properties(tests/prefill/relu2_rows_fm.cu PROPERTIES COMPILE_OPTIONS "--use_fast_math")
-  target_include_directories(mmq_quant_parity PRIVATE ${_lamina_gg}/include src/kernels/cuda)
-  target_link_libraries(mmq_quant_parity PRIVATE lamina_prefill lamina_mmq CUDA::cudart_static)
-  add_test(NAME mmq_quant_parity COMMAND mmq_quant_parity)
   # the prompt experts' gate/up product read in place (the pointer-table MMQ) byte for byte the gathered one
-  add_executable(mmq_tab_parity tests/prefill/mmq_tab_parity.cu)
-  target_include_directories(mmq_tab_parity PRIVATE ${_lamina_gg}/include)
-  target_link_libraries(mmq_tab_parity PRIVATE lamina_mmq CUDA::cudart_static)
-  add_test(NAME mmq_tab_parity COMMAND mmq_tab_parity)
-  set_tests_properties(mmq_tab_parity PROPERTIES SKIP_RETURN_CODE 77)
+  lamina_test(mmq_tab_parity tests/prefill/mmq_tab_parity.cu SKIPS INCLUDES ${_lamina_gg}/include
+              LIBS lamina_mmq CUDA::cudart_static)
   # a prompt chunk's product against a window's, format by format
-  lamina_kernel_test(mmq_format_parity tests/prefill/mmq_format_parity.cpp LIBS lamina_mmq)
-  set_tests_properties(mmq_format_parity PROPERTIES SKIP_RETURN_CODE 77)
+  lamina_kernel_test(mmq_format_parity tests/prefill/mmq_format_parity.cpp SKIPS LIBS lamina_mmq)
   # an MMQ MoE launch's reads of its row map stay within mmq::ids_table_rows: each map ends at an address that is
   # not mapped (lamina_engine's VmmRange), where a read past it faults
-  add_executable(mmq_ident_margin tests/prefill/mmq_ident_margin.cu)
-  target_include_directories(mmq_ident_margin PRIVATE ${_lamina_gg}/include)
-  target_link_libraries(mmq_ident_margin PRIVATE lamina_mmq lamina_engine CUDA::cudart_static)
-  add_test(NAME mmq_ident_margin COMMAND mmq_ident_margin)
-  set_tests_properties(mmq_ident_margin PROPERTIES SKIP_RETURN_CODE 77)
+  lamina_test(mmq_ident_margin tests/prefill/mmq_ident_margin.cu SKIPS INCLUDES ${_lamina_gg}/include
+              LIBS lamina_mmq lamina_engine CUDA::cudart_static)
   add_executable(native_expert_parity tests/kernels/native_expert_parity.cpp)
   target_include_directories(native_expert_parity PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
   target_link_libraries(native_expert_parity PRIVATE lamina_engine lamina_kernels lamina_kernels_cpu lamina_artifact
@@ -1236,18 +1031,13 @@ if(LAMINA_ENABLE_CUDA)
   add_test(NAME native_expert_parity_fp_rows COMMAND native_expert_parity --synthetic nvfp4/nvfp4 mxfp4/mxfp4 bf16/bf16
            q8_0/bf16)
   # --expert-math exact's expf: the CPU pool's (lamina_kernels_cpu) against the GPU's, over every float
-  add_executable(swiglu_expf_parity tests/kernels/swiglu_expf_parity.cu)
-  target_link_libraries(swiglu_expf_parity PRIVATE lamina_kernels_cpu CUDA::cudart_static)
-  add_test(NAME swiglu_expf_parity COMMAND swiglu_expf_parity)
+  lamina_test(swiglu_expf_parity tests/kernels/swiglu_expf_parity.cu LIBS lamina_kernels_cpu CUDA::cudart_static)
   # The grouped native expert kernels against the ones they replaced, kept in the test: bitwise (synthetic experts).
-  add_executable(expert_grouped_parity tests/kernels/expert_grouped_parity.cu)
-  target_include_directories(expert_grouped_parity PRIVATE third_party/ggml third_party/ggml-tq src/kernels/cuda)
-  target_link_libraries(expert_grouped_parity PRIVATE lamina_kernels lamina_kernels_cpu CUDA::cudart_static)
-  add_test(NAME expert_grouped_parity COMMAND expert_grouped_parity)
+  lamina_test(expert_grouped_parity tests/kernels/expert_grouped_parity.cu
+              INCLUDES third_party/ggml third_party/ggml-tq src/kernels/cuda
+              LIBS lamina_kernels lamina_kernels_cpu CUDA::cudart_static)
   # NVFP4 matrices against halves on the FP16 tensor cores (a prompt chunk's experts), against the host's sums.
-  add_executable(nvfp4_gemm_parity tests/kernels/nvfp4_gemm_parity.cu)
-  target_link_libraries(nvfp4_gemm_parity PRIVATE lamina_kernels CUDA::cudart_static)
-  add_test(NAME nvfp4_gemm_parity COMMAND nvfp4_gemm_parity)
+  lamina_test(nvfp4_gemm_parity tests/kernels/nvfp4_gemm_parity.cu LIBS lamina_kernels CUDA::cudart_static)
 
   # A model family's own engine path: a library `lamina-engine` switches to for a model of its GGUF architecture (the
   # family switch at the top of its main, LAMINA_HAVE_<FAMILY> in lamina_program) and a binary that wraps it on its
@@ -1281,10 +1071,8 @@ if(LAMINA_ENABLE_CUDA)
   add_library(lamina_safetensors STATIC src/core/safetensors.cpp)
   target_include_directories(lamina_safetensors PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(lamina_safetensors PRIVATE nlohmann)
-  if(LAMINA_BUILD_TESTS)   # its header's checks (CPU only)
-    add_executable(safetensors_test tests/core/safetensors_test.cpp)
-    target_link_libraries(safetensors_test PRIVATE lamina_safetensors)
-    add_test(NAME safetensors_test COMMAND safetensors_test)
+  if(LAMINA_BUILD_TESTS)   # its header's checks
+    lamina_test(safetensors_test tests/core/safetensors_test.cpp CPU LIBS lamina_safetensors)
   endif()
 
   # Hy4-flash (GGUF architecture hy_v4_flash), in fast math as llama.cpp's PR (the reference)
@@ -1323,16 +1111,14 @@ if(LAMINA_BUILD_TESTS)
   # the device dequantizers vs the artifact's CPU dequantizers on the real shards (not a ctest: needs
   # the 38 GB model; run it by hand)
   if(LAMINA_ENABLE_CUDA)
-    add_executable(dequant_f16_test tests/kernels/dequant_f16_test.cpp)
-    target_link_libraries(dequant_f16_test PRIVATE lamina_kernels lamina_artifact CUDA::cudart_static)
+    lamina_test(dequant_f16_test tests/kernels/dequant_f16_test.cpp NO_TEST
+                LIBS lamina_kernels lamina_artifact CUDA::cudart_static)
   endif()
 
   add_test(NAME pool_test COMMAND pool_test --selftest)
   add_test(NAME pool_stress COMMAND pool_test --stress)
   add_test(NAME pool_placement COMMAND pool_test --placement)
-endif()
-
-if(LAMINA_BUILD_TESTS)
+  set_tests_properties(pool_test pool_stress pool_placement PROPERTIES LABELS cpu)
   enable_testing()
 endif()
 
@@ -1365,45 +1151,28 @@ if(TARGET cpp-httplib AND TARGET ggml-base)
   target_link_libraries(lamina_text PUBLIC lamina_jinja nlohmann ggml-base lamina_platform)
   add_executable(lamina-check src/server/check.cpp)
   target_link_libraries(lamina-check PRIVATE lamina_text)
-  # a tool call's parameter values against the tool's schema, whole and streamed (CPU only)
-  add_executable(tool_args_test tests/server/tool_args_test.cpp)
-  target_link_libraries(tool_args_test PRIVATE lamina_text)
-  add_test(NAME tool_args_test COMMAND tool_args_test)
-  add_executable(block_form_test tests/server/block_form_test.cpp)
-  target_link_libraries(block_form_test PRIVATE lamina_text)
-  add_test(NAME block_form_test COMMAND block_form_test)
-  # Qwen's chat form under Qwen4's and Qwen3.5's templates: flavor, effort, replies, late system messages (CPU only)
-  add_executable(qwen_form_test tests/server/qwen_form_test.cpp)
-  target_link_libraries(qwen_form_test PRIVATE lamina_text)
-  add_test(NAME qwen_form_test COMMAND qwen_form_test)
+  # a tool call's parameter values against the tool's schema, whole and streamed
+  lamina_test(tool_args_test tests/server/tool_args_test.cpp CPU LIBS lamina_text)
+  lamina_test(block_form_test tests/server/block_form_test.cpp CPU LIBS lamina_text)
+  # Qwen's chat form under Qwen4's and Qwen3.5's templates: flavor, effort, replies, late system messages
+  lamina_test(qwen_form_test tests/server/qwen_form_test.cpp CPU LIBS lamina_text)
 
-  add_executable(gemma4_form_test tests/server/gemma4_form_test.cpp)
-  target_link_libraries(gemma4_form_test PRIVATE lamina_text)
-  add_test(NAME gemma4_form_test COMMAND gemma4_form_test)
-  add_executable(hy4_form_test tests/server/hy4_form_test.cpp)
-  target_link_libraries(hy4_form_test PRIVATE lamina_text)
-  add_test(NAME hy4_form_test COMMAND hy4_form_test)
-  add_executable(mistral_form_test tests/server/mistral_form_test.cpp)
-  target_link_libraries(mistral_form_test PRIVATE lamina_text)
-  add_test(NAME mistral_form_test COMMAND mistral_form_test)
-  # the output parser fed in pieces against the reply whole, both chat forms (CPU only)
-  add_executable(output_parser_test tests/server/output_parser_test.cpp)
-  target_link_libraries(output_parser_test PRIVATE lamina_text)
-  add_test(NAME output_parser_test COMMAND output_parser_test)
-  # JSON's and UTF-8's reading, integers of a request (CPU only)
-  add_executable(json_test tests/server/json_test.cpp)
-  target_link_libraries(json_test PRIVATE lamina_text)
-  add_test(NAME json_test COMMAND json_test)
-  # the literal tags of a conversation's texts (CPU only)
-  add_executable(literal_tags_test tests/server/literal_tags_test.cpp)
-  target_link_libraries(literal_tags_test PRIVATE lamina_text)
-  add_test(NAME literal_tags_test COMMAND literal_tags_test)
+  lamina_test(gemma4_form_test tests/server/gemma4_form_test.cpp CPU LIBS lamina_text)
+  lamina_test(hy4_form_test tests/server/hy4_form_test.cpp CPU LIBS lamina_text)
+  lamina_test(mistral_form_test tests/server/mistral_form_test.cpp CPU LIBS lamina_text)
+  # the output parser fed in pieces against the reply whole, both chat forms
+  lamina_test(output_parser_test tests/server/output_parser_test.cpp CPU LIBS lamina_text)
+  # JSON's and UTF-8's reading, integers of a request
+  lamina_test(json_test tests/server/json_test.cpp CPU LIBS lamina_text)
+  # the literal tags of a conversation's texts
+  lamina_test(literal_tags_test tests/server/literal_tags_test.cpp CPU LIBS lamina_text)
   # the Python-compatible layer against Python's jsonschema over the JSON-Schema-Test-Suite (tests/server/
-  # jsonschema_suite.jsonl: tools/jsonschema_suite.py) (CPU only)
+  # jsonschema_suite.jsonl: tools/jsonschema_suite.py)
   add_test(NAME jsonschema_suite COMMAND lamina-check expect
            ${CMAKE_CURRENT_SOURCE_DIR}/tests/server/jsonschema_suite.jsonl)
-  # the pre-tokenizers and the code point tables against llama.cpp's src/unicode.cpp, this test's alone (CPU only;
-  # downloaded with the tests: cmake/lamina_deps.cmake)
+  set_tests_properties(jsonschema_suite PROPERTIES LABELS cpu)
+  # the pre-tokenizers and the code point tables against llama.cpp's src/unicode.cpp, this test's alone (downloaded
+  # with the tests: cmake/lamina_deps.cmake)
   if(LAMINA_BUILD_TESTS)
     lamina_llama_ref(_lamina_llama_ref)
   endif()
@@ -1415,18 +1184,12 @@ if(TARGET cpp-httplib AND TARGET ggml-base)
     else()
       target_compile_options(llama_unicode_ref PRIVATE -w)
     endif()
-    add_executable(pretokenize_parity tests/server/pretokenize_parity.cpp)
-    target_link_libraries(pretokenize_parity PRIVATE lamina_text llama_unicode_ref)
-    add_test(NAME pretokenize_parity COMMAND pretokenize_parity)
+    lamina_test(pretokenize_parity tests/server/pretokenize_parity.cpp CPU LIBS lamina_text llama_unicode_ref)
   endif()
-  # the tokenizer on a synthetic vocabulary: inkling2's and qwen4's pieces that are tokens (CPU only)
-  add_executable(tokenizer_test tests/server/tokenizer_test.cpp)
-  target_link_libraries(tokenizer_test PRIVATE lamina_text lamina_artifact)
-  add_test(NAME tokenizer_test COMMAND tokenizer_test)
-  # the SHA-256 against FIPS 180-4's examples and every padding case, the base64 encoder against RFC 4648's (CPU only)
-  add_executable(sha256_base64_test tests/server/sha256_base64_test.cpp)
-  target_link_libraries(sha256_base64_test PRIVATE lamina_text)
-  add_test(NAME sha256_base64_test COMMAND sha256_base64_test)
+  # the tokenizer on a synthetic vocabulary: inkling2's and qwen4's pieces that are tokens
+  lamina_test(tokenizer_test tests/server/tokenizer_test.cpp CPU LIBS lamina_text lamina_artifact)
+  # the SHA-256 against FIPS 180-4's examples and every padding case, the base64 encoder against RFC 4648's
+  lamina_test(sha256_base64_test tests/server/sha256_base64_test.cpp CPU LIBS lamina_text)
   if(TARGET lamina_program)
     # the web app and the presets (examples/*.json: -m) inside the binary
     lamina_embed(${CMAKE_CURRENT_BINARY_DIR}/web_assets.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/server/web * web_asset
@@ -1459,110 +1222,57 @@ if(TARGET cpp-httplib AND TARGET ggml-base)
     endif()
     add_executable(lamina src/server/main.cpp src/platform/cpu_floor.cpp)
     target_link_libraries(lamina PRIVATE lamina_server_core)
-    # -m's config pieces: the presets, the main GPU, the command line's engine options, projectors (CPU only)
-    add_executable(model_config_test tests/server/model_config_test.cpp)
-    target_link_libraries(model_config_test PRIVATE lamina_server_core)
-    add_test(NAME model_config_test COMMAND model_config_test)
-    # the settings table: the command line's options into the config's keys, over the file's (CPU only)
-    add_executable(params_test tests/server/params_test.cpp)
-    target_link_libraries(params_test PRIVATE lamina_server_core)
-    add_test(NAME params_test COMMAND params_test)
-    # the admission gates: a line's order, its waits, cancels and deadlines, the short-first tier (CPU only)
-    add_executable(fifo_gate_test tests/server/fifo_gate_test.cpp)
-    target_link_libraries(fifo_gate_test PRIVATE lamina_server_core)
-    add_test(NAME fifo_gate_test COMMAND fifo_gate_test)
-    # the batch path's wait for the control lines while the engine starts again: kept, beating, asleep (CPU only)
-    add_executable(queue_restart_test tests/server/queue_restart_test.cpp)
-    target_link_libraries(queue_restart_test PRIVATE lamina_server_core)
-    add_test(NAME queue_restart_test COMMAND queue_restart_test)
-    # the batch path's line for a free slot against a scripted engine: the front claims, the rest sleep (CPU only)
-    add_executable(queue_slot_test tests/server/queue_slot_test.cpp)
-    target_link_libraries(queue_slot_test PRIVATE lamina_server_core)
-    add_test(NAME queue_slot_test COMMAND queue_slot_test)
-    # lamina bench against a scripted server of its own: the suite, the report, the redaction, the comparison (CPU only)
-    add_executable(bench_test tests/server/bench_test.cpp)
-    target_link_libraries(bench_test PRIVATE lamina_server_core)
-    add_test(NAME bench_test COMMAND bench_test)
-    add_executable(remote_model_test tests/server/remote_model_test.cpp)
-    target_link_libraries(remote_model_test PRIVATE lamina_server_core)
-    add_test(NAME remote_model_test COMMAND remote_model_test)
-    # a picture's or video's file as a request names it: paths, file:// URLs, network shares, device paths (CPU only)
-    add_executable(media_path_test tests/server/media_path_test.cpp)
-    target_link_libraries(media_path_test PRIVATE lamina_server_core)
-    add_test(NAME media_path_test COMMAND media_path_test)
+    # -m's config pieces: the presets, the main GPU, the command line's engine options, projectors
+    lamina_test(model_config_test tests/server/model_config_test.cpp CPU LIBS lamina_server_core)
+    # the settings table: the command line's options into the config's keys, over the file's
+    lamina_test(params_test tests/server/params_test.cpp CPU LIBS lamina_server_core)
+    # the admission gates: a line's order, its waits, cancels and deadlines, the short-first tier
+    lamina_test(fifo_gate_test tests/server/fifo_gate_test.cpp CPU LIBS lamina_server_core)
+    # the batch path's wait for the control lines while the engine starts again: kept, beating, asleep
+    lamina_test(queue_restart_test tests/server/queue_restart_test.cpp CPU LIBS lamina_server_core)
+    # the batch path's line for a free slot against a scripted engine: the front claims, the rest sleep
+    lamina_test(queue_slot_test tests/server/queue_slot_test.cpp CPU LIBS lamina_server_core)
+    # lamina bench against a scripted server of its own: the suite, the report, the redaction, the comparison
+    lamina_test(bench_test tests/server/bench_test.cpp CPU LIBS lamina_server_core)
+    lamina_test(remote_model_test tests/server/remote_model_test.cpp CPU LIBS lamina_server_core)
+    # a picture's or video's file as a request names it: paths, file:// URLs, network shares, device paths
+    lamina_test(media_path_test tests/server/media_path_test.cpp CPU LIBS lamina_server_core)
     # the cache folder of pictures and videos by their hash: kept, found, pruned to its size, others' files left alone
-    add_executable(media_cache_test tests/server/media_cache_test.cpp)
-    target_link_libraries(media_cache_test PRIVATE lamina_server_core)
-    add_test(NAME media_cache_test COMMAND media_cache_test)
+    lamina_test(media_cache_test tests/server/media_cache_test.cpp CPU LIBS lamina_server_core)
+    # a request's URL downloaded from a server of the test's own
+    lamina_test(media_url_test tests/server/media_url_test.cpp CPU LIBS lamina_server_core)
     # an MCP tool result as the model's content parts: text, pictures and videos, a link's media fragment, the cap
-    # (CPU only)
-    # a request's URL downloaded from a server of the test's own (CPU only)
-    add_executable(media_url_test tests/server/media_url_test.cpp)
-    target_link_libraries(media_url_test PRIVATE lamina_server_core)
-    add_test(NAME media_url_test COMMAND media_url_test)
-    add_executable(mcp_result_test tests/server/mcp_result_test.cpp)
-    target_link_libraries(mcp_result_test PRIVATE lamina_server_core)
-    add_test(NAME mcp_result_test COMMAND mcp_result_test)
-    # the MCP client's transports and hub against servers of the test's own (CPU only)
-    add_executable(mcp_server_test tests/server/mcp_server_test.cpp)
-    target_link_libraries(mcp_server_test PRIVATE lamina_server_core)
-    add_test(NAME mcp_server_test COMMAND mcp_server_test)
-    # who may reach the server: host names, origins, API keys (CPU only)
-    add_executable(net_test tests/server/net_test.cpp)
-    target_link_libraries(net_test PRIVATE lamina_server_core)
-    add_test(NAME net_test COMMAND net_test)
+    lamina_test(mcp_result_test tests/server/mcp_result_test.cpp CPU LIBS lamina_server_core)
+    # the MCP client's transports and hub against servers of the test's own
+    lamina_test(mcp_server_test tests/server/mcp_server_test.cpp CPU LIBS lamina_server_core)
+    # who may reach the server: host names, origins, API keys
+    lamina_test(net_test tests/server/net_test.cpp CPU LIBS lamina_server_core)
     # ffmpeg's and ffprobe's -version reports: 5.1 or newer, a release by its number, a git build by its libavutil
-    add_executable(ffmpeg_version_test tests/server/ffmpeg_version_test.cpp)
-    target_link_libraries(ffmpeg_version_test PRIVATE lamina_server_core)
-    add_test(NAME ffmpeg_version_test COMMAND ffmpeg_version_test)
-    # pictures and videos as the processors read them: transparent parts on white, ffmpeg's formats with alpha (CPU
-    # only; the encoder's decoder, so with the image encoder alone)
+    lamina_test(ffmpeg_version_test tests/server/ffmpeg_version_test.cpp CPU LIBS lamina_server_core)
     if(TARGET lamina_vision)
-      # a request's picture decoded: the eight EXIF orientations, headers cut short, a damaged file (CPU only)
-      add_executable(pictures_test tests/server/pictures_test.cpp)
-      target_link_libraries(pictures_test PRIVATE lamina_server_core)
-      add_test(NAME pictures_test COMMAND pictures_test)
-      # the files the PATH's ffmpeg opens for a request: none that names others, every container and picture (CPU only)
-      add_executable(ffmpeg_files_test tests/server/ffmpeg_files_test.cpp)
-      target_link_libraries(ffmpeg_files_test PRIVATE lamina_server_core)
-      add_test(NAME ffmpeg_files_test COMMAND ffmpeg_files_test)
-      set_tests_properties(ffmpeg_files_test PROPERTIES SKIP_RETURN_CODE 77)
-      # the encoder over a small projector: requests while it encodes, a client that leaves (CPU only)
-      add_executable(vision_test tests/server/vision_test.cpp)
-      target_link_libraries(vision_test PRIVATE lamina_server_core)
-      add_test(NAME vision_test COMMAND vision_test)
-      add_executable(media_formats_test tests/server/media_formats_test.cpp)
-      target_link_libraries(media_formats_test PRIVATE lamina_server_core)
-      add_test(NAME media_formats_test COMMAND media_formats_test)
-      # a projector's header as the encoder reads it: gemma4v's clipped linears and standardization (CPU only)
-      add_executable(projector_test tests/server/projector_test.cpp)
-      target_link_libraries(projector_test PRIVATE lamina_vision)
-      add_test(NAME projector_test COMMAND projector_test)
+      # a request's picture decoded: the eight EXIF orientations, headers cut short, a damaged file
+      lamina_test(pictures_test tests/server/pictures_test.cpp CPU LIBS lamina_server_core)
+      # the files the PATH's ffmpeg opens for a request: none that names others, every container and picture
+      lamina_test(ffmpeg_files_test tests/server/ffmpeg_files_test.cpp CPU SKIPS LIBS lamina_server_core)
+      # the encoder over a small projector: requests while it encodes, a client that leaves
+      lamina_test(vision_test tests/server/vision_test.cpp CPU LIBS lamina_server_core)
+      # pictures and videos as the processors read them: transparent parts on white, ffmpeg's formats with alpha
+      lamina_test(media_formats_test tests/server/media_formats_test.cpp CPU LIBS lamina_server_core)
+      # a projector's header as the encoder reads it: gemma4v's clipped linears and standardization
+      lamina_test(projector_test tests/server/projector_test.cpp CPU LIBS lamina_vision)
     endif()
-    # HTTP dates and a stored reply's freshness: a picture's or video's URL asked for again only once stale (CPU only)
-    add_executable(http_fresh_test tests/server/http_fresh_test.cpp)
-    target_link_libraries(http_fresh_test PRIVATE lamina_server_core)
-    add_test(NAME http_fresh_test COMMAND http_fresh_test)
-    # the routes' answers to a request that fails or is stopped, over a scripted engine (CPU only)
-    add_executable(http_answers_test tests/server/http_answers_test.cpp)
-    target_link_libraries(http_answers_test PRIVATE lamina_server_core lamina_artifact)
-    add_test(NAME http_answers_test COMMAND http_answers_test)
-    # the engine adapter against a scripted engine on its thread: the line protocol's two halves (CPU only)
-    add_executable(engine_peer_test tests/server/engine_peer_test.cpp)
-    target_link_libraries(engine_peer_test PRIVATE lamina_server_core)
-    add_test(NAME engine_peer_test COMMAND engine_peer_test)
-    # an engine that ends, falls silent or is unloaded under its requests, and the requests after it (CPU only)
-    add_executable(engine_end_test tests/server/engine_end_test.cpp)
-    target_link_libraries(engine_end_test PRIVATE lamina_server_core)
-    add_test(NAME engine_end_test COMMAND engine_end_test)
-    # the service's requests in batch slots beside an unload, an image job and the server's stop (CPU only)
-    add_executable(service_slots_test tests/server/service_slots_test.cpp)
-    target_link_libraries(service_slots_test PRIVATE lamina_server_core lamina_artifact)
-    add_test(NAME service_slots_test COMMAND service_slots_test)
-    # GET /metrics' Prometheus text from the server's record: the batch slots by state (CPU only)
-    add_executable(prometheus_test tests/server/prometheus_test.cpp)
-    target_link_libraries(prometheus_test PRIVATE lamina_server_core)
-    add_test(NAME prometheus_test COMMAND prometheus_test)
+    # HTTP dates and a stored reply's freshness: a picture's or video's URL asked for again only once stale
+    lamina_test(http_fresh_test tests/server/http_fresh_test.cpp CPU LIBS lamina_server_core)
+    # the routes' answers to a request that fails or is stopped, over a scripted engine
+    lamina_test(http_answers_test tests/server/http_answers_test.cpp CPU LIBS lamina_server_core lamina_artifact)
+    # the engine adapter against a scripted engine on its thread: the line protocol's two halves
+    lamina_test(engine_peer_test tests/server/engine_peer_test.cpp CPU LIBS lamina_server_core)
+    # an engine that ends, falls silent or is unloaded under its requests, and the requests after it
+    lamina_test(engine_end_test tests/server/engine_end_test.cpp CPU LIBS lamina_server_core)
+    # the service's requests in batch slots beside an unload, an image job and the server's stop
+    lamina_test(service_slots_test tests/server/service_slots_test.cpp CPU LIBS lamina_server_core lamina_artifact)
+    # GET /metrics' Prometheus text from the server's record: the batch slots by state
+    lamina_test(prometheus_test tests/server/prometheus_test.cpp CPU LIBS lamina_server_core)
     # the releases' programs: the server, with the engine in its process (the engine alone, `lamina-engine`, is for
     # tests and measurements and stays in the build folder)
     install(TARGETS lamina RUNTIME DESTINATION . COMPONENT lamina)
@@ -1592,27 +1302,6 @@ if(TARGET cpp-httplib AND TARGET ggml-base)
       endif()
     endforeach()
   endif()
-endif()
-
-# The tests that need no GPU (nor a CUDA driver): `ctest -L cpu`, what CI runs (.github/workflows/build.yml)
-if(LAMINA_BUILD_TESTS)
-  foreach(_t suffix_drafter_test answer_test accept_drafts_test gpu_cards_test bf16_bits_test prompt_plan_test refill_plan_test chat_marks_test tool_args_test block_form_test
- qwen_form_test gemma4_form_test hy4_form_test mistral_form_test json_test literal_tags_test output_parser_test jsonschema_suite pool_test pool_stress pool_placement iq_avx2_parity q8k_quant_parity draft_pass_test last_used_test
-             adaptive_policy_test adaptive_guard_test transfer_policy_test split_stages_test gemma4_split_test state_ring_test expert_places_test expert_split_test gemma4_pictures_test gemm_plan_test expert_profile_save_test prompt_cache_spread_test prompt_cache_poison_test prompt_cache_room_test prompt_cache_ahead_test conversation_cache_test disk_tier_test
-             layout_test gguf_loader_test gpu_select_test boot_cache_test native_dense_test
-             control_vector_test hy4_file_check_test hy4_dfly_file_test hy4_entry_plan_test hy4_snap_places_test hy4_slot_moves_test engram_reads_test inkling2_file_check_test qwen35_file_check_test gemma4_file_check_test nemochonk_file_check_test mtp_tensors_test inkling2_marks_test model_family_test gguf_reader_test pack_embed_test pack_hadamard_test
-             qwen35_plan_test arena_read_test tokens_file_test serve_input_test flash_args_test read_share_test sessions_test vision_records_test deterministic_adapt_help platform_memory_test
-             platform_cgroup_test platform_spill_test platform_workers_test safetensors_test pretokenize_parity tokenizer_test
-             sha256_base64_test
-             ple_reader_selftest model_config_test params_test fifo_gate_test queue_restart_test queue_slot_test bench_test remote_model_test media_path_test media_cache_test media_url_test mcp_result_test ffmpeg_version_test ffmpeg_files_test pictures_test vision_test media_formats_test projector_test http_fresh_test
-             http_answers_test mcp_server_test net_test
-             engine_peer_test engine_end_test service_slots_test prometheus_test
-             cpu_floor_test q8_0_rows_test f16_bits_test peer_pick_test prefill_budget_test rope_scaling_test
-             launch_spans_test ngram_rows_test vram_budget_test)
-    if(TEST ${_t})
-      set_tests_properties(${_t} PROPERTIES LABELS cpu)
-    endif()
-  endforeach()
 endif()
 
 # Without LAMINA_BUILD_TESTS the default target builds the two programs (lamina-engine, lamina): the tests,
