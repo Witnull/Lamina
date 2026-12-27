@@ -36,7 +36,7 @@ struct Target {
     std::string key;    ///< its API key ("": none)
 };
 
-/// this PC's NVIDIA cards as nvidia-smi numbers them, and the CUDA version its table's header names
+/// this PC's NVIDIA cards as nvidia-smi lists them, and the CUDA version its table's header names
 struct LocalGpus {
     struct Gpu {
         std::string name;
@@ -67,16 +67,14 @@ Redactor redactor(const std::vector<std::string>& extra = {}, const std::string&
 /// every string of `v` (keys too) through `red`
 json redact(const json& v, const Redactor& red);
 
-/// the config's settings worth reporting: paths cut to their file names, secrets, the log, cwd and env left out (but
-/// env's LAMINA_ and CUDA_ variables)
+/// the config's settings worth reporting: paths cut to their file names; secrets, the log, cwd, env (but its LAMINA_
+/// and CUDA_ variables) and what names other programs or hosts (MCP servers, before_load, images, origins) left out
 json config_view(const json& cfg);
 /// the quantization a model file of the view's args (or its model_name) names: "IQ3_S", "UD-Q4_K_XL"; "" when none
 std::string detect_quant(const json& view);
-/// the cards (nvidia-smi's numbers) the config gives the engine: its "gpu", else a --gpu in its args
-std::vector<int> gpu_selection(const json& cfg);
 /// The machine and the server as the report names them: the server's /v1/status, /metrics, /props and /v1/models,
 /// `local`, and `cfg`, the run config of a server this run started (null: one it did not).  Only the cards the engine
-/// uses: the config's, else those the server names.
+/// uses: those the server names.
 json collect_machine(const Target& t, const json& cfg, const LocalGpus& local);
 
 std::string slug(const std::string& text, size_t limit = 40);

@@ -1452,7 +1452,7 @@ int run(int argc, char** argv) {
         cfg["lazy_load"] = false;
         cfg["idle_unload_s"] = 0;
         cfg["open_browser"] = false;
-        cfg.erase("ready_file");
+        for (const char* unused : {"ready_file", "mcp_servers", "mcpServers", "mcp_config"}) cfg.erase(unused);
         bench_scratch.path =
             u8_str(u8_path(temp_dir()) / ("lamina-bench-" + std::to_string(self_pid()) + ".profile.bin"));
         cfg = bench::without_profile_save(cfg, bench_scratch.path);

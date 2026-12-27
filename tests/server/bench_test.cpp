@@ -318,16 +318,9 @@ void the_cards_a_report_names(FakeLamina& srv) {
     B::LocalGpus two;
     two.gpus = {{"NVIDIA GeForce RTX 3060", 12288, "560.1"}, {"NVIDIA GeForce RTX 9999", 16384, "560.1"}};
     auto names = [](const json& m) { return m["gpu"]; };
-    json m = B::collect_machine(srv.target(), {{"gpu", 1}}, two);
+    // (a config's numbers are nvidia-smi's, whose list here may lack cards)
+    json m = B::collect_machine(srv.target(), {{"gpu", {0, 1}}}, two);
     CHECK(names(m) == json::array({"NVIDIA GeForce RTX 9999"}) && m["gpu_vram_mib"] == 16384);
-    m = B::collect_machine(srv.target(), {{"gpu", {0, 1}}}, two);
-    CHECK(names(m) == json::array({"NVIDIA GeForce RTX 3060", "NVIDIA GeForce RTX 9999"}) &&
-          m["gpu_vram_mib"] == 28672);
-    m = B::collect_machine(srv.target(), {{"args", {"--gpu", "0"}}}, two);
-    CHECK(names(m) == json::array({"NVIDIA GeForce RTX 3060"}));
-    m = B::collect_machine(srv.target(), json::object(), two);   // nothing selected: the card the server names
-    CHECK(names(m) == json::array({"NVIDIA GeForce RTX 9999"}) && m["gpu_vram_mib"] == 16384);
-    CHECK((B::gpu_selection({{"gpu", "0,2"}}) == std::vector<int>{0, 2}) && B::gpu_selection(json::object()).empty());
     // every card the server names, the main GPU first, with their VRAM
     const std::string a = "NVIDIA GeForce RTX 5070 Ti", b = "NVIDIA GeForce RTX 3090";
     B::LocalGpus pc;
@@ -397,6 +390,19 @@ void the_redaction() {
     CHECK(v.dump().find("hunter2") == std::string::npos);
     CHECK(B::detect_quant({{"args", {"--native", "Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf"}}}) ==
           "UD-Q4_K_XL");
+    // what names other programs and hosts is no setting to report: secrets stand there under any name
+    const json servers = {{"db", {{"command", "npx"}, {"env", {{"DATABASE_URL", "postgres://u:hunter2@h"}}}}}};
+    const json named = B::config_view({{"port", 8080},
+                                       {"mcp_servers", servers},
+                                       {"mcpServers", servers},
+                                       {"mcp_config", "mcp-hunter2.json"},
+                                       {"before_load", {"curl", "https://h/?t=hunter2"}},
+                                       {"beforeLoad", "free --pass hunter2"},
+                                       {"images", {{"env", {{"PROXY", "http://u:hunter2@h"}}}}},
+                                       {"allowed_hosts", {"hunter2.example.com"}},
+                                       {"cors_origins", {"https://hunter2.example.com"}},
+                                       {"trusted_origins", {"https://hunter2.example.com"}}});
+    CHECK(named == json({{"port", 8080}}));
     // a value with a slash that is no path stays; one that starts as a path is cut
     CHECK((B::config_view({{"args",
                             {"--second-gpu-clocks", "0,1395-2100/9751", "--control-vector-scaled",

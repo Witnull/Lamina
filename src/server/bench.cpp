@@ -24,6 +24,7 @@
 #include <fstream>
 #include <optional>
 #include <regex>
+#include <set>
 #include <thread>
 
 #ifdef _WIN32
@@ -1101,11 +1102,15 @@ json redact(const json& v, const Redactor& red) {
 }
 
 json config_view(const json& cfg) {
+    // (the settings that start other programs or name other hosts hold secrets under names of their own)
+    static const std::set<std::string> kLeftOut = {"log",        "cwd",           "env",          "mcp_servers",
+                                                   "mcpServers", "mcp_config",    "before_load",  "beforeLoad",
+                                                   "images",     "allowed_hosts", "cors_origins", "trusted_origins"};
     json out = json::object();
     if (!cfg.is_object()) return out;
     for (auto it = cfg.begin(); it != cfg.end(); ++it) {
         const std::string& k = it.key();
-        if (secret_key(k) || k == "log" || k == "cwd" || k == "env") continue;
+        if (secret_key(k) || kLeftOut.count(k) > 0) continue;
         out[k] = cut_paths(it.value());
     }
     const json& env = jget(cfg, "env");
@@ -1135,23 +1140,6 @@ std::string detect_quant(const json& view) {
     return "";
 }
 
-std::vector<int> gpu_selection(const json& cfg) {
-    // the cards by number alone: "gpu"'s earlier form, else the args' --gpu numbers (cards by name: none here, the
-    // server's own names then pick them)
-    std::vector<int> sel;
-    try {
-        sel = gpu_list(cfg);
-    } catch (const std::exception&) {}
-    const json& args = jget(cfg, "args");
-    for (size_t i = 0; sel.empty() && args.is_array() && i + 1 < args.size(); ++i)
-        if (py_str(args[i]) == "--gpu") {
-            const std::string s(strip(py_str(args[i + 1])));
-            if (!s.empty() && std::all_of(s.begin(), s.end(), [](unsigned char c) { return std::isdigit(c); }))
-                sel.push_back(std::atoi(s.c_str()));
-        }
-    return sel;
-}
-
 std::string cuda_of_header(const std::string& text) {
     static const std::regex cuda(R"(CUDA (?:UMD )?Version:\s*([\d.]+))");
     std::smatch m;
@@ -1173,18 +1161,13 @@ json collect_machine(const Target& t, const json& cfg, const LocalGpus& local) {
     const json hw = jget(metrics, "hardware_static").is_object() ? metrics["hardware_static"] : json::object();
     const json eng = jget(metrics, "engine").is_object() ? metrics["engine"] : json::object();
     const json view = cfg.is_object() ? config_view(cfg) : json::object();
-    // the cards the engine uses: the config's, else those the server names (" + " between them: the main GPU, then
-    // those of --second-gpu), each matched to one of nvidia-smi's; not every card the PC has
+    // the cards the engine uses, not every card the PC has: those the server names (" + " between them, the main GPU
+    // first), each matched to one of nvidia-smi's
     std::vector<std::string> served;
     for (const std::string& n : split(jstr(hw, "gpu_name"), " + "))
         if (!n.empty() && n != "?") served.push_back(n);
     std::vector<LocalGpus::Gpu> used = local.gpus;
-    if (const std::vector<int> sel = gpu_selection(cfg); !sel.empty()) {
-        std::vector<LocalGpus::Gpu> picked;
-        for (const int i : sel)
-            if (i >= 0 && (size_t) i < local.gpus.size()) picked.push_back(local.gpus[(size_t) i]);
-        if (!picked.empty()) used = picked;
-    } else if (used.size() > 1 && !jstr(hw, "gpu_name").empty()) {
+    if (used.size() > 1 && !jstr(hw, "gpu_name").empty()) {
         std::vector<LocalGpus::Gpu> pool = used, named;
         for (const std::string& n : served) {
             const auto it =
