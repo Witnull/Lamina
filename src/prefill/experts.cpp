@@ -6,6 +6,7 @@
 #include "lamina/core/poll_wait.hpp"
 #include "lamina/kernels/cpu/expert_layout.hpp"
 #include "lamina/kernels/iq_kernels.hpp"
+#include "lamina/platform/env.hpp"
 #include "lamina/prefill/gemm.hpp"
 #include "lamina/prefill/kernels.hpp"
 #include "lamina/prefill/moe_mmq.hpp"
@@ -71,10 +72,7 @@ size_t adds_cap(int64_t chunk, int64_t n_expert) { return (size_t) (chunk * K * 
 
 // a native layer whose expert types llama.cpp's MMQ covers takes it (LAMINA_PREFILL_MMQ=0: FP16 for every layer)
 bool mmq_layer(const lamina::kernels::cpu::NativeFmt& f) {
-    static const bool on = [] {
-        const char* e = std::getenv("LAMINA_PREFILL_MMQ");
-        return e == nullptr || std::atoi(e) != 0;
-    }();
+    static const bool on = lamina::platform::switch_on("LAMINA_PREFILL_MMQ");
     return on && mmq::supported(f.gu_type) && mmq::supported(f.d_type);
 }
 bool mmq_any(const lamina::kernels::cpu::ExpertLayout& lay) {
@@ -568,352 +566,405 @@ void ExpertRunner::stage_input(int64_t t0, int64_t rows, cudaEvent_t ready, bool
     cudaMemcpyAsync(m.input + t0 * N, m.h_input + t0 * N, bytes, cudaMemcpyHostToDevice, m.s);
 }
 
-bool ExpertRunner::run_layer(int64_t layer, int64_t T, int64_t t_begin, int64_t t_end, const ExpertPass& pass,
-                             int64_t piece, const uint16_t* input, float* sum, std::string& err) {
-    Impl& m = *impl_;
-    const std::vector<int32_t>& experts = pass.experts;
-    const std::vector<int32_t>& off = pass.off;
-    const std::vector<int32_t>& src = pass.src;
-    const std::vector<float>& w = pass.w;
-    const size_t n_exp = experts.size(), n_rows = src.size();
-    const int64_t pc = piece > 0 ? piece : T;
-    if (T > m.T || off.size() != n_exp + 1 || w.size() != n_rows || (size_t) off.back() != n_rows ||
-        n_rows > (size_t) T * K || n_exp > (size_t) m.n_expert || (!m.remote && (input == nullptr || sum == nullptr)) ||
-        t_begin < 0 || t_begin >= t_end || t_end > T || t_begin % pc != 0) {
-        err = "prompt experts: a layer's share is out of range";
-        return false;
-    }
-    OnDevice on(m.dev, m.remote);
-    const auto h0 = std::chrono::steady_clock::now();
-    if (t_begin == 0) {
-        if (m.timed && cudaEventQuery(m.t1) == cudaSuccess) {   // the previous layer (the main GPU waited for it)
-            float ms = 0;
-            cudaEventElapsedTime(&ms, m.t0, m.t1);
-            ms_gpu += ms;
-        }
-        m.timed = false;
-    }
-    const auto& lay = *m.lay;
-    const auto& f = lay.fmt[(size_t) layer];
-    const auto [N, FF, FF2] = widths(lay);
-    const int shape = core::shape_of_width(N);   // the kernels' instance of these widths
-    const size_t bb = (size_t) lay.blob_bytes(layer);
-    const size_t stride = (bb + 255) & ~(size_t) 255;   // staging: a run of arena blobs lands as one copy when equal
-    const bool use_mmq = m.mmq_ctx != nullptr && mmq_layer(f);
-    const size_t gub = use_mmq ? mmq::matrix_bytes(f.gu_type, FF2, N) : 0;
-    const size_t db = use_mmq ? mmq::matrix_bytes(f.d_type, N, FF) : 0;
+/// One run_layer call: its experts in batches, each staged, read and multiplied, its rows added into their tokens' sums
+struct ExpertRunner::LayerPass {
+    /// Experts [j0, j1) of the pass
+    struct Batch {
+        size_t j0, j1;
+        size_t adds_at = 0, bounds_at = 0;   ///< its token lists and its experts' row bounds, in `adds`
+        int32_t n_tok = 0;                   ///< the tokens its rows are of
+        bool staged = false;                 ///< experts of it went through staging
+        int32_t ahead = -1;                  ///< the last piece of the copy-ahead area it reads (-1: none)
+    };
+
+    ExpertRunner& runner;
+    Impl& m;
+    const int64_t layer, T, t_begin, t_end;
+    const std::vector<int32_t>&experts, &off, &src;
+    const std::vector<float>& w;
+    const lamina::kernels::cpu::NativeFmt& f;
+    const Widths width;
+    const int shape;   ///< the kernels' instance of these widths
+    const uint16_t* const in;
+    float* const out;
+    const size_t bb;       ///< a blob's bytes
+    const size_t stride;   ///< ... in staging: a run of arena blobs lands as one copy when equal
+    const size_t E;        ///< the stride of the arrays of `P`
+    const bool use_mmq;
+    const size_t gub, db;   ///< MMQ: gate/up's and down's matrix bytes
     // gate/up and down read in place by the MMQ, the blob being [gate | up | down] in its matrix bytes.  Down's 640
     // columns take MMQ's k loop `over` bytes past the matrix (tab_overread), whose values must be finite: they are
     // zeroed before each batch's down product, in the room each place keeps after a blob (a cache slot's guard, the
     // copy-ahead area's stride, the end of a staging slot) or in the start of the next blob staged, whose gate/up
     // product has run by then
-    const bool gu_tab =
-        use_mmq && f.up_off * 2 == gub && mmq::tab_takes(f.gu_type, FF2, N) && mmq::tab_overread(f.gu_type, N) == 0;
-    const size_t over = gu_tab && f.down_off == gub && f.down_off + db == bb && mmq::tab_takes(f.d_type, N, FF)
-                            ? mmq::tab_overread(f.d_type, FF)
-                            : SIZE_MAX;
-    const bool d_tab = over <= (size_t) core::ExpertCache::kSlotGuard;
-    auto held = [&](int32_t e) -> int32_t {
-        return m.res && m.cache ? m.res[(size_t) layer * (size_t) m.n_expert + (size_t) e] : -1;
-    };
-    auto pre = [&](int32_t e) -> int64_t { return m.pre_layer == layer ? m.pre_off[(size_t) e] : -1; };
-    // ---- the batches, and every expert's device pointers (one upload)
-    std::vector<std::pair<size_t, size_t>> batches;
-    for (size_t j0 = 0; j0 < n_exp;) {
-        size_t j1 = j0 + 1;
-        int64_t rows = off[j0 + 1] - off[j0];
-        if (rows <= ROWS)
-            for (; j1 < n_exp && j1 - j0 < (size_t) G && rows + (off[j1 + 1] - off[j1]) <= ROWS; ++j1)
-                rows += off[j1 + 1] - off[j1];
-        batches.emplace_back(j0, j1);
-        j0 = j1;
+    bool gu_tab = false, d_tab = false;
+    size_t over = SIZE_MAX;
+    // Hadamard-folded experts (hadamard.hpp): their inputs rotated, in the quantizers of the MMQ path, else in FP16
+    const float *const sx, *const sh;
+    std::vector<Batch> batches;
+    std::vector<int> rows_of;   ///< each expert's rows
+    // the upload block (Impl::h_up): the pointers P[array * E + expert], the token lists, the rows, their weights
+    int block = 0;
+    void** P = nullptr;
+    int32_t *h_adds = nullptr, *h_rows = nullptr;
+    float* h_w = nullptr;
+    size_t n_adds = 0;
+    std::vector<void*> to;   ///< a batch's staging copies (stage)
+    std::vector<const void*> from;
+    std::vector<size_t> bytes;
+
+    LayerPass(ExpertRunner& owner, int64_t layer, int64_t T, int64_t t_begin, int64_t t_end, const ExpertPass& pass,
+              const uint16_t* input, float* sum)
+        : runner(owner), m(*owner.impl_), layer(layer), T(T), t_begin(t_begin), t_end(t_end), experts(pass.experts),
+          off(pass.off), src(pass.src), w(pass.w), f(m.lay->fmt[(size_t) layer]), width(widths(*m.lay)),
+          shape(core::shape_of_width(width.N)), in(m.remote ? m.input : input), out(m.remote ? m.sum : sum),
+          bb((size_t) m.lay->blob_bytes(layer)), stride((bb + 255) & ~(size_t) 255), E((size_t) m.n_expert),
+          use_mmq(m.mmq_ctx != nullptr && mmq_layer(f)),
+          gub(use_mmq ? mmq::matrix_bytes(f.gu_type, width.FF2, width.N) : 0),
+          db(use_mmq ? mmq::matrix_bytes(f.d_type, width.N, width.FF) : 0),
+          sx(f.had_gu ? m.had_sx.as<float>() : nullptr), sh(f.had_d ? m.had_sh.as<float>() : nullptr) {
+        if (!use_mmq) return;
+        gu_tab = f.up_off * 2 == gub && mmq::tab_takes(f.gu_type, width.FF2, width.N) &&
+                 mmq::tab_overread(f.gu_type, width.N) == 0;
+        if (gu_tab && f.down_off == gub && f.down_off + db == bb && mmq::tab_takes(f.d_type, width.N, width.FF))
+            over = mmq::tab_overread(f.d_type, width.FF);
+        d_tab = over <= (size_t) core::ExpertCache::kSlotGuard;
     }
-    const int ub = m.up_cur;
-    m.up_cur ^= 1;
-    if (m.up_live[ub]) core::wait_event(m.up_done[ub]);   // the host block is free again
-    const size_t E = (size_t) m.n_expert;                 // array stride
-    void** P = m.h_up[ub].as<void*>();
-    int32_t* h_adds = (int32_t*) (P + NPTR * E);
-    int32_t* h_rows = h_adds + adds_cap(m.max_chunk, m.n_expert);
-    float* h_w = (float*) (h_rows + (size_t) m.max_chunk * K);
-    std::vector<int> rows_of(n_exp);
-    const uint64_t a_stride = m.pre_layer == layer ? area_stride(*m.lay, layer) : 0;
-    for (size_t b = 0; b < batches.size(); ++b) {
-        const auto [j0, j1] = batches[b];
-        size_t streamed = 0;
-        for (size_t j = j0; j < j1; ++j) {
-            const int64_t r = off[j] - off[j0];
-            const int32_t e = experts[j], slot = held(e);
-            if (slot < 0 && !m.streams) {
-                err = "prompt experts: an expert its cache does not hold, and no staging";
+
+    /// Expert e's slot in the cache, or -1
+    int32_t held(int32_t e) const {
+        return m.res && m.cache ? m.res[(size_t) layer * (size_t) m.n_expert + (size_t) e] : -1;
+    }
+    /// ... its place in the copy-ahead area, or -1
+    int64_t ahead(int32_t e) const { return m.pre_layer == layer ? m.pre_off[(size_t) e] : -1; }
+    const uint8_t* blob(size_t j) const { return (const uint8_t*) P[0 * E + j]; }
+    int64_t rows(const Batch& b) const { return off[b.j1] - off[b.j0]; }
+
+    /// The batches, and every expert's device pointers
+    bool place(std::string& err) {
+        const size_t n = experts.size();
+        for (size_t j0 = 0; j0 < n;) {
+            size_t j1 = j0 + 1;
+            int64_t rows = off[j0 + 1] - off[j0];
+            if (rows <= ROWS)
+                for (; j1 < n && j1 - j0 < (size_t) G && rows + (off[j1 + 1] - off[j1]) <= ROWS; ++j1)
+                    rows += off[j1 + 1] - off[j1];
+            batches.push_back({j0, j1});
+            j0 = j1;
+        }
+        block = m.up_cur;
+        m.up_cur ^= 1;
+        if (m.up_live[block]) core::wait_event(m.up_done[block]);   // the host block is free again
+        P = m.h_up[block].as<void*>();
+        h_adds = (int32_t*) (P + NPTR * E);
+        h_rows = h_adds + adds_cap(m.max_chunk, m.n_expert);
+        h_w = (float*) (h_rows + (size_t) m.max_chunk * K);
+        rows_of.resize(n);
+        const auto [N, FF, FF2] = width;
+        for (size_t b = 0; b < batches.size(); ++b) {
+            const size_t j0 = batches[b].j0, j1 = batches[b].j1;
+            size_t streamed = 0;
+            for (size_t j = j0; j < j1; ++j) {
+                const int64_t r = off[j] - off[j0];
+                const int32_t e = experts[j], slot = held(e);
+                if (slot < 0 && !m.streams) {
+                    err = "prompt experts: an expert its cache does not hold, and no staging";
+                    return false;
+                }
+                if (slot < 0 && ahead(e) < 0 && !keep(e, err)) return false;
+                P[0 * E + j] = slot >= 0       ? (void*) m.cache->device_slot(slot)
+                               : ahead(e) >= 0 ? (void*) (m.pre + ahead(e))
+                                               : (void*) (m.stage[b % SLOTS] + streamed++ * stride);
+                P[1 * E + j] = m.xs + r * N;
+                P[2 * E + j] = m.dq_gu + (j - j0) * (size_t) (FF2 * N);
+                P[3 * E + j] = m.gu + r * FF2;
+                P[4 * E + j] = m.hh + r * FF;
+                P[5 * E + j] = m.dq_d + (j - j0) * (size_t) (N * FF);
+                P[6 * E + j] = m.d + r * N;
+                rows_of[j] = off[j + 1] - off[j];
+            }
+        }
+        return true;
+    }
+    /// keep_for_pass: a place in the copy-ahead area's free room for an expert that streams, where its staging copies
+    /// it; false on an error
+    bool keep(int32_t e, std::string& err) {
+        const uint64_t need = m.pre_layer == layer ? area_stride(*m.lay, layer) : 0;
+        if (need == 0 || !m.keep[(size_t) e] || m.pre_at + need > m.pre_cap) return true;
+        if (m.pre_gate) {   // no copy ahead may have opened the gate (even one expert can exceed its time budget)
+            const cudaError_t q = core::wait_event(m.pre_used);
+            if (q != cudaSuccess) {
+                err = std::string("prompt reuse: ") + cudaGetErrorString(q);
                 return false;
             }
-            if (slot < 0 && pre(e) < 0 && a_stride > 0 && m.keep[(size_t) e] && m.pre_at + a_stride <= m.pre_cap) {
-                // No copy ahead may have opened the gate (even one expert can exceed its time budget).
-                if (m.pre_gate) {
-                    const cudaError_t q = core::wait_event(m.pre_used);
-                    if (q != cudaSuccess) {
-                        err = std::string("prompt reuse: ") + cudaGetErrorString(q);
-                        return false;
-                    }
-                    m.pre_gate = false;
-                }
-                m.pre_off[(size_t) e] = (int64_t) m.pre_at;   // keep_for_pass: its staging copies it into the area
-                m.pre_at += a_stride;
-                m.pre_due[(size_t) e] = 1;
-            }
-            P[0 * E + j] = slot >= 0              ? (void*) m.cache->device_slot(slot)
-                           : pre(experts[j]) >= 0 ? (void*) (m.pre + pre(experts[j]))
-                                                  : (void*) (m.stage[b % SLOTS] + streamed++ * stride);
-            P[1 * E + j] = m.xs + r * N;
-            P[2 * E + j] = m.dq_gu + (j - j0) * (size_t) (FF2 * N);
-            P[3 * E + j] = m.gu + r * FF2;
-            P[4 * E + j] = m.hh + r * FF;
-            P[5 * E + j] = m.dq_d + (j - j0) * (size_t) (N * FF);
-            P[6 * E + j] = m.d + r * N;
-            rows_of[j] = off[j + 1] - off[j];
+            m.pre_gate = false;
         }
+        m.pre_off[(size_t) e] = (int64_t) m.pre_at;
+        m.pre_at += need;
+        m.pre_due[(size_t) e] = 1;
+        return true;
     }
-    // per batch, its tokens and each one's rows in order (a token may be routed to several of the batch's experts):
-    // [tokens | starts (n + 1) | rows] at adds_at[b]
-    std::vector<size_t> adds_at(batches.size()), bounds_at(batches.size());
-    std::vector<int32_t> ntok(batches.size());
-    size_t n_adds = 0;
-    for (size_t b = 0; b < batches.size(); ++b) {
-        const int32_t r0 = off[batches[b].first], r1 = off[batches[b].second];
+
+    /// Per batch, its tokens and each one's rows in order (a token may be routed to several of the batch's experts):
+    /// [tokens | starts (n + 1) | rows], then for MMQ its experts' row bounds from the batch's first
+    void list_tokens() {
         std::vector<int32_t> toks;
-        for (int32_t r = r0; r < r1; ++r) {
-            const int32_t t = src[(size_t) r];
-            if (m.mark[(size_t) t] != (int32_t) b) {
-                m.mark[(size_t) t] = (int32_t) b;
-                m.first[(size_t) t] = (int32_t) toks.size();
-                m.count[(size_t) toks.size()] = 0;
-                toks.push_back(t);
+        for (size_t b = 0; b < batches.size(); ++b) {
+            Batch& batch = batches[b];
+            const int32_t r0 = off[batch.j0], r1 = off[batch.j1];
+            toks.clear();
+            for (int32_t r = r0; r < r1; ++r) {
+                const int32_t t = src[(size_t) r];
+                if (m.mark[(size_t) t] != (int32_t) b) {
+                    m.mark[(size_t) t] = (int32_t) b;
+                    m.first[(size_t) t] = (int32_t) toks.size();
+                    m.count[toks.size()] = 0;
+                    toks.push_back(t);
+                }
+                ++m.count[(size_t) m.first[(size_t) t]];
             }
-            ++m.count[(size_t) m.first[(size_t) t]];
+            const size_t nt = toks.size();
+            batch.adds_at = n_adds;
+            batch.n_tok = (int32_t) nt;
+            int32_t* const h_tok = h_adds + n_adds;
+            int32_t* const h_start = h_tok + nt;
+            int32_t* const h_list = h_start + nt + 1;
+            h_start[0] = 0;
+            for (size_t i = 0; i < nt; ++i) {
+                h_tok[i] = toks[i];
+                h_start[i + 1] = h_start[i] + m.count[i];
+                m.count[i] = h_start[i];   // the fill cursor
+            }
+            for (int32_t r = r0; r < r1; ++r) h_list[m.count[(size_t) m.first[(size_t) src[(size_t) r]]]++] = r;
+            for (const int32_t t : toks) m.mark[(size_t) t] = -1;
+            n_adds += nt + (nt + 1) + (size_t) (r1 - r0);
+            batch.bounds_at = n_adds;
+            for (size_t j = batch.j0; j <= batch.j1; ++j) h_adds[n_adds++] = off[j] - r0;
         }
-        const size_t nt = toks.size(), at = n_adds;
-        adds_at[b] = at;
-        ntok[b] = (int32_t) nt;
-        n_adds = at + nt + (nt + 1) + (size_t) (r1 - r0);
-        int32_t* h_tok = h_adds + at;
-        int32_t* h_start = h_tok + nt;
-        int32_t* h_list = h_start + nt + 1;
-        h_start[0] = 0;
-        for (size_t i = 0; i < nt; ++i) {
-            h_tok[i] = toks[i];
-            h_start[i + 1] = h_start[i] + m.count[i];
-            m.count[i] = h_start[i];   // the fill cursor
+    }
+
+    /// What the kernels read of the pass, on the runner's stream; the sums' rows zeroed on another GPU
+    void upload() {
+        if (m.peer_in != nullptr)   // (set_peer: the input's pieces this pass reads, copied on their own stream)
+            for (int64_t k = t_begin / kInputPieceTokens; k * kInputPieceTokens < t_end; ++k)
+                cudaStreamWaitEvent(m.s, m.in_ev[(size_t) k], 0);
+        if (m.remote && t_begin == 0) cudaEventRecord(m.t0, m.s);
+        std::copy(src.begin(), src.end(), h_rows);
+        std::copy(w.begin(), w.end(), h_w);
+        if (n_adds > 0) cudaMemcpyAsync(m.adds, h_adds, n_adds * 4, cudaMemcpyHostToDevice, m.s);
+        cudaMemcpyAsync(m.ptrs, P, NPTR * E * sizeof(void*), cudaMemcpyHostToDevice, m.s);
+        if (!src.empty()) {
+            cudaMemcpyAsync(m.rows_src, h_rows, src.size() * 4, cudaMemcpyHostToDevice, m.s);
+            cudaMemcpyAsync(m.w, h_w, src.size() * 4, cudaMemcpyHostToDevice, m.s);
         }
-        for (int32_t r = r0; r < r1; ++r) h_list[m.count[(size_t) m.first[(size_t) src[(size_t) r]]]++] = r;
-        for (int32_t t : toks) m.mark[(size_t) t] = -1;
-        bounds_at[b] = n_adds;   // MMQ: the batch's experts' rows, from the batch's first
-        for (size_t j = batches[b].first; j <= batches[b].second; ++j) h_adds[n_adds++] = off[j] - r0;
+        if (use_mmq)
+            mmq::iota(m.ident, IDENT_ROWS, m.s);   // each layer: the local runner's buffers share the dense steps'
+        cudaEventRecord(m.up_done[block], m.s);
+        m.up_live[block] = true;
+        const size_t N = (size_t) width.N;
+        if (m.remote) cudaMemsetAsync(m.sum + t_begin * N, 0, (size_t) (t_end - t_begin) * N * 4, m.s);
     }
-    if (m.peer_in != nullptr)   // (set_peer: the input's pieces this pass reads, copied on their own stream)
-        for (int64_t k = t_begin / kInputPieceTokens; k * kInputPieceTokens < t_end; ++k)
-            cudaStreamWaitEvent(m.s, m.in_ev[(size_t) k], 0);
-    if (m.remote && t_begin == 0) cudaEventRecord(m.t0, m.s);
-    const uint16_t* in = m.remote ? m.input : input;
-    float* out = m.remote ? m.sum : sum;
-    std::copy(src.begin(), src.end(), h_rows);
-    std::copy(w.begin(), w.end(), h_w);
-    if (n_adds > 0) cudaMemcpyAsync(m.adds, h_adds, n_adds * 4, cudaMemcpyHostToDevice, m.s);
-    cudaMemcpyAsync(m.ptrs, P, NPTR * E * sizeof(void*), cudaMemcpyHostToDevice, m.s);
-    if (n_rows > 0) {
-        cudaMemcpyAsync(m.rows_src, h_rows, n_rows * 4, cudaMemcpyHostToDevice, m.s);
-        cudaMemcpyAsync(m.w, h_w, n_rows * 4, cudaMemcpyHostToDevice, m.s);
-    }
-    if (use_mmq) mmq::iota(m.ident, IDENT_ROWS, m.s);   // each layer: the local runner's buffers share the dense steps'
-    cudaEventRecord(m.up_done[ub], m.s);
-    m.up_live[ub] = true;
-    if (m.remote) cudaMemsetAsync(m.sum + t_begin * N, 0, (size_t) (t_end - t_begin) * N * 4, m.s);
-    // ---- staging: the streamed experts of batch b into slot b % SLOTS, a run of adjacent arena blobs one copy, the
-    // batch's copies one submission (copy_blobs: one interrupt a batch under WDDM, whatever the experts' ids)
-    std::vector<void*> st_dst;
-    std::vector<const void*> st_src;
-    std::vector<size_t> st_bytes;
-    auto stage_batch = [&](size_t b) {
-        const auto [j0, j1] = batches[b];
+
+    /// The streamed experts of batch b into staging slot b % SLOTS, a run of adjacent arena blobs one copy, the
+    /// batch's copies one submission (copy_blobs: one interrupt a batch under WDDM, whatever the experts' ids)
+    void stage(size_t b) {
+        Batch& batch = batches[b];
         const int sl = (int) (b % SLOTS);
-        st_dst.clear();
-        st_src.clear();
-        st_bytes.clear();
+        to.clear();
+        from.clear();
+        bytes.clear();
         bool pinned = true, due = false;
-        for (size_t j = j0; j < j1;) {
+        for (size_t j = batch.j0; j < batch.j1;) {
             const int32_t e = experts[j];
-            if (held(e) >= 0 || (pre(e) >= 0 && !m.pre_due[(size_t) e])) {
+            if (held(e) >= 0 || (ahead(e) >= 0 && !m.pre_due[(size_t) e])) {
                 ++j;
                 continue;
             }
-            const uint8_t* b0 = m.src->blob(layer, e);
-            uint8_t* dst = (uint8_t*) P[0 * E + j];
-            size_t k = j + 1;              // the run: the next experts' blobs follow
-                                           // this one in the arena and in staging
-            if (pre(e) >= 0) due = true;   // keep_for_pass: into the area, alone
+            const uint8_t* const first = m.src->blob(layer, e);
+            uint8_t* const dst = (uint8_t*) P[0 * E + j];
+            size_t k = j + 1;                // the run: the next experts' blobs follow this one in the arena and in
+                                             // staging
+            if (ahead(e) >= 0) due = true;   // keep_for_pass: into the area, alone
             else if (m.src->pinned(layer, e) && stride == bb)
-                while (k < j1 && held(experts[k]) < 0 && pre(experts[k]) < 0 && m.src->pinned(layer, experts[k]) &&
-                       m.src->blob(layer, experts[k]) == b0 + (k - j) * bb &&
-                       (uint8_t*) P[0 * E + k] == dst + (k - j) * bb)
+                while (k < batch.j1 && held(experts[k]) < 0 && ahead(experts[k]) < 0 &&
+                       m.src->pinned(layer, experts[k]) && m.src->blob(layer, experts[k]) == first + (k - j) * bb &&
+                       blob(k) == dst + (k - j) * bb)
                     ++k;
             pinned = pinned && m.src->pinned(layer, e);
-            st_dst.push_back(dst);
-            st_src.push_back(b0);
-            st_bytes.push_back((k - j) * bb);
-            experts_streamed += (int64_t) (k - j);
+            to.push_back(dst);
+            from.push_back(first);
+            bytes.push_back((k - j) * bb);
+            runner.experts_streamed += (int64_t) (k - j);
             j = k;
         }
-        if (st_dst.empty()) return false;
+        if (to.empty()) return;
         if (m.live[sl]) cudaStreamWaitEvent(m.copy, m.used[sl], 0);   // its previous batch is read
-        (void) core::copy_runs(st_dst.data(), st_src.data(), st_bytes.data(), st_dst.size(), pinned, m.copy);
+        (void) core::copy_runs(to.data(), from.data(), bytes.data(), to.size(), pinned, m.copy);
         cudaEventRecord(m.copied[sl], m.copy);
         m.live[sl] = true;
-        if (due) {   // the experts this batch copied into the area: a piece of their own, for the second pass
-            cudaEventRecord(m.pre_ev[(size_t) m.pre_pieces], m.copy);
-            for (size_t j = j0; j < j1; ++j)
-                if (m.pre_due[(size_t) experts[j]]) {
-                    m.pre_grp[(size_t) experts[j]] = m.pre_pieces;
-                    m.pre_due[(size_t) experts[j]] = 0;
-                }
-            ++m.pre_pieces;
-        }
-        return true;
-    };
-    std::vector<char> has_stream(batches.size(), 0);
-    if (!batches.empty()) has_stream[0] = stage_batch(0);
-    auto** dp = (const uint16_t**) m.ptrs;   // device arrays by index
-    for (size_t b = 0; b < batches.size(); ++b) {
-        if (b > 0 && m.pace && !m.pace()) {
-            err = "prompt experts: " + err;
-            return false;
-        }   // set_pace
-        if (b + 1 < batches.size()) has_stream[b + 1] = stage_batch(b + 1);   // the next batch copies meanwhile
-        const auto [j0, j1] = batches[b];
-        const int n = (int) (j1 - j0);
-        const int sl = (int) (b % SLOTS);
-        if (has_stream[b]) cudaStreamWaitEvent(m.s, m.copied[sl], 0);
-        int32_t last_grp = -1;   // the batch's prefetched blobs have landed with their last group
-        for (size_t j = j0; j < j1; ++j)
-            if (held(experts[j]) < 0 && pre(experts[j]) >= 0)
-                last_grp = std::max(last_grp, m.pre_grp[(size_t) experts[j]]);
-        if (last_grp >= 0) cudaStreamWaitEvent(m.s, m.pre_ev[(size_t) last_grp], 0);
-        const int64_t r0 = off[j0], rows = off[j1] - r0;
-        const bool q = use_mmq && rows <= ROWS;   // an expert with more rows is multiplied in pieces, in FP16
-        // Hadamard-folded experts (hadamard.hpp): their inputs rotated, in the quantizers of the MMQ path, here in FP16
-        const float* sx = f.had_gu ? m.had_sx.as<float>() : nullptr;
-        const float* sh = f.had_d ? m.had_sh.as<float>() : nullptr;
-        const bool in_place = q && gu_tab;
-        bool d_place = in_place && d_tab;   // down too, where each cache slot has the room (a uniform one may not)
-        for (size_t j = j0; d_place && j < j1; ++j)
-            if (const int32_t slot = held(experts[j]); slot >= 0)
-                d_place = m.cache->slot_offset(slot + 1) - m.cache->slot_offset(slot) >= bb + over;
-        if (q) {
-            // the batch's GGUF blocks side by side in the dequantization buffers' place (MMQ reads the experts at
-            // one stride), a zeroed tail after them; one launch for the batch (G <= kGatherGroupMax).  Gate/up in
-            // place: down alone; both in place: none
-            const size_t half = in_place ? 0 : gub / 2;
-            if (!d_place && !mmq::gather_native_group((const uint8_t* const*) (P + 0 * E + j0), n, f.up_off, half,
-                                                      f.down_off, db, m.dq_gu, gub, m.dq_d, db, m.s))
-                for (size_t j = j0; j < j1; ++j) {
-                    const uint8_t* bl = (const uint8_t*) P[0 * E + j];
-                    mmq::gather_native(bl, bl + f.up_off, half, bl + f.down_off, db,
-                                       (uint8_t*) m.dq_gu + (j - j0) * gub, (uint8_t*) m.dq_d + (j - j0) * db, m.s);
-                }
-            if (!in_place) cudaMemsetAsync((uint8_t*) m.dq_gu + (size_t) n * gub, 0, kWeightPad, m.s);
-            if (!d_place) cudaMemsetAsync((uint8_t*) m.dq_d + (size_t) n * db, 0, kWeightPad, m.s);
-        } else
-            lamina::kernels::iq_dequant_experts_f16(f.gu_type, f.d_type, (const uint8_t* const*) (m.ptrs + 0 * E + j0),
-                                                    n, f.up_off, f.down_off, f.n_ff, f.n_embd, m.dq_gu, m.dq_d, m.s);
-        // the batch's staging slot and the copy-ahead area are free once their last reader is queued: the gather,
-        // the gate/up product, or with down read in place too that product
-        auto release = [&] {
-            if (has_stream[b]) cudaEventRecord(m.used[sl], m.s);
-            if (last_grp >= 0) {
-                cudaEventRecord(m.pre_used, m.s);
-                m.pre_live = true;
+        batch.staged = true;
+        if (!due) return;
+        // the experts this batch copied into the area: a piece of their own, for the second pass
+        cudaEventRecord(m.pre_ev[(size_t) m.pre_pieces], m.copy);
+        for (size_t j = batch.j0; j < batch.j1; ++j)
+            if (m.pre_due[(size_t) experts[j]]) {
+                m.pre_grp[(size_t) experts[j]] = m.pre_pieces;
+                m.pre_due[(size_t) experts[j]] = 0;
             }
-        };
-        if (!in_place) release();
-        if (t_begin == 0)   // counted once a layer
-            for (size_t j = j0; j < j1; ++j)
-                if (held(experts[j]) >= 0) ++experts_resident;
-        if (rows > ROWS) {   // one expert: its rows in pieces
-            for (int64_t p = 0; p < rows; p += ROWS) {
-                const int64_t nr = std::min<int64_t>(ROWS, rows - p);
-                gather_rows16(in, m.rows_src + r0 + p, m.xs, nr, N, m.s);
-                if (f.had_gu) lamina::kernels::hadamard_rows_f16(m.xs, nr, N, sx, m.s);
-                m.gemm.f16(m.xs, m.dq_gu, m.gu, nr, FF2, N);
-                swiglu_interleaved(m.gu, m.hh, nr, m.s, shape);
-                if (f.had_d) lamina::kernels::hadamard_rows_f16(m.hh, nr, FF, sh, m.s);
-                m.gemm.f16(m.hh, m.dq_d, m.d, nr, N, FF);
-                moe_scatter_add(out, m.d, m.w + r0 + p, m.rows_src + r0 + p, nr, m.s, shape);
-            }
-            continue;
-        }
-        if (q) {
-            // the rows as q8_1 for the gate/up product, from the input by row id
-            if (m.in_q8) mmq::gather_q8_rows(in, m.rows_src + r0, m.xq, N, rows, m.s);
-            else mmq::quantize_f16(in, m.rows_src + r0, m.xq, f.gu_type, N, N, rows, m.s, sx);
-            int64_t maxr = 0;
-            for (size_t j = j0; j < j1; ++j) maxr = std::max<int64_t>(maxr, off[j + 1] - off[j]);
-            mmq::Product p;
-            p.w = m.dq_gu;
-            p.type = f.gu_type;
-            p.w_rows = FF2;
-            p.w_cols = N;
-            p.expert_bytes = gub;
-            p.n = n;
-            p.xq = m.xq;
-            p.bounds = m.adds + bounds_at[b];
-            p.bounds_h = h_adds + bounds_at[b];
-            p.ids = m.ident;
-            p.ids_rows = IDENT_ROWS;
-            p.total_rows = rows;
-            p.max_rows = maxr;
-            p.dst = m.gu;
-            p.ld_dst = FF2;
-            if (in_place) p.tab = (const void* const*) (P + 0 * E + j0);
-            m.mmq_ctx->run(p, m.s);
-            const void* d_at[mmq::kGatherGroupMax];
-            if (d_place) {   // the bytes down reads past each matrix, after the gate/up product read them
-                uint8_t* after[mmq::kGatherGroupMax];
-                for (size_t j = j0; j < j1; ++j) {
-                    d_at[j - j0] = (const uint8_t*) P[0 * E + j] + f.down_off;
-                    after[j - j0] = (uint8_t*) P[0 * E + j] + bb;
-                }
-                mmq::zero_after(after, n, over, m.s);
-            } else if (in_place) {
-                release();
-            }
-            mmq::swiglu_quantize(m.gu, m.xq, f.d_type, rows, FF, false, m.s, sh);   // H's q8_1 rows
-            p.tab = d_place ? d_at : nullptr;
-            p.w = m.dq_d;
-            p.type = f.d_type;
-            p.w_rows = N;
-            p.w_cols = FF;
-            p.expert_bytes = db;
-            p.dst = m.d;
-            p.ld_dst = N;
-            m.mmq_ctx->run(p, m.s);
-            if (d_place) release();
-            const int32_t* a = m.adds + adds_at[b];
-            moe_gather_add(out, m.d, r0, m.w, a, a + ntok[b], a + 2 * ntok[b] + 1, ntok[b], m.s, shape);
-            continue;
-        }
-        gather_rows16(in, m.rows_src + r0, m.xs, rows, N, m.s);
-        if (f.had_gu) lamina::kernels::hadamard_rows_f16(m.xs, rows, N, sx, m.s);
-        m.gemm.f16_grouped(dp + 1 * E + j0, dp + 2 * E + j0, (float* const*) (m.ptrs + 3 * E + j0), rows_of.data() + j0,
-                           n, FF2, N);
-        swiglu_interleaved(m.gu, m.hh, rows, m.s, shape);
-        if (f.had_d) lamina::kernels::hadamard_rows_f16(m.hh, rows, FF, sh, m.s);
-        m.gemm.f16_grouped(dp + 4 * E + j0, dp + 5 * E + j0, (float* const*) (m.ptrs + 6 * E + j0), rows_of.data() + j0,
-                           n, N, FF);
-        const int32_t* a = m.adds + adds_at[b];
-        moe_gather_add(out, m.d, r0, m.w, a, a + ntok[b], a + 2 * ntok[b] + 1, ntok[b], m.s, shape);
+        ++m.pre_pieces;
     }
-    if (m.remote) {   // the sums as FP16 in the input's place (half the bytes over the first GPU's x4 link), in pieces
-        for (int64_t t0 = t_begin, k = t_begin / pc; t0 < t_end; t0 += pc, ++k) {
-            const int64_t n = std::min(pc, t_end - t0);
+
+    /// Batch b's work queued: its blobs' copies waited for, its products, its rows added
+    void run(size_t b) {
+        Batch& batch = batches[b];
+        if (batch.staged) cudaStreamWaitEvent(m.s, m.copied[b % SLOTS], 0);
+        for (size_t j = batch.j0; j < batch.j1; ++j)   // the blobs copied ahead have landed with their last piece
+            if (held(experts[j]) >= 0) runner.experts_resident += t_begin == 0;   // (counted once a layer)
+            else if (ahead(experts[j]) >= 0) batch.ahead = std::max(batch.ahead, m.pre_grp[(size_t) experts[j]]);
+        if (batch.ahead >= 0) cudaStreamWaitEvent(m.s, m.pre_ev[(size_t) batch.ahead], 0);
+        if (rows(batch) > ROWS) run_pieces(b);   // (one expert, multiplied in FP16)
+        else if (use_mmq) run_mmq(b);
+        else run_f16(b);
+    }
+    /// The batch's staging slot and the copy-ahead area are free once their last reader is queued
+    void release(size_t b) {
+        if (batches[b].staged) cudaEventRecord(m.used[b % SLOTS], m.s);
+        if (batches[b].ahead >= 0) {
+            cudaEventRecord(m.pre_used, m.s);
+            m.pre_live = true;
+        }
+    }
+    /// The batch's rows, times their weights, into their tokens' sums
+    void add_rows(const Batch& b) {
+        const int32_t* const a = m.adds + b.adds_at;
+        moe_gather_add(out, m.d, off[b.j0], m.w, a, a + b.n_tok, a + 2 * b.n_tok + 1, b.n_tok, m.s, shape);
+    }
+    /// The batch's blobs dequantized to FP16
+    void dequantize(size_t b) {
+        const size_t j0 = batches[b].j0;
+        lamina::kernels::iq_dequant_experts_f16(f.gu_type, f.d_type, (const uint8_t* const*) (m.ptrs + 0 * E + j0),
+                                                (int) (batches[b].j1 - j0), f.up_off, f.down_off, f.n_ff, f.n_embd,
+                                                m.dq_gu, m.dq_d, m.s);
+        release(b);
+    }
+
+    /// An expert of more than ROWS rows: in pieces
+    void run_pieces(size_t b) {
+        const auto [N, FF, FF2] = width;
+        dequantize(b);
+        const int64_t r1 = off[batches[b].j1];
+        for (int64_t r = off[batches[b].j0]; r < r1; r += ROWS) {
+            const int64_t n = std::min<int64_t>(ROWS, r1 - r);
+            gather_rows16(in, m.rows_src + r, m.xs, n, N, m.s);
+            if (f.had_gu) lamina::kernels::hadamard_rows_f16(m.xs, n, N, sx, m.s);
+            m.gemm.f16(m.xs, m.dq_gu, m.gu, n, FF2, N);
+            swiglu_interleaved(m.gu, m.hh, n, m.s, shape);
+            if (f.had_d) lamina::kernels::hadamard_rows_f16(m.hh, n, FF, sh, m.s);
+            m.gemm.f16(m.hh, m.dq_d, m.d, n, N, FF);
+            moe_scatter_add(out, m.d, m.w + r, m.rows_src + r, n, m.s, shape);
+        }
+    }
+    void run_f16(size_t b) {
+        const auto [N, FF, FF2] = width;
+        dequantize(b);
+        const size_t j0 = batches[b].j0;
+        const int n = (int) (batches[b].j1 - j0);
+        const int64_t nr = rows(batches[b]);
+        const auto in_at = [&](int array) { return (const uint16_t* const*) m.ptrs + array * E + j0; };
+        const auto out_at = [&](int array) { return (float* const*) (m.ptrs + array * E + j0); };
+        gather_rows16(in, m.rows_src + off[j0], m.xs, nr, N, m.s);
+        if (f.had_gu) lamina::kernels::hadamard_rows_f16(m.xs, nr, N, sx, m.s);
+        m.gemm.f16_grouped(in_at(1), in_at(2), out_at(3), rows_of.data() + j0, n, FF2, N);
+        swiglu_interleaved(m.gu, m.hh, nr, m.s, shape);
+        if (f.had_d) lamina::kernels::hadamard_rows_f16(m.hh, nr, FF, sh, m.s);
+        m.gemm.f16_grouped(in_at(4), in_at(5), out_at(6), rows_of.data() + j0, n, N, FF);
+        add_rows(batches[b]);
+    }
+    /// llama.cpp's MMQ on the GGUF blocks: gate/up, the SwiGLU into q8_1 rows, down
+    void run_mmq(size_t b) {
+        const auto [N, FF, FF2] = width;
+        const Batch& batch = batches[b];
+        const int n = (int) (batch.j1 - batch.j0);
+        const int64_t r0 = off[batch.j0], nr = rows(batch);
+        const bool gu_place = gu_tab, d_place = gu_tab && down_fits(batch);
+        gather_blocks(batch, gu_place, d_place);
+        if (!gu_place) release(b);
+        // the rows as q8_1 for the gate/up product, from the input by row id
+        if (m.in_q8) mmq::gather_q8_rows(in, m.rows_src + r0, m.xq, N, nr, m.s);
+        else mmq::quantize_f16(in, m.rows_src + r0, m.xq, f.gu_type, N, N, nr, m.s, sx);
+        mmq::Product p;
+        p.w = m.dq_gu;
+        p.type = f.gu_type;
+        p.w_rows = FF2;
+        p.w_cols = N;
+        p.expert_bytes = gub;
+        p.n = n;
+        p.xq = m.xq;
+        p.bounds = m.adds + batch.bounds_at;
+        p.bounds_h = h_adds + batch.bounds_at;
+        p.ids = m.ident;
+        p.ids_rows = IDENT_ROWS;
+        p.total_rows = nr;
+        p.max_rows =
+            *std::max_element(rows_of.begin() + (std::ptrdiff_t) batch.j0, rows_of.begin() + (std::ptrdiff_t) batch.j1);
+        p.dst = m.gu;
+        p.ld_dst = FF2;
+        if (gu_place) p.tab = (const void* const*) (P + 0 * E + batch.j0);
+        m.mmq_ctx->run(p, m.s);
+        const void* d_at[mmq::kGatherGroupMax];
+        if (d_place) {   // the bytes down reads past each matrix, after the gate/up product read them
+            uint8_t* after[mmq::kGatherGroupMax];
+            for (int i = 0; i < n; ++i) {
+                d_at[i] = blob(batch.j0 + i) + f.down_off;
+                after[i] = (uint8_t*) P[0 * E + batch.j0 + i] + bb;
+            }
+            mmq::zero_after(after, n, over, m.s);
+        } else if (gu_place) {
+            release(b);
+        }
+        mmq::swiglu_quantize(m.gu, m.xq, f.d_type, nr, FF, false, m.s, sh);   // H's q8_1 rows
+        p.tab = d_place ? d_at : nullptr;
+        p.w = m.dq_d;
+        p.type = f.d_type;
+        p.w_rows = N;
+        p.w_cols = FF;
+        p.expert_bytes = db;
+        p.dst = m.d;
+        p.ld_dst = N;
+        m.mmq_ctx->run(p, m.s);
+        if (d_place) release(b);
+        add_rows(batch);
+    }
+    /// Whether down too is read in place: each cache slot has the room after its blob (a uniform one may not)
+    bool down_fits(const Batch& b) const {
+        bool fits = d_tab;
+        for (size_t j = b.j0; fits && j < b.j1; ++j)
+            if (const int32_t slot = held(experts[j]); slot >= 0)
+                fits = m.cache->slot_offset(slot + 1) - m.cache->slot_offset(slot) >= bb + over;
+        return fits;
+    }
+    /// The batch's GGUF blocks that are not read in place, side by side in the dequantization buffers' place (MMQ reads
+    /// the experts at one stride), a zeroed tail after them; one launch for the batch (G <= kGatherGroupMax)
+    void gather_blocks(const Batch& b, bool gu_place, bool d_place) {
+        const int n = (int) (b.j1 - b.j0);
+        const size_t half = gu_place ? 0 : gub / 2;
+        if (!d_place && !mmq::gather_native_group((const uint8_t* const*) (P + 0 * E + b.j0), n, f.up_off, half,
+                                                  f.down_off, db, m.dq_gu, gub, m.dq_d, db, m.s))
+            for (int i = 0; i < n; ++i) {
+                const uint8_t* const bl = blob(b.j0 + i);
+                mmq::gather_native(bl, bl + f.up_off, half, bl + f.down_off, db, (uint8_t*) m.dq_gu + i * gub,
+                                   (uint8_t*) m.dq_d + i * db, m.s);
+            }
+        if (!gu_place) cudaMemsetAsync((uint8_t*) m.dq_gu + (size_t) n * gub, 0, kWeightPad, m.s);
+        if (!d_place) cudaMemsetAsync((uint8_t*) m.dq_d + (size_t) n * db, 0, kWeightPad, m.s);
+    }
+
+    /// Another GPU's: the sums as FP16 in the input's place (half the bytes over a slow link), in pieces to their
+    /// reader
+    bool send_sums(int64_t piece, std::string& err) {
+        const int64_t N = width.N;
+        for (int64_t t0 = t_begin, k = t_begin / piece; t0 < t_end; t0 += piece, ++k) {
+            const int64_t n = std::min(piece, t_end - t0);
             while ((size_t) k >= m.piece_ev.size())
                 if (!m.piece_ev.emplace_back().create(cudaEventDisableTiming)) {
                     m.piece_ev.pop_back();
@@ -938,7 +989,46 @@ bool ExpertRunner::run_layer(int64_t layer, int64_t T, int64_t t_begin, int64_t 
             cudaEventRecord(m.t1, m.s);
             m.timed = true;
         }
+        return true;
     }
+};
+
+bool ExpertRunner::run_layer(int64_t layer, int64_t T, int64_t t_begin, int64_t t_end, const ExpertPass& pass,
+                             int64_t piece, const uint16_t* input, float* sum, std::string& err) {
+    Impl& m = *impl_;
+    const size_t n_exp = pass.experts.size(), n_rows = pass.src.size();
+    const int64_t pc = piece > 0 ? piece : T;
+    if (T > m.T || pass.off.size() != n_exp + 1 || pass.w.size() != n_rows || (size_t) pass.off.back() != n_rows ||
+        n_rows > (size_t) T * K || n_exp > (size_t) m.n_expert || (!m.remote && (input == nullptr || sum == nullptr)) ||
+        t_begin < 0 || t_begin >= t_end || t_end > T || t_begin % pc != 0) {
+        err = "prompt experts: a layer's share is out of range";
+        return false;
+    }
+    OnDevice on(m.dev, m.remote);
+    const auto h0 = std::chrono::steady_clock::now();
+    if (t_begin == 0) {
+        if (m.timed && cudaEventQuery(m.t1) == cudaSuccess) {   // the previous layer (the main GPU waited for it)
+            float ms = 0;
+            cudaEventElapsedTime(&ms, m.t0, m.t1);
+            ms_gpu += ms;
+        }
+        m.timed = false;
+    }
+    LayerPass p(*this, layer, T, t_begin, t_end, pass, input, sum);
+    if (!p.place(err)) return false;
+    p.list_tokens();
+    p.upload();
+    const size_t nb = p.batches.size();
+    if (nb > 0) p.stage(0);
+    for (size_t b = 0; b < nb; ++b) {
+        if (b > 0 && m.pace && !m.pace()) {   // set_pace
+            err = "prompt experts: " + err;
+            return false;
+        }
+        if (b + 1 < nb) p.stage(b + 1);   // the next batch copies meanwhile
+        p.run(b);
+    }
+    if (m.remote && !p.send_sums(pc, err)) return false;
     ms_host += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - h0).count();
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {

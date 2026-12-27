@@ -36,7 +36,7 @@ std::string_view builtin_expert_profile(int64_t n_layers, int64_t n_expert);
 /// profile takes its place (read_expert_profile says so once).
 bool legacy_expert_profile_path(const std::string& path);
 
-/// **THE STATIC RESIDENCY PLAN, READ BACK FROM THE FILE `tools/make_profile.py` WROTE.**
+/// The static residency plan, read back from the file `tools/make_profile.py` wrote.
 ///
 /// `profile.bin` is `STRP`, then `version, n_layers, n_expert, slots, n_ranked`, then `n_ranked` `(layer,
 /// expert)` pairs ranked by descending routing frequency, then a `n_layers x n_expert` frequency table.
@@ -74,10 +74,8 @@ public:
     ExpertCache(const ExpertCache&) = delete;
     ExpertCache& operator=(const ExpertCache&) = delete;
 
-    /// Allocates `n_slots * blob_bytes` of DEVICE memory and a `n_layers * n_expert` residency table, and
-    /// **CHECKS THE ALLOCATION AGAINST WHAT THE CARD ACTUALLY HAS** rather than assuming the planner was right.
-    /// A cache that silently allocates less than it was asked for would report a hit rate for slots it does
-    /// not have, which is the shape of error this project keeps paying for.
+    /// Allocates `n_slots * blob_bytes` of device memory and a `n_layers * n_expert` residency table; refused where the
+    /// card has less free, however the slots were planned.
     /// `vmm`, for the elastic K/V (--kv-grow): the arena in a VMM range (vmm.hpp) instead of one cudaMalloc, so the K/V
     /// can take single chunks of it and give them back; one cudaMalloc where VMM is not available.  The arena is
     /// zeroed, and resident, when it returns (the device waited for).
@@ -132,9 +130,7 @@ public:
     bool fill_slots(const std::vector<SlotFill>& fills, void* stream, std::string& err);
 
     /// Reads `bytes` of `slot` (0: its room) back to the host and compares them to `host_blob`, byte for byte.
-    /// **THE ONLY THING THAT SAYS THE CACHE HOLDS THE EXPERT IT CLAIMS TO.**  A slot table that is right about
-    /// indices and wrong about bytes produces a plausible token, which is exactly the failure this project has paid
-    /// for most often.  False where `bytes` passes the slot's room.
+    /// Nothing else says that a slot holds the expert its table names.  False where `bytes` passes the slot's room.
     bool verify_slot(int32_t slot, const uint8_t* host_blob, std::string& err, int64_t bytes = 0);
     /// The bytes slot `slot` (a valid one) holds: a sized slot's stride less its guard, a uniform slot's blob
     int64_t slot_room(int32_t slot) const {

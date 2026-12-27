@@ -238,12 +238,7 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
 // The slot arena: `want` bytes (`what`: its slots, named in a refusal), in a VMM range with `vmm` where available,
 // zeroed and resident when it returns.
 bool ExpertCache::make_arena(uint64_t want, const std::string& what, bool vmm, std::string& err) {
-    // ---- **THE ALLOCATION IS CHECKED AGAINST THE CARD, NOT AGAINST THE REQUEST.**
-    //
-    // `cudaMalloc` failing is the easy case. The one that matters is a machine where the weights already own
-    // most of VRAM: the cache then takes what is left and `slots()` would report the number ASKED FOR while
-    // `device_slot()` walks off the end. So the free-VRAM figure is read and compared BEFORE the allocation,
-    // and the two numbers are named in the refusal.
+    // The free VRAM is compared before the allocation, so that a refusal names both numbers.
     size_t free_b = 0, total_b = 0;
     if (device_mem_info(&free_b, &total_b) == cudaSuccess) {   // (unified memory: what the OS can give back counts)
         if ((uint64_t) free_b < want) {

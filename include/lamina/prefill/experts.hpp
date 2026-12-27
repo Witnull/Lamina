@@ -168,6 +168,7 @@ public:
 
 private:
     struct Impl;
+    struct LayerPass;   ///< a run_layer call's steps
     std::unique_ptr<Impl> impl_;
 };
 

@@ -1,22 +1,15 @@
 // include/lamina/core/expert_source.hpp - the expert pool's adapter to the host loop.
 //
-// The verify window's ring hands the pool, per layer and token group, the NORMED activation rows `x_f`, each token's k
-// routed expert ids and their router weights, and takes `n_tok * k` rows of n_embd back.  This is the piece that turns
-// those into the pool's native runs.  Nothing here is clever, and that is the point: the pool, the kernel and the
-// window are each verified, so this file has exactly one job - get the CONTRACT between them right.
+// The verify window's ring hands the pool, per layer and token group, the normed activation rows `x_f`, each token's k
+// routed expert ids and their router weights, and takes `n_tok * k` rows of n_embd back.  This turns those into the
+// pool's native runs:
 //
-// THE CONTRACT, and each clause is a way to be wrong:
-//
-//   1. **`x_f` IS THE SAME PINNED BUFFER EVERY LAYER.**  Its ADDRESS never changes, so the `ActQ` cannot be
-//      cached by pointer - a cache keyed on `x_f` would quantize layer 0 and reuse it for every later layer, which
-//      is a finite, plausible, completely wrong token.  There is no cache here at all: the conversion is one pass
-//      over a row, and a correct answer is worth more than the microseconds.
-//   2. **THE POOL DOES NOT APPLY THE ROUTER WEIGHT.**  The combine (`native_moe_gather_combine`) sums
-//      `w[i] * parts[i]` on the device.  Applying it here as well would apply the weight twice, which is
-//      invisible in a single layer and compounds over the layers.
-//   3. **EACH LAYER'S BLOBS ARE ITS LAYOUT'S** (`ExpertLayout`, read from the pack): formats, widths and blob size,
-//      and a model whose expert tensors do not match them is REFUSED rather than mis-indexed - a blob read with
-//      another layer's sizes walks into the next expert's bytes without faulting.
+//   1. `x_f` is the same pinned buffer every layer: the quantized activations cannot be cached by its address.
+//   2. The pool does not apply the router weight: the combine (`native_moe_gather_combine`) does, on the device.
+//   3. Each layer's blobs are its layout's (`ExpertLayout`, read from the pack): formats, widths and blob size.  A
+//   model
+//      whose expert tensors do not match them is refused: a blob read with another layer's sizes walks into the next
+//      expert's bytes without faulting.
 #pragma once
 
 #include "lamina/artifact/ggml_type.hpp"
@@ -214,10 +207,8 @@ struct ExpertDispatch {
     /// where a source failure surfaces: the driver checks it after the window rather than the engine computing
     /// from a half-filled `out`.
     ///
-    /// **`failed` LATCHES AND `fail` IS ONLY THE MESSAGE.**  Clearing the message must not re-arm the adapter:
-    /// a window that failed at layer 5 has already fed the combine whatever `out` held, so every layer after it
-    /// is built on a hole - and resuming into a plausible-looking token is the exact outcome this whole
-    /// mechanism exists to prevent.  `failed` is what the short-circuit reads.
+    /// `failed` latches and is what the short-circuit reads; `fail` is only the message.  A window that failed at one
+    /// layer has fed the combine whatever `out` held, so every layer after it is wrong.
     bool failed = false;
     const char* fail = nullptr;
     int64_t fail_layer = -1;
@@ -236,7 +227,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
 void expert_prefetch_multi(ExpertDispatch& d, int64_t layer, const int32_t* ids, const float* w, int64_t n_tok,
                            int64_t k);
 
-// =================================== THE RESIDENT ARENA ====================================
+// =================================== the resident arena ====================================
 //
 // A mapping of the experts' file ran the pool at ~19 GB/s against 42.8 GB/s from resident memory: mapped,
 // file-backed pages are the ones the OS drops from the standby list when it wants memory, and the expert stream then

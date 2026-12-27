@@ -1,13 +1,13 @@
 // include/lamina/core/ram_experts.hpp - the MoE layers whose routed experts lie partly on their cards and partly in
 // pinned RAM (ExpertStore::split), on the paths of Gemma 4, NemoChonk and Qwen3.6.
 //
-// WHICH EXPERTS ARE ON THE CARD.  A text uses a layer's experts very unevenly: half of them take over nine tenths of
+// Which experts are on the card.  A text uses a layer's experts very unevenly: half of them take over nine tenths of
 // its picks.  So every layer of a card keeps the same number there and the picks of the text read so far decide which:
 // each pick is counted, the counts fade, and the most used experts in RAM change places with the least used
 // on the card where that pays: those a prompt chunk brings to the card anyway at once (promote), the others after the
 // prompt and every kMoveEvery tokens of an answer (move).
 //
-// WHO RUNS THE OTHERS.  In a decode or verify window the CPU pool does (RamRun::Cpu): the card publishes the layer's
+// Who runs the others.  In a decode or verify window the CPU pool does (RamRun::Cpu): the card publishes the layer's
 // picks and rows and goes on with its own experts, the host computes the rest from RAM and answers, and the card takes
 // its rows in (kernels/ram_experts.hpp's door).  Or the card does (RamRun::Card), the blobs copied across its link
 // first.  Auto takes the one that is faster for one expert, both timed at the start.
