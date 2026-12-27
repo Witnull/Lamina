@@ -166,7 +166,7 @@ struct Model : MessageTokens {   // (the message tokens: inkling2_marks.hpp)
     // second time (twin): the forward comes back to it there.
     int sat_dev = -1, sat_lo = 0, sat_hi = -1;
     int64_t sat_back = 0;
-    uint64_t sat_reserve = 0;   // (the loader's own split: the VRAM its card leaves free)
+    uint64_t sat_reserve = 0;   // the VRAM its card leaves free
     std::vector<Layer> twin;    // [n_layers]: a looped layer's weights on this card, where it runs some of its visits
     bool on_sat(int64_t l) const { return sat_dev >= 0 && l >= sat_lo && l <= sat_hi; }
     /// Visit v runs on the split's card
@@ -196,6 +196,12 @@ inline bool float_experts(const Model& m) {
     return std::any_of(m.layers.begin(), m.layers.end(), [](const Layer& L) { return L.gl.d_act == GgmlType::F32; });
 }
 
+/// A card the loader may split the model to, and the VRAM it is to leave free there
+struct SplitCard {
+    int dev = -1;
+    uint64_t reserve = 0;
+};
+
 /// What a start asks of the loader beside the file
 struct LoadOpts {
     int threads = 8;
@@ -211,13 +217,10 @@ struct LoadOpts {
     int sat_dev = -1, sat_lo = 0, sat_hi = -1;   // --layer-split: the layers [sat_lo, sat_hi] on card sat_dev
     int64_t sat_back = 0;                        // --layer-split-back: the loop's last
                                                  // applications on this card instead
-    int split_try = -1;                          // the card the looped layers go to where this
-                                                 // one would keep few of the experts, or -1
-    std::vector<int> split_cands;                // (or these in turn, the fastest link
-                                                 // first: the first that holds its share)
-    std::vector<uint64_t> split_reserves;        // each one's VRAM left free
+    std::vector<SplitCard> split_cands;          // without one: the cards the looped layers may go to where this one
+                                                 // would keep few of the experts, the first that holds its share
     bool more_cards = false;                     // cell cards past a split's
-    uint64_t sat_reserve = 700ull << 20;         // the VRAM a split's card leaves free
+    uint64_t sat_reserve = 0;                    // --layer-split's: the VRAM its card leaves free
 };
 
 // ------------------------------------------------------------------------------------------------ the drafter

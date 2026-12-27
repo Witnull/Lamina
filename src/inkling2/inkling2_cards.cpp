@@ -5,7 +5,8 @@
 
 namespace lamina::inkling2 {
 
-void Engine::cards_add(int dev, size_t at, uint64_t per_pos, int64_t& on_cards, uint64_t budget) {
+void Engine::cards_add(const CellCard& asked, uint64_t per_pos, int64_t& on_cards, uint64_t budget) {
+    const int dev = asked.dev;
     if (cudaSetDevice(dev) != cudaSuccess) {
         (void) cudaGetLastError();
         std::fprintf(stderr, "lamina: --cell-gpus: GPU %d cannot be used: left out\n", dev);
@@ -14,7 +15,7 @@ void Engine::cards_add(int dev, size_t at, uint64_t per_pos, int64_t& on_cards, 
     Card c;
     c.dev = dev;
     try {
-        if (!card_make(c, at, per_pos, budget)) return;
+        if (!card_make(c, asked, per_pos, budget)) return;
     } catch (...) {   // (a CUDA call's Fatal part-way: what the card holds so far, freed)
         card_free(c);
         throw;
@@ -23,16 +24,14 @@ void Engine::cards_add(int dev, size_t at, uint64_t per_pos, int64_t& on_cards, 
     cards.push_back(std::move(c));
 }
 
-bool Engine::card_make(Card& c, size_t at, uint64_t per_pos, uint64_t budget) {
+bool Engine::card_make(Card& c, const CellCard& asked, uint64_t per_pos, uint64_t budget) {
     const Geometry& g = m->g;
     const size_t D_ = (size_t) g.head_dim, rows = (size_t) kMaxT * (size_t) g.n_head;
     const int dev = c.dev;
     cudaDeviceProp prop{};
     if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess) c.name = prop.name;
     const bool own = budget > 0;
-    const uint64_t keep = own                                           ? 0
-                          : at < cell_keep.size() && cell_keep[at] >= 0 ? (uint64_t) cell_keep[at] << 20
-                                                                        : lamina::core::gpu_default_reserve(dev);
+    const uint64_t keep = own ? 0 : asked.keep ? *asked.keep : lamina::core::gpu_default_reserve(dev);
     CK(cudaDeviceGetAttribute(&c.sms, cudaDevAttrMultiProcessorCount, dev));
     CK(cudaDeviceGetAttribute(&c.arch, cudaDevAttrComputeCapabilityMajor, dev));
     c.seg_rows = seg_rows_of(c.sms, (int) g.n_head);   // (the segments a chunk of few rows scores its cells in)
@@ -59,13 +58,9 @@ bool Engine::card_make(Card& c, size_t at, uint64_t per_pos, uint64_t budget) {
     }
     CK(cudaStreamCreateWithFlags(&c.st, cudaStreamNonBlocking));
     CK(cudaEventCreateWithFlags(&c.ev, cudaEventDisableTiming));
-    if (!own && !cell_clocks.empty()) {
-        const std::string& spec = cell_clocks[std::min(at, cell_clocks.size() - 1)];
-        std::string why;
-        if (spec != "0" && !clocks.add(dev, spec, why))
-            std::fprintf(stderr, "lamina: --cell-gpu-clocks %s: %s: GPU %d keeps the driver's clocks\n", spec.c_str(),
-                         why.c_str(), dev);
-    }
+    if (std::string why; !asked.clocks.empty() && !clocks.add(dev, asked.clocks, why))
+        std::fprintf(stderr, "lamina: --cell-gpu-clocks %s: %s: GPU %d keeps the driver's clocks\n",
+                     asked.clocks.c_str(), why.c_str(), dev);
     if (!card_slots(c, std::min<int64_t>(c.cap, kCardSlots))) {   // (the first lot's ranges:
                                                                   // they grow with its units)
         std::fprintf(stderr, "lamina: --cell-gpus: GPU %d: the cells' address range could not be reserved\n", dev);

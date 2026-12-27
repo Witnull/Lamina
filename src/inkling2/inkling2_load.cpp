@@ -230,9 +230,8 @@ private:
     size_t overread(int type) const {
         if (!MMQ::built() || !MMQ::supported(type)) return 0;
         size_t over = MMQ::tab_overread(type, g.n_ff);
-        std::vector<int> devs = o.split_cands;
-        devs.push_back(o.sat_dev);
-        devs.push_back(o.split_try);
+        std::vector<int> devs{o.sat_dev};
+        for (const SplitCard& c : o.split_cands) devs.push_back(c.dev);
         for (const int dev : devs)
             if (dev >= 0) {
                 const OnDevice dv(dev);
@@ -285,6 +284,7 @@ private:
         m.sat_dev = o.sat_dev;
         m.sat_lo = o.sat_lo;
         m.sat_hi = o.sat_hi;
+        m.sat_reserve = o.sat_reserve;
         return true;
     }
 
@@ -374,21 +374,18 @@ private:
         const bool may = g.n_pass > 1 && g.loop_start >= 1 && g.loop_end <= g.n_layers - 1 && o.expert_vram == 0;
         const double share = fit.experts_share(free, cells);
         if (!may || share >= kFewExperts) return false;
-        std::vector<int> cards = o.split_cands;
-        if (cards.empty() && o.split_try >= 0) cards.push_back(o.split_try);
-        for (size_t i = 0; i < cards.size(); ++i) {
-            m.sat_dev = cards[i];
+        for (const SplitCard& c : o.split_cands) {
+            m.sat_dev = c.dev;
             m.sat_lo = (int) g.loop_start;
             m.sat_hi = (int) g.loop_end - 1;
             size_split();
-            fit.sat_reserve = i < o.split_reserves.size() ? o.split_reserves[i] : o.sat_reserve;
+            fit.sat_reserve = m.sat_reserve = c.reserve;
             if (!pair_holds(free)) continue;
             std::fprintf(stderr,
                          "lamina: this GPU would keep %.0f%% of the experts beside the cells of %lld tokens: the "
                          "looped layers run on GPU %d instead (a card's layers=A-B sets a split, --layer-split 0 keeps "
                          "the experts in RAM)\n",
                          100.0 * share, (long long) cells, m.sat_dev);
-            m.sat_reserve = fit.sat_reserve;
             return true;
         }
         m.sat_dev = -1;

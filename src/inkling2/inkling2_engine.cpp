@@ -349,7 +349,7 @@ void Engine::chunk_set(int rows) {
             const OnDevice dv(sat->dev);
             size_t fs = 0, ts = 0;
             CK(lamina::core::device_mem_info(&fs, &ts));
-            room = fs >= sat_keep + chunk_bytes(rows) + (256ull << 20);
+            room = fs >= m->sat_reserve + chunk_bytes(rows) + (256ull << 20);
         }
         if (room || !(image_give() || lot_give() || parked_room() || (cards.empty() && parked_room(true)))) break;
     }
@@ -418,7 +418,7 @@ void Engine::chunk_fit(int64_t left, bool whole) {
             size_t fs = 0, ts = 0;
             CK(lamina::core::device_mem_info(&fs, &ts));
             if ((int64_t) fs + (int64_t) room_bytes(true) <
-                need + (int64_t) sat_keep + (more > 0 ? more + (256ll << 20) : more))
+                need + (int64_t) m->sat_reserve + (more > 0 ? more + (256ll << 20) : more))
                 return false;
         }
         const int64_t here = (int64_t) chunk_bytes_here(rows) - (int64_t) chunk_bytes_here(chunk_cap);
@@ -804,7 +804,7 @@ PrefillBudget Engine::chunk_budget() {
     b.per_pos = b.per_all - b.per_sat;
     b.beside = states + kChunkFixed + kLater;
     b.reserve = reserve;
-    b.sat_keep = sat_keep;
+    b.sat_keep = m->sat_reserve;
     b.extra_main = (uint64_t) scratch_most();
     b.split = sat != nullptr;
     b.trained_ctx = (uint64_t) m->trained_ctx;
@@ -856,7 +856,7 @@ void Engine::make_chunks(int64_t max_ctx) {
         std::fprintf(stderr, "lamina: prompts go through the decode's forwards, %d rows at a time: %s\n", kMaxT,
                      why.c_str());
         prefill = 0;
-    } else if (cell_devs.empty()) {
+    } else if (cell_cards.empty()) {
         fit_prefill(max_ctx);
     }
     if (prefill > 0) {
@@ -1059,7 +1059,7 @@ int64_t Engine::size_context(int64_t max_ctx, bool grow_cells) {
         size_t ts = 0;
         CK(lamina::core::device_mem_info(&sat_free, &ts));
         sat_free -= std::min<size_t>(sat_free, (size_t) states);
-        fits = std::min(fits, held_by(sat_free, sat_keep, per_sat) / kGrow * kGrow);
+        fits = std::min(fits, held_by(sat_free, m->sat_reserve, per_sat) / kGrow * kGrow);
     }
     grow = grow_cells && lamina::core::vmm_available();
     full_of.assign(visits.size(), -1);
@@ -1071,10 +1071,10 @@ int64_t Engine::size_context(int64_t max_ctx, bool grow_cells) {
         unit = (int64_t) (std::lcm<uint64_t>(G, cell_bytes) / cell_bytes);
         unit = (kGrow + unit - 1) / unit * unit;
     }
-    if (!cell_devs.empty() && !grow) {
+    if (!cell_cards.empty() && !grow) {
         std::fprintf(stderr, "lamina: --cell-gpus left out: cells move between cards only where they are mapped as the "
                              "context grows (--kv-grow, CUDA virtual memory)\n");
-        cell_devs.clear();
+        cell_cards.clear();
     }
     int64_t on_cards = 0;
     if (sat && grow && fits >= 3 * unit) {
@@ -1090,20 +1090,20 @@ int64_t Engine::size_context(int64_t max_ctx, bool grow_cells) {
             most_here = std::max(most_here, chunk_bytes_here(r));
         const uint64_t own_here =
             (uint64_t) fits * per_pos + reserve + (most_here - chunk_bytes_here(prefill)) + spare_mib;
-        const uint64_t own_there = (uint64_t) fits * per_sat + sat_keep + growth + spare_mib;
+        const uint64_t own_there = (uint64_t) fits * per_sat + m->sat_reserve + growth + spare_mib;
         const uint64_t more_here = fr > own_here ? fr - own_here : 0,
                        more_there = sat_free > own_there ? sat_free - own_there : 0;
         if (std::max(more_here, more_there) >= (uint64_t) (4 * unit) * per_all)
-            cards_add(more_here >= more_there ? main_dev : sat->dev, SIZE_MAX, per_all, on_cards,
+            cards_add({more_here >= more_there ? main_dev : sat->dev, {}, {}}, per_all, on_cards,
                       std::max(more_here, more_there));
         CK(cudaSetDevice(main_dev));
     }
     if (main_limit > 0) fits = std::min(fits, std::max(3 * unit, main_limit / unit * unit));
-    if (!cell_devs.empty() && fits < 3 * unit)
+    if (!cell_cards.empty() && fits < 3 * unit)
         std::fprintf(stderr, "lamina: the cell cards are left out: this GPU keeps under %lld cells itself\n",
                      (long long) (3 * unit));
     else
-        for (size_t i = 0; i < cell_devs.size(); ++i) cards_add(cell_devs[i], i, per_all, on_cards);
+        for (const CellCard& c : cell_cards) cards_add(c, per_all, on_cards);
     // the cell cards' pairs with the cards whose cells they score (core::PeerLinks): with each one's peer access
     // every cell card reaches, a decode forward's rows cross by peer copies (LAMINA_P2P_INK_CELLS=0, an A/B: through
     // pinned memory)
@@ -1328,7 +1328,7 @@ bool Engine::ensure(int64_t n) {
             const OnDevice dv(sat->dev);
             size_t fs = 0, ts = 0;
             CK(lamina::core::device_mem_info(&fs, &ts));
-            room_sat = (uint64_t) (holes(c_lo, chunks(target), true) * ranges_sat) * G + sat_keep <= fs;
+            room_sat = (uint64_t) (holes(c_lo, chunks(target), true) * ranges_sat) * G + m->sat_reserve <= fs;
         }
         if (room && room_sat && (main_limit <= 0 || target - lo <= std::max(3 * unit, main_limit))) break;
         // (the lots' images go first, then a grown chunk's buffers, a lot no conversation is in, the newest cells

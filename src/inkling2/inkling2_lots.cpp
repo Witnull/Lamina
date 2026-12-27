@@ -20,7 +20,7 @@ void Engine::image_keep(int l, const uint8_t* host) {
         const OnDevice dv(dev);
         size_t fr = 0, tot = 0;
         if (lamina::core::device_mem_info(&fr, &tot) != cudaSuccess) return false;
-        return fr > bytes + (dev == main_dev || dev < 0 ? reserve : sat_keep) + (256ull << 20);
+        return fr > bytes + (dev == main_dev || dev < 0 ? reserve : m->sat_reserve) + (256ull << 20);
     };
     auto none = [&](const char* why) {
         if (stage_log) std::fprintf(stderr, "lamina: parked: no state image for lot %d (%s)\n", l, why);
@@ -642,7 +642,7 @@ bool Engine::cells_map(int64_t a, int64_t b) {
             const OnDevice dv(sat->dev);
             size_t fs = 0, ts = 0;
             CK(lamina::core::device_mem_info(&fs, &ts));
-            room = (uint64_t) (hs * ranges_sat) * G + sat_keep <= fs;
+            room = (uint64_t) (hs * ranges_sat) * G + m->sat_reserve <= fs;
         }
         if (room) break;
         // (as ensure's: the lots' images, a grown chunk's buffers, an idle lot, the parked conversations' cells;

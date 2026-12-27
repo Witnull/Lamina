@@ -17,32 +17,6 @@ using lamina::program::serve_print;
 
 namespace lamina::inkling2 {
 
-/// A comma list's entries (an empty list: none)
-std::vector<std::string> split_list(const std::string& list) {
-    std::vector<std::string> v;
-    if (list.empty()) return v;
-    size_t a = 0;
-    for (;;) {
-        const size_t c = list.find(',', a);
-        v.push_back(list.substr(a, c == std::string::npos ? std::string::npos : c - a));
-        if (c == std::string::npos) break;
-        a = c + 1;
-    }
-    return v;
-}
-/// Entry `at` of a comma list, taken out of it ("" where the list is shorter)
-std::string list_take(std::string& list, size_t at) {
-    std::vector<std::string> v = split_list(list);
-    std::string its;
-    if (at < v.size()) {
-        its = v[at];
-        v.erase(v.begin() + (std::ptrdiff_t) at);
-    }
-    list.clear();
-    for (size_t i = 0; i < v.size(); ++i) list += (i ? "," : "") + v[i];
-    return its;
-}
-
 using lamina::program::argmax_row;
 
 // ------------------------------------------------------------------------------------------------ drafts
@@ -984,9 +958,10 @@ struct Args {
     bool serve = false, file_cache = true, kv_grow = true, graphs = true;
     int prefill = 1024, prefill_max = -1, park_vram = -1;
     std::optional<uint64_t> reserve;
-    std::string cell_gpus, cell_clocks, cell_keep, layer_split, split_clocks, main_clocks;
+    std::vector<CellCard> cells;
+    std::string layer_split, split_clocks, main_clocks;
     int expert_gpu = -1;
-    int64_t split_keep = -1;
+    std::optional<uint64_t> split_keep;
     double clocks_hold = 1.0;
     int warm_ms = lamina::core::WarmUp::kDefaultMs;   // --warm-ms: a layer split's cards after a pause (0: none)
     int64_t main_cells = 0, cell_spread = 0;
@@ -1006,6 +981,9 @@ struct Args {
 
 /// The command line into `o`: 0, else the exit code with the reason on stderr
 int parse_args(int argc, char** argv, Args& o) {
+    std::vector<int> cell_gpus;   // (a card's place in the three lists is one)
+    std::vector<std::optional<uint64_t>> cell_keep;
+    std::vector<std::string> cell_clocks;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&] { return lamina::program::flag_value(argc, argv, i); };
@@ -1029,7 +1007,9 @@ int parse_args(int argc, char** argv, Args& o) {
         else if (a == "--no-file-cache") o.file_cache = false;   // the model file read past the OS file cache
         else if (a == "--load-threads") o.threads = std::max(1, std::atoi(next()));
         else if (a == "--vram-reserve-mib") o.reserve = (uint64_t) std::max(0, std::atoi(next())) << 20;
-        else if (a == "--cell-gpus") o.cell_gpus = next();   // cards for the full visits' cells (CUDA ordinals)
+        else if (a == "--cell-gpus")
+            cell_gpus = lamina::program::number_list_flag(a, next());   // cards for the full visits' cells (CUDA
+                                                                        // ordinals)
         else if (a == "--expert-gpu")
             o.expert_gpu = std::atoi(next());                    // a card for the RAM experts' entries (a CUDA ordinal)
         else if (a == "--layer-split") o.layer_split = next();   // DEV:A-B: the layers A .. B on card DEV
@@ -1038,10 +1018,12 @@ int parse_args(int argc, char** argv, Args& o) {
         else if (a == "--layer-split-clocks")
             o.split_clocks = next();   // that card's clocks locked while a request runs
         else if (a == "--layer-split-reserve-mib")
-            o.split_keep = std::max(0, std::atoi(next()));           // the VRAM it leaves free
+            o.split_keep = (uint64_t) std::max(0, std::atoi(next())) << 20;   // the VRAM it leaves free
         else if (a == "--main-gpu-clocks") o.main_clocks = next();   // this card's clocks locked while a request runs
-        else if (a == "--cell-gpu-clocks") o.cell_clocks = next();   // their clocks locked while a request runs
-        else if (a == "--cell-gpu-reserve-mib") o.cell_keep = next();   // the VRAM each leaves free ("-": by its use)
+        else if (a == "--cell-gpu-clocks")
+            cell_clocks = lamina::program::clocks_list(next());   // their clocks locked while a request runs
+        else if (a == "--cell-gpu-reserve-mib")
+            cell_keep = lamina::program::mib_list_flag(a, next());   // the VRAM each leaves free ("-": by its use)
         else if (a == "--warm-ms") o.warm_ms = std::max(0, std::atoi(next()));
         else if (a == "--clocks-hold") {   // a time with its unit (1s, 500ms)
             std::string e;
@@ -1096,6 +1078,11 @@ int parse_args(int argc, char** argv, Args& o) {
             return 2;
         }
     }
+    for (size_t i = 0; i < cell_gpus.size(); ++i) {   // (the last clocks: every card's after it)
+        const std::optional<uint64_t> keep = i < cell_keep.size() ? cell_keep[i] : std::nullopt;
+        o.cells.push_back(
+            {cell_gpus[i], keep, cell_clocks.empty() ? "" : cell_clocks[std::min(i, cell_clocks.size() - 1)]});
+    }
     if (o.model.empty()) {
         std::fprintf(stderr, "lamina: --native MODEL is required\n");
         return 2;
@@ -1125,17 +1112,16 @@ int parse_args(int argc, char** argv, Args& o) {
     return 0;
 }
 
-/// What the load leaves the engine's setup: the loader's options (the split card's reserve among them), the VRAM
-/// this card keeps free for the image encoder's loan, the drafter's reach
+/// What the load leaves the engine's setup: the loader's options, the VRAM this card keeps free for the image encoder's
+/// loan, the drafter's reach
 struct Loaded {
     LoadOpts lo;
     uint64_t loan = 0;
     int64_t reach = 0;
 };
 
-/// The cards' checks, the model's load over them (the cell cards a split may take one of) and the drafter's, where
-/// this card has room for it: 0, else the exit code with the reason on stderr
-int load_all(Args& o, Model& m, Spark& spark, Loaded& ld) {
+/// The cards the command line names are this PC's: 0, else 2 with the reason on stderr
+int check_cards(const Args& o) {
     int n_dev = 0;
     if (cudaGetDeviceCount(&n_dev) != cudaSuccess) n_dev = 0;
     if (o.split_dev >= n_dev) {
@@ -1148,150 +1134,150 @@ int load_all(Args& o, Model& m, Spark& spark, Loaded& ld) {
         std::fprintf(stderr, "lamina: --expert-gpu takes a card's CUDA ordinal (this PC has %d)\n", n_dev);
         return 2;
     }
-    int main_dev = 0;
-    CK(cudaGetDevice(&main_dev));
-    CK(cudaSetDevice(main_dev));   // (chosen: OnDevice's scopes go back to it, not to none)
-    if (!o.reserve)
-        o.reserve = lamina::core::gpu_default_reserve(main_dev);   // (a card the desktop draws on keeps more free)
-    std::string err;
-    ld.lo.threads = o.threads;
-    ld.lo.file_cache = o.file_cache;
-    // (what the server's image encoder will borrow on this card for a picture: experts in RAM give way to it; a card
-    // that holds every expert keeps it free of cells)
-    for (;;) {   // (a card that runs the model's layers - this one, the split's - is no cell card of theirs)
-        const std::vector<int32_t> ids = lamina::program::parse_ids(o.cell_gpus.c_str());
-        const auto it =
-            std::find_if(ids.begin(), ids.end(), [&](int32_t d) { return d == main_dev || d == o.split_dev; });
-        if (it == ids.end()) break;
-        std::fprintf(stderr, "lamina: --cell-gpus: GPU %d runs the model's layers: left out\n", (int) *it);
-        const size_t at = (size_t) (it - ids.begin());
-        list_take(o.cell_gpus, at);
-        list_take(o.cell_keep, at);
-        if (o.cell_clocks.find(',') != std::string::npos) list_take(o.cell_clocks, at);   // (one spec: every card's)
-    }
+    return 0;
+}
+
+/// A card that runs the model's layers - this one, the split's - takes no cells of theirs and no RAM experts' entries
+void drop_layer_cards(Args& o, int main_dev) {
+    std::erase_if(o.cells, [&](const CellCard& c) {
+        const bool runs = c.dev == main_dev || c.dev == o.split_dev;
+        if (runs) std::fprintf(stderr, "lamina: --cell-gpus: GPU %d runs the model's layers: left out\n", c.dev);
+        return runs;
+    });
     if (o.expert_gpu == main_dev) {
         std::fprintf(stderr, "lamina: --expert-gpu %d is the card that runs the model: left out\n", o.expert_gpu);
         o.expert_gpu = -1;
     }
+}
+
+/// The cell cards the loader may give the looped layers, in turn: the fastest link first (the split's crossings are
+/// its), each with the VRAM it would leave free
+std::vector<SplitCard> split_cards(const Args& o, int main_dev) {
+    std::vector<size_t> order(o.cells.size());
+    std::iota(order.begin(), order.end(), (size_t) 0);
+    if (order.size() > 1) {
+        std::vector<int> devs;
+        for (const CellCard& c : o.cells) devs.push_back(c.dev);
+        const std::vector<lamina::core::GpuProbe> pr = lamina::core::probe_gpus(devs, main_dev);
+        std::stable_sort(order.begin(), order.end(),
+                         [&](size_t a, size_t b) { return pr[a].h2d_gbps > pr[b].h2d_gbps; });
+        std::string said;
+        for (const size_t i : order)
+            said += (said.empty() ? " GPU " : ", GPU ") + std::to_string(devs[i]) + " " +
+                    std::to_string((int) (pr[i].h2d_gbps + 0.5)) + " GB/s";
+        std::fprintf(stderr, "lamina: a split's card by the links:%s\n", said.c_str());
+    }
+    std::vector<SplitCard> out;
+    for (const size_t i : order) {
+        const CellCard& c = o.cells[i];
+        out.push_back({c.dev, o.split_keep ? *o.split_keep
+                              : c.keep     ? *c.keep
+                                           : lamina::core::gpu_default_reserve(c.dev)});
+    }
+    return out;
+}
+
+LoadOpts load_options(const Args& o, int main_dev, uint64_t loan) {
+    LoadOpts lo;
+    lo.threads = o.threads;
+    lo.file_cache = o.file_cache;
+    lo.reserve = (size_t) (*o.reserve + loan);
+    lo.expert_vram = o.expert_vram;
+    lo.profile = o.expert_profile;
+    lo.max_ctx = o.max_ctx;
+    lo.q8 = o.kv == "q8_0";
+    lo.cache = o.serve && o.copt.chain > 0;
+    lo.sessions = o.serve ? o.sessions : 1;
+    lo.prefill = o.prefill;
+    lo.ram_reserve = (uint64_t) o.copt.ram_reserve_mib << 20;
+    lo.cell_cards = !o.cells.empty();
+    lo.sat_back = o.split_back;
+    if (o.split_dev >= 0) {
+        lo.sat_dev = o.split_dev;
+        lo.sat_lo = o.split_a;
+        lo.sat_hi = o.split_b;
+        lo.sat_reserve = o.split_keep ? *o.split_keep : lamina::core::gpu_default_reserve(o.split_dev);
+        lo.more_cards = !o.cells.empty();
+    } else if (o.layer_split.empty()) {
+        lo.split_cands = split_cards(o, main_dev);
+        lo.more_cards = o.cells.size() > 1;
+    }
+    return lo;
+}
+
+/// The peer copies of this card with the split's and the cell cards, checked before the model fills them (a process of
+/// its own)
+void check_peers(const Args& o, int main_dev) {
+    std::vector<int> devs{main_dev};
+    const auto add = [&](int dev) {
+        if (dev >= 0 && std::find(devs.begin(), devs.end(), dev) == devs.end()) devs.push_back(dev);
+    };
+    add(o.split_dev);
+    for (const CellCard& c : o.cells) add(c.dev);
+    if (devs.size() > 1) lamina::core::PeerLinks::get().check(devs);
+}
+
+/// Whether this card has room for the drafter, VRAM the cells do not get: where it alone holds the context and would
+/// hold under the floor beside it, the drafter is left out (said)
+bool drafter_fits(const Args& o, const Model& m, const Loaded& ld) {
+    if (!o.cells.empty()) return true;
+    std::error_code ec;
+    const uint64_t file = (uint64_t) std::filesystem::file_size(
+        std::filesystem::path(std::u8string(o.dspark.begin(), o.dspark.end())), ec);
+    if (ec) return true;                            // (load_spark says what is wrong with it)
+    constexpr uint64_t kHeadBytes = 160ull << 20;   // its head's tables and buffers
+    const Geometry& g = m.g;
+    const int64_t cells = o.max_ctx > 0 ? std::min<int64_t>(o.max_ctx, kContextFloor) : kContextFloor;
+    const uint64_t its =
+        lamina::inkling2::drafter_weights_bytes(o.dspark, file) + kHeadBytes +
+        (uint64_t) ld.lo.sessions * lamina::inkling2::drafter_file_rings_bytes(o.dspark, ld.reach, ld.lo.q8);
+    const uint64_t rest = (uint64_t) cells * (uint64_t) g.n_full_visits() * 2 * (uint64_t) g.cell_bytes(ld.lo.q8) +
+                          beside_bytes(g, ld.lo.q8, ld.lo.sessions, ld.lo.cache, o.prefill > 0);
+    size_t fr = 0, tot = 0;
+    CK(lamina::core::device_mem_info(&fr, &tot));
+    if (its + rest + *o.reserve <= fr) return true;
+    std::fprintf(stderr,
+                 "lamina: the drafter is left out: beside it this GPU's VRAM would hold a context under %lld tokens\n",
+                 (long long) cells);
+    return false;
+}
+
+/// The cards' checks, the model's load over them (the cell cards a split may take one of) and the drafter's, where
+/// this card has room for it: 0, else the exit code with the reason on stderr
+int load_all(Args& o, Model& m, Spark& spark, Loaded& ld) {
+    if (const int rc = check_cards(o); rc != 0) return rc;
+    int main_dev = 0;
+    CK(cudaGetDevice(&main_dev));
+    CK(cudaSetDevice(main_dev));   // (chosen: OnDevice's scopes go back to it, not to none)
+    drop_layer_cards(o, main_dev);
+    if (!o.reserve)
+        o.reserve = lamina::core::gpu_default_reserve(main_dev);   // (a card the desktop draws on keeps more free)
+    // (what the server's image encoder will borrow on this card for a picture: experts in RAM give way to it; a card
+    // that holds every expert keeps it free of cells)
     ld.loan = lamina::core::gpu_loan_asked(main_dev);   // (lent in whole chunks)
     if (const uint64_t G = lamina::core::vmm_granularity(); G > 0) ld.loan = (ld.loan + G - 1) / G * G;
-    ld.lo.reserve = (size_t) (*o.reserve + ld.loan);
-    ld.lo.expert_vram = o.expert_vram;
-    ld.lo.profile = o.expert_profile;
-    ld.lo.max_ctx = o.max_ctx;
-    ld.lo.q8 = o.kv == "q8_0";
-    ld.lo.cache = o.serve && o.copt.chain > 0;
-    ld.lo.sessions = o.serve ? o.sessions : 1;
-    ld.lo.cell_cards = !o.cell_gpus.empty();
-    ld.lo.sat_back = o.split_back;
-    if (o.layer_split.empty() && !o.cell_gpus.empty()) {
-        // the next card: the loader's own split, where it comes to one (the card's clocks= and reserve= are then its)
-        const std::vector<int32_t> ids = lamina::program::parse_ids(o.cell_gpus.c_str());
-        if (!ids.empty()) ld.lo.split_try = ids.front();
-        ld.lo.more_cards = ids.size() > 1;
-        if (ids.size() > 1) {   // (the candidates in turn, the fastest link first: the split's crossings are its)
-            const std::vector<int> devs(ids.begin(), ids.end());
-            const std::vector<lamina::core::GpuProbe> pr = lamina::core::probe_gpus(devs, main_dev);
-            std::vector<size_t> order(ids.size());
-            for (size_t i = 0; i < order.size(); ++i) order[i] = i;
-            std::stable_sort(order.begin(), order.end(),
-                             [&](size_t a, size_t b) { return pr[a].h2d_gbps > pr[b].h2d_gbps; });
-            const std::vector<std::string> keeps = split_list(o.cell_keep);
-            for (const size_t i : order) {
-                ld.lo.split_cands.push_back(ids[i]);
-                const bool set = i < keeps.size() && !keeps[i].empty() && std::isdigit((unsigned char) keeps[i][0]);
-                ld.lo.split_reserves.push_back(o.split_keep >= 0 ? (uint64_t) o.split_keep << 20
-                                               : set             ? (uint64_t) std::atoll(keeps[i].c_str()) << 20
-                                                                 : lamina::core::gpu_default_reserve(ids[i]));
-            }
-            std::string said;
-            for (const size_t i : order)
-                said +=
-                    " GPU " + std::to_string(ids[i]) + " " + std::to_string((int) (pr[i].h2d_gbps + 0.5)) + " GB/s,";
-            said.pop_back();
-            std::fprintf(stderr, "lamina: a split's card by the links:%s\n", said.c_str());
-        }
-        if (o.split_keep < 0 && !o.cell_keep.empty() && std::isdigit((unsigned char) o.cell_keep[0]))
-            o.split_keep = std::atoi(o.cell_keep.c_str());
-    }
-    if (o.split_dev >= 0) {
-        ld.lo.sat_dev = o.split_dev;
-        ld.lo.sat_lo = o.split_a;
-        ld.lo.sat_hi = o.split_b;
-        ld.lo.more_cards = !o.cell_gpus.empty();
-    }
-    if (const int card = ld.lo.sat_dev >= 0 ? ld.lo.sat_dev : ld.lo.split_try; card >= 0)
-        ld.lo.sat_reserve = o.split_keep >= 0 ? (uint64_t) o.split_keep << 20 : lamina::core::gpu_default_reserve(card);
-    ld.lo.prefill = o.prefill;
-    ld.lo.ram_reserve = (uint64_t) o.copt.ram_reserve_mib << 20;
-    const bool own_split = ld.lo.sat_dev < 0;
-    // the split's card's and the cell cards' peer copies with this one, checked before the model fills them (a
-    // process of its own)
-    {
-        std::vector<int> devs{main_dev};
-        if (const int card = ld.lo.sat_dev >= 0 ? ld.lo.sat_dev : ld.lo.split_try; card >= 0 && card != main_dev)
-            devs.push_back(card);
-        for (const int32_t d : lamina::program::parse_ids(o.cell_gpus.c_str()))
-            if (d >= 0 && std::find(devs.begin(), devs.end(), (int) d) == devs.end()) devs.push_back((int) d);
-        if (devs.size() > 1) lamina::core::PeerLinks::get().check(devs);
-    }
+    ld.lo = load_options(o, main_dev, ld.loan);
+    check_peers(o, main_dev);
+    std::string err;
     if (!load(o.model, m, ld.lo, err)) {
         std::fprintf(stderr, "lamina: %s\n", err.c_str());
         return 1;
     }
-    if (own_split && m.sat_dev >= 0) {
-        // the loader's own split: that cell card runs layers (its clocks= and reserve= the split's), the others hold
-        // cells as before
-        const std::vector<int32_t> ids = lamina::program::parse_ids(o.cell_gpus.c_str());
-        const size_t at = (size_t) (std::find(ids.begin(), ids.end(), m.sat_dev) - ids.begin());
-        list_take(o.cell_gpus, at);
-        list_take(o.cell_keep, at);
-        if (o.cell_clocks.find(',') == std::string::npos) {   // (one lock for every card)
-            if (o.split_clocks.empty()) o.split_clocks = o.cell_clocks;
-        } else if (const std::string its = list_take(o.cell_clocks, at); o.split_clocks.empty()) {
-            o.split_clocks = its;
-        }
-        if (m.sat_reserve > 0) ld.lo.sat_reserve = m.sat_reserve;
+    // (the loader's own split: that cell card runs layers, by its clocks=, and the others hold cells as before)
+    if (const auto it =
+            std::find_if(o.cells.begin(), o.cells.end(), [&](const CellCard& c) { return c.dev == m.sat_dev; });
+        it != o.cells.end()) {
+        if (o.split_clocks.empty()) o.split_clocks = it->clocks;
+        o.cells.erase(it);
     }
     ld.reach = lamina::inkling2::drafter_reach(o.dspark_reach, m.in_ram, o.max_ctx, ld.lo.sessions);
-    if (!o.dspark.empty() && o.drafts != 0) {
-        // The drafter is VRAM the cells do not get (its file, its rings at that reach, ~0.16 GiB of its head's tables
-        // and buffers): where this card alone holds the context and would hold under the floor with it, it is left out.
-        bool room = true;
-        if (o.cell_gpus.empty()) {
-            size_t fr = 0, tot = 0;
-            CK(lamina::core::device_mem_info(&fr, &tot));
-            std::error_code ec;
-            const std::filesystem::path ds(std::u8string(o.dspark.begin(), o.dspark.end()));
-            const uint64_t file = (uint64_t) std::filesystem::file_size(ds, ec);
-            const Geometry& g = m.g;
-            const uint64_t cell = (uint64_t) g.cell_bytes(o.kv == "q8_0");
-            const uint64_t want =
-                (uint64_t) (o.max_ctx > 0 ? std::min<int64_t>(o.max_ctx, kContextFloor) : kContextFloor) *
-                (uint64_t) g.n_full_visits() * 2 * cell;
-            const uint64_t rest = beside_bytes(g, o.kv == "q8_0", ld.lo.sessions, ld.lo.cache, o.prefill > 0);
-            const uint64_t its = ec ? 0
-                                    : lamina::inkling2::drafter_weights_bytes(o.dspark, file) +
-                                          (uint64_t) ld.lo.sessions * lamina::inkling2::drafter_file_rings_bytes(
-                                                                          o.dspark, ld.reach, o.kv == "q8_0") +
-                                          (160ull << 20);
-            room = ec || its + want + rest + *o.reserve <= fr;
-            if (!room)
-                std::fprintf(stderr,
-                             "lamina: the drafter is left out: beside it this GPU's VRAM would hold a context under "
-                             "%lld tokens\n",
-                             (long long) (want / ((uint64_t) g.n_full_visits() * 2 * cell)));
-        }
-        if (room) {
-            if (!load_spark(o.dspark, m, spark, err)) {
-                std::fprintf(stderr, "lamina: %s\n", err.c_str());
-                return 1;
-            }
-            std::fprintf(stderr,
-                         "lamina: the drafter (%d layers, a block of %d rows): %.2f GiB on the GPU, loaded in %.1f s\n",
-                         spark.n_layer, spark.block, spark.gib, spark.load_s);
-        }
+    if (o.dspark.empty() || o.drafts == 0 || !drafter_fits(o, m, ld)) return 0;
+    if (!load_spark(o.dspark, m, spark, err)) {
+        std::fprintf(stderr, "lamina: %s\n", err.c_str());
+        return 1;
     }
+    std::fprintf(stderr, "lamina: the drafter (%d layers, a block of %d rows): %.2f GiB on the GPU, loaded in %.1f s\n",
+                 spark.n_layer, spark.block, spark.gib, spark.load_s);
     return 0;
 }
 
@@ -1314,16 +1300,12 @@ int configure(const Args& o, const Model& m, Spark& spark, const Loaded& ld, Eng
     E.use_graphs = o.graphs;
     E.cache_on = ld.lo.cache;
     E.sessions_asked = ld.lo.sessions;
-    for (const int d : lamina::program::parse_ids(o.cell_gpus.c_str())) E.cell_devs.push_back(d);
+    E.cell_cards = o.cells;
     E.main_limit = o.main_cells;
     E.spread = o.cell_spread;
     E.clocks_hold = o.clocks_hold;
     E.sat_clocks = o.split_clocks;
     E.main_clocks = o.main_clocks;
-    E.sat_keep = ld.lo.sat_reserve;
-    E.cell_clocks = split_list(o.cell_clocks);
-    for (const std::string& v : split_list(o.cell_keep))
-        E.cell_keep.push_back(v.empty() || v == "-" ? -1 : std::max<int64_t>(0, std::atoll(v.c_str())));
     E.prefill = o.prefill;
     if (o.prefill_max >= 0) E.prefill_max = o.prefill_max;
     if (o.park_vram >= 0) E.park_here = o.park_vram != 0;

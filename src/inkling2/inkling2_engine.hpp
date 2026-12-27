@@ -265,6 +265,13 @@ struct CardState : CardSession {
     ik::Place* places = nullptr;   // with several sessions: what each keeps for each visit [sessions][visits]
 };
 
+/// A card that takes the older cells (--cell-gpus) and its settings
+struct CellCard {
+    int dev = -1;
+    std::optional<uint64_t> keep;   // --cell-gpu-reserve-mib: the VRAM it leaves free (none: by its use)
+    std::string clocks;             // --cell-gpu-clocks: its lock while a request runs ("": none)
+};
+
 struct Engine : CardState, Session, lamina::core::Sessions<Engine, Session, CardSession> {
     const Model* m = nullptr;
     int64_t ctx = 0;   // positions a sequence may take
@@ -426,10 +433,7 @@ struct Engine : CardState, Session, lamina::core::Sessions<Engine, Session, Card
         }
     };
     std::vector<Card> cards;
-    std::vector<int> cell_devs;             // --cell-gpus
-    std::vector<std::string> cell_clocks;   // --cell-gpu-clocks: a card's lock while
-                                            // a request runs (the last for the rest)
-    std::vector<int64_t> cell_keep;         // --cell-gpu-reserve-mib: the VRAM a card leaves free (-1: by its use)
+    std::vector<CellCard> cell_cards;
     lamina::core::GpuClocks clocks;
     lamina::core::WarmUp* warm = nullptr;   // the server's warm-up after a pause (null: none), stopped through the
                                             // device-wide waits of the chunk buffers' changes (a Pause)
@@ -537,11 +541,10 @@ struct Engine : CardState, Session, lamina::core::Sessions<Engine, Session, Card
     size_t passes_begun = 0, passes_ended = 0;
     void make_other_set();
     void use_set(int k);
-    int carry_n = 0;                    // the rows a crossing carries at most, a token's (carry_most)
-    std::string sat_clocks;             // --layer-split-clocks: its lock while a request runs
-    std::string main_clocks;            // --main-gpu-clocks: the first card's
-    bool main_locked = false;           // (it has a lock: held through every request)
-    uint64_t sat_keep = 700ull << 20;   // --layer-split-reserve-mib: the VRAM the split's card leaves free
+    int carry_n = 0;            // the rows a crossing carries at most, a token's (carry_most)
+    std::string sat_clocks;     // --layer-split-clocks: its lock while a request runs
+    std::string main_clocks;    // --main-gpu-clocks: the first card's
+    bool main_locked = false;   // (it has a lock: held through every request)
     bool on_sat(int v) const { return sat && v >= sat->v0 && v < sat->v1; }
     /// The card a forward works on now
     int cur_dev() const { return at_sat ? sat->dev : main_dev; }
@@ -1149,13 +1152,12 @@ struct Engine : CardState, Session, lamina::core::Sessions<Engine, Session, Card
     // ---- the cell cards (--cell-gpus): their room, copies and scans, and a forward's segments around them
     /// A cell card: its stream, the address ranges of the cells it has room for, a decode forward's buffers.  Left out
     /// (with a line) where it has no room for a unit.
-    /// (at: the card's place among --cell-gpus, its clocks' and its reserve's)
-    /// `budget` (a split's own card, at = SIZE_MAX): the VRAM it has past its share of the cells, already above what
-    /// it leaves free; no clocks of a cell card's
-    void cards_add(int dev, size_t at, uint64_t per_pos, int64_t& on_cards, uint64_t budget = 0);
+    /// `budget` (a card that runs layers): the VRAM it has past its share of the cells, already above what it leaves
+    /// free
+    void cards_add(const CellCard& asked, uint64_t per_pos, int64_t& on_cards, uint64_t budget = 0);
     /// cards_add's card `c` made, its device current: its room for cells, stream, event, clocks, address ranges and
     /// buffers; false where it has no room for cells (left out)
-    bool card_make(Card& c, size_t at, uint64_t per_pos, uint64_t budget);
+    bool card_make(Card& c, const CellCard& asked, uint64_t per_pos, uint64_t budget);
     /// A card's memory, address ranges, stream and events freed, the card current (left so): one kept or one
     /// card_make did not finish
     void card_free(Card& c);
