@@ -11,20 +11,18 @@
 #include "lamina/core/device_memory.hpp"
 #include "lamina/core/expert_cache.hpp"
 #include "lamina/core/ggml_floats.hpp"
-#include "lamina/core/gpu_select.hpp"
 #include "lamina/core/model_check.hpp"
 #include "lamina/core/run_owned.hpp"
 #include "lamina/core/safetensors.hpp"
 #include "lamina/core/state_ring.hpp"
 #include "lamina/inkling2/kernel_limits.hpp"
-#include "lamina/kernels/native_mmvq.hpp"
+#include "lamina/inkling2/load_fit.hpp"
+#include "lamina/kernels/launch.hpp"
 #include "lamina/platform/memory.hpp"
 #include "lamina/platform/notice.hpp"
 #include "lamina/platform/slice_read.hpp"
 #include "lamina/platform/units.hpp"
 #include "lamina/prefill/moe_mmq.hpp"
-#include "lamina/program/gpu_cards.hpp"
-#include "lamina/program/serve_io.hpp"
 
 #include "ggml.h"
 
@@ -33,20 +31,22 @@
 
 #include <chrono>
 #include <cmath>
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <map>
+#include <memory>
+#include <new>
 #include <numeric>
-#include <thread>
+#include <string>
+#include <utility>
+#include <vector>
 
 namespace lamina::inkling2 {
 
 namespace MMQ = lamina::prefill::mmq;
 using lamina::GgmlType;
 using lamina::kGiB;
-using lamina::kMiB;
-using lamina::kQ8_0Bytes;
 using lamina::core::ms_since;
 using Clock = std::chrono::steady_clock;
 #define CK(x) LAMINA_CK(x)
@@ -61,6 +61,15 @@ int64_t ring_cells(const Geometry& g) { return lamina::core::ring_cells(g.n_swa,
 uint64_t mark_bytes(const Geometry& g, bool q8) {
     return (uint64_t) kMarkRings * 2 * (uint64_t) ring_cells(g) * (uint64_t) g.cell_bytes(q8) +
            (uint64_t) kMaxMarks * (uint64_t) (g.n_conv - 1) * (uint64_t) g.conv_channels() * 4;
+}
+
+uint64_t beside_bytes(const Geometry& g, bool q8, int sessions, bool cache, bool prefill) {
+    // (a prompt chunk's buffers at its fewest rows; a decode forward's, and the graphs)
+    constexpr uint64_t kChunkFloor = 230ull << 20, kDecodeBytes = 96ull << 20;
+    const uint64_t ring =
+        (uint64_t) (g.n_visits() - g.n_full_visits()) * 2 * (uint64_t) g.cell_bytes(q8) * (uint64_t) ring_cells(g);
+    return (uint64_t) sessions * ring + (cache ? ring + mark_bytes(g, q8) : 0) + (prefill ? kChunkFloor : 0) +
+           kDecodeBytes;
 }
 
 ArenaPages::~ArenaPages() {
@@ -134,90 +143,132 @@ struct Loader : lamina::core::GgufLoader {   // (the shared loader; this path's 
     const float* f32(const std::string& name) { return arena.floats(floats(name)); }
 };
 
-}   // namespace
+double gib(uint64_t bytes) { return (double) bytes / kGiB; }
 
-bool load(const std::string& path, Model& m, const LoadOpts& o, std::string& err) {
-    const int threads = o.threads;
-    const bool file_cache = o.file_cache;
-    const size_t reserve = o.reserve;
-    const auto t0 = Clock::now();
-    const lamina::GgufModel gm = lamina::GgufModel::open(path);
-    // what the file must hold for this path (lamina check says the same of it)
-    if (std::string e = lamina::core::inkling2_file_problem(gm); !e.empty()) {
-        err = e;
-        return false;
+uint64_t free_vram() {
+    size_t fr = 0, tot = 0;
+    CK(lamina::core::device_mem_info(&fr, &tot));
+    return fr;
+}
+
+/// One load of a model's file: the file's sizes first, then where the weights go, then the weights
+class ModelLoad {
+public:
+    ModelLoad(const std::string& path, Model& model, const LoadOpts& opts, std::string& error)
+        : o(opts), m(model), err(error), gm(lamina::GgufModel::open(path)), L(gm, model.weights) {}
+
+    bool run() {
+        const auto t0 = Clock::now();
+        // (what the file must hold for this path: lamina check says the same of it)
+        if (err = lamina::core::inkling2_file_problem(gm); !err.empty()) return false;
+        if (err = lamina::inkling2::read_geometry(gm.meta(), m.g); !err.empty()) return false;
+        read_tokens();
+        m.layers.resize((size_t) g.n_layers);
+        for (int64_t l = 0; l < g.n_layers; ++l) layout_experts(l);
+        if (!asked_split()) return false;
+        size_parts();
+        if (!place_weights() || !read_dense() || !read_experts()) return false;
+        say_loaded(ms_since(t0) / 1000.0);
+        return true;
     }
-    if (std::string e = lamina::inkling2::read_geometry(gm.meta(), m.g); !e.empty()) {
-        err = e;
-        return false;
-    }
+
+private:
+    static constexpr double kFewExperts = 0.8;   // under this share of the experts on this card, a split is tried
+
+    const LoadOpts& o;
+    Model& m;
+    std::string& err;
     const Geometry& g = m.g;
-    m.eos = gm.meta().eos_id();
-    if (const lamina::MetaValue* v = gm.meta().get(g.arch + ".context_length"); v && v->is_num() && v->u > 0)
-        m.trained_ctx = (int64_t) v->u;
-    {
+    const lamina::GgufModel gm;
+    Loader L;
+    LoadFit fit;
+    uint64_t stage_max = 0;           // the largest layer's experts
+    std::vector<int> fixed;           // [layers]: those of its experts that VRAM alone holds
+    std::string ranking;              // what the ranking is, for the log
+    lamina::core::HostAlloc pinned;   // a layer's experts as they are read: pinned, or not where that is refused
+    std::unique_ptr<uint8_t[]> paged;
+    uint8_t* stage = nullptr;
+
+    static std::string blk(int64_t l) { return "blk." + std::to_string(l) + "."; }
+    static bool dense_name(const std::string& n) {
+        return n.find("_exps.weight") == std::string::npos && n != "token_embd.weight";
+    }
+    bool fail(const char* form, ...) LAMINA_PRINTF_LIKE(2, 3) {   // `err` in printf's form
+        char b[640];
+        va_list ap;
+        va_start(ap, form);
+        std::vsnprintf(b, sizeof b, form, ap);
+        va_end(ap);
+        err = b;
+        return false;
+    }
+    bool read(const std::vector<lamina::platform::SliceRun>& runs, uint8_t* to) {
+        // (the reader's pieces: platform::kCachedPiece through the OS file cache)
+        const uint64_t piece = o.file_cache ? lamina::platform::kCachedPiece : lamina::platform::kUncachedPiece;
+        return lamina::platform::read_slices(runs, o.threads, !o.file_cache, piece, [to](int) { return to; }, err);
+    }
+
+    // ---- the file's sizes
+
+    void read_tokens() {
+        m.eos = gm.meta().eos_id();
+        if (const lamina::MetaValue* v = gm.meta().get(g.arch + ".context_length"); v && v->is_num() && v->u > 0)
+            m.trained_ctx = (int64_t) v->u;
         const char* const starts[4] = {"<|message_user|>", "<|message_model|>", "<|message_system|>",
                                        "<|message_tool|>"};
-        for (int i = 0; i < 4; ++i)
-            m.msg_start[i] = (int32_t) gm.meta().find_string("tokenizer.ggml.tokens", starts[i]);
-        m.end_message = (int32_t) gm.meta().find_string("tokenizer.ggml.tokens", "<|end_message|>");
+        const auto token = [&](const char* text) {
+            return (int32_t) gm.meta().find_string("tokenizer.ggml.tokens", text);
+        };
+        for (int i = 0; i < 4; ++i) m.msg_start[i] = token(starts[i]);
+        m.end_message = token("<|end_message|>");
+        m.image_pad = (int32_t) lamina::inkling2::image_pad_token(gm.meta());
     }
-    m.image_pad = (int32_t) lamina::inkling2::image_pad_token(gm.meta());
-    const int64_t N = g.n_embd, E = g.n_expert;
 
-    // the experts' layouts, and whether the model fits the GPU: the dense weights, every expert, the window visits'
-    // cells and the rows' buffers (the full visits' cells take what is left)
-    m.layers.resize((size_t) g.n_layers);
-    uint64_t dense = 0, experts = 0, stage_max = 0;
-    for (size_t s = 0; s < gm.size(); ++s)
-        for (const lamina::TensorInfo& t : gm.shard(s).tensors())
-            if (t.name.find("_exps.weight") == std::string::npos && t.name != "token_embd.weight")
-                dense += lamina::tensor_payload_bytes(t) + kWeightPad;
-    for (int64_t l = 0; l < g.n_layers; ++l) {
+    /// How far a prompt chunk's MMQ reads past the last row of a down matrix (its steps of 256 values against rows of
+    /// n_ff, meeting zero activations).  How far is the card's (FP4 rows on an RTX 50: steps of 512 values): the most
+    /// of the cards that may run the layer, this one and a split's.
+    size_t overread(int type) const {
+        if (!MMQ::built() || !MMQ::supported(type)) return 0;
+        size_t over = MMQ::tab_overread(type, g.n_ff);
+        std::vector<int> devs = o.split_cands;
+        devs.push_back(o.sat_dev);
+        devs.push_back(o.split_try);
+        for (const int dev : devs)
+            if (dev >= 0) {
+                const OnDevice dv(dev);
+                over = std::max(over, MMQ::tab_overread(type, g.n_ff));
+            }
+        return over;
+    }
+
+    /// Layer l's experts as blobs: each one's matrices, zeros for as far as MMQ reads past them, then its scales.  MMQ
+    /// walks from one expert's matrix to the next in the format's blocks: a blob apart is whole blocks of both formats.
+    void layout_experts(int64_t l) {
         Layer& y = m.layers[(size_t) l];
-        const std::string p = "blk." + std::to_string(l) + ".";
-        const lamina::TensorInfo* tg = gm.find(p + "ffn_gate_up_exps.weight");
-        const lamina::TensorInfo* td = gm.find(p + "ffn_down_exps.weight");
-        // (a format the expert kernels read at this geometry, E blobs of the layout's rows: inkling2_file_problem)
-        y.gl = K::native_expert_layout((int) tg->type, (int) td->type, N, g.n_ff);
+        const std::string p = blk(l);
+        const int gu = (int) gm.find(p + "ffn_gate_up_exps.weight")->type,
+                  d = (int) gm.find(p + "ffn_down_exps.weight")->type;
+        // (a format the expert kernels read at this geometry, n_expert blobs of the layout's rows:
+        // inkling2_file_problem)
+        y.gl = K::native_expert_layout(gu, d, g.n_embd, g.n_ff);
         y.gl.act = K::ExpertAct::inkling;
         y.gl.act_beta = g.situ_beta;
         y.gl.act_lbeta = g.situ_lbeta;
         const bool scaled = gm.find(p + "ffn_gate_up_exps.scale") || gm.find(p + "ffn_down_exps.scale");
-        // A prompt chunk's MMQ reads past the down matrix's last row (its steps of 256 values against rows of n_ff,
-        // meeting zero activations): zeros follow the matrix for as far as it reads, the scales after them.  It walks
-        // from one expert's matrix to the next in the format's blocks: a blob apart is whole blocks of both formats.
-        // How far it reads is the card's (FP4 rows on an RTX 50: steps of 512 values): the most of the cards that
-        // may run the layer, this one and a split's.
-        size_t over = 0;
-        if (MMQ::built() && MMQ::supported((int) td->type)) {
-            over = MMQ::tab_overread((int) td->type, g.n_ff);
-            std::vector<int> devs = o.split_cands;
-            devs.push_back(o.sat_dev);
-            devs.push_back(o.split_try);
-            for (const int dev : devs)
-                if (dev >= 0) {
-                    const OnDevice dv(dev);
-                    over = std::max(over, MMQ::tab_overread((int) td->type, g.n_ff));
-                }
-        }
+        const size_t over = overread(d);
         y.gl.scale_off = scaled ? (y.gl.bytes + over + 7) / 8 * 8 : 0;
         y.gl.x_il = K::native_expert_il(y.gl);   // (a decode forward's image of the MoE's input follows it)
-        y.stride = lamina::core::expert_stride((int) tg->type, (int) td->type,
-                                               scaled ? y.gl.scale_off + 8 : y.gl.bytes + over, 8);
-        experts += (uint64_t) E * y.stride + kWeightPad;
-        stage_max = std::max<uint64_t>(stage_max, (uint64_t) E * y.stride);
+        y.stride = lamina::core::expert_stride(gu, d, scaled ? y.gl.scale_off + 8 : y.gl.bytes + over, 8);
+        stage_max = std::max<uint64_t>(stage_max, (uint64_t) g.n_expert * y.stride);
     }
-    const double dense_gib = (double) dense / (double) (1ull << 30),
-                 expert_gib = (double) experts / (double) (1ull << 30);
-    uint64_t sat_bytes = 0, twin_bytes = 0;   // a split's weights on its card, and the looped layers' second copy here
-    double sat_gib = 0, twin_gib = 0;
-    std::string ranking;                          // what the ranking is, for the log
-    const int64_t loop_n = g.n_pass * g.core();   // (the loop's applications: none where the layers run once)
-    const int64_t back = std::min<int64_t>(o.sat_back, std::max<int64_t>(0, loop_n - 1));
-    if (o.sat_back > 0 && loop_n == 0)
-        std::fprintf(stderr, "lamina: --layer-split-back: this model's layers run once a token: left out\n");
-    if (o.sat_dev >= 0) {
+
+    /// --layer-split's layers in m, or why they cannot be
+    bool asked_split() {
+        const int64_t loop_n = g.n_pass * g.core();   // (the loop's applications: none where the layers run once)
+        if (o.sat_back > 0 && loop_n == 0)
+            std::fprintf(stderr, "lamina: --layer-split-back: this model's layers run once a token: left out\n");
+        m.sat_back = std::min<int64_t>(o.sat_back, std::max<int64_t>(0, loop_n - 1));
+        if (o.sat_dev < 0) return true;
         const bool whole = o.sat_lo <= g.loop_start && o.sat_hi >= g.loop_end - 1;
         const bool none = o.sat_hi < g.loop_start || o.sat_lo >= g.loop_end;
         if (o.sat_lo < 1 || o.sat_hi > g.n_layers - 2 || o.sat_lo > o.sat_hi || (g.n_pass > 1 && !whole && !none)) {
@@ -226,7 +277,7 @@ bool load(const std::string& path, Model& m, const LoadOpts& o, std::string& err
                   " all among them or none";
             return false;
         }
-        if (back > 0 && o.sat_hi != g.loop_end - 1) {
+        if (m.sat_back > 0 && o.sat_hi != g.loop_end - 1) {
             err =
                 "--layer-split-back: a split whose layers end with the loop's last, " + std::to_string(g.loop_end - 1);
             return false;
@@ -234,281 +285,257 @@ bool load(const std::string& path, Model& m, const LoadOpts& o, std::string& err
         m.sat_dev = o.sat_dev;
         m.sat_lo = o.sat_lo;
         m.sat_hi = o.sat_hi;
+        return true;
     }
-    m.sat_back = back;
-    auto layer_weights = [&](bool twin) {   // the weights of m's split (twin: of the layers this card has too)
-        auto in = [&](int64_t l) { return twin ? m.twin_layer(l) : m.on_sat(l); };
+
+    // ---- where the weights go
+
+    template <class In> uint64_t layer_weights(In in) const {   // the weights of the layers `in` takes
         uint64_t n = 0;
         for (size_t s = 0; s < gm.size(); ++s)
             for (const lamina::TensorInfo& t : gm.shard(s).tensors())
-                if (t.name.rfind("blk.", 0) == 0 && t.name.find("_exps.weight") == std::string::npos &&
-                    in(std::atoll(t.name.c_str() + 4)))
+                if (t.name.rfind("blk.", 0) == 0 && dense_name(t.name) && in(std::atoll(t.name.c_str() + 4)))
                     n += lamina::tensor_payload_bytes(t) + kWeightPad;
         for (int64_t l = 0; l < g.n_layers; ++l)
-            if (in(l)) n += (uint64_t) E * m.layers[(size_t) l].stride + kWeightPad;
+            if (in(l)) n += (uint64_t) g.n_expert * m.layers[(size_t) l].stride + kWeightPad;
         return n;
-    };
-    auto split_weights = [&] {
-        sat_bytes = layer_weights(false);
-        twin_bytes = layer_weights(true);
-        m.sat_bytes = sat_bytes;
-        m.twin_bytes = twin_bytes;
-        sat_gib = (double) sat_bytes / (double) (1ull << 30);
-        twin_gib = (double) twin_bytes / (double) (1ull << 30);
-    };
-    if (m.sat_dev >= 0) split_weights();
-    // The experts' place.  A card that holds the dense weights, every expert and what a context takes beside them -
-    // its cells (the floor's; those of the context asked for where this card alone holds it), the window rings, the
-    // rows of the decode and of a chunk at its fewest - has them all, each in its own slot.  Else they are in RAM
-    // and the card has the ranking's first.
-    std::vector<int> fixed((size_t) g.n_layers, 0);   // (a layer's experts that VRAM alone holds)
-    {
-        size_t fr = 0, tot = 0;
-        CK(lamina::core::device_mem_info(&fr, &tot));
-        const double gib = (double) (1ull << 30);
-        const uint64_t cell = (uint64_t) g.cell_bytes(o.q8);
-        const uint64_t per_pos = (uint64_t) g.n_full_visits() * 2 * cell;
-        const int64_t trained = m.trained_ctx;
-        const uint64_t ring = (uint64_t) (g.n_visits() - g.n_full_visits()) * 2 * cell * (uint64_t) ring_cells(g);
-        const uint64_t beside = (uint64_t) o.sessions * ring + (o.cache ? ring + mark_bytes(g, o.q8) : 0) +
-                                (o.prefill > 0 ? 230ull << 20 : 0) + (96ull << 20);
-        auto least_with = [&](bool cards) {   // (the fewest cells a card holds: with cards after it a few units)
-            return cards ? 4 * kGrow : o.max_ctx > 0 ? std::min(o.max_ctx, kContextFloor) : kContextFloor;
-        };
-        const int64_t least = least_with(o.cell_cards);
-        int64_t asked = o.max_ctx > 0 && !o.cell_cards ? std::min(o.max_ctx, trained) : least;
+    }
+    /// `fit` with m's split
+    void size_split() {
+        fit.sat = layer_weights([&](int64_t l) { return m.on_sat(l); });
+        fit.twin = layer_weights([&](int64_t l) { return m.twin_layer(l); });
+        m.twin_bytes = fit.twin;
+        int64_t visits = 0;   // the full visits it runs on its card
+        for (int64_t v = 0; v < g.n_visits(); ++v) visits += g.full(g.visit_layer(v)) && m.sat_visit(v);
+        fit.per_sat = (uint64_t) visits * 2 * (uint64_t) g.cell_bytes(o.q8);
+    }
+    void size_parts() {
+        for (size_t s = 0; s < gm.size(); ++s)
+            for (const lamina::TensorInfo& t : gm.shard(s).tensors())
+                if (dense_name(t.name)) fit.dense += lamina::tensor_payload_bytes(t) + kWeightPad;
+        for (const Layer& y : m.layers) fit.experts += (uint64_t) g.n_expert * y.stride + kWeightPad;
+        fit.per_pos = (uint64_t) g.n_full_visits() * 2 * (uint64_t) g.cell_bytes(o.q8);
+        fit.beside = beside_bytes(g, o.q8, o.sessions, o.cache, o.prefill > 0);
+        fit.reserve = o.reserve;
+        fit.sat_reserve = o.sat_reserve;
+        size_split();
+    }
+
+    int64_t least_cells(bool more_cards) const {   // the fewest a card holds: with cards after it a few units
+        return more_cards ? 4 * kGrow : o.max_ctx > 0 ? std::min(o.max_ctx, kContextFloor) : kContextFloor;
+    }
+
+    /// The experts' place.  A card that holds the dense weights, every expert and what a context takes beside them -
+    /// its cells (the floor's; those of the context asked for where this card alone holds it), the window rings, the
+    /// rows of the decode and of a chunk at its fewest - has them all, each in its own slot; or two cards do, the
+    /// layers divided.  Else they are in RAM and the card has the ranking's first.
+    bool place_weights() {
+        fixed.assign((size_t) g.n_layers, 0);
         m.expert_cap = o.expert_vram;
-        int64_t full_sat = 0;   // the full visits a split runs on its card
-        uint64_t per_main = 0;
-        bool all = false;
-        auto fit = [&] {   // whether this card holds its share (with a split: less its layers and their cells)
-            full_sat = 0;
-            for (int64_t v = 0; v < g.n_visits(); ++v) full_sat += g.full(g.visit_layer(v)) && m.sat_visit(v);
-            per_main = per_pos - (uint64_t) full_sat * 2 * cell;
-            all = dense + experts - sat_bytes + twin_bytes + (uint64_t) asked * per_main + beside + reserve <= fr &&
-                  (o.expert_vram == 0 || o.expert_vram >= experts);
+        const uint64_t free = free_vram();
+        if (m.sat_dev >= 0) return split_held(free);
+        const int64_t least = least_cells(o.cell_cards);
+        const int64_t cells = o.max_ctx > 0 && !o.cell_cards ? std::min(o.max_ctx, m.trained_ctx) : least;
+        const bool every = o.expert_vram == 0 || o.expert_vram >= fit.experts;
+        if ((every && fit.first_holds(free, cells)) || split_loop(free, cells)) return true;
+        if (!lamina::core::vmm_available())
+            return fail("the model's %.2f GiB of dense weights and %.2f GiB of experts, with the cells of "
+                        "%lld tokens and the %.1f GiB left free, pass this GPU's %.2f GiB of free VRAM, and experts in "
+                        "RAM need CUDA's virtual memory, which this driver does not have",
+                        gib(fit.dense), gib(fit.experts), (long long) cells, gib(fit.reserve), gib(free));
+        return rank_experts() && divide_experts(free, least) && make_arena();
+    }
+
+    /// Whether each card of the split asked for holds its layers and its share of the fewest cells (the context is
+    /// theirs together - the fuller one takes the other's older cells - and that of the cards after them)
+    bool split_held(uint64_t free) {
+        if (o.expert_vram > 0 && o.expert_vram < fit.experts)
+            return fail("--layer-split keeps every expert on the cards: --expert-cache under their %.2f "
+                        "GiB does not go with it",
+                        gib(fit.experts));
+        const int64_t cells = least_cells(o.more_cards);
+        const char* const form = "--layer-split: %s holds its layers with the cells of %lld tokens (%.2f GiB of "
+                                 "weights, %.2f GiB of VRAM free)";
+        if (!fit.first_holds(free, cells))
+            return fail(form, "the first card no more", (long long) cells,
+                        gib(fit.dense + fit.experts - fit.sat + fit.twin), gib(free));
+        const uint64_t second = free_on(m.sat_dev);
+        if (!fit.second_holds(second, cells))
+            return fail(form, "the split's card no more", (long long) cells, gib(fit.sat), gib(second));
+        return true;
+    }
+    static uint64_t free_on(int dev) {
+        const OnDevice dv(dev);
+        return free_vram();
+    }
+
+    /// The layers over two cards before experts in RAM: where this card would keep few of the experts beside `cells`
+    /// cells, the looped layers go to the first of the cards that may take them with which both hold their shares, and
+    /// between them (or with the cards after them) the cells of a context that was asked for.
+    bool split_loop(uint64_t free, int64_t cells) {
+        // (the first and the last layer are this card's)
+        const bool may = g.n_pass > 1 && g.loop_start >= 1 && g.loop_end <= g.n_layers - 1 && o.expert_vram == 0;
+        const double share = fit.experts_share(free, cells);
+        if (!may || share >= kFewExperts) return false;
+        std::vector<int> cards = o.split_cands;
+        if (cards.empty() && o.split_try >= 0) cards.push_back(o.split_try);
+        for (size_t i = 0; i < cards.size(); ++i) {
+            m.sat_dev = cards[i];
+            m.sat_lo = (int) g.loop_start;
+            m.sat_hi = (int) g.loop_end - 1;
+            size_split();
+            fit.sat_reserve = i < o.split_reserves.size() ? o.split_reserves[i] : o.sat_reserve;
+            if (!pair_holds(free)) continue;
+            std::fprintf(stderr,
+                         "lamina: this GPU would keep %.0f%% of the experts beside the cells of %lld tokens: the "
+                         "looped layers run on GPU %d instead (a card's layers=A-B sets a split, --layer-split 0 keeps "
+                         "the experts in RAM)\n",
+                         100.0 * share, (long long) cells, m.sat_dev);
+            m.sat_reserve = fit.sat_reserve;
+            return true;
+        }
+        m.sat_dev = -1;
+        size_split();
+        return false;
+    }
+    bool pair_holds(uint64_t free) const {
+        const int64_t cells = least_cells(o.more_cards);
+        if (!fit.first_holds(free, cells)) return false;
+        const uint64_t second = free_on(m.sat_dev);
+        if (!fit.second_holds(second, cells)) return false;
+        if (o.max_ctx <= 0 || o.more_cards) return true;
+        // (what the two have free past their layers, a chunk's growth apart)
+        const uint64_t growth = o.prefill > 0 ? 3ull << 30 : 512ull << 20;
+        return fit.joint(free, second) >= (uint64_t) std::min(o.max_ctx, m.trained_ctx) * fit.per_pos + growth;
+    }
+
+    /// Every (layer, expert) by its use: the profile's, the pairs it leaves out after it in their order; the experts
+    /// of a layer the CPU has no kernels for first of all (VRAM alone holds them)
+    bool rank_experts() {
+        if (!read_ranking()) return false;
+        const int64_t E = g.n_expert;
+        std::vector<char> seen((size_t) (g.n_layers * E), 0), on_cpu((size_t) g.n_layers, 1);
+        std::vector<std::pair<int32_t, int32_t>> r;
+        const auto add = [&](int64_t l, int64_t e) {
+            if (std::exchange(seen[(size_t) (l * E + e)], (char) 1) == 0) r.emplace_back((int32_t) l, (int32_t) e);
         };
-        uint64_t sat_res = o.sat_reserve;   // (the split's card's VRAM left free: each candidate's own)
-        auto there = [&](size_t& fs) {      // whether the split's card holds its own
-            const OnDevice dv(m.sat_dev);
-            size_t ts = 0;
-            CK(lamina::core::device_mem_info(&fs, &ts));
-            return sat_bytes + (uint64_t) asked * (uint64_t) full_sat * 2 * cell + beside + sat_res <= fs;
-        };
-        // (a split's cards: each its layers and its share of the fewest cells; the context is theirs together - the
-        // fuller one takes the other's older cells - and that of the cards after them)
-        const int64_t split_least = least_with(o.more_cards);
-        if (m.sat_dev >= 0) asked = split_least;
-        fit();
-        std::vector<int> cands = o.split_cands;
-        std::vector<uint64_t> cand_res = o.split_reserves;
-        if (cands.empty() && o.split_try >= 0) {
-            cands.push_back(o.split_try);
-            cand_res.push_back(o.sat_reserve);
+        for (const auto& [l, e] : m.ranked)
+            if (l >= 0 && l < g.n_layers && e >= 0 && e < E) add(l, e);
+        for (int64_t e = 0; e < E; ++e)
+            for (int64_t l = 0; l < g.n_layers; ++l) add(l, e);
+        for (int64_t l = 0; l < g.n_layers; ++l) {
+            Layer& y = m.layers[(size_t) l];
+            std::string why;
+            if (!C::native_fmt(y.gl.gu_type, y.gl.d_type, g.n_embd, g.n_ff, y.fmt, why)) {
+                std::fprintf(stderr, "lamina: layer %lld's experts stay in VRAM (%s)\n", (long long) l, why.c_str());
+                on_cpu[(size_t) l] = 0;
+                m.n_fixed += E;
+            }
+            y.fmt.act = K::ExpertAct::inkling;
+            y.fmt.act_beta = g.situ_beta;
+            y.fmt.act_lbeta = g.situ_lbeta;
+            y.fmt.scale_off = y.gl.scale_off;
         }
-        const bool may_split = g.n_pass > 1 && g.loop_start >= 1 && g.loop_end <= g.n_layers - 1;   // (the first and
-                                                                                                    // the last layer
-                                                                                                    // here)
-        for (size_t ci = 0; ci < cands.size() && !all && m.sat_dev < 0 && may_split && o.expert_vram == 0; ++ci) {
-            sat_res = ci < cand_res.size() ? cand_res[ci] : o.sat_reserve;
-            // The layers over two cards before experts in RAM: where this card would keep under 80% of the experts
-            // beside its cells, the looped layers go to the next card if both then hold their shares, and between
-            // them (or with the cards after them) the cells of a context that was asked for.
-            const uint64_t rest = dense + (uint64_t) asked * per_pos + beside + reserve;
-            const double share = fr > rest ? (double) (fr - rest) / (double) experts : 0.0;
-            if (share < 0.8) {
-                const int64_t with_cards = asked;
-                asked = split_least;
-                m.sat_dev = cands[ci];
-                m.sat_lo = (int) g.loop_start;
-                m.sat_hi = (int) g.loop_end - 1;
-                split_weights();
-                fit();
-                size_t fs = 0;
-                bool takes = all && there(fs);
-                if (takes && o.max_ctx > 0 && !o.more_cards) {   // (what the two have free past their
-                                                                 // layers, a chunk's growth apart)
-                    const uint64_t here = dense + experts - sat_bytes + twin_bytes + beside + reserve,
-                                   its = sat_bytes + beside + sat_res;
-                    const uint64_t joint = (fr > here ? fr - here : 0) + (fs > its ? fs - its : 0);
-                    takes = joint >= (uint64_t) std::min(o.max_ctx, trained) * per_pos +
-                                         (o.prefill > 0 ? 3ull << 30 : 512ull << 20);
-                }
-                if (takes) {
-                    std::fprintf(
-                        stderr,
-                        "lamina: this GPU would keep %.0f%% of the experts beside the cells of %lld tokens: the "
-                        "looped layers run on GPU %d instead (a card's layers=A-B sets a split, --layer-split 0 keeps "
-                        "the experts in RAM)\n",
-                        100.0 * share, (long long) with_cards, m.sat_dev);
-                    m.sat_reserve = sat_res;
-                } else {
-                    m.sat_dev = -1;
-                    sat_bytes = twin_bytes = 0;
-                    m.sat_bytes = m.twin_bytes = 0;   // (the Model keeps the loader's decision)
-                    asked = with_cards;
-                    fit();
-                }
-            }
+        std::stable_partition(r.begin(), r.end(), [&](const auto& le) { return !on_cpu[(size_t) le.first]; });
+        m.ranked = std::move(r);
+        return true;
+    }
+    bool read_ranking() {
+        m.ranking_given = !o.profile.empty();
+        ranking = m.ranking_given ? o.profile : "the built-in ranking";
+        int64_t slots = 0;
+        std::string why;
+        if (lamina::core::read_expert_profile(m.ranking_given ? o.profile : lamina::core::kBuiltinExpertProfile,
+                                              g.n_layers, g.n_expert, m.ranked, slots, why))
+            return true;
+        if (m.ranking_given) {
+            err = why;
+            return false;
         }
-        if (m.sat_dev >= 0) {   // each card holds its layers and its cells, or the start says which does not
-            if (o.expert_vram > 0 && o.expert_vram < experts) {
-                char b[256];
-                std::snprintf(b, sizeof b,
-                              "--layer-split keeps every expert on the cards: --expert-cache under their %.2f "
-                              "GiB does not go with it",
-                              expert_gib);
-                err = b;
-                return false;
-            }
-            size_t fs = 0;
-            const bool held = there(fs);
-            if (!all || !held) {
-                char b[512];
-                std::snprintf(b, sizeof b,
-                              "--layer-split: %s holds its layers with the cells of %lld tokens (%.2f GiB of "
-                              "weights, %.2f GiB of VRAM free)",
-                              !all ? "the first card no more" : "the split's card no more", (long long) asked,
-                              !all ? dense_gib + expert_gib - sat_gib + twin_gib : sat_gib,
-                              (double) (!all ? fr : fs) / gib);
-                err = b;
-                return false;
-            }
+        std::fprintf(stderr,
+                     "lamina: no ranking of this model's experts is built in (%s): they are placed in "
+                     "their layers' order (--expert-profile FILE names a ranking)\n",
+                     why.c_str());
+        m.ranked.clear();
+        ranking = "no ranking";
+        return true;
+    }
+
+    /// The experts RAM holds, from the ranking's end: as many as it has room for above what it leaves free and what
+    /// the load takes beside them - the embedding table, and the dense tensors' read-ahead, then the experts' stage
+    /// (the one gone before the other comes).  The others are VRAM's alone (`fixed`).
+    bool divide_experts(uint64_t free, int64_t cells) {
+        uint64_t avail = 0;
+        const bool known = lamina::platform::available_ram(avail);
+        const uint64_t load_ram =
+            lamina::tensor_payload_bytes(*gm.find("token_embd.weight")) + std::max(fit.dense, stage_max);
+        const uint64_t taken = o.ram_reserve + load_ram;
+        const uint64_t ram = !known ? UINT64_MAX : avail > taken ? avail - taken : 0;
+        int64_t n = (int64_t) m.ranked.size();
+        for (; n > m.n_fixed; --n) {
+            const uint64_t b = m.layers[(size_t) m.ranked[(size_t) (n - 1)].first].stride;
+            if (m.arena_bytes + b > ram) break;
+            m.arena_bytes += b;
         }
-        if (!all) {
-            if (!lamina::core::vmm_available()) {
-                char b[512];
-                std::snprintf(
-                    b, sizeof b,
-                    "the model's %.2f GiB of dense weights and %.2f GiB of experts, with the cells of "
-                    "%lld tokens and the %.1f GiB left free, pass this GPU's %.2f GiB of free VRAM, and experts in "
-                    "RAM need CUDA's virtual memory, which this driver does not have",
-                    dense_gib, expert_gib, (long long) asked, (double) reserve / gib, (double) fr / gib);
-                err = b;
-                return false;
-            }
-            // the ranking: the profile's, the pairs it leaves out after it in their order; a layer the CPU has no
-            // kernels for first of all (VRAM alone holds its experts)
-            int64_t slots = 0;
-            std::string perr;
-            ranking = o.profile.empty() ? "the built-in ranking" : o.profile;
-            m.ranking_given = !o.profile.empty();
-            if (!lamina::core::read_expert_profile(o.profile.empty() ? lamina::core::kBuiltinExpertProfile : o.profile,
-                                                   g.n_layers, E, m.ranked, slots, perr)) {
-                if (!o.profile.empty()) {
-                    err = perr;
-                    return false;
-                }
-                std::fprintf(stderr,
-                             "lamina: no ranking of this model's experts is built in (%s): they are placed in "
-                             "their layers' order (--expert-profile FILE names a ranking)\n",
-                             perr.c_str());
-                m.ranked.clear();
-                ranking = "no ranking";
-            }
-            std::vector<char> seen((size_t) (g.n_layers * E), 0), cpu_ok((size_t) g.n_layers, 1);
-            {
-                std::vector<std::pair<int32_t, int32_t>> r;
-                for (const auto& [l, e] : m.ranked)
-                    if (l >= 0 && l < g.n_layers && e >= 0 && e < E && !seen[(size_t) (l * E + e)]) {
-                        seen[(size_t) (l * E + e)] = 1;
-                        r.emplace_back(l, e);
-                    }
-                for (int64_t e = 0; e < E; ++e)
-                    for (int64_t l = 0; l < g.n_layers; ++l)
-                        if (!seen[(size_t) (l * E + e)]) r.emplace_back((int32_t) l, (int32_t) e);
-                int64_t n_must = 0;
-                for (int64_t l = 0; l < g.n_layers; ++l) {
-                    Layer& y = m.layers[(size_t) l];
-                    std::string why;
-                    cpu_ok[(size_t) l] = C::native_fmt(y.gl.gu_type, y.gl.d_type, N, g.n_ff, y.fmt, why) ? 1 : 0;
-                    if (!cpu_ok[(size_t) l]) {
-                        std::fprintf(stderr, "lamina: layer %lld's experts stay in VRAM (%s)\n", (long long) l,
-                                     why.c_str());
-                        n_must += E;
-                    }
-                    y.fmt.act = K::ExpertAct::inkling;
-                    y.fmt.act_beta = g.situ_beta;
-                    y.fmt.act_lbeta = g.situ_lbeta;
-                    y.fmt.scale_off = y.gl.scale_off;
-                }
-                std::stable_partition(r.begin(), r.end(), [&](const auto& le) { return !cpu_ok[(size_t) le.first]; });
-                m.ranked = std::move(r);
-                m.n_fixed = n_must;
-            }
-            // RAM: the experts from the ranking's end, as many as it holds above what it leaves free and what the
-            // load takes beside them: the embedding table, and the dense tensors' read-ahead, then the experts'
-            // stage (the one gone before the other comes)
-            uint64_t avail = 0;
-            const bool known = lamina::platform::available_ram(avail);
-            const lamina::TensorInfo* te = gm.find("token_embd.weight");
-            const uint64_t ram_beside = (te ? lamina::tensor_payload_bytes(*te) : 0) + std::max(dense, stage_max);
-            const uint64_t ram = !known                               ? UINT64_MAX
-                                 : avail > o.ram_reserve + ram_beside ? avail - o.ram_reserve - ram_beside
-                                                                      : 0;
-            int64_t a0 = (int64_t) m.ranked.size();
-            while (a0 > m.n_fixed) {
-                const uint64_t b = m.layers[(size_t) m.ranked[(size_t) (a0 - 1)].first].stride;
-                if (m.arena_bytes + b > ram) break;
-                m.arena_bytes += b;
-                --a0;
-            }
-            m.n_fixed = a0;
-            for (int64_t r = 0; r < a0; ++r) ++fixed[(size_t) m.ranked[(size_t) r].first];
-            const uint64_t G = lamina::core::vmm_granularity();
-            uint64_t fixed_bytes = 0;   // (the VRAM of the experts RAM has no room for)
-            for (int64_t l = 0; l < g.n_layers; ++l)
-                fixed_bytes += (uint64_t) slot_chunks(m.layers[(size_t) l], fixed[(size_t) l]) * G;
-            if (dense + fixed_bytes + (uint64_t) least * per_pos + beside + reserve > fr ||
-                (o.expert_vram > 0 && fixed_bytes > o.expert_vram)) {
-                char b[640];
-                std::snprintf(
-                    b, sizeof b,
-                    "the model's %.2f GiB of experts fit neither this GPU nor the RAM: beside the %.2f "
+        m.n_fixed = n;
+        for (int64_t r = 0; r < n; ++r) ++fixed[(size_t) m.ranked[(size_t) r].first];
+        uint64_t vram = 0;
+        for (int64_t l = 0; l < g.n_layers; ++l)
+            vram += (uint64_t) slot_chunks(m.layers[(size_t) l], fixed[(size_t) l]) * lamina::core::vmm_granularity();
+        if (fit.dense + vram + (uint64_t) cells * fit.per_pos + fit.beside + fit.reserve <= free &&
+            (o.expert_vram == 0 || vram <= o.expert_vram))
+            return true;
+        return fail("the model's %.2f GiB of experts fit neither this GPU nor the RAM: beside the %.2f "
                     "GiB of dense weights, the cells of %lld tokens and the %.1f GiB left free the GPU's %.2f GiB of "
                     "free VRAM%s hold under the %.2f GiB of them that the RAM has no room for (%.1f GiB available, "
                     "%.1f GiB of it left free: --ram-reserve-mib, %.1f GiB for the load's other buffers).  A smaller "
                     "quant of the model fits",
-                    expert_gib, dense_gib, (long long) least, (double) reserve / gib, (double) fr / gib,
-                    o.expert_vram > 0 ? " (and --expert-cache)" : "", (double) fixed_bytes / gib, (double) avail / gib,
-                    (double) o.ram_reserve / gib, (double) ram_beside / gib);
-                err = b;
-                return false;
-            }
-            m.in_ram = true;
-            if (m.arena_bytes > 0) {
-                // pinned in one piece, else in pieces as far as the driver allows (a 21K-token prompt of Inkling 2
-                // Mini's with 13 GiB of experts in RAM: 2,452 tok/s pinned, 1,932 pageable).  LAMINA_INK_ARENA_PIN_MIB
-                // (tests): the pieces at once, at most that many MiB pinned
-                const char* most = std::getenv("LAMINA_INK_ARENA_PIN_MIB");
-                if (most != nullptr || !soft(hmalloc(&m.arena, m.arena_bytes, cudaHostAllocPortable))) {
-                    std::vector<uint64_t> layer_bytes((size_t) g.n_layers);   // (the fill's order below)
-                    for (int64_t l = 0; l < g.n_layers; ++l)
-                        layer_bytes[(size_t) l] =
-                            (uint64_t) (g.n_expert - fixed[(size_t) l]) * m.layers[(size_t) l].stride;
-                    m.arena_pages = std::make_unique<ArenaPages>();
-                    if (!m.arena_pages->make(layer_bytes, most != nullptr
-                                                              ? (uint64_t) std::max(0LL, std::atoll(most)) << 20
-                                                              : UINT64_MAX)) {
-                        err = "no memory for the experts in RAM";
-                        return false;
-                    }
-                    m.arena = m.arena_pages->base;
-                }
-            }
-        }
+                    gib(fit.experts), gib(fit.dense), (long long) cells, gib(fit.reserve), gib(free),
+                    o.expert_vram > 0 ? " (and --expert-cache)" : "", gib(vram), gib(avail), gib(o.ram_reserve),
+                    gib(load_ram));
     }
 
-    Loader L(gm, m.weights);
-    // the reader's pieces (platform::kCachedPiece through the OS file cache)
-    const uint64_t read_piece = file_cache ? lamina::platform::kCachedPiece : lamina::platform::kUncachedPiece;
-    if (!L.read_ahead(
-            [](const std::string& n) {
-                return n.find("_exps.weight") == std::string::npos && n != "token_embd.weight";
-            },
-            threads, !file_cache, err))
-        return false;
-    {   // the embedding table: host memory, its rows dequantized as tokens come
+    /// The RAM of the experts there: pinned in one piece, else in pieces as far as the driver allows (a pageable
+    /// piece's uploads wait for the GPU).  LAMINA_INK_ARENA_PIN_MIB (tests): the pieces at once, at most that many MiB
+    /// pinned.
+    bool make_arena() {
+        m.in_ram = true;
+        if (m.arena_bytes == 0) return true;
+        const char* const most = std::getenv("LAMINA_INK_ARENA_PIN_MIB");
+        if (most == nullptr && soft(hmalloc(&m.arena, m.arena_bytes, cudaHostAllocPortable))) return true;
+        std::vector<uint64_t> layer_bytes((size_t) g.n_layers);   // (the fill's order: ranked_slots)
+        for (int64_t l = 0; l < g.n_layers; ++l)
+            layer_bytes[(size_t) l] = (uint64_t) (g.n_expert - fixed[(size_t) l]) * m.layers[(size_t) l].stride;
+        m.arena_pages = std::make_unique<ArenaPages>();
+        if (!m.arena_pages->make(layer_bytes,
+                                 most != nullptr ? (uint64_t) std::max(0LL, std::atoll(most)) << 20 : UINT64_MAX)) {
+            err = "no memory for the experts in RAM";
+            return false;
+        }
+        m.arena = m.arena_pages->base;
+        return true;
+    }
+
+    // ---- the weights
+
+    bool read_dense() {
+        if (!L.read_ahead(dense_name, o.threads, !o.file_cache, err) || !read_embedding()) return false;
+        m.out_norm = L.f32("output_norm.weight");
+        m.out_query = L.f32("output_res_query.weight");
+        m.head = L.mat("output.weight");
+        m.head.n_out = (int) g.n_vocab;   // the padded rows are not computed
+        // (a looped layer's second copy, on this card, where it runs some of the layer's visits: --layer-split-back)
+        if (m.sat_dev >= 0 && m.sat_back > 0) m.twin.resize((size_t) g.n_layers);
+        for (int64_t l = 0; l < g.n_layers; ++l) {
+            if (m.twin_layer(l)) dense_layer(m.twin[(size_t) l], l);
+            const OnDevice dv(m.on_sat(l) ? m.sat_dev : -1);
+            dense_layer(m.layers[(size_t) l], l);
+        }
+        L.drop_ahead();   // (its copies to the cards were synchronous)
+        return true;
+    }
+    /// The embedding table: host memory, its rows dequantized as tokens come
+    bool read_embedding() {
         size_t s = 0;
         const lamina::TensorInfo* te = L.find("token_embd.weight", &s);
         const uint64_t n = lamina::tensor_payload_bytes(*te);   // (a type ggml dequantizes: inkling2_file_problem)
@@ -519,25 +546,14 @@ bool load(const std::string& path, Model& m, const LoadOpts& o, std::string& err
             err = "no memory for the embedding table";
             return false;
         }
-        uint8_t* b = m.embd.get();
-        const std::vector<lamina::platform::SliceRun> run{
-            {gm.shard(s).path(), gm.shard(s).data_start() + te->offset, n, 0, n, 1, 0}};
-        if (!lamina::platform::read_slices(run, threads, !file_cache, read_piece, [b](int) { return b; }, err))
+        if (!read({{gm.shard(s).path(), gm.shard(s).data_start() + te->offset, n, 0, n, 1, 0}}, m.embd.get()))
             return false;
         m.tok_norm = L.floats("token_embd_norm.weight");
+        return true;
     }
-    m.out_norm = L.f32("output_norm.weight");
-    m.out_query = L.f32("output_res_query.weight");
-    m.head = L.mat("output.weight");
-    m.head.n_out = (int) g.n_vocab;   // the padded rows are not computed
-
-    // (a looped layer's second copy, on this card, where it runs some of the layer's visits: --layer-split-back)
-    const bool twins = m.sat_dev >= 0 && m.sat_back > 0;
-    int here_dev = 0;
-    CK(cudaGetDevice(&here_dev));
-    if (twins) m.twin.resize((size_t) g.n_layers);
-    auto dense_of = [&](Layer& y, int64_t l) {   // (on the current card)
-        const std::string p = "blk." + std::to_string(l) + ".";
+    /// Layer l's dense weights as y's, on the current card
+    void dense_layer(Layer& y, int64_t l) {
+        const std::string p = blk(l);
         y.il = (int) l;
         y.full = g.full(l);
         y.looped = g.looped(l);
@@ -572,196 +588,208 @@ bool load(const std::string& path, Model& m, const LoadOpts& o, std::string& err
         y.ffn_norm = L.f32(p + "ffn_norm.weight");
         y.router = L.f32(p + "ffn_gate_inp.weight");
         if (L.has(p + "exp_probs_b.bias")) y.route_bias = L.f32(p + "exp_probs_b.bias");
-        if (y.looped) {
-            std::vector<float> q((size_t) (4 * N));
-            for (int c = 0; c < lamina::inkling2::kCtrlCount; ++c) {
-                const auto [name, idx] = lamina::inkling2::msg_query_at(g, l, c);
-                const std::vector<float> all = L.floats(name);
-                std::memcpy(q.data() + (size_t) c * (size_t) N, all.data() + (size_t) idx * (size_t) N, (size_t) N * 4);
-                y.cD[c] = L.f32(lamina::inkling2::ctrl_name(g, l, c, "down"));
-                y.cG[c] = L.f32(lamina::inkling2::ctrl_name(g, l, c, "gain"));
-                y.cF[c] = L.f32(lamina::inkling2::ctrl_name(g, l, c, "forget"));
-            }
-            y.msg_query = m.weights.floats(q);
+        if (y.looped) loop_messages(y, l);
+    }
+    void loop_messages(Layer& y, int64_t l) {
+        const size_t N = (size_t) g.n_embd;
+        std::vector<float> q((size_t) lamina::inkling2::kCtrlCount * N);
+        for (int c = 0; c < lamina::inkling2::kCtrlCount; ++c) {
+            const auto [name, idx] = lamina::inkling2::msg_query_at(g, l, c);
+            const std::vector<float> all = L.floats(name);
+            std::memcpy(q.data() + (size_t) c * N, all.data() + (size_t) idx * N, N * 4);
+            y.cD[c] = L.f32(lamina::inkling2::ctrl_name(g, l, c, "down"));
+            y.cG[c] = L.f32(lamina::inkling2::ctrl_name(g, l, c, "gain"));
+            y.cF[c] = L.f32(lamina::inkling2::ctrl_name(g, l, c, "forget"));
         }
-    };
-    for (int64_t l = 0; l < g.n_layers; ++l) {
-        {
-            const OnDevice dv(m.on_sat(l) ? m.sat_dev : -1);
-            dense_of(m.layers[(size_t) l], l);
-        }
-        if (m.twin_layer(l)) {
-            const OnDevice dv(here_dev);
-            dense_of(m.twin[(size_t) l], l);
-        }
+        y.msg_query = m.weights.floats(q);
     }
 
-    L.drop_ahead();   // (its copies to the cards were synchronous)
-
-    // the experts: every one in a slot of its layer, read in large pieces through a pinned stage
-    uint8_t* stage = nullptr;
-    const bool stage_pinned =
-        soft(cudaHostAlloc((void**) &stage, stage_max, m.sat_dev >= 0 ? cudaHostAllocPortable : cudaHostAllocDefault));
-    std::unique_ptr<uint8_t[]> stage_heap;
-    if (!stage_pinned) {
-        stage_heap.reset(new (std::nothrow) uint8_t[stage_max]);
-        stage = stage_heap.get();
-        if (!stage) {
+    /// The experts, a layer at a time through the stage: every one in a slot of its layer, or by the ranking in the
+    /// slots VRAM alone holds and in RAM
+    bool read_experts() {
+        if (pinned.alloc(stage_max, m.sat_dev >= 0 ? cudaHostAllocPortable : cudaHostAllocDefault)) {
+            stage = pinned.as<uint8_t>();
+        } else {
+            paged.reset(new (std::nothrow) uint8_t[stage_max]);
+            stage = paged.get();
+        }
+        if (stage == nullptr) {
             err = "no memory to stage a layer's experts";
             return false;
         }
-    }
-    struct StageFree {
-        uint8_t* p;
-        bool pinned;
-        ~StageFree() {
-            if (pinned) cudaFreeHost(p);
+        std::vector<std::vector<int32_t>> by_rank((size_t) g.n_layers);   // (a layer's, in the ranking's order)
+        for (const auto& [l, e] : m.ranked) by_rank[(size_t) l].push_back(e);
+        uint8_t* ram = m.arena;
+        for (int64_t l = 0; l < g.n_layers; ++l) {
+            Layer& y = m.layers[(size_t) l];
+            std::vector<float> gu, d;
+            if (!stage_layer(y, l, gu, d)) return false;
+            if (m.twin_layer(l)) {   // (its copy on this card: a split has no experts in RAM)
+                Layer& t = m.twin[(size_t) l];
+                t.gl = y.gl;
+                t.stride = y.stride;
+                every_slot(t, gu, d);
+            }
+            const OnDevice dv(m.on_sat(l) ? m.sat_dev : -1);
+            if (!m.in_ram) every_slot(y, gu, d);
+            else if (!ranked_slots(y, fixed[(size_t) l], std::move(by_rank[(size_t) l]), gu, d, ram)) return false;
         }
-    } stage_free{stage, stage_pinned};
-    uint8_t* arena_at = m.arena;
-    std::vector<std::vector<int32_t>> by_rank((size_t) g.n_layers);   // (with experts in RAM: a
-                                                                      // layer's, the ranking's order)
-    for (const auto& [l, e] : m.ranked) by_rank[(size_t) l].push_back(e);
-    for (int64_t l = 0; l < g.n_layers; ++l) {
-        const OnDevice dv(m.on_sat(l) ? m.sat_dev : -1);
-        Layer& y = m.layers[(size_t) l];
-        const std::string p = "blk." + std::to_string(l) + ".";
-        size_t sg = 0, sd = 0;
-        const lamina::TensorInfo* tg = L.find(p + "ffn_gate_up_exps.weight", &sg);
-        const lamina::TensorInfo* td = L.find(p + "ffn_down_exps.weight", &sd);
-        const std::vector<lamina::platform::SliceRun> runs{
-            {gm.shard(sg).path(), gm.shard(sg).data_start() + tg->offset, y.gl.down_off, 0, y.stride, E, 0},
-            {gm.shard(sd).path(), gm.shard(sd).data_start() + td->offset, y.gl.bytes - y.gl.down_off, y.gl.down_off,
-             y.stride, E, 0}};
-        if (!lamina::platform::read_slices(runs, threads, !file_cache, read_piece, [stage](int) { return stage; }, err))
+        return true;
+    }
+    /// Layer l's blobs in the stage, and the scales of its experts' matrices where the layout has them (gu, d)
+    bool stage_layer(const Layer& y, int64_t l, std::vector<float>& gu, std::vector<float>& d) {
+        const std::string p = blk(l);
+        const int64_t E = g.n_expert;
+        const auto run = [&](const char* name, size_t bytes, size_t at) {
+            size_t s = 0;
+            const lamina::TensorInfo* t = L.find(p + name, &s);
+            return lamina::platform::SliceRun{
+                gm.shard(s).path(), gm.shard(s).data_start() + t->offset, bytes, at, y.stride, E, 0};
+        };
+        if (!read({run("ffn_gate_up_exps.weight", y.gl.down_off, 0),
+                   run("ffn_down_exps.weight", y.gl.bytes - y.gl.down_off, y.gl.down_off)},
+                  stage))
             return false;
         // the bytes between one blob and the next: zeros (a prompt chunk's kernels read past a matrix's last row,
         // against zero activations: what they read there must be finite in the row's format)
         for (int64_t e = 0; e < E; ++e)
             std::memset(stage + (size_t) e * y.stride + y.gl.bytes, 0, y.stride - y.gl.bytes);
-        std::vector<float> sgu, sdn;   // (the experts' scales, where the layout has them)
-        if (y.gl.scale_off) {
-            sgu.assign((size_t) E, 1.0f);
-            sdn.assign((size_t) E, 1.0f);
-            if (L.has(p + "ffn_gate_up_exps.scale")) sgu = L.floats(p + "ffn_gate_up_exps.scale");
-            if (L.has(p + "ffn_down_exps.scale")) sdn = L.floats(p + "ffn_down_exps.scale");
-            for (int64_t e = 0; e < E; ++e) {
-                const float two[2] = {sgu[(size_t) e], sdn[(size_t) e]};
-                std::memcpy(stage + (size_t) e * y.stride + y.gl.scale_off, two, 8);
-            }
-            y.gu_scale = m.weights.floats(sgu);
-            y.d_scale = m.weights.floats(sdn);
-        }
-        std::vector<int32_t> so((size_t) E);
-        auto in_slots = [&](Layer& x) {   // every expert in its own number's slot, on the current card
-            x.n_slots = (int) E;
-            x.slots = m.weights.take((size_t) E * x.stride + kWeightPad);
-            CK(cudaMemcpy(x.slots, stage, (size_t) E * x.stride, cudaMemcpyHostToDevice));
-            CK(cudaMemset(x.slots + (size_t) E * x.stride, 0, kWeightPad));
-            for (int64_t e = 0; e < E; ++e) so[(size_t) e] = (int32_t) e;
-            x.order = so;
-            x.slot_at = so;
+        if (y.gl.scale_off == 0) return true;
+        const auto scales = [&](const char* name) {
+            return L.has(p + name) ? L.floats(p + name) : std::vector<float>((size_t) E, 1.0f);
         };
-        y.slot_of = dalloc<int32_t>((size_t) E);
+        gu = scales("ffn_gate_up_exps.scale");
+        d = scales("ffn_down_exps.scale");
+        for (int64_t e = 0; e < E; ++e) {
+            const float two[2] = {gu[(size_t) e], d[(size_t) e]};
+            std::memcpy(stage + (size_t) e * y.stride + y.gl.scale_off, two, sizeof two);
+        }
+        return true;
+    }
+    /// x's scales and its experts' slots on the current card
+    void place_slots(Layer& x, const std::vector<float>& gu, const std::vector<float>& d,
+                     const std::vector<int32_t>& slot_of) {
+        if (x.gl.scale_off != 0) {
+            x.gu_scale = m.weights.floats(gu);
+            x.d_scale = m.weights.floats(d);
+        }
+        x.slot_of = dalloc<int32_t>(slot_of.size());
+        CK(cudaMemcpy(x.slot_of, slot_of.data(), slot_of.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+    }
+    /// The stage's experts all on the current card, each in its own number's slot
+    void every_slot(Layer& x, const std::vector<float>& gu, const std::vector<float>& d) {
+        const size_t E = (size_t) g.n_expert;
+        x.n_slots = (int) E;
+        x.order.resize(E);
+        std::iota(x.order.begin(), x.order.end(), 0);
+        x.slot_at = x.order;
+        place_slots(x, gu, d, x.order);
+        x.slots = m.weights.take(E * x.stride + kWeightPad);
+        CK(cudaMemcpy(x.slots, stage, E * x.stride, cudaMemcpyHostToDevice));
+        CK(cudaMemset(x.slots + E * x.stride, 0, kWeightPad));
+    }
+    /// The stage's experts in the ranking's `order`: the first n in slots, the others' blobs at `ram`, moved past them
+    bool ranked_slots(Layer& y, int n, std::vector<int32_t> order, const std::vector<float>& gu,
+                      const std::vector<float>& d, uint8_t*& ram) {
+        const int64_t E = g.n_expert;
+        y.order = std::move(order);
+        y.slot_at.assign((size_t) E, 0);
+        std::vector<int32_t> slot_of((size_t) E, -1);
+        for (int64_t k = 0; k < E; ++k) {
+            const size_t e = (size_t) y.order[(size_t) k];
+            y.slot_at[e] = (int32_t) k;
+            if (k < n) slot_of[e] = (int32_t) k;
+        }
+        place_slots(y, gu, d, slot_of);
+        y.n_slots = n;
+        y.slot_vm = std::make_unique<lamina::core::VmmRange>();
+        const int64_t nc = slot_chunks(y, n);
+        if (!y.slot_vm->reserve((uint64_t) E * y.stride + kWeightPad) ||
+            !y.slot_vm->map_range(0, nc, [] { return (lamina::core::VmmChunk) 0; })) {
+            err = "no VRAM for the experts that RAM has no room for";
+            return false;
+        }
+        y.slots = y.slot_vm->base();
+        // the slots' copies queued as one submission from the stage while the others' blobs go to RAM; the stage
+        // takes the next layer's experts once they landed
+        std::vector<void*> to;
+        std::vector<const void*> from;
+        for (int64_t k = 0; k < n; ++k) {
+            to.push_back(y.slots + (size_t) k * y.stride);
+            from.push_back(stage + (size_t) y.order[(size_t) k] * y.stride);
+        }
+        const std::vector<size_t> sizes(to.size(), y.stride);
+        lamina::core::Stream cs;
+        if (!to.empty()) {
+            if (!cs.create(cudaStreamNonBlocking)) CK(cs.refusal());
+            if (!lamina::core::copy_runs(to.data(), from.data(), sizes.data(), to.size(), pinned.get() != nullptr,
+                                         cs.get()))
+                CK(cudaGetLastError());
+        }
+        y.blob_h.assign((size_t) E, nullptr);
+        for (int64_t k = n; k < E; ++k, ram += y.stride) {
+            const size_t e = (size_t) y.order[(size_t) k];
+            std::memcpy(ram, stage + e * y.stride, y.stride);
+            y.blob_h[e] = ram;
+        }
+        if (!to.empty()) CK(cudaStreamSynchronize(cs.get()));
+        if (nc > 0)
+            CK(cudaMemset(y.slots + (size_t) n * y.stride, 0,
+                          (size_t) nc * lamina::core::vmm_granularity() - (size_t) n * y.stride));
+        return true;
+    }
+
+    // ---- the log
+
+    std::string where() const {
+        char b[320];
         if (!m.in_ram) {
-            in_slots(y);
-        } else {   // the slots in the ranking's order: the ones VRAM alone holds now, the others' blobs into RAM
-            y.order = by_rank[(size_t) l];
-            y.slot_at.assign((size_t) E, 0);
-            for (int64_t k = 0; k < E; ++k) y.slot_at[(size_t) y.order[(size_t) k]] = (int32_t) k;
-            y.n_slots = fixed[(size_t) l];
-            y.slot_vm = std::make_unique<lamina::core::VmmRange>();
-            const int64_t nc = slot_chunks(y, y.n_slots);
-            if (!y.slot_vm->reserve((uint64_t) E * y.stride + kWeightPad) ||
-                !y.slot_vm->map_range(0, nc, [] { return (lamina::core::VmmChunk) 0; })) {
-                err = "no VRAM for the experts that RAM has no room for";
-                return false;
-            }
-            y.slots = y.slot_vm->base();
-            y.blob_h.assign((size_t) E, nullptr);
-            // the slots' copies queued as one submission from the stage while the others' blobs go to RAM; the stage
-            // takes the next layer's experts once they landed
-            std::vector<void*> to;
-            std::vector<const void*> from;
-            for (int64_t k = 0; k < y.n_slots; ++k) {
-                to.push_back(y.slots + (size_t) k * y.stride);
-                from.push_back(stage + (size_t) y.order[(size_t) k] * y.stride);
-            }
-            const std::vector<size_t> sizes(to.size(), y.stride);
-            lamina::core::Stream cs;
-            if (!to.empty()) {
-                if (!cs.create(cudaStreamNonBlocking)) CK(cs.refusal());
-                if (!lamina::core::copy_runs(to.data(), from.data(), sizes.data(), to.size(), stage_pinned, cs.get()))
-                    CK(cudaGetLastError());
-            }
-            for (int64_t k = y.n_slots; k < E; ++k) {
-                const int32_t e = y.order[(size_t) k];
-                std::memcpy(arena_at, stage + (size_t) e * y.stride, y.stride);
-                y.blob_h[(size_t) e] = arena_at;
-                arena_at += y.stride;
-            }
-            if (!to.empty()) CK(cudaStreamSynchronize(cs.get()));
-            if (nc > 0)
-                CK(cudaMemset(y.slots + (size_t) y.n_slots * y.stride, 0,
-                              (size_t) nc * lamina::core::vmm_granularity() - (size_t) y.n_slots * y.stride));
-            for (int64_t e = 0; e < E; ++e)
-                so[(size_t) e] = y.slot_at[(size_t) e] < y.n_slots ? y.slot_at[(size_t) e] : -1;
+            std::snprintf(b, sizeof b, "%.2f GiB of dense weights and %.2f GiB of experts on the GPU", gib(fit.dense),
+                          gib(fit.experts));
+            return b;
         }
-        CK(cudaMemcpy(y.slot_of, so.data(), (size_t) E * 4, cudaMemcpyHostToDevice));
-        if (m.twin_layer(l)) {   // (its copy on this card: a split has no experts in RAM)
-            const OnDevice dv_here(here_dev);
-            Layer& t = m.twin[(size_t) l];
-            t.gl = y.gl;
-            t.stride = y.stride;
-            if (y.gl.scale_off) {
-                t.gu_scale = m.weights.floats(sgu);
-                t.d_scale = m.weights.floats(sdn);
-            }
-            in_slots(t);
-            t.slot_of = dalloc<int32_t>((size_t) E);
-            CK(cudaMemcpy(t.slot_of, so.data(), (size_t) E * 4, cudaMemcpyHostToDevice));
+        std::string pages;   // (the arena in pieces: how much the driver pinned)
+        if (m.arena_pages) {
+            std::snprintf(b, sizeof b, ", %.2f GiB of it pinned in pieces", gib(m.arena_pages->pinned));
+            pages = m.arena_pages->pinned > 0 ? b : ", not pinned";
         }
+        const std::string alone =
+            m.n_fixed > 0 ? ", the " + std::to_string(m.n_fixed) + " that RAM has no room for on the GPU alone" : "";
+        std::snprintf(b, sizeof b, "%.2f GiB of dense weights on the GPU, %.2f GiB of experts in RAM%s%s (%s)",
+                      gib(fit.dense), gib(m.arena_bytes), pages.c_str(), alone.c_str(), ranking.c_str());
+        return b;
     }
-    const double load_s = ms_since(t0) / 1000.0;
-    std::string pinned_note;   // (the arena in pieces: how much the driver pinned)
-    if (m.arena_pages) {
-        char b[96];
-        std::snprintf(b, sizeof b, ", %.2f GiB of it pinned in pieces",
-                      (double) m.arena_pages->pinned / (double) (1ull << 30));
-        pinned_note = m.arena_pages->pinned > 0 ? b : ", not pinned";
-    }
-    char where[320];
-    if (m.in_ram)
-        std::snprintf(
-            where, sizeof where, "%.2f GiB of dense weights on the GPU, %.2f GiB of experts in RAM%s%s (%s)", dense_gib,
-            (double) m.arena_bytes / (double) (1ull << 30), pinned_note.c_str(),
-            m.n_fixed > 0
-                ? (", the " + std::to_string(m.n_fixed) + " that RAM has no room for on the GPU alone").c_str()
-                : "",
-            ranking.c_str());
-    else
-        std::snprintf(where, sizeof where, "%.2f GiB of dense weights and %.2f GiB of experts on the GPU", dense_gib,
-                      expert_gib);
-    char loop[96] = "";
-    if (g.n_pass > 1)
-        std::snprintf(loop, sizeof loop, " (layers %lld-%lld %lld times)", (long long) g.loop_start,
-                      (long long) g.loop_end - 1, (long long) g.n_pass);
-    std::fprintf(stderr,
-                 "lamina: Inkling 2 (%s): %lld layers, %lld applications a token%s, %lld experts a layer; %s, loaded "
-                 "in %.1f s\n",
-                 g.arch.c_str(), (long long) g.n_layers, (long long) g.n_visits(), loop, (long long) E, where, load_s);
-    if (twins)
+    void say_loaded(double load_s) const {
+        const long long first = (long long) g.loop_start, last = (long long) g.loop_end - 1;
+        char loop[96] = "";
+        if (g.n_pass > 1)
+            std::snprintf(loop, sizeof loop, " (layers %lld-%lld %lld times)", first, last, (long long) g.n_pass);
         std::fprintf(stderr,
-                     "lamina: layers %d-%d on GPU %d: %.2f GiB of the weights; the loop's last %lld of its %lld "
-                     "applications run on this GPU, with the weights of layers %lld-%lld a second time (%.2f GiB)\n",
-                     m.sat_lo, m.sat_hi, m.sat_dev, sat_gib, (long long) m.sat_back, (long long) loop_n,
-                     (long long) (m.sat_back >= g.core() ? g.loop_start : g.loop_end - m.sat_back),
-                     (long long) g.loop_end - 1, twin_gib);
-    else if (m.sat_dev >= 0)
-        std::fprintf(stderr, "lamina: layers %d-%d on GPU %d: %.2f GiB of the weights\n", m.sat_lo, m.sat_hi, m.sat_dev,
-                     sat_gib);
-    else if (m.sat_back > 0) std::fprintf(stderr, "lamina: --layer-split-back: no layer split: left out\n");
-    return true;
+                     "lamina: Inkling 2 (%s): %lld layers, %lld applications a token%s, %lld experts a layer; %s, "
+                     "loaded in %.1f s\n",
+                     g.arch.c_str(), (long long) g.n_layers, (long long) g.n_visits(), loop, (long long) g.n_expert,
+                     where().c_str(), load_s);
+        if (m.sat_dev < 0) {
+            if (m.sat_back > 0) std::fprintf(stderr, "lamina: --layer-split-back: no layer split: left out\n");
+        } else if (m.sat_back == 0) {
+            std::fprintf(stderr, "lamina: layers %d-%d on GPU %d: %.2f GiB of the weights\n", m.sat_lo, m.sat_hi,
+                         m.sat_dev, gib(fit.sat));
+        } else {
+            std::fprintf(stderr,
+                         "lamina: layers %d-%d on GPU %d: %.2f GiB of the weights; the loop's last %lld of its %lld "
+                         "applications run on this GPU, with the weights of layers %lld-%lld a second time (%.2f "
+                         "GiB)\n",
+                         m.sat_lo, m.sat_hi, m.sat_dev, gib(fit.sat), (long long) m.sat_back,
+                         (long long) (g.n_pass * g.core()),
+                         m.sat_back >= g.core() ? first : (long long) (g.loop_end - m.sat_back), last, gib(fit.twin));
+        }
+    }
+};
+
+}   // namespace
+
+bool load(const std::string& path, Model& m, const LoadOpts& o, std::string& err) {
+    return ModelLoad(path, m, o, err).run();
 }
 
 namespace {
@@ -913,7 +941,7 @@ bool load_spark(const std::string& path, const Model& m, Spark& s, std::string& 
         return no("a block of " + std::to_string(s.block) + " rows, where the kernels take " + std::to_string(kMaxT));
     if (s.N != g.n_embd || s.V != g.n_vocab || Vp < s.V)
         return no("another model's (its rows or its vocabulary are not this model's)");
-    if (s.D != 128 || s.HK <= 0 || s.H % s.HK != 0 || s.H / s.HK > ik::kQH || s.H * s.D % 256 != 0)
+    if (s.D != ik::kHeadDim || s.HK <= 0 || s.H % s.HK != 0 || s.H / s.HK > ik::kQH || s.H * s.D % 256 != 0)
         return no("heads the kernels do not take");
     if (s.n_layer < 1 || s.n_layer > 3 || (int) pat.size() != s.n_layer || s.n_swa <= 0 || s.F % 32 != 0 ||
         !(s.cap > 0))
@@ -924,8 +952,7 @@ bool load_spark(const std::string& path, const Model& m, Spark& s, std::string& 
         if (i > 0 && tl[i] <= tl[i - 1]) return no("states of the target out of order");
         s.taps.push_back((int) tl[i]);
     }
-    size_t fr0 = 0, tot = 0;
-    CK(lamina::core::device_mem_info(&fr0, &tot));
+    const uint64_t before = free_vram();
     const size_t nt = s.taps.size();
     s.fuse.resize(nt * (size_t) (s.n_layer + 1));
     if (folded) {   // each row of the mix (a layer's, then the head's) softmaxed, a tensor each
@@ -1022,9 +1049,7 @@ bool load_spark(const std::string& path, const Model& m, Spark& s, std::string& 
         y.k_ctx_norm = vec(b + "attn_k_ctx_norm.weight", (size_t) s.D);
     }
     if (!wrong.empty()) return no(wrong + " of another length");
-    size_t fr1 = 0;
-    CK(lamina::core::device_mem_info(&fr1, &tot));
-    s.gib = (double) (fr0 - fr1) / (double) (1ull << 30);
+    s.gib = gib(before - free_vram());
     s.load_s = ms_since(t0) / 1000.0;
     return true;
 }

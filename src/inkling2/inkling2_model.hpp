@@ -62,6 +62,10 @@ int64_t ring_cells(const Geometry& g);
 constexpr int kMaxMarks = 4, kMarkRings = 2;
 /// Those buffers' bytes on a card: the rings', then each mark's of a visit's convolution states
 uint64_t mark_bytes(const Geometry& g, bool q8);
+/// What a card holds beside the weights and the full visits' cells, at the least: the window rings of `sessions`
+/// conversations, with a prompt cache its image of them and those buffers, the rows of a decode forward and, with
+/// prompt chunks, of the smallest chunk
+uint64_t beside_bytes(const Geometry& g, bool q8, int sessions, bool cache, bool prefill);
 
 // ------------------------------------------------------------------------------------------------ the model
 using lamina::kWeightPad;   // zero bytes after each weight: a kernel may read past a short last row
@@ -163,9 +167,9 @@ struct Model : MessageTokens {   // (the message tokens: inkling2_marks.hpp)
     int sat_dev = -1, sat_lo = 0, sat_hi = -1;
     int64_t sat_back = 0;
     uint64_t sat_reserve = 0;   // (the loader's own split: the VRAM its card leaves free)
-    /// What the split moved off this card, and what --layer-split-back puts back on it a second time: a chunk's rows
-    /// are sized against the VRAM the weights leave, and a twin copy is VRAM the cells do not get
-    uint64_t sat_bytes = 0, twin_bytes = 0;
+    /// What --layer-split-back puts on this card a second time: a chunk's rows are sized against the VRAM the weights
+    /// leave, and a twin copy is VRAM the cells do not get
+    uint64_t twin_bytes = 0;
     std::vector<Layer> twin;   // [n_layers]: a looped layer's weights on this card, where it runs some of its visits
     bool on_sat(int64_t l) const { return sat_dev >= 0 && l >= sat_lo && l <= sat_hi; }
     /// Visit v runs on the split's card

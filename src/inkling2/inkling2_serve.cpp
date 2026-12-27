@@ -1266,13 +1266,10 @@ int load_all(Args& o, Model& m, Spark& spark, Loaded& ld) {
             const uint64_t file = (uint64_t) std::filesystem::file_size(ds, ec);
             const Geometry& g = m.g;
             const uint64_t cell = (uint64_t) g.cell_bytes(o.kv == "q8_0");
-            const uint64_t ring = (uint64_t) (g.n_visits() - g.n_full_visits()) * 2 * cell * (uint64_t) ring_cells(g);
             const uint64_t want =
                 (uint64_t) (o.max_ctx > 0 ? std::min<int64_t>(o.max_ctx, kContextFloor) : kContextFloor) *
                 (uint64_t) g.n_full_visits() * 2 * cell;
-            // (a chunk of 128 rows at least, the rings and the cache's image of them, the graphs)
-            const uint64_t rest = ring * (uint64_t) (ld.lo.sessions + (ld.lo.cache ? 1 : 0)) +
-                                  (o.prefill > 0 ? 230ull << 20 : 0) + (64ull << 20);
+            const uint64_t rest = beside_bytes(g, o.kv == "q8_0", ld.lo.sessions, ld.lo.cache, o.prefill > 0);
             const uint64_t its = ec ? 0
                                     : lamina::inkling2::drafter_weights_bytes(o.dspark, file) +
                                           (uint64_t) ld.lo.sessions * lamina::inkling2::drafter_file_rings_bytes(
