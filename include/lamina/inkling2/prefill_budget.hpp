@@ -1,13 +1,9 @@
-// include/lamina/inkling2/prefill_budget.hpp - the VRAM a prompt chunk's rows may sit
-// beside, on the cards that hold a split context.
+// include/lamina/inkling2/prefill_budget.hpp - the tokens whose cells one card, or a split's two, hold beside a prompt
+// chunk's rows (Engine::fit_prefill): byte counts alone, no GPU.
 //
-// A split lays the context out jointly (Engine::init, the held_by/fits block): both cards
-// cover the SAME tokens, each only the full-attention visits it runs, and the card with
-// room past its share of those takes the older cells of every full visit as a cell card.
-// The context the pair holds is that share plus what ONE card carries on top - not a
-// total each card must cover alone, which no asymmetric pair can offer.
-//
-// Pure arithmetic over byte counts, so the rule is testable without a GPU.
+// A split's two cards cover the same tokens, each only the full visits it runs, and the one with room past its share
+// of those takes the older cells of every full visit as a cell card (Engine::size_context).  So a card is charged for
+// the cells it carries itself: a pair of unequal cards never holds the pair's total on each.
 #pragma once
 
 #include <algorithm>
@@ -29,7 +25,7 @@ struct PrefillBudget {
     uint64_t free_main = 0;    // the card's free VRAM at the moment a chunk would be made
     uint64_t free_sat = 0;
     bool split = false;
-    uint64_t trained_ctx = 0;   // a card that runs none of a kind of cell does not bound the pair
+    uint64_t trained_ctx = 0;   // what a card without a full visit of its own holds
 
     /// The VRAM a card has for cells once a chunk's rows and everything else it carries are
     /// set aside. Clamped at zero: a card that cannot pay for the chunk simply has no room,
@@ -55,16 +51,11 @@ struct PrefillBudget {
         more = std::max(spare_here, spare_there) / per_all;
     }
 
-    /// Whether a chunk's rows leave the cards too little room to hold the context asked
-    /// for.  This is the capacity block's own rule, not a stricter one: the pair holds
-    /// `fits + more` tokens, both cards covering the same `fits` of them (each only the
-    /// visits it runs) and the fuller one carrying `more` of every full visit on top.  A
-    /// chunk is affordable while that joint capacity reaches what was asked; what the
-    /// chunk costs is already taken off the room the rule divides.
-    bool short_of(uint64_t want, uint64_t& fits, uint64_t& more, uint64_t& held) const {
+    /// The tokens whose cells the cards hold between them
+    uint64_t held() const {
+        uint64_t fits = 0, more = 0;
         joint(fits, more);
-        held = fits + more;
-        return held < want;
+        return fits + more;
     }
 };
 

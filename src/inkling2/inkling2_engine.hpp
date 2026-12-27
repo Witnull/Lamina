@@ -40,6 +40,7 @@
 #include "lamina/core/warm_up.hpp"
 #include "lamina/inkling2/engine.hpp"
 #include "lamina/inkling2/geometry.hpp"
+#include "lamina/inkling2/prefill_budget.hpp"
 #include "lamina/kernels/bf16_gemv.hpp"
 #include "lamina/kernels/cpu/native_expert.hpp"
 #include "lamina/kernels/cpu/pool.hpp"
@@ -1054,6 +1055,7 @@ struct Engine : CardState, Session, lamina::core::Sessions<Engine, Session, Card
     /// buffers among them: 0.753 MiB a row; with the drafter the rows' mixes of the target's states and their context
     /// projections too)
     uint64_t chunk_bytes(int rows) const { return (uint64_t) rows * ((771ull + (sp ? 52 : 0)) << 10); }
+    static constexpr int kChunkLeast = 128;   // a chunk's fewest rows: under them the decode's forwards read
     static constexpr int kStageRows = 2048;   // the rows a staged stretch's chunk grows to at most
     /// A split's prompt chunks run in stages (not while the steps are timed or probed, which wait after each)
     bool staged() const { return m->sat_dev >= 0 && stages_on && !prof && !nan_probe && !xrow_on; }
@@ -1110,9 +1112,17 @@ struct Engine : CardState, Session, lamina::core::Sessions<Engine, Session, Card
     /// a slot
     void make_ram_experts();
 
+    /// A chunk's buffers are VRAM the cells do not get: `prefill` with fewer rows (or none) where the cards that run
+    /// the layers would hold less beside them than the context asked for (`max_ctx`; not set: the floor)
+    void fit_prefill(int64_t max_ctx);
+    /// ... those cards' VRAM as it is now, but for the chunk's rows
+    PrefillBudget chunk_budget();
+    /// With experts in RAM: the scratch a chunk takes for the largest layer's
+    size_t scratch_most() const;
+
     /// A prompt chunk's buffers: none where a chunk's products have no kernel (prompts through the decode's
-    /// forwards); fewer rows where this card alone holds the context and would hold less than asked (`max_ctx`)
-    /// beside them; MMQ's contexts; with experts in RAM the experts' scratch, their uploads and the start's rates
+    /// forwards), its rows by fit_prefill where no cell card takes cells; MMQ's contexts; with experts in RAM the
+    /// experts' scratch, their uploads and the start's rates
     void make_chunks(int64_t max_ctx);
 
     /// The visits: their convolution states and the window visits' rings, on the card that runs each (the split's

@@ -73,13 +73,6 @@ PrefillBudget single(int rows, uint64_t free_main) {
     return b;
 }
 
-/// What the cards hold between them, whatever was asked for.
-uint64_t capacity(const PrefillBudget& b) {
-    uint64_t f = 0, m = 0, h = 0;
-    b.short_of(0, f, m, h);
-    return h;
-}
-
 }   // namespace
 
 int main() {
@@ -92,20 +85,19 @@ int main() {
     //      main  16384 - 1646 - 400 - 700 = 13638 MiB at  4.25 KiB a token -> 3,285,955
     //      split  6144 -  823 - 400 - 4096 =   825 MiB at 12.75 KiB a token ->    66,258
     //    fits = 66,258, the share both cards cover; the first card's 12,850 MiB spare
-    //    then carries 804,924 tokens of every full visit: 871,182 between them.  The old
-    //    rule charged the split card for all 786,432 tokens - 9,792 MiB it never had -
-    //    and refused batched prefill outright.
+    //    then carries 804,924 tokens of every full visit: 871,182 between them.
+    //    (Charged for all 786,432 tokens the split card would need 9,792 MiB.)
     {
         const auto b = pair(1024, 6, 0, 16 * GiB, 6 * GiB);
-        uint64_t f = 0, m = 0, h = 0;
-        const bool short_of = b.short_of(786432, f, m, h);
+        uint64_t f = 0, m = 0;
+        b.joint(f, m);
         std::printf("    room main %llu MiB  split %llu MiB\n", (unsigned long long) (b.room(false) / MiB),
                     (unsigned long long) (b.room(true) / MiB));
-        std::printf("    fits=%llu more=%llu joint=%llu\n", (unsigned long long) f, (unsigned long long) m,
-                    (unsigned long long) h);
-        check(!short_of, "asymmetric pair: a 1024-row chunk leaves the pair able to hold 786432 tokens");
+        std::printf("    fits=%llu more=%llu held=%llu\n", (unsigned long long) f, (unsigned long long) m,
+                    (unsigned long long) b.held());
         check(f == 66258, "the split card, carrying the most cells, sets the share both cover");
-        check(h == f + m && h > 786432, "the joint capacity is that share plus one card's older cells");
+        check(b.held() == f + m, "the pair holds that share plus one card's older cells");
+        check(b.held() > 786432, "asymmetric pair: a 1024-row chunk leaves it able to hold 786432 tokens");
         check(b.room(true) < 786432 * b.per_sat,
               "the split card alone could never cover the context: that was the demand");
     }
@@ -114,11 +106,10 @@ int main() {
     //    it alone.  22 GiB free: 22528 - 823 - 400 - 700 = 20605 MiB / 17.0 KiB = 1,237,993.
     {
         const auto b = single(1024, 22 * GiB);
-        uint64_t f = 0, m = 0, h = 0;
-        check(!b.short_of(786432, f, m, h), "single card: a chunk beside its own full context is allowed");
+        uint64_t f = 0, m = 0;
+        b.joint(f, m);
         check(m == 0, "single card: no cell card joins, so nothing is shared");
-        check(h > 786432 && h < 1300000, "single card: its own capacity bounds it");
-        check(b.short_of(1400000, f, m, h), "single card: a context past its own VRAM still refuses");
+        check(b.held() > 786432 && b.held() < 1300000, "single card: its own room beside the chunk bounds it");
     }
 
     // 3. --layer-split-back's twin weights are VRAM the cells do not get: they bite, so a
@@ -129,9 +120,9 @@ int main() {
         const auto twice = pair(1024, 4, twin, 16 * GiB, 6 * GiB);
         check(plain.room(false) - twice.room(false) == twin,
               "twin weights cut the first card's room by exactly their size");
-        std::printf("    joint capacity: without twins %llu, with twins %llu\n", (unsigned long long) capacity(plain),
-                    (unsigned long long) capacity(twice));
-        check(capacity(twice) < capacity(plain),
+        std::printf("    held: without twins %llu, with twins %llu\n", (unsigned long long) plain.held(),
+                    (unsigned long long) twice.held());
+        check(twice.held() < plain.held(),
               "moving visits back while paying twin weights lowers the capacity: the trade is counted");
     }
 
@@ -140,9 +131,7 @@ int main() {
         const auto b = pair(4096, 6, 0, 2 * GiB, 4 * GiB);
         check(b.room(false) == 0, "a card that cannot pay for the chunk has zero room, not a wrapped total");
         check(b.room(true) == 0, "and so for the split card");
-        uint64_t f = 0, m = 0, h = 0;
-        check(b.short_of(786432, f, m, h), "and the chunk is refused");
-        check(f == 0 && m == 0 && h == 0, "no capacity is claimed from cards with no room");
+        check(b.held() == 0, "and they hold no cells");
     }
 
     // 5. Context growth: a bigger chunk leaves the cards less room, so the capacity the
@@ -151,7 +140,7 @@ int main() {
         uint64_t prev = 0, first = 0, last = 0;
         for (const int rows : {256, 512, 1024, 2048, 4096}) {
             const auto b = pair(rows, 6, 0, 16 * GiB, 6 * GiB);
-            const uint64_t c = capacity(b);
+            const uint64_t c = b.held();
             std::printf("    rows=%4d: capacity %llu tokens\n", rows, (unsigned long long) c);
             if (rows == 256) first = c;
             if (rows == 4096) last = c;
@@ -166,8 +155,8 @@ int main() {
         // The first card has a wide spare, the split card almost none: `more` is the
         // first card's spare divided by the whole context's cells, charged to it alone.
         const auto b = pair(1024, 2, 0, 20 * GiB, 6 * GiB);
-        uint64_t f = 0, m = 0, h = 0;
-        b.short_of(0, f, m, h);
+        uint64_t f = 0, m = 0;
+        b.joint(f, m);
         const uint64_t spare_main = b.room(false) - f * b.per_pos;
         check(m * kPerAll <= spare_main, "the older cells fit on the single card that carries them");
         check(m > 0 && f > 0, "both terms are live on a split pair");

@@ -177,6 +177,12 @@ struct Model : MessageTokens {   // (the message tokens: inkling2_marks.hpp)
         const int64_t l = g.visit_layer(v);
         return on_sat(l) && (!g.looped(l) || v < g.first_visit(g.loop_end) - sat_back);
     }
+    /// The full visits it runs
+    int64_t sat_full_visits() const {
+        int64_t n = 0;
+        for (int64_t v = 0; v < g.n_visits(); ++v) n += g.full(g.visit_layer(v)) && sat_visit(v);
+        return n;
+    }
     /// The layer's weights are on this card too: a visit of it runs here though the layer is the split's
     bool twin_layer(int64_t l) const {
         return sat_back > 0 && on_sat(l) && g.looped(l) && (sat_back >= g.core() || l >= g.loop_end - sat_back);

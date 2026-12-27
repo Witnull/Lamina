@@ -305,9 +305,7 @@ private:
         fit.sat = layer_weights([&](int64_t l) { return m.on_sat(l); });
         fit.twin = layer_weights([&](int64_t l) { return m.twin_layer(l); });
         m.twin_bytes = fit.twin;
-        int64_t visits = 0;   // the full visits it runs on its card
-        for (int64_t v = 0; v < g.n_visits(); ++v) visits += g.full(g.visit_layer(v)) && m.sat_visit(v);
-        fit.per_sat = (uint64_t) visits * 2 * (uint64_t) g.cell_bytes(o.q8);
+        fit.per_sat = (uint64_t) m.sat_full_visits() * 2 * (uint64_t) g.cell_bytes(o.q8);
     }
     void size_parts() {
         for (size_t s = 0; s < gm.size(); ++s)

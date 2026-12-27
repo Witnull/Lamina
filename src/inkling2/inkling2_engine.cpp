@@ -6,7 +6,6 @@
 #include "lamina/core/ggml_floats.hpp"
 #include "lamina/core/peer_link.hpp"
 #include "lamina/core/poll_wait.hpp"
-#include "lamina/inkling2/prefill_budget.hpp"
 
 namespace lamina::inkling2 {
 
@@ -790,6 +789,66 @@ void Engine::make_ram_experts() {
     acts.resize((size_t) kMaxT * C::kNativeActBytes);
 }
 
+PrefillBudget Engine::chunk_budget() {
+    // (a chunk's buffers whatever its rows - the products' scratch, MMQ's - and the small ones made after it)
+    constexpr uint64_t kChunkFixed = 125ull << 20, kLater = 32ull << 20;
+    const Geometry& g = m->g;
+    // still to come beside the cells: the window rings, the cache's image of them and the buffers of the checkpoints
+    // inside a chunk, the other sessions' rings
+    const uint64_t ring = (uint64_t) (g.n_visits() - g.n_full_visits()) * 2 * cell_bytes * (uint64_t) ring_cells(g);
+    const uint64_t states =
+        (cache_on ? 2 * ring + mark_bytes(g, kv_q8) : ring) + (uint64_t) (n_sessions() - 1) * (ring + spark_bytes());
+    PrefillBudget b;
+    b.per_all = (uint64_t) g.n_full_visits() * 2 * cell_bytes;
+    b.per_sat = (uint64_t) m->sat_full_visits() * 2 * cell_bytes;
+    b.per_pos = b.per_all - b.per_sat;
+    b.beside = states + kChunkFixed + kLater;
+    b.reserve = reserve;
+    b.sat_keep = sat_keep;
+    b.extra_main = (uint64_t) scratch_most() + m->twin_bytes;   // (a twin's weights: VRAM twice)
+    b.split = sat != nullptr;
+    b.trained_ctx = (uint64_t) m->trained_ctx;
+    size_t fr = 0, tot = 0;
+    CK(lamina::core::device_mem_info(&fr, &tot));
+    b.free_main = fr;
+    if (sat) {
+        const OnDevice dv(sat->dev);
+        CK(lamina::core::device_mem_info(&fr, &tot));
+        b.free_sat = fr;
+    }
+    return b;
+}
+
+void Engine::fit_prefill(int64_t max_ctx) {
+    // (with experts in RAM they give way to a longer context: the floor's cells are what must fit)
+    const int64_t asked = max_ctx > 0 ? std::min<int64_t>(max_ctx, m->trained_ctx) : kContextFloor;
+    const uint64_t want = (uint64_t) (m->in_ram ? std::min(asked, kContextFloor) : asked);
+    PrefillBudget budget = chunk_budget();
+    const auto held = [&](int rows) {
+        budget.chunk_main = chunk_bytes_here(rows);
+        budget.chunk_sat = chunk_bytes(rows);
+        return budget.held();
+    };
+    int rows = prefill;
+    while (rows >= kChunkLeast && held(rows) < want) rows /= 2;
+    if (rows < kChunkLeast) rows = 0;
+    if (rows == prefill) return;
+    std::fprintf(stderr,
+                 "lamina: prompts %s: %s VRAM beside the model holds the cells of %lld tokens, under the %lld asked\n",
+                 rows > 0 ? ("in chunks of " + std::to_string(rows) + " rows, not " + std::to_string(prefill)).c_str()
+                          : ("through the decode's forwards, " + std::to_string(kMaxT) + " rows at a time").c_str(),
+                 sat ? "the cards'" : "this GPU's", (long long) held(rows > 0 ? rows : kChunkLeast), (long long) want);
+    prefill = rows;
+}
+
+size_t Engine::scratch_most() const {
+    size_t most = 0;
+    if (m->in_ram)
+        for (const Layer& L : m->layers)
+            most = std::max(most, (size_t) (m->g.n_expert - L.n_slots) * L.stride + kWeightPad);
+    return most;
+}
+
 void Engine::make_chunks(int64_t max_ctx) {
     const Geometry& g = m->g;
     const size_t N = (size_t) g.n_embd;
@@ -797,78 +856,8 @@ void Engine::make_chunks(int64_t max_ctx) {
         std::fprintf(stderr, "lamina: prompts go through the decode's forwards, %d rows at a time: %s\n", kMaxT,
                      why.c_str());
         prefill = 0;
-    } else {
-        // A chunk's buffers are VRAM the cells do not get (~0.75 MiB a row): where this card alone holds the
-        // context and would hold less than the one asked for (not set: the floor) with them, fewer rows.
-        if (cell_devs.empty()) {
-            // (a split's cards each: their full visits' cells, a chunk's rows - the first card two sets where
-            // the chunks run in stages)
-            int64_t full_sat = 0;
-            for (int64_t v = 0; v < g.n_visits(); ++v) full_sat += g.full(g.visit_layer(v)) && m->sat_visit(v);
-            const uint64_t per_sat = (uint64_t) full_sat * 2 * cell_bytes;
-            const uint64_t per_pos = (uint64_t) g.n_full_visits() * 2 * cell_bytes - per_sat;
-            // (with experts in RAM they give way to a longer context: the floor's cells are what must fit)
-            const int64_t want_ctx = max_ctx > 0 ? std::min<int64_t>(max_ctx, m->trained_ctx) : kContextFloor;
-            const uint64_t want = (uint64_t) (m->in_ram ? std::min(want_ctx, kContextFloor) : want_ctx);
-            // (still to come beside the cells: the window rings, the cache's image of them and the buffers of
-            // the checkpoints inside a chunk; a chunk's rows with the products' scratch and MMQ's buffers
-            // beside them, as measured: 896 MiB at 1,024 rows)
-            const uint64_t ring =
-                (uint64_t) (g.n_visits() - g.n_full_visits()) * 2 * cell_bytes * (uint64_t) ring_cells(g);
-            const uint64_t rest = (cache_on ? 2 * ring + mark_bytes(g, kv_q8) : ring) + (32ull << 20) +
-                                  (uint64_t) (n_sessions() - 1) * (ring + spark_bytes());
-            size_t fr = 0, fs = 0, tot = 0;
-            CK(lamina::core::device_mem_info(&fr, &tot));
-            if (sat) {
-                const OnDevice dv(sat->dev);
-                CK(lamina::core::device_mem_info(&fs, &tot));
-            }
-            // The rule the context's sizing applies (size_context), told to a chunk's rows: a split's two cards
-            // cover the same tokens, each only the full visits it runs, and the one with room past its share of
-            // those takes the older cells of every full visit as a cell card - on one card.  A card is charged for
-            // the tokens it carries itself, never for the pair's total, which no pair of unequal cards offers: that
-            // demand left a 24 GB and a 16 GB card's split to the decode's forwards
-            // (lamina/inkling2/prefill_budget.hpp).
-            size_t x_most = 0;   // (the RAM experts give way to a chunk's buffers: their scratch)
-            if (m->in_ram)
-                for (const Layer& L : m->layers)
-                    x_most = std::max(x_most, (size_t) (g.n_expert - L.n_slots) * L.stride + kWeightPad);
-            lamina::inkling2::PrefillBudget budget;
-            budget.per_pos = per_pos;
-            budget.per_sat = per_sat;
-            budget.per_all = (uint64_t) g.n_full_visits() * 2 * cell_bytes;
-            budget.beside = rest + (125ull << 20);   // (the rings, their image, the products' scratch)
-            budget.reserve = reserve;
-            budget.sat_keep = sat_keep;
-            budget.extra_main = (uint64_t) x_most + m->twin_bytes;   // (a twin's weights: VRAM twice)
-            budget.free_main = fr;
-            budget.free_sat = fs;
-            budget.split = sat != nullptr;
-            budget.trained_ctx = (uint64_t) m->trained_ctx;
-            auto short_of = [&](int rows) {   // (with the drafter: the rows' mixes of the target's states too)
-                budget.chunk_main = chunk_bytes_here(rows);
-                budget.chunk_sat = chunk_bytes(rows);
-                uint64_t fits = 0, more = 0, held = 0;
-                return budget.short_of(want, fits, more, held);
-            };
-            const int asked = prefill;
-            while (prefill >= 128 && short_of(prefill)) prefill /= 2;
-            if (prefill < 128) prefill = 0;
-            if (prefill != asked) {
-                const int at = prefill > 0 ? prefill : 128;
-                budget.chunk_main = chunk_bytes_here(at);
-                budget.chunk_sat = chunk_bytes(at);
-                uint64_t fits = 0, more = 0, held = 0;
-                budget.short_of(want, fits, more, held);
-                std::fprintf(
-                    stderr,
-                    "lamina: prompts %s: %s VRAM beside the model holds the cells of %lld tokens, under the %lld asked\n",
-                    prefill > 0
-                        ? ("in chunks of " + std::to_string(prefill) + " rows, not " + std::to_string(asked)).c_str()
-                        : ("through the decode's forwards, " + std::to_string(kMaxT) + " rows at a time").c_str(),
-                    sat ? "the cards'" : "this GPU's", (long long) held, (long long) want);
-            }
-        }
+    } else if (cell_devs.empty()) {
+        fit_prefill(max_ctx);
     }
     if (prefill > 0) {
         mmq = std::make_unique<MMQ::Context>();
@@ -1038,10 +1027,8 @@ void Engine::make_cache_bufs() {
 int64_t Engine::size_context(int64_t max_ctx, bool grow_cells) {
     const Geometry& g = m->g;
     const size_t D_ = (size_t) g.head_dim;
-    const int64_t nv = g.n_visits();
-    int64_t full_sat = 0;   // the full visits a split runs on its card: their cells are there
-    for (int64_t v = 0; v < nv; ++v) full_sat += g.full(g.visit_layer(v)) && on_sat((int) v);
-    const uint64_t per_pos = (uint64_t) (g.n_full_visits() - full_sat) * 2 * cell_bytes;
+    // (the cells of the full visits a split runs on its card are there)
+    const uint64_t per_pos = (uint64_t) (g.n_full_visits() - m->sat_full_visits()) * 2 * cell_bytes;
     auto held_by = [&](size_t free, uint64_t keep, uint64_t per) {   // (a card without full visits holds any)
         return per == 0 ? m->trained_ctx : (int64_t) ((free > keep ? free - keep : 0) / per);
     };
@@ -1049,10 +1036,7 @@ int64_t Engine::size_context(int64_t max_ctx, bool grow_cells) {
     CK(lamina::core::device_mem_info(&fr, &tot));
     // (with experts in RAM what is free now is the cells' once every expert has given way: but a chunk's scratch
     // then holds a layer's)
-    size_t x_most = 0;
-    if (m->in_ram && prefill > 0)
-        for (const Layer& L : m->layers)
-            x_most = std::max(x_most, (size_t) (g.n_expert - L.n_slots) * L.stride + kWeightPad);
+    const size_t x_most = prefill > 0 ? scratch_most() : 0;
     // (the other sessions' states come after the lots: make_lots)
     const uint64_t states = (uint64_t) (n_sessions() - 1) * (ring_bytes + conv_bytes());
     const size_t later = x_most + (size_t) (states + (uint64_t) (n_sessions() - 1) * spark_bytes());
