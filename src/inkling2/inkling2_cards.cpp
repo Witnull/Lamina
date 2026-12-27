@@ -121,11 +121,9 @@ bool Engine::evict() {
             best = (int) i;
     if (best < 0) return units_give() && evict();   // (the cards are full: a parked conversation's units to its buffer)
     Card& c = cards[(size_t) best];
-    const uint64_t G = lamina::core::vmm_granularity();
     const uint64_t bytes = (uint64_t) unit * cell_bytes;
-    const int64_t c0 = (int64_t) ((uint64_t) c.cells * cell_bytes / G),
-                  c1 = (int64_t) (((uint64_t) c.cells * cell_bytes + bytes) / G);
-    const auto t_move = std::chrono::steady_clock::now();
+    const int64_t c0 = chunk_of(c.cells), c1 = chunk_of(c.cells + unit);
+    const auto t_move = Clock::now();
     homes_sync();
     auto none = [] { return (lamina::core::VmmChunk) 0; };
     bool ok = card_slots(c, c.cells + unit);
@@ -139,8 +137,7 @@ bool Engine::evict() {
         c.cap = card_held(c);
         return evict();
     }
-    const int64_t m0 = (int64_t) ((uint64_t) lo * cell_bytes / G),
-                  m1 = (int64_t) (((uint64_t) lo * cell_bytes + bytes) / G);
+    const int64_t m0 = chunk_of(lo), m1 = chunk_of(lo + unit);
     // through pinned memory, two arrays under way at a time (a copy between cards' mapped ranges is refused);
     // a visit's cells from its own card
     int n = 0;
@@ -182,16 +179,14 @@ bool Engine::evict() {
     c.cells += unit;
     lo += unit;
     ++moved_n;
-    moved_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_move).count();
+    moved_ms += ms_since(t_move);
     card_lock(c);
     clocks.hold();   // (cells on cards: their clocks' locks, where they have some, until the request ends)
     return true;
 }
 
-int64_t Engine::unit_slot(size_t u) const {
-    int64_t n = 0;
-    for (size_t i = 0; i < u; ++i) n += unit_card[i] == unit_card[u];
-    return n * unit;
+int64_t Engine::unit_slot(const std::vector<int>& units, size_t u) const {
+    return (int64_t) std::count(units.begin(), units.begin() + (std::ptrdiff_t) u, units[u]) * unit;
 }
 
 void Engine::card_copy(Card& c, size_t fi, int side, int64_t cell, uint8_t* host, size_t bytes, bool to_host) {
@@ -212,23 +207,13 @@ bool Engine::cards_rewind(int64_t pos) {
     if (lo == 0 || pos - reach >= lo) return true;
     const int64_t u0 = std::max<int64_t>(0, pos - reach) / unit;   // the first unit the layers' cards hold after
     homes_sync();
-    const uint64_t G = lamina::core::vmm_granularity();
     const size_t bytes = (size_t) unit * cell_bytes;
-    // The layers' cards' own cells past `pos` are no sequence's: their memory goes back.  The ones before it stay
-    // (a state restored within the bias table's reach above the first of them has cells on both sides of it).
-    const int64_t keep = (int64_t) (((uint64_t) std::max(pos, lo) * cell_bytes + G - 1) / G);   // the first chunk
-                                                                                                // past them
-    const int64_t kept = pos > lo ? std::min(mapped, (int64_t) ((uint64_t) keep * G / cell_bytes)) : 0;   // their
-                                                                                                          // end
-    for (size_t vi = 0; vi < visits.size(); ++vi) {
-        Visit& V = visits[vi];
-        if (V.cells.ring) continue;
-        const OnDevice dv(home_dev(vi));
-        for (int64_t i = keep; i < V.k_vm->chunks() && V.k_vm->mapped(i); ++i) {
-            lamina::core::vmm_chunk_free(V.k_vm->unmap(i));
-            lamina::core::vmm_chunk_free(V.v_vm->unmap(i));
-        }
-    }
+    // The layers' cards' cells past `pos` are no sequence's: their memory goes back.  The ones before it stay (a
+    // state restored within the bias table's reach above the first of them has cells on both sides of it), `kept`
+    // where their memory ends.
+    const int64_t end = std::max(pos, lo);
+    const int64_t kept = pos > lo ? std::min(mapped, cells_in(chunks_to(end))) : 0;
+    lot_release(lot, end);
     // the units that come back: up to `pos`, a unit's end (the cards drop the later ones)
     const int64_t top = std::min(lo, (pos + unit - 1) / unit * unit);
     lo = u0 * unit;
@@ -269,17 +254,7 @@ bool Engine::cards_rewind(int64_t pos) {
 void Engine::cards_clear() {
     if (lo == 0) return;
     homes_sync();
-    const uint64_t G = lamina::core::vmm_granularity();
-    for (size_t vi = 0; vi < visits.size(); ++vi) {
-        Visit& V = visits[vi];
-        if (V.cells.ring) continue;
-        const OnDevice dv(home_dev(vi));
-        for (int64_t i = (int64_t) ((uint64_t) lo * cell_bytes / G); i < V.k_vm->chunks(); ++i) {
-            if (!V.k_vm->mapped(i)) break;
-            lamina::core::vmm_chunk_free(V.k_vm->unmap(i));
-            lamina::core::vmm_chunk_free(V.v_vm->unmap(i));
-        }
-    }
+    lot_release(lot, lo);
     for (Card& c : cards) {
         c.cells = 0;
         card_free(c, c.k_vm, c.v_vm, 0);

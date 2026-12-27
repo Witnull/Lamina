@@ -719,6 +719,18 @@ struct Engine : CardState, Session, lamina::core::Sessions<Engine, Session, Card
     int64_t ring_cap = 0;
     size_t cell_bytes = 0;   // a cell's K (and its V)
     int64_t pos() const { return n_pos; }
+    /// The mapping chunk a cell's bytes begin in, and the chunks an array's first `cells` cells take
+    int64_t chunk_of(int64_t cell) const {
+        return (int64_t) ((uint64_t) cell * cell_bytes / lamina::core::vmm_granularity());
+    }
+    int64_t chunks_to(int64_t cells) const {
+        const uint64_t G = lamina::core::vmm_granularity();
+        return (int64_t) (((uint64_t) cells * cell_bytes + G - 1) / G);
+    }
+    /// ... and the cells that end within an array's first `chunks` chunks
+    int64_t cells_in(int64_t chunks) const {
+        return (int64_t) ((uint64_t) chunks * lamina::core::vmm_granularity() / cell_bytes);
+    }
 
     // ---- several sessions (--batch)
     int beside_rows = 0;      // a chunk's rows at most while answers decode beside the read in other sessions, their
@@ -934,11 +946,20 @@ struct Engine : CardState, Session, lamina::core::Sessions<Engine, Session, Card
     bool image_give();
     bool park_here = true;
     Parked* parked_of(const uint8_t* host);
+    /// A full visit's K (`side` 0) or V in lot l: where cell 0 lies
+    uint8_t* array_of(const Visit& V, int l, int side) const {
+        if (l == lot) return side ? V.cells.v : V.cells.k;
+        return (side ? V.v_lot[l] : V.k_lot[l])->ptr();
+    }
     /// The first `cells` cells of `r`'s conversation into the live lot, which has the memory: from its lot on the
     /// cards, from the cell cards' units, from its buffer `host` what had given way
     bool start_copy(const Parked& r, int64_t cells, uint8_t* host);
-    /// The bytes of `n` cells of every full visit on this card (`there`: on a split's card)
-    uint64_t array_bytes(int64_t n, bool there) const;
+    /// The full visits' arrays, a K and a V each, whose cells are on this card (`there`: on the split's), and what n
+    /// cells of each take
+    int64_t arrays(bool there) const;
+    uint64_t array_bytes(int64_t n, bool there) const {
+        return (uint64_t) arrays(there) * (uint64_t) n * (uint64_t) cell_bytes;
+    }
     /// No conversation is in lot l (several sessions: each has its own)
     bool lot_idle(int l) const;
     int lot_free() const;
@@ -972,9 +993,32 @@ struct Engine : CardState, Session, lamina::core::Sessions<Engine, Session, Card
     uint64_t room_bytes(bool there) const;
     /// The chunks the live lot's arrays lack in [c0, c1) on this card (every array of a card has the same ones)
     int64_t holes(int64_t c0, int64_t c1, bool there) const;
-    /// The cells [at, at + n) of every full visit between lot l and `host`, a buffer of `held` cells an array (`in`:
-    /// into the lot); or, with `to`, from lot l to that lot on the cards
-    bool lot_copy(int l, int64_t at, int64_t n, uint8_t* host, int64_t held, bool in, int to = -1);
+    /// Memory for the chunks [c0, c1) of the live lot's arrays: the chunks this card's lack (`need`) and those it can
+    /// have now (`have`), the split's card's, and whether that card has room for them
+    struct ChunkRoom {
+        int64_t need = 0, have = 0, need_there = 0;
+        bool there = true;
+        bool ok() const { return need <= have && there; }
+    };
+    ChunkRoom room_for(int64_t c0, int64_t c1) const;
+    /// They are mapped, this card's from the spare chunks first.  False: one card had no memory after all
+    bool map_chunks(int64_t c0, int64_t c1);
+    /// A conversation's copy in RAM: every full visit's K, then its V, the cells [first, held) of each
+    struct CellCopy {
+        uint8_t* host;
+        int64_t first, held;
+    };
+    /// Cell `cell` of a full visit's K (`side` 0) or V in it
+    uint8_t* copy_at(const CellCopy& c, size_t vi, int side, int64_t cell) const {
+        const size_t before = ((size_t) full_of[vi] * 2 + (size_t) side) * (size_t) (c.held - c.first);
+        return c.host + (before + (size_t) (cell - c.first)) * cell_bytes;
+    }
+    /// The cells [a, b) of every full visit between lot l and a copy (`to_host`: into it)
+    bool lot_copy(int l, int64_t a, int64_t b, const CellCopy& copy, bool to_host);
+    /// ... from lot l to lot `to`, on the cards
+    bool lot_to_lot(int l, int64_t a, int64_t b, int to);
+    /// The cells [a, b) of a sequence's units on the cell cards (`units`, in the ranges of lot l) into its copy
+    void units_to_copy(const std::vector<int>& units, int l, int64_t a, int64_t b, const CellCopy& copy);
     // ---- copies between the cards and host buffers in RAM (a parked conversation's): each card's on a thread of its
     // own, all at once - a copy from pageable memory holds the thread that issues it - and through a pinned stage of
     // two halves (xfer_mode 2), the card's copy of one half beside the host's of the other (LAMINA_INK_XFER=0: one
@@ -994,10 +1038,8 @@ struct Engine : CardState, Session, lamina::core::Sessions<Engine, Session, Card
     [[noreturn]] void parked_lost();
     /// A parked conversation's cells [a, r.upto) out of its lot, to the cache's buffer; their memory goes back
     void parked_top(Parked& r, int64_t a);
-    /// A parked conversation's units of the cell cards to the cache's buffer (units_copy: a copy of them); their
-    /// memory on the cards goes back
+    /// A parked conversation's units of the cell cards to the cache's buffer; their memory on the cards goes back
     void units_out(Parked& r);
-    void units_copy(const Parked& r);
     /// The live sequence goes on from a cut at `cells` within the bias table's reach of its units' end (before it or
     /// after): the layers' cards hold its cells from the first, as a sequence that grew to there would (the layout the
     /// same text read anew has), the cell cards' units copied back and given up.  False: the layers' cards have no
@@ -1176,8 +1218,8 @@ struct Engine : CardState, Session, lamina::core::Sessions<Engine, Session, Card
     /// (the fewest: the cards score side by side), of those with room.  False: no card has room, or the cells kept
     /// would be closer to a row than the bias table reaches.
     bool evict();
-    /// A card's slot of unit u: the units of that card before it
-    int64_t unit_slot(size_t u) const;
+    /// The first cell of unit u in its card's ranges, by a sequence's account `units`: the units of that card before it
+    int64_t unit_slot(const std::vector<int>& units, size_t u) const;
     /// `bytes` of one array between a card's range (at `cell`: the live lot's, or the one given) and pinned or pageable
     /// host memory, waited for
     void card_copy(Card& c, size_t fi, int side, int64_t cell, uint8_t* host, size_t bytes, bool to_host);
@@ -1616,8 +1658,6 @@ struct Engine : CardState, Session, lamina::core::Sessions<Engine, Session, Card
     /// The bytes of the parked copy `host`, `bytes` in all, its buffer holds: all of them, but for a conversation
     /// still in its lot, the cells that gave way to RAM (its lot and the cell cards hold the others)
     uint64_t parked_in_ram(const uint8_t* host, uint64_t bytes) const;
-    /// The same through the buffer alone: every cell copied
-    bool kv_plain(int64_t cells, int64_t held, uint8_t* host, bool to_host);
 
     void prof_print(const char* what);
     std::string vram_free() const;

@@ -356,7 +356,7 @@ void Engine::bufs_free(std::vector<void*>& dev, std::vector<void*>& pin) {
 
 void Engine::chunk_set(int rows) {
     if (rows == chunk_cap) return;
-    const auto t0 = std::chrono::steady_clock::now();
+    const auto t0 = Clock::now();
     const int was = chunk_cap;
     chunk_free();
     for (;;) {   // (the lots' images, an idle lot and the parked conversations' newest cells give way to them, as
@@ -374,19 +374,13 @@ void Engine::chunk_set(int rows) {
     }
     chunk_alloc(rows);
     if (stage_log)
-        std::fprintf(stderr, "lamina: stages: the chunk's rows %d -> %d in %.0f ms\n", was, rows,
-                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+        std::fprintf(stderr, "lamina: stages: the chunk's rows %d -> %d in %.0f ms\n", was, rows, ms_since(t0));
 }
 
 int64_t Engine::cells_chunks(int64_t n, bool there) {
     if (n <= mapped) return 0;
-    const int64_t G = (int64_t) lamina::core::vmm_granularity();
-    auto chunks = [&](int64_t cells) { return ((int64_t) ((uint64_t) cells * cell_bytes) + G - 1) / G; };
-    int64_t ranges = 0;
-    for (size_t v = 0; v < visits.size(); ++v) ranges += visits[v].k_vm && on_sat((int) v) == there ? 2 : 0;
-    return holes((int64_t) ((uint64_t) lo * cell_bytes / (uint64_t) G),
-                 chunks(std::min<int64_t>(ctx, (n + kGrow - 1) / kGrow * kGrow)), there) *
-           ranges;
+    return holes(chunk_of(lo), chunks_to(std::min<int64_t>(ctx, (n + kGrow - 1) / kGrow * kGrow)), there) *
+           arrays(there);
 }
 
 bool Engine::cells_fit(int64_t n, int64_t extra) {
@@ -1326,40 +1320,20 @@ bool Engine::ensure(int64_t n) {
     if (n <= mapped) return true;
     if (n > ctx) return false;
     const int64_t target = std::min<int64_t>(ctx, (n + kGrow - 1) / kGrow * kGrow);
-    const uint64_t G = lamina::core::vmm_granularity();
-    auto chunks = [&](int64_t cells) { return (int64_t) (((uint64_t) cells * cell_bytes + G - 1) / G); };
-    int64_t ranges = 0, ranges_sat = 0;
-    for (size_t v = 0; v < visits.size(); ++v)
-        if (visits[v].k_vm) (on_sat((int) v) ? ranges_sat : ranges) += 2;
-    int64_t need = 0;
     for (;;) {
         // (the chunks the lot lacks from the first cell on: what a sequence before left mapped is this one's)
-        const int64_t c_lo = (int64_t) ((uint64_t) lo * cell_bytes / G);
-        need = holes(c_lo, chunks(target), false) * ranges;
-        size_t fr = 0, tot = 0;
-        CK(lamina::core::device_mem_info(&fr, &tot));
-        const int64_t have = spare.room(fr, reserve);
-        const bool room = need <= have;
-        bool room_sat = true;
-        if (ranges_sat > 0) {   // (the split's card: what is free above what it leaves so)
-            const OnDevice dv(sat->dev);
-            size_t fs = 0, ts = 0;
-            CK(lamina::core::device_mem_info(&fs, &ts));
-            room_sat = (uint64_t) (holes(c_lo, chunks(target), true) * ranges_sat) * G + m->sat_reserve <= fs;
-        }
-        if (room && room_sat && (main_limit <= 0 || target - lo <= std::max(3 * unit, main_limit))) break;
+        const ChunkRoom r = room_for(chunk_of(lo), chunks_to(target));
+        if (r.ok() && (main_limit <= 0 || target - lo <= std::max(3 * unit, main_limit))) break;
         // (the lots' images go first, then a grown chunk's buffers, a lot no conversation is in, the newest cells
         // of the parked conversations not asked for lately; then this sequence's oldest cells go to the cell
         // cards, and where they take none, or it has none to give yet, the other parked conversations' cells go
         // to RAM)
-        if ((!room || !room_sat) && (image_give() || chunk_give() || lot_give() || parked_room())) continue;
+        if (!r.ok() && (image_give() || chunk_give() || lot_give() || parked_room())) continue;
         if (!evict()) {
             if (evict_held) return false;   // (cells mapped ahead: this step is the sequence's own to take, later)
-            if ((!room || !room_sat) && parked_room(true)) continue;
-            if (room && room_sat)
-                break;                                                      // (the test's limit alone:
-                                                                            // the cards have the VRAM)
-            if (room_sat && m->in_ram && give_way(need - have)) continue;   // (the experts the ranking puts last)
+            if (!r.ok() && parked_room(true)) continue;
+            if (r.ok()) break;   // (the test's limit alone: the cards have the VRAM)
+            if (r.there && m->in_ram && give_way(r.need - r.have)) continue;   // (the experts the ranking puts last)
             if (give_session && give_session()) continue;
             return false;
         }
@@ -1375,17 +1349,7 @@ bool Engine::ensure(int64_t n) {
     if (evict_held) return false;
     if (!window_for(lo, target)) return false;
     CK(cudaStreamSynchronize(st));
-    auto take = [&] { return spare.take(); };
-    const int64_t from = (int64_t) ((uint64_t) lo * cell_bytes / G);
-    for (Visit& V : visits) {
-        if (!V.k_vm) continue;
-        const bool there = on_sat((int) (&V - visits.data()));
-        const OnDevice dv(there ? sat->dev : -1);
-        auto fresh = [] { return (lamina::core::VmmChunk) 0; };   // (the spare chunks are this card's)
-        if (there ? !V.k_vm->map_range(from, chunks(target), fresh) || !V.v_vm->map_range(from, chunks(target), fresh)
-                  : !V.k_vm->map_range(from, chunks(target), take) || !V.v_vm->map_range(from, chunks(target), take))
-            return false;
-    }
+    if (!map_chunks(chunk_of(lo), chunks_to(target))) return false;
     mapped = target;
     return true;
 }
@@ -2058,7 +2022,7 @@ int Engine::stage_run(const int32_t* tok, int64_t n, int64_t at0, int64_t total,
     int begun = -1, posted = -1, rc = 0, waited = 0;
     bool stop = false;
     done = 0;
-    const auto t_run = std::chrono::steady_clock::now();
+    const auto t_run = Clock::now();
     for (int k = 0; k < n_chunks; ++k) {
         if (begun < k) begin(begun = k);
         if (posted < k) post(posted = k);
@@ -2092,7 +2056,7 @@ int Engine::stage_run(const int32_t* tok, int64_t n, int64_t at0, int64_t total,
     }
     staging = false;
     if (stage_log) {
-        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_run).count();
+        const double ms = ms_since(t_run);
         std::fprintf(stderr,
                      "lamina: stages: %lld tokens from %lld in %d chunks of %d rows, %d of them after a whole state, "
                      "%.0f ms (%.0f tok/s)\n",

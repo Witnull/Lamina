@@ -110,10 +110,10 @@ Engine::Parked* Engine::parked_of(const uint8_t* host) {
     return nullptr;
 }
 
-uint64_t Engine::array_bytes(int64_t n, bool there) const {
-    uint64_t arrays = 0;
-    for (size_t vi = 0; vi < visits.size(); ++vi) arrays += !visits[vi].cells.ring && on_sat((int) vi) == there ? 2 : 0;
-    return arrays * (uint64_t) n * (uint64_t) cell_bytes;
+int64_t Engine::arrays(bool there) const {
+    int64_t n = 0;
+    for (size_t vi = 0; vi < visits.size(); ++vi) n += !visits[vi].cells.ring && on_sat((int) vi) == there ? 2 : 0;
+    return n;
 }
 
 bool Engine::lot_idle(int l) const {
@@ -169,8 +169,7 @@ bool Engine::card_slots(Card& c, int64_t slots) {
 
 void Engine::card_free(Card& c, std::vector<std::unique_ptr<lamina::core::VmmRange>>& k,
                        std::vector<std::unique_ptr<lamina::core::VmmRange>>& v, int64_t keep) {
-    const uint64_t G = lamina::core::vmm_granularity();
-    const int64_t c0 = (int64_t) (((uint64_t) keep * cell_bytes + G - 1) / G);
+    const int64_t c0 = chunks_to(keep);
     const OnDevice dv(c.dev);
     CK(cudaStreamSynchronize(c.st));
     for (size_t i = 0; i < k.size(); ++i)
@@ -262,8 +261,7 @@ void Engine::window_to(int64_t b) {
     drop_lot(lot);
     places_put();
     if (stage_log)
-        std::fprintf(stderr, "lamina: parked: lot %d's window from cell %lld\n", lot,
-                     (long long) ((uint64_t) b * lamina::core::vmm_granularity() / cell_bytes));
+        std::fprintf(stderr, "lamina: parked: lot %d's window from cell %lld\n", lot, (long long) cells_in(b));
 }
 
 bool Engine::window_for(int64_t a, int64_t b) {
@@ -271,13 +269,11 @@ bool Engine::window_for(int64_t a, int64_t b) {
     for (const Visit& V : visits)
         if (V.k_vm) r = V.k_vm;
     if (r == nullptr || a >= b) return true;
-    const uint64_t G = lamina::core::vmm_granularity();
-    const int64_t ca = (int64_t) ((uint64_t) a * cell_bytes / G),
-                  cb = (int64_t) (((uint64_t) b * cell_bytes + G - 1) / G);
+    const int64_t ca = chunk_of(a), cb = chunks_to(b);
     if (ca >= r->base && cb <= r->chunks()) return true;
     if (cb - ca > r->span()) return false;
     const int64_t first = std::max<int64_t>(0, a - lot_span / 4) / unit * unit;
-    int64_t to = std::min((int64_t) ((uint64_t) first * cell_bytes / G), ca);
+    int64_t to = std::min(chunk_of(first), ca);
     if (cb > to + r->span()) to = cb - r->span();
     window_to(to);
     return true;
@@ -291,8 +287,7 @@ uint64_t Engine::lot_mapped(int l, bool there) const {
 }
 
 void Engine::lot_release(int l, int64_t a) {
-    const uint64_t G = lamina::core::vmm_granularity();
-    const int64_t c0 = (int64_t) (((uint64_t) a * cell_bytes + G - 1) / G);
+    const int64_t c0 = chunks_to(a);
     for (size_t vi = 0; vi < visits.size(); ++vi) {
         Visit& V = visits[vi];
         if (!V.k_lot[0]) continue;
@@ -327,29 +322,33 @@ int64_t Engine::holes(int64_t c0, int64_t c1, bool there) const {
     return 0;
 }
 
-bool Engine::lot_copy(int l, int64_t at, int64_t n, uint8_t* host, int64_t held, bool in, int to) {
-    if (n <= 0) return true;
-    const size_t w = (size_t) n * cell_bytes, mine = (size_t) held * cell_bytes;
-    bool ok = true;
-    std::vector<Xfer> xfers;
+bool Engine::lot_copy(int l, int64_t a, int64_t b, const CellCopy& copy, bool to_host) {
+    if (a >= b) return true;
+    std::vector<Xfer> xfers;   // (every card's at once)
     for (size_t vi = 0; vi < visits.size(); ++vi) {
         const Visit& V = visits[vi];
-        if (!V.k_lot[0]) continue;
-        const OnDevice dv(home_dev(vi));
-        for (int side = 0; side < 2; ++side) {
-            uint8_t* const d = (side ? V.v_lot[l] : V.k_lot[l])->ptr() + (size_t) at * cell_bytes;
-            if (to >= 0) {
-                ok = ok && soft(cudaMemcpyAsync((side ? V.v_lot[to] : V.k_lot[to])->ptr() + (size_t) at * cell_bytes, d,
-                                                w, cudaMemcpyDeviceToDevice, home_st(vi)));
-            } else {   // (the copies to and from the buffer: every card's at once, below)
-                xfers.push_back({home_dev(vi), home_st(vi), d,
-                                 host + ((size_t) full_of[vi] * 2 + (size_t) side) * mine + (size_t) at * cell_bytes, w,
-                                 !in});
-            }
-        }
-        if (to >= 0) ok = soft(cudaStreamSynchronize(home_st(vi))) && ok;
+        if (V.cells.ring) continue;
+        for (int side = 0; side < 2; ++side)
+            xfers.push_back({home_dev(vi), home_st(vi), array_of(V, l, side) + (size_t) a * cell_bytes,
+                             copy_at(copy, vi, side, a), (size_t) (b - a) * cell_bytes, to_host});
     }
-    return host_xfer(xfers) && ok;
+    return host_xfer(xfers);
+}
+
+bool Engine::lot_to_lot(int l, int64_t a, int64_t b, int to) {
+    if (a >= b) return true;
+    bool ok = true;
+    for (size_t vi = 0; vi < visits.size(); ++vi) {
+        const Visit& V = visits[vi];
+        if (V.cells.ring) continue;
+        const OnDevice dv(home_dev(vi));
+        for (int side = 0; side < 2; ++side)
+            ok = ok && soft(cudaMemcpyAsync(array_of(V, to, side) + (size_t) a * cell_bytes,
+                                            array_of(V, l, side) + (size_t) a * cell_bytes,
+                                            (size_t) (b - a) * cell_bytes, cudaMemcpyDeviceToDevice, home_st(vi)));
+        ok = soft(cudaStreamSynchronize(home_st(vi))) && ok;
+    }
+    return ok;
 }
 
 bool Engine::host_xfer(const std::vector<Xfer>& xfers) {
@@ -439,7 +438,7 @@ bool Engine::host_xfer(const std::vector<Xfer>& xfers) {
 }
 
 void Engine::parked_top(Parked& r, int64_t a) {
-    if (!lot_copy(r.lot, a, r.upto - a, const_cast<uint8_t*>(r.host), r.held, false)) parked_lost();
+    if (!lot_copy(r.lot, a, r.upto, {const_cast<uint8_t*>(r.host), 0, r.held}, true)) parked_lost();
     if (stage_log)
         std::fprintf(stderr, "lamina: parked: %lld cells from a conversation's end to their buffer\n",
                      (long long) (r.upto - a));
@@ -449,7 +448,7 @@ void Engine::parked_top(Parked& r, int64_t a) {
 }
 
 void Engine::units_out(Parked& r) {
-    units_copy(r);
+    units_to_copy(r.units, r.lot, 0, r.ncard, {const_cast<uint8_t*>(r.host), 0, r.held});
     if (stage_log && !r.units.empty())
         std::fprintf(stderr, "lamina: parked: %zu units of the cell cards to their buffer\n", r.units.size());
     for (Card& c : cards) {
@@ -461,20 +460,18 @@ void Engine::units_out(Parked& r) {
     r.ncard = 0;
 }
 
-void Engine::units_copy(const Parked& r) {
-    const size_t mine = (size_t) r.held * cell_bytes, bytes = (size_t) unit * cell_bytes;
-    for (size_t u = 0; u < r.units.size(); ++u) {
-        Card& c = cards[(size_t) r.units[u]];
-        Card::Park& q = c.park[r.lot];
-        int64_t slot = 0;
-        for (size_t i = 0; i < u; ++i) slot += r.units[i] == r.units[u];
+void Engine::units_to_copy(const std::vector<int>& units, int l, int64_t a, int64_t b, const CellCopy& copy) {
+    for (size_t u = 0; u < units.size(); ++u) {
+        const int64_t u0 = (int64_t) u * unit, c0 = std::max(a, u0), c1 = std::min(b, u0 + unit);
+        if (c0 >= c1) continue;
+        Card& c = cards[(size_t) units[u]];
+        const auto &k = l == lot ? c.k_vm : c.park[l].k_vm, &v = l == lot ? c.v_vm : c.park[l].v_vm;
+        const int64_t at = unit_slot(units, u) + (c0 - u0);
         for (size_t vi = 0; vi < visits.size(); ++vi)
             if (!visits[vi].cells.ring)
                 for (int side = 0; side < 2; ++side)
-                    card_copy(c, *(side ? q.v_vm : q.k_vm)[(size_t) full_of[vi]], slot * unit,
-                              const_cast<uint8_t*>(r.host) + ((size_t) full_of[vi] * 2 + (size_t) side) * mine +
-                                  u * bytes,
-                              bytes, true);
+                    card_copy(c, *(side ? v : k)[(size_t) full_of[vi]], at, copy_at(copy, vi, side, c0),
+                              (size_t) (c1 - c0) * cell_bytes, true);
     }
 }
 
@@ -501,7 +498,7 @@ bool Engine::units_home(int64_t cells) {
     };
     for (size_t u = 0; ok && (int64_t) u * unit < back; ++u) {
         Card& c = cards[(size_t) unit_card[u]];
-        const int64_t slot = unit_slot(u);
+        const int64_t slot = unit_slot(unit_card, u);
         const size_t bytes = (size_t) std::min<int64_t>(unit, back - (int64_t) u * unit) * cell_bytes;
         for (size_t vi = 0; vi < visits.size() && ok; ++vi) {
             const Visit& V = visits[vi];
@@ -532,8 +529,7 @@ bool Engine::units_home(int64_t cells) {
     }
     unit_card.clear();
     if (cells <= lo_was) {   // (what the lot has past the cut is no sequence's)
-        const uint64_t G = lamina::core::vmm_granularity();
-        mapped = (int64_t) ((((uint64_t) back * cell_bytes + G - 1) / G) * G / cell_bytes);
+        mapped = cells_in(chunks_to(back));
         lot_release(lot, mapped);
     }
     if (stage_log)
@@ -618,39 +614,43 @@ void Engine::parked_drop(const uint8_t* host) {
 bool Engine::cells_map(int64_t a, int64_t b) {
     if (a >= b) return true;
     if (!window_for(std::min(a, lo), b)) return false;
-    const uint64_t G = lamina::core::vmm_granularity();
-    const int64_t c0 = (int64_t) ((uint64_t) a * cell_bytes / G),
-                  c1 = (int64_t) (((uint64_t) b * cell_bytes + G - 1) / G);
-    int64_t ranges = 0, ranges_sat = 0;
-    for (size_t v = 0; v < visits.size(); ++v)
-        if (visits[v].k_vm) (on_sat((int) v) ? ranges_sat : ranges) += 2;
+    const int64_t c0 = chunk_of(a), c1 = chunks_to(b);
     for (;;) {
-        const int64_t h = holes(c0, c1, false), hs = ranges_sat > 0 ? holes(c0, c1, true) : 0;
-        if (h == 0 && hs == 0) return true;
-        size_t fr = 0, tot = 0;
-        CK(lamina::core::device_mem_info(&fr, &tot));
-        const int64_t have = spare.room(fr, reserve);
-        bool room = h * ranges <= have;
-        if (room && hs > 0) {
-            const OnDevice dv(sat->dev);
-            size_t fs = 0, ts = 0;
-            CK(lamina::core::device_mem_info(&fs, &ts));
-            room = (uint64_t) (hs * ranges_sat) * G + m->sat_reserve <= fs;
-        }
-        if (room) break;
+        const ChunkRoom r = room_for(c0, c1);
+        if (r.need == 0 && r.need_there == 0) return true;
+        if (r.ok()) break;
         // (as ensure's: the lots' images, a grown chunk's buffers, an idle lot, the parked conversations' cells;
         // with experts in RAM, then the experts the ranking puts last; then another session's conversation)
         if (!(image_give() || chunk_give() || lot_give() || parked_room() || parked_room(true) ||
-              (m->in_ram && h * ranges > have && give_way(h * ranges - have)) || (give_session && give_session())))
+              (m->in_ram && r.need > r.have && give_way(r.need - r.have)) || (give_session && give_session())))
             return false;
     }
     homes_sync();
-    for (Visit& V : visits) {
+    return map_chunks(c0, c1);
+}
+
+Engine::ChunkRoom Engine::room_for(int64_t c0, int64_t c1) const {
+    ChunkRoom r;
+    r.need = holes(c0, c1, false) * arrays(false);
+    r.need_there = holes(c0, c1, true) * arrays(true);
+    size_t fr = 0, tot = 0;
+    CK(lamina::core::device_mem_info(&fr, &tot));
+    r.have = spare.room(fr, reserve);
+    if (r.need_there > 0) {   // (what is free there above what the split's card leaves so)
+        const OnDevice dv(sat->dev);
+        CK(lamina::core::device_mem_info(&fr, &tot));
+        r.there = (uint64_t) r.need_there * lamina::core::vmm_granularity() + m->sat_reserve <= fr;
+    }
+    return r;
+}
+
+bool Engine::map_chunks(int64_t c0, int64_t c1) {
+    for (size_t vi = 0; vi < visits.size(); ++vi) {
+        Visit& V = visits[vi];
         if (!V.k_vm) continue;
-        const bool there = on_sat((int) (&V - visits.data()));
+        const bool there = on_sat((int) vi);
         const OnDevice dv(there ? sat->dev : -1);
-        auto take = [&] { return there ? (lamina::core::VmmChunk) 0 : spare.take(); };   // (the spare chunks
-                                                                                         // are this card's)
+        auto take = [&] { return there ? (lamina::core::VmmChunk) 0 : spare.take(); };   // (the spare are this card's)
         if (!V.k_vm->map_range(c0, c1, take) || !V.v_vm->map_range(c0, c1, take)) return false;
     }
     return true;

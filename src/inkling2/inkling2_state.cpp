@@ -143,7 +143,7 @@ bool Engine::kv_copy(int64_t cells, int64_t held, uint8_t* host, bool to_host) {
             return true;
         }
         left_in_lot = nullptr;   // (the sequence keeps its cells: a copy of them leaves)
-        return kv_plain(cells, held, host, true);
+        return kv_range(0, cells, held, host, true);
     }
     left_in_lot = nullptr;   // (the sequence's cells come from a copy now)
     const bool take = taking == host;
@@ -167,13 +167,13 @@ bool Engine::kv_copy(int64_t cells, int64_t held, uint8_t* host, bool to_host) {
         if (cells > q.upto) {   // (its newest cells had given way: from the buffer, as a sequence that grows)
             const int64_t was = n_pos;
             n_pos = q.upto;
-            ok = ensure(cells) && lot_copy(lot, q.upto, cells - q.upto, host, held, true);
+            ok = ensure(cells) && lot_copy(lot, q.upto, cells, {host, 0, held}, false);
             n_pos = was;
         }
         if (ok && lo > 0 && cells - std::max(m->g.rel_extent, m->g.n_swa) < lo) ok = units_home(cells);
         if (!ok) {   // (no VRAM for them: through the buffer, the cells before the cut)
-            if (!kv_plain(std::min({q.upto, held, cells}), held, host, true)) return false;
-            return kv_plain(cells, held, host, false);
+            if (!kv_range(0, std::min({q.upto, held, cells}), held, host, true)) return false;
+            return kv_range(0, cells, held, host, false);
         }
         lots_say("a conversation is the live one in its lot again", cells);
         return true;
@@ -187,7 +187,8 @@ bool Engine::kv_copy(int64_t cells, int64_t held, uint8_t* host, bool to_host) {
         if (cells_map(0, cells)) {
             r = parked_of(host);
             // (null: every cell of the lender reached its buffer for the room)
-            const bool ok = r == nullptr ? lot_copy(lot, 0, cells, host, held, true) : start_copy(*r, cells, host);
+            const bool ok =
+                r == nullptr ? lot_copy(lot, 0, cells, {host, 0, held}, false) : start_copy(*r, cells, host);
             if (ok) mapped = std::max(mapped, cells);
             lots_say("a start copied from a parked conversation's lot", cells);
             return ok;
@@ -200,12 +201,12 @@ bool Engine::kv_copy(int64_t cells, int64_t held, uint8_t* host, bool to_host) {
             parked_all(*r);
             parked_trim();
         } else {   // (a lender stays on the cards: its buffer gets a copy of what they hold of the start)
-            units_copy(*r);
-            if (!lot_copy(r->lot, r->from, std::min(cells, r->upto) - r->from, host, held, false)) parked_lost();
+            units_to_copy(r->units, r->lot, 0, r->ncard, {host, 0, held});
+            if (!lot_copy(r->lot, r->from, std::min(cells, r->upto), {host, 0, held}, true)) parked_lost();
         }
     }
     lots_say("a conversation through its buffer", cells);
-    return kv_plain(cells, held, host, false);
+    return kv_range(0, cells, held, host, false);
 }
 
 bool Engine::start_copy(const Parked& r, int64_t cells, uint8_t* host) {
@@ -214,14 +215,13 @@ bool Engine::start_copy(const Parked& r, int64_t cells, uint8_t* host) {
     for (int64_t c0 = 0; ok && c0 < carded; c0 += unit) {
         const size_t u = (size_t) (c0 / unit), bytes = (size_t) std::min(unit, carded - c0) * cell_bytes;
         Card& c = cards[(size_t) r.units[u]];
-        int64_t slot = 0;
-        for (size_t i = 0; i < u; ++i) slot += r.units[i] == r.units[u];
+        const int64_t at = unit_slot(r.units, u);
         for (size_t vi = 0; vi < visits.size(); ++vi) {
             const Visit& V = visits[vi];
             if (V.cells.ring) continue;
             for (int side = 0; side < 2; ++side) {
                 Card::Park& q = c.park[r.lot];
-                card_copy(c, *(side ? q.v_vm : q.k_vm)[(size_t) full_of[vi]], slot * unit, stage_h[0], bytes, true);
+                card_copy(c, *(side ? q.v_vm : q.k_vm)[(size_t) full_of[vi]], at, stage_h[0], bytes, true);
                 const OnDevice dv(home_dev(vi));
                 ok = ok && soft(cudaMemcpyAsync((side ? V.cells.v : V.cells.k) + (size_t) c0 * cell_bytes, stage_h[0],
                                                 bytes, cudaMemcpyHostToDevice, home_st(vi)));
@@ -230,9 +230,9 @@ bool Engine::start_copy(const Parked& r, int64_t cells, uint8_t* host) {
         }
     }
     const int64_t n0 = std::min(cells, r.from), a1 = std::min(cells, r.upto);
-    ok = ok && lot_copy(lot, carded, n0 - carded, host, r.held, true);
-    ok = ok && lot_copy(r.lot, n0, a1 - n0, nullptr, r.held, false, lot);
-    return ok && lot_copy(lot, a1, cells - a1, host, r.held, true);
+    const CellCopy copy{host, 0, r.held};
+    return ok && lot_copy(lot, carded, n0, copy, false) && lot_to_lot(r.lot, n0, a1, lot) &&
+           lot_copy(lot, a1, cells, copy, false);
 }
 
 bool Engine::start_from(int from, int64_t cells) {
@@ -270,47 +270,26 @@ bool Engine::spark_from(const Session& s, int64_t cells) {
 }
 
 bool Engine::kv_range(int64_t from, int64_t to, int64_t held, uint8_t* host, bool to_host) {
-    const size_t mine = (size_t) (held - from) * cell_bytes;
-    auto place = [&](size_t vi, int side, int64_t c) {   // cell c of an array in the copy
-        return host + ((size_t) full_of[vi] * 2 + (size_t) side) * mine + (size_t) (c - from) * cell_bytes;
-    };
-    auto xfers = [&](int64_t c0, int64_t c1, bool out) {   // the full visits' cells [c0, c1) on the layers' cards
-        std::vector<Xfer> j;
-        for (size_t vi = 0; vi < visits.size(); ++vi) {
-            const Visit& V = visits[vi];
-            if (V.cells.ring) continue;
-            for (int side = 0; side < 2; ++side)
-                j.push_back({home_dev(vi), home_st(vi), (side ? V.cells.v : V.cells.k) + (size_t) c0 * cell_bytes,
-                             place(vi, side, c0), (size_t) (c1 - c0) * cell_bytes, out});
-        }
-        return j;
-    };
-    if (from >= to) return true;
+    if (from >= to && (to_host || from > 0)) return true;
+    const CellCopy copy{host, from, held};
     homes_sync();
     if (to_host) {
-        for (size_t u = 0; u < unit_card.size(); ++u) {   // (the units before `lo`, on the cell cards)
-            const int64_t u0 = (int64_t) u * unit, a = std::max(from, u0), b = std::min({to, u0 + unit, lo});
-            if (a >= b) continue;
-            Card& c = cards[(size_t) unit_card[u]];
-            for (size_t vi = 0; vi < visits.size(); ++vi)
-                if (!visits[vi].cells.ring)
-                    for (int side = 0; side < 2; ++side)
-                        card_copy(c, (size_t) full_of[vi], side, unit_slot(u) + (a - u0), place(vi, side, a),
-                                  (size_t) (b - a) * cell_bytes, true);
-        }
-        const int64_t a = std::max(from, lo);
-        return a >= to || host_xfer(xfers(a, to, true));
+        units_to_copy(unit_card, lot, from, std::min(to, lo), copy);
+        return lot_copy(lot, std::max(from, lo), to, copy, true);
     }
     left_in_lot = nullptr;   // (the sequence's cells come from a copy now, as kv_copy's)
-    if (cards.empty()) return ensure(to) && host_xfer(xfers(from, to, false));
+    if (cards.empty()) return ensure(to) && lot_copy(lot, from, to, copy, false);
     if (from == 0) cards_clear();
+    // a unit at a time, as a sequence that grows: ensure moves what the layers' cards have no room for to the cell
+    // cards again
+    const int64_t was = n_pos;
     bool ok = true;
-    for (int64_t c0 = from; c0 < to && ok; c0 += unit) {   // (a unit at a time, as kv_plain's)
+    for (int64_t c0 = from; c0 < to && ok; c0 += unit) {
         const int64_t c1 = std::min(to, c0 + unit);
         n_pos = c0;
-        ok = ensure(c1) && host_xfer(xfers(c0, c1, false));
+        ok = ensure(c1) && lot_copy(lot, c0, c1, copy, false);
     }
-    n_pos = to;
+    n_pos = ok ? to : was;
     return ok;
 }
 
@@ -332,70 +311,6 @@ uint64_t Engine::parked_in_ram(const uint8_t* host, uint64_t bytes) const {
     for (const Parked& r : parked)   // (its cells [ncard, from) and [upto, held) in the buffer)
         if (r.host == host) return kv_bytes((r.from - r.ncard) + (r.held - r.upto));
     return bytes;
-}
-
-bool Engine::kv_plain(int64_t cells, int64_t held, uint8_t* host, bool to_host) {
-    const size_t mine = (size_t) held * cell_bytes;
-    if (cards.empty()) {
-        const size_t w = (size_t) cells * cell_bytes;
-        if (!to_host && !ensure(cells)) return false;
-        bool ok = true;
-        for (Visit& V : visits) {
-            if (V.cells.ring) continue;
-            const bool there = on_sat((int) (&V - visits.data()));   // (a split: the visit's cells are its card's)
-            const OnDevice dv(there ? sat->dev : -1);
-            const cudaStream_t s_ = there ? sat->st : st;
-            for (uint8_t* d : {V.cells.k, V.cells.v}) {
-                if (w > 0)
-                    ok = ok && soft(to_host ? cudaMemcpyAsync(host, d, w, cudaMemcpyDeviceToHost, s_)
-                                            : cudaMemcpyAsync(d, host, w, cudaMemcpyHostToDevice, s_));
-                host += mine;
-            }
-            if (there) ok = soft(cudaStreamSynchronize(s_)) && ok;
-        }
-        return soft(cudaStreamSynchronize(st)) && ok;
-    }
-    // with cell cards.  Out: each unit from the card that holds it, the rest from the layers' cards.  In: a unit at
-    // a time through those as a sequence that grows (ensure moves what they have no room for to the cards again).
-    auto array = [&](size_t vi, int side) {   // an array's place in the copy
-        return host + ((size_t) full_of[vi] * 2 + (size_t) side) * mine;
-    };
-    auto span_jobs = [&](int64_t c0, int64_t n, bool out) {   // the full visits' cells [c0,
-                                                              // c0 + n) and their places
-        std::vector<Xfer> jobs;
-        for (size_t vi = 0; vi < visits.size(); ++vi) {
-            const Visit& V = visits[vi];
-            if (V.cells.ring) continue;
-            for (int side = 0; side < 2; ++side)
-                jobs.push_back({home_dev(vi), home_st(vi), (side ? V.cells.v : V.cells.k) + (size_t) c0 * cell_bytes,
-                                array(vi, side) + (size_t) c0 * cell_bytes, (size_t) n * cell_bytes, out});
-        }
-        return jobs;
-    };
-    homes_sync();
-    if (to_host) {
-        for (size_t u = 0; u < unit_card.size() && (int64_t) u * unit < cells; ++u) {
-            Card& c = cards[(size_t) unit_card[u]];
-            const int64_t slot = unit_slot(u);
-            const size_t n = (size_t) std::min<int64_t>(unit, cells - (int64_t) u * unit) * cell_bytes;
-            for (size_t vi = 0; vi < visits.size(); ++vi)
-                if (!visits[vi].cells.ring)
-                    for (int side = 0; side < 2; ++side)
-                        card_copy(c, (size_t) full_of[vi], side, slot, array(vi, side) + (size_t) u * unit * cell_bytes,
-                                  n, true);
-        }
-        return host_xfer(cells > lo ? span_jobs(lo, cells - lo, true) : std::vector<Xfer>{});
-    }
-    cards_clear();
-    const int64_t was = n_pos;
-    bool ok = true;
-    for (int64_t c0 = 0; c0 < cells && ok; c0 += unit) {
-        const int64_t n = std::min<int64_t>(unit, cells - c0);
-        n_pos = c0;
-        ok = ensure(c0 + n) && host_xfer(span_jobs(c0, n, false));
-    }
-    n_pos = ok ? cells : was;
-    return ok;
 }
 
 void Engine::prof_print(const char* what) {

@@ -375,16 +375,14 @@ void Engine::relax() {
     route_dump(2, 0, 0, nullptr);
     if (route_f != nullptr) std::fflush(route_f);
     if (!m->in_ram) return;
-    const uint64_t G = lamina::core::vmm_granularity();
     CK(cudaStreamSynchronize(st));
     ahead_drop();
     if (grow && lo == 0) {
         const int64_t target = std::min<int64_t>(ctx, (pos() + 3 * kGrow - 1) / kGrow * kGrow);
-        auto chunks = [&](int64_t cells) { return (int64_t) (((uint64_t) cells * cell_bytes + G - 1) / G); };
         if (mapped > target) {
             for (Visit& V : visits) {
                 if (!V.k_vm) continue;
-                for (int64_t c = chunks(target); c < chunks(mapped); ++c) {
+                for (int64_t c = chunks_to(target); c < chunks_to(mapped); ++c) {
                     if (V.k_vm->mapped(c)) spare.give(V.k_vm->unmap(c));
                     if (V.v_vm->mapped(c)) spare.give(V.v_vm->unmap(c));
                 }
