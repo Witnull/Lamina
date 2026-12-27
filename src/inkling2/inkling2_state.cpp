@@ -4,6 +4,7 @@
 #include "lamina/core/device_memory.hpp"
 
 #include <algorithm>
+#include <utility>
 
 namespace lamina::inkling2 {
 
@@ -23,10 +24,10 @@ void Engine::reset() {
 }
 
 bool Engine::live_cells(int64_t pos) {
-    const uint8_t* const from = left_in_lot;
-    left_in_lot = nullptr;
-    const Parked* const r = from != nullptr ? parked_of(from) : nullptr;
-    return r == nullptr || kv_copy(std::min(pos, r->held), r->held, const_cast<uint8_t*>(from), false);
+    if (left_in_lot == nullptr) return true;
+    const uint8_t* const from = std::exchange(left_in_lot, nullptr);
+    const Parked* const r = parked_of(from);
+    return r != nullptr && kv_copy(std::min(pos, r->held), r->held, const_cast<uint8_t*>(from), false);
 }
 
 bool Engine::state_io(uint8_t* host, bool out) {

@@ -1151,8 +1151,9 @@ struct Engine : CardState, Session, lamina::core::Sessions<Engine, Session, Card
     void card_copy(Card& c, lamina::core::VmmRange& range, int64_t cell, uint8_t* host, size_t bytes, bool to_host);
     /// The sequence is to continue from `pos`: where the cells within the bias table's reach before it are on cards,
     /// their units come back to the main card, and the cards drop every unit from there on (the main card's cells past
-    /// `pos` are stale either way).
-    void cards_rewind(int64_t pos);
+    /// `pos` are stale either way).  False: the layers' cards have no room for them, and the caller starts a new
+    /// sequence (reset).
+    bool cards_rewind(int64_t pos);
     /// The cards hold nothing, the main card's cells start at position 0 again (a new sequence)
     void cards_clear();
     /// A decode forward's q and -sink (pinned) to every card that holds cells, its scan of full visit `fi` queued there
@@ -1549,6 +1550,7 @@ struct Engine : CardState, Session, lamina::core::Sessions<Engine, Session, Card
     /// A state restored at `pos` (the cache's state_load): where the live sequence left its conversation in its lot
     /// just before and nothing has been copied into the free lot it went on in, the cells before `pos` come from that
     /// lot, as a start a parked conversation lends (else the full visits would read that lot's memory as it was).
+    /// False: they are gone (the conversation left the park meanwhile), or there is no room for them.
     bool live_cells(int64_t pos);
     /// A split's rings and convolution states between the two cards and `host`, now: each card's own visits' bytes,
     /// the two cards' copies under way at once (the first card's arrays whole took the other's visits' three quarters

@@ -293,7 +293,7 @@ protected:
         if (E.stage_log)
             std::fprintf(stderr, "lamina: the state at %lld from %s in %.1f ms\n", (long long) pos,
                          from_image ? "its lot's image" : "its buffer", ms_since(t0));
-        E.cards_rewind(pos);
+        if (!E.cards_rewind(pos)) return false;
         E.n_pos = pos;
         return true;
     }

@@ -212,9 +212,9 @@ void Engine::card_copy(Card& c, lamina::core::VmmRange& range, int64_t cell, uin
     CK(cudaStreamSynchronize(c.st));
 }
 
-void Engine::cards_rewind(int64_t pos) {
-    const int64_t reach = std::max(m->g.rel_extent, m->g.n_swa);
-    if (lo == 0 || pos - reach >= lo) return;
+bool Engine::cards_rewind(int64_t pos) {
+    const int64_t reach = std::max(m->g.rel_extent, m->g.n_swa), lo_was = lo;
+    if (lo == 0 || pos - reach >= lo) return true;
     const int64_t u0 = std::max<int64_t>(0, pos - reach) / unit;   // the first unit the layers' cards hold after
     homes_sync();
     const uint64_t G = lamina::core::vmm_granularity();
@@ -238,13 +238,12 @@ void Engine::cards_rewind(int64_t pos) {
     const int64_t top = std::min(lo, (pos + unit - 1) / unit * unit);
     lo = u0 * unit;
     mapped = lo;
-    if (!window_for(lo, std::max(top, kept))) {
-        std::fprintf(stderr, "lamina: no addresses for the cells a restored state brings back from the cards\n");
-        throw Fatal{1};
-    }
-    if (!cells_map(lo, top)) {
-        std::fprintf(stderr, "lamina: no VRAM for the cells a restored state brings back from the cards\n");
-        throw Fatal{1};
+    if (!window_for(lo, std::max(top, kept)) || !cells_map(lo, top)) {
+        std::fprintf(stderr, "lamina: no VRAM for the cells a restored state brings back from the cards: the "
+                             "conversation is read again\n");
+        lot_release(lot, lo);
+        lo = lo_was;   // (the cards hold their units still: the new sequence's cards_clear takes them back)
+        return false;
     }
     mapped = std::max(top, kept);
     while ((int64_t) unit_card.size() > u0) {   // the cards' last units, the newest first
@@ -269,6 +268,7 @@ void Engine::cards_rewind(int64_t pos) {
         card_lock(c);
         unit_card.pop_back();
     }
+    return true;
 }
 
 void Engine::cards_clear() {
