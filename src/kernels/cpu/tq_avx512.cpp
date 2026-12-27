@@ -7,6 +7,7 @@
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/kernels/cpu/tq_cpu.hpp"
 
+#include "tq_lanes.hpp"
 #include "tq_states.hpp"
 
 #include <immintrin.h>
@@ -22,15 +23,6 @@ inline __m128i reduce4(__m512i p0, __m512i p1, __m512i p2, __m512i p3) {
     // c: per 128-bit lane [p0, p1, p2, p3] partial sums; add the four lanes
     const __m256i d = _mm256_add_epi32(_mm512_castsi512_si256(c), _mm512_extracti64x4_epi64(c, 1));
     return _mm_add_epi32(_mm256_castsi256_si128(d), _mm256_extracti128_si256(d, 1));
-}
-
-/// Lane l's 16 weights
-template <int T> inline __m256i lane_weights(const TqEntry<T>* tab, uint64_t lane) {
-    const auto at = [&](int j) { return tab[TqWords<T>::state(lane, j)]; };
-    if constexpr (TqWords<T>::kLaneSteps == 8)
-        return _mm256_set_epi32((int) at(7), (int) at(6), (int) at(5), (int) at(4), (int) at(3), (int) at(2),
-                                (int) at(1), (int) at(0));
-    else return _mm256_set_epi64x((long long) at(3), (long long) at(2), (long long) at(1), (long long) at(0));
 }
 
 template <int T>
