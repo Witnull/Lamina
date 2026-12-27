@@ -2178,7 +2178,7 @@ bool Engine::forward(const int32_t* tok, int T, int n_head, bool window) {
     steps(D, p0, T);
     if (sp != nullptr) rope_rows(D.f_cs_h, p0, T);
     far_mode = lo > 0;
-    moe_cuts = m->in_ram && n_held < (int64_t) m->ranked.size();
+    moe_cuts = misses_experts();
     if (moe_cuts) adapt();
     run_window({T, n_head, waits, far_mode, moe_cuts, lot, {}});
     n_pos += T;
@@ -2200,6 +2200,7 @@ bool Engine::forward(const std::vector<int32_t>& rows, const std::vector<lamina:
     use_set(0);
     prof_start();
     put_shared(rows, of);
+    if (moe_cuts) adapt();
     run_window(shared_key(of));
     parts.clear();
     contexts_out(of);
@@ -2215,12 +2216,13 @@ void Engine::put_shared(const std::vector<int32_t>& rows, const std::vector<lami
         if (sp != nullptr) rope_rows(D.f_cs_h + (size_t) r.first * (size_t) sp->D, r.pos, r.rows);
         parts.push_back({r.first, r.rows});
     }
-    far_mode = moe_cuts = false;
+    far_mode = false;
+    moe_cuts = misses_experts();
 }
 
 Engine::GraphKey Engine::shared_key(const std::vector<lamina::core::SessionRows>& of) const {
     const int T = of.back().first + of.back().rows;
-    GraphKey key{T, T, true, false, false, -1, {}, set};
+    GraphKey key{T, T, true, false, moe_cuts, -1, {}, set};
     for (const lamina::core::SessionRows& r : of) key.shared.push_back(r.rows);
     return key;
 }

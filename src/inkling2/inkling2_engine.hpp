@@ -1202,6 +1202,8 @@ struct Engine : CardState, Session, lamina::core::Sessions<Engine, Session, Card
     /// the cells gave back take experts again, and slots move from a layer's cold experts to another's hotter ones
     /// (one on the card counts kSwapLead times its heat: it stays unless clearly colder).
     void place();
+    /// Whether a forward can route experts the card does not have: the host computes those (moe_cuts)
+    bool misses_experts() const { return m->in_ram && n_held < (int64_t) m->ranked.size(); }
     /// Between forwards: where a layer's hottest expert off the card leads its coldest one on it (of those RAM has),
     /// the two change places - the slot is no one's while the blob
     /// is on its way.  The layers with the largest leads first.
