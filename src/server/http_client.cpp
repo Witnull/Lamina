@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -34,6 +35,65 @@ std::string HttpReply::header(std::string_view name) const {
 }
 
 namespace {
+int scheme_port(const std::string& scheme) { return scheme == "https" ? 443 : 80; }
+}   // namespace
+
+std::string UrlParts::host_in_url() const { return host.find(':') == std::string::npos ? host : "[" + host + "]"; }
+
+std::string UrlParts::origin() const {
+    return scheme + "://" + host_in_url() + (port == scheme_port(scheme) ? "" : ":" + std::to_string(port));
+}
+
+std::optional<UrlParts> split_url(const std::string& url) {
+    if (std::any_of(url.begin(), url.end(), [](unsigned char c) { return c < 0x20 || c == 0x7f; })) return std::nullopt;
+    const size_t s = url.find("://");
+    if (s == std::string::npos) return std::nullopt;
+    UrlParts u;
+    u.scheme = lower(url.substr(0, s));
+    if (u.scheme != "http" && u.scheme != "https") return std::nullopt;
+    std::string rest = url.substr(s + 3);
+    rest.resize(std::min(rest.size(), rest.find('#')));
+    const size_t end = std::min(rest.size(), rest.find_first_of("/?")), q = std::min(rest.size(), rest.find('?'));
+    u.path = q > end ? rest.substr(end, q - end) : "/";
+    u.query = rest.substr(q);
+    const std::string authority = rest.substr(0, end);
+    const size_t at = authority.rfind('@');
+    u.host = lower(at == std::string::npos ? authority : authority.substr(at + 1));
+    std::string port;   // (with its ':')
+    if (starts_with(u.host, "[")) {
+        const size_t close = u.host.find(']');
+        if (close == std::string::npos) return std::nullopt;
+        port = u.host.substr(close + 1);
+        u.host = u.host.substr(1, close - 1);
+    } else if (const size_t colon = u.host.find(':'); colon != std::string::npos) {
+        port = u.host.substr(colon);
+        u.host.resize(colon);
+    }
+    if (u.host.empty()) return std::nullopt;
+    u.port = scheme_port(u.scheme);
+    if (port.size() < 2) return port.empty() || port == ":" ? std::optional<UrlParts>(u) : std::nullopt;
+    const auto [last, ec] = std::from_chars(port.data() + 1, port.data() + port.size(), u.port);
+    if (port[0] != ':' || ec != std::errc() || last != port.data() + port.size() || u.port < 1 || u.port > 65535)
+        return std::nullopt;
+    return u;
+}
+
+std::string resolve_location(const std::string& from, const std::string& location) {
+    size_t k = 0;
+    while (k < location.size() &&
+           (std::isalnum((unsigned char) location[k]) || std::strchr("+.-", location[k]) != nullptr))
+        ++k;
+    if (k > 0 && k < location.size() && location[k] == ':' && std::isalpha((unsigned char) location[0]))
+        return location;
+    const std::optional<UrlParts> u = split_url(from);
+    if (!u) return location;
+    if (starts_with(location, "//")) return u->scheme + ":" + location;
+    if (starts_with(location, "/")) return u->origin() + location;
+    if (starts_with(location, "?")) return u->origin() + u->path + location;
+    return u->origin() + u->path.substr(0, u->path.rfind('/') + 1) + location;
+}
+
+namespace {
 
 bool ipv4_is_public(const unsigned char* b) {
     return !(b[0] == 0 || b[0] == 10 || b[0] == 127 || b[0] >= 224   // this network, private, loopback, multicast ...
@@ -45,43 +105,10 @@ bool ipv4_is_public(const unsigned char* b) {
              || (b[0] == 198 && (b[1] & 0xfe) == 18));               // 198.18.0.0/15
 }
 
-/// a URL's parts: its scheme (lower case), its authority (user, host, port), its host (an IPv6 one without its
-/// brackets) and the rest from its path on ("/" where it has none); none where it has no "://"
-struct UrlParts {
-    std::string scheme, authority, host, path;
-};
-std::optional<UrlParts> split_url(const std::string& url) {
-    const size_t se = url.find("://");
-    if (se == std::string::npos) return std::nullopt;
-    UrlParts u;
-    u.scheme = lower(url.substr(0, se));
-    const size_t a = se + 3, end = url.find_first_of("/?#", a);
-    u.authority = url.substr(a, end == std::string::npos ? std::string::npos : end - a);
-    u.path = end == std::string::npos ? "/" : url.substr(end);
-    const size_t at = u.authority.rfind('@');
-    const std::string hp = at == std::string::npos ? u.authority : u.authority.substr(at + 1);
-    if (!hp.empty() && hp[0] == '[') {
-        const size_t rb = hp.find(']');
-        u.host = hp.substr(1, rb == std::string::npos ? std::string::npos : rb - 1);
-    } else {
-        u.host = hp.substr(0, hp.find(':'));
-    }
-    return u;
-}
-
-/// a redirect's Location against the URL it came from: absolute (a scheme), from the scheme on ("//host/x"), from the
-/// host on ("/x"), or from the URL's folder
-std::string resolve_location(const std::string& base, const std::string& loc) {
-    size_t k = 0;
-    while (k < loc.size() && (std::isalnum((unsigned char) loc[k]) || std::strchr("+.-", loc[k]) != nullptr)) ++k;
-    if (k > 0 && k < loc.size() && loc[k] == ':' && std::isalpha((unsigned char) loc[0])) return loc;
-    const std::optional<UrlParts> b = split_url(base);
-    if (!b) return loc;
-    if (starts_with(loc, "//")) return b->scheme + ":" + loc;
-    if (starts_with(loc, "/")) return b->scheme + "://" + b->authority + loc;
-    std::string folder = b->path.substr(0, b->path.find_first_of("?#"));
-    folder = folder.substr(0, folder.rfind('/') + 1);
-    return b->scheme + "://" + b->authority + folder + loc;
+UrlParts http_parts(const std::string& url) {
+    std::optional<UrlParts> u = split_url(url);
+    if (!u) throw HttpError("not an http(s) URL: " + url);
+    return std::move(*u);
 }
 
 /// the address `host` resolves to, every one it resolves to checked public: HttpNotPublic for one that is not,
@@ -162,31 +189,21 @@ struct Handle {
 
 /// one request (http_request), its redirects followed by WinHTTP where `follow`; `stop_at_redirect`: a redirect's
 /// reply is returned without its body read; `pin`: no use here (WinHTTP resolves the name itself)
-static HttpReply request_once(const std::string& method, const std::string& url, const HttpHeaders& headers,
+static HttpReply request_once(const std::string& method, const UrlParts& url, const HttpHeaders& headers,
                               const std::string& body, double timeout_s, size_t max_bytes,
                               const std::function<bool(std::string_view)>& on_data, bool follow, const std::string& pin,
                               bool stop_at_redirect) {
     (void) pin;
-    const std::wstring wurl = widen(url);
-    URL_COMPONENTS uc{};
-    uc.dwStructSize = sizeof uc;
-    uc.dwSchemeLength = uc.dwHostNameLength = uc.dwUrlPathLength = uc.dwExtraInfoLength = (DWORD) -1;
-    if (!WinHttpCrackUrl(wurl.c_str(), 0, 0, &uc) ||
-        (uc.nScheme != INTERNET_SCHEME_HTTP && uc.nScheme != INTERNET_SCHEME_HTTPS))
-        throw HttpError("not an http(s) URL: " + url);
-    const std::wstring host(uc.lpszHostName, uc.dwHostNameLength);
-    const std::wstring path = std::wstring(uc.lpszUrlPath, uc.dwUrlPathLength) +
-                              std::wstring(uc.lpszExtraInfo != nullptr ? uc.lpszExtraInfo : L"", uc.dwExtraInfoLength);
     Handle session(
         WinHttpOpen(L"lamina", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
     if (session.h == nullptr) throw HttpError(win_error("the request could not be made"));
     const int ms = (int) std::clamp(timeout_s * 1000.0, 1.0, 2.0e9);
     WinHttpSetTimeouts(session.h, ms, ms, ms, ms);
-    Handle connection(WinHttpConnect(session.h, host.c_str(), uc.nPort, 0));
+    Handle connection(WinHttpConnect(session.h, widen(url.host_in_url()).c_str(), (INTERNET_PORT) url.port, 0));
     if (connection.h == nullptr) throw HttpError(win_error("the connection failed"));
-    Handle request(WinHttpOpenRequest(connection.h, widen(method).c_str(), path.empty() ? L"/" : path.c_str(), nullptr,
+    Handle request(WinHttpOpenRequest(connection.h, widen(method).c_str(), widen(url.path + url.query).c_str(), nullptr,
                                       WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
-                                      uc.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0));
+                                      url.scheme == "https" ? WINHTTP_FLAG_SECURE : 0));
     if (request.h == nullptr) throw HttpError(win_error("the request could not be made"));
     if (!follow) {
         DWORD off = WINHTTP_DISABLE_REDIRECTS;
@@ -254,24 +271,22 @@ static HttpReply request_once(const std::string& method, const std::string& url,
 
 /// one request (http_request), its redirects followed by httplib where `follow`; `stop_at_redirect`: a redirect's
 /// reply is returned without its body read; `pin`: the address the URL's host is reached at (none: it is resolved)
-static HttpReply request_once(const std::string& method, const std::string& url, const HttpHeaders& headers,
+static HttpReply request_once(const std::string& method, const UrlParts& url, const HttpHeaders& headers,
                               const std::string& body, double timeout_s, size_t max_bytes,
                               const std::function<bool(std::string_view)>& on_data, bool follow, const std::string& pin,
                               bool stop_at_redirect) {
-    const size_t scheme_end = url.find("://");
-    if (scheme_end == std::string::npos) throw HttpError("not an http(s) URL: " + url);
-    const size_t path_at = url.find('/', scheme_end + 3);
-    const std::string base = url.substr(0, path_at), path = path_at == std::string::npos ? "/" : url.substr(path_at);
-    httplib::Client cli(base);
-    if (!cli.is_valid()) throw HttpError("not an http(s) URL (or no TLS support in this build): " + url);
+#ifndef CPPHTTPLIB_SSL_ENABLED
+    if (url.scheme == "https") throw HttpError("this build has no TLS support for " + url.origin());
+#endif
+    httplib::Client cli(url.origin());
+    if (!cli.is_valid()) throw HttpError("not a server's address: " + url.origin());
     const time_t sec = (time_t) timeout_s;
     const time_t usec = (time_t) ((timeout_s - (double) sec) * 1e6);
     cli.set_connection_timeout(sec, usec);
     cli.set_read_timeout(sec, usec);
     cli.set_write_timeout(sec, usec);
     cli.set_follow_location(follow);
-    if (const std::optional<UrlParts> u = split_url(url); u && !pin.empty() && pin != u->host)
-        cli.set_direct_hostname_addr_map({{u->host, pin}});
+    if (!pin.empty() && pin != url.host) cli.set_direct_hostname_addr_map({{url.host, pin}});
     httplib::Headers h;
     for (const auto& [k, v] : headers) h.emplace(k, v);
     HttpReply reply;
@@ -279,7 +294,7 @@ static HttpReply request_once(const std::string& method, const std::string& url,
     bool too_big = false, stopped = false, redirected = false;
     httplib::Request req;
     req.method = method;
-    req.path = path;
+    req.path = url.path + url.query;
     req.headers = h;
     req.body = body;
     req.response_handler = [&](const httplib::Response& r) {   // the status and headers, before the body
@@ -317,15 +332,15 @@ static HttpReply request_once(const std::string& method, const std::string& url,
 HttpReply http_request(const std::string& method, const std::string& url, const HttpHeaders& headers,
                        const std::string& body, double timeout_s, size_t max_bytes,
                        const std::function<bool(std::string_view)>& on_data, bool follow, bool public_only) {
-    if (!public_only) return request_once(method, url, headers, body, timeout_s, max_bytes, on_data, follow, "", false);
+    if (!public_only)
+        return request_once(method, http_parts(url), headers, body, timeout_s, max_bytes, on_data, follow, "", false);
     // each hop's host checked before anything is sent to it, the connection pinned to the address checked
     constexpr int kMaxRedirects = 10;
     std::string at = url, verb = method, sent = body;
     for (int hop = 0;; ++hop) {
-        const std::optional<UrlParts> u = split_url(at);
-        if (!u || (u->scheme != "http" && u->scheme != "https")) throw HttpError("not an http(s) URL: " + at);
-        const std::string addr = public_address(u->host);
-        HttpReply r = request_once(verb, at, headers, sent, timeout_s, max_bytes, on_data, false, addr, follow);
+        const UrlParts u = http_parts(at);
+        const std::string addr = public_address(u.host);
+        HttpReply r = request_once(verb, u, headers, sent, timeout_s, max_bytes, on_data, false, addr, follow);
         const std::string loc = r.header("location");
         if (!follow || r.status < 300 || r.status >= 400 || r.status == 304 || loc.empty()) return r;
         if (hop == kMaxRedirects) throw HttpError("too many redirects (over " + std::to_string(kMaxRedirects) + ")");

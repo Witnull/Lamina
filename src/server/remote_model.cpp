@@ -61,57 +61,15 @@ std::string encode(std::string_view s, bool keep_slash) {
     return out;
 }
 
-struct UrlParts {
-    std::string scheme, host, path, query;   // host in lower case, without a user or a port; path from its '/'
-    std::string port;                        // as given ("": the scheme's)
-    std::string origin;                      // scheme://host[:port] as given
-};
-
-UrlParts split_url(const std::string& url) {
-    UrlParts u;
-    const size_t s = url.find("://");
-    if (s == std::string::npos) return u;
-    u.scheme = lower(url.substr(0, s));
-    std::string rest = url.substr(s + 3);
-    if (const size_t frag = rest.find('#'); frag != std::string::npos) rest.resize(frag);
-    if (const size_t q = rest.find('?'); q != std::string::npos) {
-        u.query = rest.substr(q + 1);
-        rest.resize(q);
-    }
-    const size_t slash = rest.find('/');
-    std::string authority = rest.substr(0, slash);
-    u.path = slash == std::string::npos ? "" : rest.substr(slash);
-    if (const size_t at = authority.rfind('@'); at != std::string::npos) authority = authority.substr(at + 1);
-    u.origin = u.scheme + "://" + authority;
-    std::string host = lower(authority);
-    if (const size_t colon = host.rfind(':'); colon != std::string::npos && host.find(']') == std::string::npos) {
-        u.port = host.substr(colon + 1);
-        host.resize(colon);
-    }
-    u.host = host;
-    return u;
-}
-
 /// a host as the Hub's are compared: without "www."
 std::string bare_host(const std::string& h) { return std::string(after_prefix(h, "www.").value_or(h)); }
 
-/// where a URL's requests go, as the token's one place is compared: scheme://host[:port], the host without "www.",
-/// the scheme's own port left out
+/// where a URL's requests go, as the token's one place is compared: its origin, the host without "www." ("": no URL)
 std::string origin_key(const std::string& url) {
-    const UrlParts u = split_url(url);
-    const bool own =
-        u.port.empty() || (u.scheme == "https" && u.port == "443") || (u.scheme == "http" && u.port == "80");
-    return u.scheme + "://" + bare_host(u.host) + (own ? "" : ":" + u.port);
-}
-
-/// where a redirect's "location" points, from the URL that gave it
-std::string resolve_location(const std::string& from, const std::string& location) {
-    if (is_url(location)) return location;
-    const UrlParts u = split_url(from);
-    if (starts_with(location, "//")) return u.scheme + ":" + location;
-    if (starts_with(location, "/")) return u.origin + location;
-    const size_t last = u.path.rfind('/');
-    return u.origin + (last == std::string::npos ? "/" : u.path.substr(0, last + 1)) + location;
+    std::optional<UrlParts> u = split_url(url);
+    if (!u) return "";
+    u->host = bare_host(u->host);
+    return u->origin();
 }
 
 /// a path's folder ("" for one in the root) and its name
@@ -278,10 +236,10 @@ RemoteListing list_hub(const HfTarget& t, const std::string& url, const std::str
 }
 
 RemoteListing list_direct(const std::string& url) {
-    const UrlParts u = split_url(url);
-    const size_t last = u.path.rfind('/');
-    const std::string raw = last == std::string::npos ? u.path : u.path.substr(last + 1);
-    const std::string folder = last == std::string::npos ? "/" : u.path.substr(0, last + 1);
+    const std::optional<UrlParts> u = split_url(url);
+    if (!u) throw RemoteError(url + ": not an http(s) URL");
+    const size_t name_at = u->path.rfind('/') + 1;
+    const std::string raw = u->path.substr(name_at);
     std::string name = unquote_to_bytes(raw);
     if (name.empty()) throw RemoteError(url + ": names no file");
     // a download host's URL may end in no .gguf (a hash, a query): the file is read as a GGUF all the same, its copy
@@ -289,9 +247,8 @@ RemoteListing list_direct(const std::string& url) {
     if (!ends_with(lower(name), ".gguf")) name += ".gguf";
     RemoteListing l;
     l.url = url;
-    l.base = u.origin + folder;
+    l.base = u->origin() + u->path.substr(0, name_at);
     l.focus = name;
-    const std::string query = u.query.empty() ? "" : "?" + u.query;
     int no = 0, count = 0;
     size_t at = 0, raw_at = 0;
     int raw_no = 0, raw_count = 0;
@@ -299,7 +256,7 @@ RemoteListing list_direct(const std::string& url) {
         for (int i = 1; i <= count; ++i) {
             RemoteFile f;
             f.path = with_shard(name, at, i);
-            f.url = l.base + with_shard(raw, raw_at, i) + query;
+            f.url = l.base + with_shard(raw, raw_at, i) + u->query;
             f.id = f.url;
             l.files.push_back(std::move(f));
         }
@@ -379,15 +336,15 @@ bool is_url(std::string_view s) {
 }
 
 bool parse_hf_url(const std::string& url, HfTarget& t, const std::string& endpoint) {
-    if (!is_url(url)) return false;
-    const UrlParts u = split_url(url);
+    const std::optional<UrlParts> u = split_url(url);
+    if (!u) return false;
     const std::string ep = endpoint.empty() ? "https://huggingface.co" : std::string(rstrip_chars(endpoint, "/"));
-    const std::string host = bare_host(u.host), ep_host = bare_host(split_url(ep).host);
+    const std::string host = bare_host(u->host), ep_host = bare_host(split_url(ep).value_or(UrlParts{}).host);
     if (host != "huggingface.co" && host != "hf.co" && host != ep_host) return false;
     t = HfTarget{};
     t.endpoint = ep;
     std::vector<std::string> seg;
-    for (const std::string& s : split(u.path, "/"))
+    for (const std::string& s : split(u->path, "/"))
         if (!s.empty()) seg.push_back(s);
     auto bad = [&](const std::string& why) {
         throw RemoteError(url + ": " + why +

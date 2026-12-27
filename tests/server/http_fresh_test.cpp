@@ -1,15 +1,109 @@
 // HTTP dates and a stored reply's freshness (src/server/http_client.hpp: http_date, http_fresh_seconds): the three
 // date forms, RFC 9111's max-age, Expires less Date, Age, no-cache and no-store, invalid and missing values; which
-// addresses are public (ip_is_public), and a request for public addresses alone refused for a local host before it
-// connects (CPU; no request leaves this computer); which hosts to listen on are this computer's alone (net.hpp,
-// loopback_host).
+// addresses are public (ip_is_public), a request for public addresses alone refused for a local host before it
+// connects, a URL's parts, where a redirect points, and what a URL asks its server for (a server of the test's own: no
+// request leaves this computer; CPU);
+// which hosts to listen on are this computer's alone (net.hpp, loopback_host).
+#include <httplib.h>
+
 #include "check.hpp"
 #include "http_client.hpp"
 #include "net.hpp"
 
 #include <cstdio>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace {
+
+/// a server on this computer that notes what it is asked for
+struct Asked {
+    httplib::Server server;
+    std::thread thread;
+    int port;
+    std::mutex mu;
+    std::vector<std::string> targets;
+    explicit Asked(const std::string& host) {
+        server.Get(".*", [this](const httplib::Request& req, httplib::Response& res) {
+            std::lock_guard<std::mutex> lk(mu);
+            targets.push_back(req.target);
+            res.set_content("ok", "text/plain");
+        });
+        port = server.bind_to_any_port(host);
+        if (port > 0) thread = std::thread([this] { server.listen_after_bind(); });
+    }
+    ~Asked() {
+        server.stop();
+        if (thread.joinable()) thread.join();
+    }
+    /// what a GET of `url` asked for ("": no request came)
+    std::string get(const std::string& url, bool public_only = false) {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            targets.clear();
+        }
+        try {
+            lamina::http_request("GET", url, {}, "", 5, 0, nullptr, true, public_only);
+        } catch (const lamina::HttpError&) {}
+        std::lock_guard<std::mutex> lk(mu);
+        return targets.empty() ? "" : targets.back();
+    }
+};
+
+void requests() {
+    Asked here("127.0.0.1");
+    const std::string at = "http://127.0.0.1:" + std::to_string(here.port);
+    CHECK(here.get(at) == "/");
+    CHECK(here.get(at + "/a.png?x=1&y=/z") == "/a.png?x=1&y=/z");
+    CHECK(here.get(at + "/a.png#t=10") == "/a.png");   // a fragment is the client's
+    CHECK(here.get(at + "/a.png?x=1#t=10") == "/a.png?x=1");
+    CHECK(here.get(at + "?id=5") == "/?id=5");   // a query without a path
+    CHECK(here.get(at + "?u=a/b") == "/?u=a/b");
+    CHECK(here.get(at + "#top") == "/");
+    // a NUL ends no host: the address checked is the one the request goes to
+    CHECK(here.get(at + std::string(1, '\0') + "@8.8.8.8/x.png", true).empty());
+    CHECK(here.get(at + std::string(1, '\0') + "/x.png").empty());
+    CHECK(here.get(at + "/a.png\r\nX-More: 1").empty());
+
+    Asked v6("::1");
+    if (v6.port > 0) CHECK(v6.get("http://[::1]:" + std::to_string(v6.port) + "/a?b") == "/a?b");
+}
+
+/// a URL's parts in one text, "-" for no http(s) URL
+std::string parts(const std::string& url) {
+    const std::optional<lamina::UrlParts> u = lamina::split_url(url);
+    return u ? u->scheme + "|" + u->host + "|" + std::to_string(u->port) + "|" + u->path + "|" + u->query : "-";
+}
+
+void urls() {
+    CHECK(parts("HTTPS://User:pw@Example.COM/A/b.PNG?q=/x#f") == "https|example.com|443|/A/b.PNG|?q=/x");
+    CHECK(parts("http://a@b@host:8080") == "http|host|8080|/|");
+    CHECK(parts("http://host:/x") == "http|host|80|/x|");
+    CHECK(parts("http://[2001:DB8::1]:81/x") == "http|2001:db8::1|81|/x|");
+    for (const char* no :
+         {"host/x", "ftp://host/x", "file:///x", "http://", "http://:80/x", "http://u@/x", "http://[::1/x",
+          "http://[::1]x/", "http://host:0/", "http://host:65536/", "http://host:8x/", "http://ho\tst/"})
+        CHECK(parts(no) == "-");
+    CHECK(lamina::split_url("http://[::1]:80/x")->origin() == "http://[::1]");
+    CHECK(lamina::split_url("https://u@Host:80/x")->origin() == "https://host:80");
+    const std::string from = "https://host:81/a/b.png?x#y";
+    CHECK(lamina::resolve_location(from, "http://other/c") == "http://other/c");
+    CHECK(lamina::resolve_location(from, "//other/c") == "https://other/c");
+    CHECK(lamina::resolve_location(from, "/c") == "https://host:81/c");
+    CHECK(lamina::resolve_location(from, "c:1") == "c:1");   // (a scheme)
+    CHECK(lamina::resolve_location(from, "c.png") == "https://host:81/a/c.png");
+    CHECK(lamina::resolve_location(from, "?z") == "https://host:81/a/b.png?z");
+    CHECK(lamina::resolve_location("https://host", "c") == "https://host/c");
+}
+
+}   // namespace
 
 int main() {
+    urls();
+    requests();
     using lamina::http_date;
     using lamina::http_fresh_seconds;
     using lamina::HttpHeaders;

@@ -36,6 +36,23 @@ struct HttpNotPublic : HttpError {
     using HttpError::HttpError;
 };
 
+/// an http(s) URL's parts, as a request for it uses them
+struct UrlParts {
+    std::string scheme;                ///< "http" or "https"
+    std::string host;                  ///< in lower case, an IPv6 one without its brackets
+    int port = 0;                      ///< the scheme's where the URL names none
+    std::string path;                  ///< from its '/' on ("/" where it has none)
+    std::string query;                 ///< with its '?' ("": none)
+    std::string host_in_url() const;   ///< the host, an IPv6 one in brackets
+    std::string origin() const;        ///< scheme://host[:port], the scheme's own port left out
+};
+/// `url`'s parts, its user and its fragment left out; none where it is no http(s) URL: another scheme, no host, a port
+/// that is none, a control character
+std::optional<UrlParts> split_url(const std::string& url);
+/// where a redirect's Location points, from the URL that gave it: absolute (a scheme), from the scheme on
+/// ("//host/x"), from the host on ("/x"), a query of the URL's path ("?x"), or from the URL's folder
+std::string resolve_location(const std::string& from, const std::string& location);
+
 /// One request; redirects are followed (with the same headers, to any host), but with `follow` false: a redirect is
 /// then the reply, its "location" header where it points. `timeout_s` bounds the connection and each read.
 /// `max_bytes` > 0: an HttpError once the body is larger. `on_data` takes the body as it arrives (returning false
