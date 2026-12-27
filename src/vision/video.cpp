@@ -133,7 +133,7 @@ bool plan_hy4(const ProjectorParams& p, const VideoStream& s, int64_t first, int
 
 bool plan_video(const ProjectorParams& p, const VideoStream& s, int max_tokens, VideoPlan& plan, std::string& err,
                 const VideoRange& range) {
-    if (p.kind == ProjectorKind::inkling2v) {
+    if (!p.video()) {
         err = "this model's projector takes no video";
         return false;
     }

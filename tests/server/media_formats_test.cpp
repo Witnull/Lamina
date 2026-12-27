@@ -167,6 +167,11 @@ int main() {
         lamina::vision::animation_frames(starts, part);
         CHECK(part.first == 0 && part.frames.size() == 4 && part.frames.front() == 1 && part.frames.back() == 20);
         CHECK(lamina::vision::animation_stream(0, 8, 8).frames == 1);
+        // no plan for a projector that takes no video
+        for (const lamina::vision::ProjectorType& t : lamina::vision::kProjectorTypes) {
+            proj.kind = t.kind;
+            CHECK(lamina::vision::plan_video(proj, st, 0, part, err) == t.video);
+        }
     }
     // ffmpeg's pixel formats with alpha: GIF's frames (bgra), APNG's (rgba), palettes, planes with alpha
     for (const char* f : {"rgba", "bgra", "argb", "abgr", "pal8", "yuva420p", "yuva444p10le", "gbrap", "gbrap16le",
