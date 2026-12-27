@@ -78,9 +78,7 @@ bool starts_with(std::string_view s, std::string_view p);
 std::optional<std::string_view> after_prefix(std::string_view s, std::string_view p);
 bool ends_with(std::string_view s, std::string_view p);
 bool digits(std::string_view s, bool sign = false);   ///< ASCII digits alone, at least one (with `sign` a '-' first)
-/// s.startswith(p) for any of `ps`
-bool starts_with_any(std::string_view s, std::initializer_list<std::string_view> ps);
-bool contains_space(std::string_view s);   ///< any(c.isspace() for c in s)
+bool contains_space(std::string_view s);              ///< any(c.isspace() for c in s)
 std::string replace_all(std::string_view s, std::string_view from, std::string_view to);
 std::vector<std::string> split(std::string_view s, std::string_view sep);
 std::vector<std::string> split_ws(std::string_view s);   ///< str.split(): the fields between ASCII whitespace
@@ -94,6 +92,16 @@ std::string head_chars(std::string_view s, size_t n);   ///< the first n charact
 /// the code point at s[i] and its length (an invalid byte reads as itself, length 1)
 uint32_t utf8_at(std::string_view s, size_t i, size_t* n);
 void utf8_append(std::string& out, uint32_t cp);
+/// UTF-8 decoding in pieces: complete characters out, a character split across pieces held until it completes, an
+/// invalid sequence as U+FFFD (Python's incremental decoder with errors="replace")
+class Utf8Decoder {
+public:
+    std::string push(std::string_view bytes, bool final = false);
+    bool pending() const { return !held_.empty(); }
+
+private:
+    std::string held_;
+};
 /// bytes.decode("utf-8", "replace"): each ill-formed part becomes one U+FFFD, cut where CPython's decoder
 /// cuts (a truncated sequence is one part; a byte that cannot continue it starts the next)
 std::string decode_replace(std::string_view b);

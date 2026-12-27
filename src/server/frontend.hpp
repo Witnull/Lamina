@@ -99,6 +99,8 @@ size_t last_turn_start(const json& messages);
 /// a reasoning effort as a client gives it -> the template's kwargs (RequestError for an unknown one)
 json effort_kwargs(const json& value);
 json budget_effort(const json& tokens);
+/// int() of a request field: an int, a float (truncated), a bool or a string of digits; RequestError otherwise
+int64_t py_int(const json& v);
 json tool_arguments(const json& raw);
 
 /// the literal tags kept as text inside a message: (tag, its private-use mark), in matching order
@@ -242,7 +244,12 @@ private:
     /// feed and finish, their events' texts with the marks (kPlainMark)
     std::vector<Event> read(std::string_view delta);
     std::vector<Event> end(std::string_view reason);
-    bool ok_at(size_t p);
+    /// where buf_[p] stands: a call may open there (at the start of a line, outside a code fence and inline code), and
+    /// whether it is in code
+    struct Place {
+        bool opener, code;
+    };
+    Place place_of(size_t p);
     Follower follower(std::string_view after) const;
     std::pair<long, bool> bare_opener();
     std::string track(std::string text);
@@ -299,7 +306,9 @@ private:
     bool args_sent_ = false;               ///< a piece of the call's arguments went out
     /// where a call's JSON {"name": ..., "args": {...}} holds its arguments' object, found as the text arrives
     struct ArgScan {
-        int st = 0, depth = 0;
+        enum class St { kStart, kBetween, kKey, kAfterKey, kBeforeValue, kValue };   // (of the object's members)
+        St st = St::kStart;
+        int depth = 0;
         bool esc = false, in_str = false, is_args = false, streams = false, done = false;
         char kind = 0;
         std::string key;

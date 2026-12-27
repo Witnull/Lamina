@@ -191,7 +191,6 @@ std::unique_ptr<Tokenizer> Tokenizer::from_gguf(const std::string& path) {
 }
 
 void Tokenizer::add_literal(int32_t id, const std::string& text, int32_t type) {
-    literal_ids_.emplace(text, id);
     literal_texts_.push_back(text);
     if (type == kTypeControl) control_.push_back(text);
     if (!text.empty()) lits_.push_back({id, text, type == kTypeUserDefined});
@@ -258,11 +257,6 @@ void Tokenizer::merges_from(gguf_context* g, int64_t km, const std::unordered_ma
 void Tokenizer::set_chat_template(std::string source) {
     chat_template = std::move(source);
     form = ChatForm::of_template(chat_template);
-}
-
-int32_t Tokenizer::literal_id(std::string_view text) const {
-    const auto it = literal_ids_.find(std::string(text));
-    return it == literal_ids_.end() ? -1 : it->second;
 }
 
 const std::string& Tokenizer::token_bytes(int32_t id) const {
@@ -440,71 +434,10 @@ std::vector<int32_t> Tokenizer::encode(std::string_view text, bool parse_special
     return out;
 }
 
-std::string Utf8Decoder::push(std::string_view bytes, bool final) {
-    // Python's UTF-8 decoder with errors="replace": each maximal invalid subpart becomes one U+FFFD
-    std::string in = held_;
-    in.append(bytes);
-    held_.clear();
-    std::string out;
-    size_t i = 0;
-    const size_t n = in.size();
-    while (i < n) {
-        const unsigned char c = (unsigned char) in[i];
-        if (c < 0x80) {
-            out += (char) c;
-            ++i;
-            continue;
-        }
-        size_t need;
-        unsigned char lo = 0x80, hi = 0xBF;   // the second byte's range
-        if (c >= 0xC2 && c <= 0xDF) need = 2;
-        else if (c >= 0xE0 && c <= 0xEF) {
-            need = 3;
-            if (c == 0xE0) lo = 0xA0;
-            if (c == 0xED) hi = 0x9F;
-        } else if (c >= 0xF0 && c <= 0xF4) {
-            need = 4;
-            if (c == 0xF0) lo = 0x90;
-            if (c == 0xF4) hi = 0x8F;
-        } else {
-            out += kReplacementUtf8;
-            ++i;
-            continue;
-        }
-        size_t k = 1;
-        bool bad = false;
-        for (; k < need; ++k) {
-            if (i + k >= n) break;
-            const unsigned char d = (unsigned char) in[i + k];
-            if (k == 1 ? (d < lo || d > hi) : (d < 0x80 || d > 0xBF)) {
-                bad = true;
-                break;
-            }
-        }
-        if (bad) {   // the valid prefix so far is one replacement; the byte that broke it starts afresh
-            out += kReplacementUtf8;
-            i += k;
-            continue;
-        }
-        if (k < need) {   // the input ends inside a character
-            if (final) {
-                out += kReplacementUtf8;
-            } else {
-                held_ = in.substr(i);
-            }
-            break;
-        }
-        out.append(in, i, need);
-        i += need;
-    }
-    return out;
-}
-
 std::string Tokenizer::decode(const std::vector<int32_t>& ids) const {
     std::string raw;
     for (const int32_t id : ids) raw += token_bytes(id);
-    Utf8Decoder d;
-    return d.push(raw, true);
+    return decode_replace(raw);
 }
 
 // ---------------------------------------------------------------------------------------------- PromptEncoder
@@ -576,7 +509,6 @@ std::vector<int32_t> PromptEncoder::encode(const std::string& text, std::vector<
             entry->ends.push_back(m.end);
             entry->counts.push_back(m.count);
         }
-        last_reused_ = 0;
     } else {
         const size_t c = src->ends[(size_t) cut_k], n = src->counts[(size_t) cut_k];
         std::vector<Span> rest;
@@ -591,7 +523,6 @@ std::vector<int32_t> PromptEncoder::encode(const std::string& text, std::vector<
             entry->ends.push_back(c + m.end);
             entry->counts.push_back(n + m.count);
         }
-        last_reused_ = c;
     }
     std::vector<int32_t> ids = entry->ids;
     if (!store) return ids;

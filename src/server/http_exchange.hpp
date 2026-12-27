@@ -31,8 +31,6 @@ struct ModelBusy : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 
-/// int() of a request field: an int, a float (truncated), a bool or a string of digits; RequestError otherwise
-int64_t py_int(const json& v);
 /// `or` of request fields as Python reads them: the first truthy one
 const json& first_truthy(std::initializer_list<const json*> vs);
 /// a request field that is not what it must be, named (the Responses API's param)

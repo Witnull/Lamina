@@ -9,8 +9,12 @@
 #include "jinja/value.h"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
+#include <charconv>
+#include <cmath>
 #include <cstdlib>
+#include <limits>
 #include <list>
 #include <map>
 #include <mutex>
@@ -25,7 +29,11 @@ jinja::value to_jinja(const json& j) {
         case json::value_t::null: return mk_val<value_none>();
         case json::value_t::boolean: return mk_val<value_bool>(j.get<bool>());
         case json::value_t::number_integer: return mk_val<value_int>(j.get<int64_t>());
-        case json::value_t::number_unsigned: return mk_val<value_int>((int64_t) j.get<uint64_t>());
+        case json::value_t::number_unsigned: {
+            const uint64_t v = j.get<uint64_t>();
+            if (v > (uint64_t) INT64_MAX) return mk_val<value_float>((double) v);   // (a template's int is an int64)
+            return mk_val<value_int>((int64_t) v);
+        }
         case json::value_t::number_float: return mk_val<value_float>(j.get<double>());
         case json::value_t::string: return mk_val<value_string>(j.get<std::string>());
         case json::value_t::array: {
@@ -49,7 +57,7 @@ bool in(std::string_view v, const std::vector<std::string_view>& set) {
 /// a part's "type" as TEXT_PARTS reads it: a missing type is None (which TEXT_PARTS holds)
 bool is_text_part(const json& part) {
     const json& t = jget(part, "type");
-    return t.is_null() || (t.is_string() && in(t.get_ref<const std::string&>(), {"text", "input_text"}));
+    return t.is_null() || (t.is_string() && in(t.get_ref<const std::string&>(), kTextParts));
 }
 
 bool is_image_part(const json& part) {
@@ -101,7 +109,7 @@ ChatTemplate::ChatTemplate(std::string source, ChatForm form) : source_(std::mov
             const std::string open = std::string(kImStart) + "system\n";
             const size_t at = text.find(open), end = text.find(kImEnd, at);
             if (at != std::string::npos && end != std::string::npos &&
-                text.compare(at + open.size(), 27, "Reasoning effort is set to ") == 0)
+                starts_with(std::string_view(text).substr(at + open.size()), "Reasoning effort is set to "))
                 effort_sentences_[level] = text.substr(at + open.size(), end - at - open.size());
         }
 }
@@ -327,14 +335,17 @@ bool has_media(const json& content) {
     return false;
 }
 
+/// the source of a block with a "source" (a missing or empty one reads as {}), base64 data of the type `mime` unless
+/// it names one
+static std::string block_source(const json& part, const char* mime) {
+    const json& src = jget(part, "source");
+    if (jstr(src, "type") == "base64") return "data:" + jstr(src, "media_type", mime) + ";base64," + jstr(src, "data");
+    if (truthy(jget(src, "url"))) return jstr(src, "url");
+    return jstr(src, "path");
+}
+
 std::string image_source(const json& part) {
-    if (type_of(part) == "image") {
-        const json& src = jget(part, "source");   // a missing or empty source reads as {}
-        if (jstr(src, "type") == "base64")
-            return "data:" + jstr(src, "media_type", "image/png") + ";base64," + jstr(src, "data");
-        if (truthy(jget(src, "url"))) return jstr(src, "url");
-        return jstr(src, "path");
-    }
+    if (type_of(part) == "image") return block_source(part, "image/png");
     json url = jget(part, "image_url");
     if (url.is_object()) url = jget(url, "url");
     return url.is_string() ? url.get<std::string>() : std::string();
@@ -342,13 +353,7 @@ std::string image_source(const json& part) {
 
 std::string video_source(const json& part) {
     const std::string kind = type_of(part);
-    if (kind == "video") {   // a block of an image block's shape
-        const json& src = jget(part, "source");
-        if (jstr(src, "type") == "base64")
-            return "data:" + jstr(src, "media_type", "video/mp4") + ";base64," + jstr(src, "data");
-        if (truthy(jget(src, "url"))) return jstr(src, "url");
-        return jstr(src, "path");
-    }
+    if (kind == "video") return block_source(part, "video/mp4");   // (of an image block's shape)
     json v = jget(part, kind);
     if (kind == "input_video" && !v.is_object() && !v.is_string()) v = jget(part, "video_url");   // (Responses')
     if (v.is_object()) v = truthy(jget(v, "url")) ? jget(v, "url") : jget(v, "data");
@@ -433,28 +438,44 @@ json effort_kwargs(const json& value) {
 }
 
 json budget_effort(const json& tokens) {
-    // int(tokens): an int, a float cut to one, True as 1, or a string that is a whole integer
-    long long n;
-    if (is_int(tokens)) {
-        n = tokens.get<long long>();
-    } else if (tokens.is_number_float()) {
-        n = (long long) tokens.get<double>();
-    } else if (tokens.is_boolean()) {
-        n = tokens.get<bool>() ? 1 : 0;
-    } else if (tokens.is_string()) {
-        const std::string s(strip(tokens.get<std::string>()));
-        try {
-            size_t used = 0;
-            n = std::stoll(s, &used);
-            if (used != s.size()) return json::object();
-        } catch (const std::exception&) {
-            return json::object();
-        }
-    } else {
+    constexpr int64_t kLowBelow = 2048, kMediumBelow = 8192;   // a budget's tokens: the effort it reads as
+    int64_t n;
+    try {
+        n = py_int(tokens);
+    } catch (const RequestError&) {   // no number: no effort asked for
         return json::object();
     }
-    constexpr int64_t kLowBelow = 2048, kMediumBelow = 8192;   // a budget's tokens: the effort it reads as
     return {{"reasoning_effort", n < kLowBelow ? "low" : n < kMediumBelow ? "medium" : "high"}};
+}
+
+int64_t py_int(const json& v) {
+    // Python's int has no bound: a value past int64's is the same "as many as fit" for every limit read with this
+    constexpr int64_t kMax = std::numeric_limits<int64_t>::max(), kMin = std::numeric_limits<int64_t>::min();
+    if (v.is_boolean()) return v.get<bool>() ? 1 : 0;
+    if (v.is_number_unsigned()) return (int64_t) std::min<uint64_t>(v.get<uint64_t>(), (uint64_t) kMax);
+    if (v.is_number_integer()) return v.get<int64_t>();
+    if (v.is_number_float()) {
+        const double d = v.get<double>();
+        if (!std::isfinite(d)) throw RequestError("cannot convert float " + py_repr(d) + " to integer");
+        return clamp_i64(d);
+    }
+    if (v.is_string()) {
+        const std::string s(strip(v.get<std::string>()));
+        size_t i = s.size() && (s[0] == '-' || s[0] == '+') ? 1 : 0;
+        bool ok = i < s.size();
+        for (size_t j = i; j < s.size(); ++j)
+            ok = ok && ((s[j] >= '0' && s[j] <= '9') || (s[j] == '_' && j > i && j + 1 < s.size()));
+        if (ok) {
+            const std::string digits = replace_all(s.substr(s[0] == '+' ? 1 : 0), "_", "");
+            int64_t out = 0;
+            if (std::from_chars(digits.data(), digits.data() + digits.size(), out).ec == std::errc::result_out_of_range)
+                return digits[0] == '-' ? kMin : kMax;
+            return out;
+        }
+        throw RequestError("invalid literal for int() with base 10: " + py_repr_value(v));
+    }
+    throw RequestError("int() argument must be a string, a bytes-like object or a real number, not '" +
+                       py_type_name(v) + "'");
 }
 
 // ---- literal tags
@@ -482,50 +503,69 @@ bool is_tool_literal(const std::string& tag) {
     return std::find(kToolLiteralTags.begin(), kToolLiteralTags.end(), tag) != kToolLiteralTags.end();
 }
 
-std::string mark(std::string text, const LiteralTags& tags) {
-    for (const auto& [tag, m] : tags) text = replace_all(std::move(text), tag, m);
-    return text;
-}
-
-json mark_deep(const json& v, const LiteralTags& tags) {
-    if (v.is_string()) return mark(v.get<std::string>(), tags);
-    if (v.is_object()) {
-        json out = json::object();
-        for (auto it = v.begin(); it != v.end(); ++it) out[it.key()] = mark_deep(it.value(), tags);
-        return out;
-    }
-    if (v.is_array()) {
-        json out = json::array();
-        for (const auto& x : v) out.push_back(mark_deep(x, tags));
-        return out;
-    }
-    return v;
-}
-
-bool has_tag(const json& v, const LiteralTags& tags) {
-    if (v.is_string()) {
-        const std::string& s = v.get_ref<const std::string&>();
+/// the literal tags by their first byte: a text's are found in one pass, at each place the first of the list that
+/// starts there (the longest, as the tokenizer matches them)
+class TagIndex {
+public:
+    /// `tool_tags` false: without the tool calls' and results'
+    explicit TagIndex(const LiteralTags& tags, bool tool_tags = true) {
         for (const auto& t : tags)
-            if (s.find(t.first) != std::string::npos) return true;
-        return false;
+            if (tool_tags || !is_tool_literal(t.first)) by_first_[(unsigned char) t.first[0]].push_back(&t);
     }
-    if (v.is_object() || v.is_array()) {
-        for (const auto& x : v)
-            if (has_tag(x, tags)) return true;
+    /// each tag in `s` as its mark
+    std::string mark(std::string_view s) const {
+        std::string out;
+        size_t from = 0;   // up to here in `out`
+        for (size_t i = 0; i < s.size();) {
+            const LiteralTags::value_type* t = at(s, i);
+            if (t == nullptr) {
+                ++i;
+                continue;
+            }
+            out.append(s, from, i - from);
+            out += t->second;
+            from = i += t->first.size();
+        }
+        out.append(s, from);
+        return out;
     }
-    return false;
-}
+    json mark_deep(const json& v) const {
+        if (v.is_string()) return mark(v.get_ref<const std::string&>());
+        if (!v.is_structured()) return v;
+        json out = v;
+        for (json& x : out) x = mark_deep(x);
+        return out;
+    }
+    /// whether a tag stands in one of `v`'s texts
+    bool in(const json& v) const {
+        if (v.is_string()) {
+            const std::string_view s = v.get_ref<const std::string&>();
+            for (size_t i = 0; i < s.size(); ++i)
+                if (at(s, i) != nullptr) return true;
+            return false;
+        }
+        return v.is_structured() && std::any_of(v.begin(), v.end(), [this](const json& x) { return in(x); });
+    }
+
+private:
+    const LiteralTags::value_type* at(std::string_view s, size_t i) const {
+        for (const LiteralTags::value_type* t : by_first_[(unsigned char) s[i]])
+            if (s.compare(i, t->first.size(), t->first) == 0) return t;
+        return nullptr;
+    }
+    std::array<std::vector<const LiteralTags::value_type*>, 256> by_first_;
+};
 
 /// a user message whose whole text is <tool_response>...</tool_response> keeps that outer pair as the markers (the
 /// template tells such a turn from a question by it); only the text inside is marked. nullopt: not such a message
-std::optional<json> keep_tool_result_wrap(const json& content, const LiteralTags& tags) {
+std::optional<json> keep_tool_result_wrap(const json& content, const TagIndex& tags) {
     const std::string o = "<tool_response>", c = "</tool_response>";
     auto wrap = [&](const std::string& text, bool first, bool last) {
         const size_t i = first ? text.find(o) + o.size() : 0;
         const size_t j = last ? text.rfind(c) : text.size();
-        const std::string head = first ? mark(text.substr(0, i - o.size()), tags) + o : "";
-        const std::string tail = last ? c + mark(text.substr(j + c.size()), tags) : "";
-        return head + mark(text.substr(i, j - i), tags) + tail;
+        const std::string head = first ? tags.mark(text.substr(0, i - o.size())) + o : "";
+        const std::string tail = last ? c + tags.mark(text.substr(j + c.size())) : "";
+        return head + tags.mark(text.substr(i, j - i)) + tail;
     };
     if (content.is_string()) {
         const std::string_view body = strip(content.get_ref<const std::string&>());
@@ -553,7 +593,7 @@ std::optional<json> keep_tool_result_wrap(const json& content, const LiteralTags
     json p0 = content.front();
     p0["text"] = wrap(first, true, false);
     out.push_back(p0);
-    for (size_t k = 1; k + 1 < content.size(); ++k) out.push_back(mark_deep(content[k], tags));
+    for (size_t k = 1; k + 1 < content.size(); ++k) out.push_back(tags.mark_deep(content[k]));
     json pn = content.back();
     pn["text"] = wrap(last, false, true);
     out.push_back(pn);
@@ -589,33 +629,32 @@ LiteralTags literal_tags(const std::vector<std::string>& controls) {
 }
 
 Marked mark_think_literals(const json& messages, const json& tools, const LiteralTags& tags) {
-    if (!has_tag(messages, tags) && !has_tag(tools, tags)) return {messages, tools, false};
-    LiteralTags own;   // what an assistant message keeps as written: its tool tags stay the tokens it wrote
-    for (const auto& t : tags)
-        if (!is_tool_literal(t.first)) own.push_back(t);
+    const TagIndex all(tags);
+    if (!all.in(messages) && !all.in(tools)) return {messages, tools, false};
+    const TagIndex own(tags, false);   // an assistant message's: its tool tags stay the tokens it wrote
     json out = json::array();
     for (const auto& m0 : messages) {
         json m = m0;
         const json content = jget(m0, "content");
         const std::string role = jstr(m0, "role");
-        const LiteralTags& mine = role == "assistant" ? own : tags;
+        const TagIndex& mine = role == "assistant" ? own : all;
         if (m.is_object())
             for (auto it = m.begin(); it != m.end(); ++it)
-                if (it.key() != "role") it.value() = mark_deep(it.value(), mine);
+                if (it.key() != "role") it.value() = mine.mark_deep(it.value());
         if (role == "user")
-            if (auto kept = keep_tool_result_wrap(content, tags)) m["content"] = *kept;
+            if (auto kept = keep_tool_result_wrap(content, all)) m["content"] = *kept;
         if (role == "assistant" && content.is_string()) {
             const std::string& c = content.get_ref<const std::string&>();
             // a whole <think>...</think> block at its start (clients that send the reasoning inline) stays the markers
             if (starts_with(lstrip(c), kThinkStart) && c.find(kThinkEnd) != std::string::npos) {
                 const size_t i = c.find(kThinkStart) + kThinkStart.size(), j = c.find(kThinkEnd);
-                m["content"] = c.substr(0, i) + mark(c.substr(i, j > i ? j - i : 0), own) + std::string(kThinkEnd) +
-                               mark(c.substr(j + kThinkEnd.size()), own);
+                m["content"] = c.substr(0, i) + own.mark(c.substr(i, j > i ? j - i : 0)) + std::string(kThinkEnd) +
+                               own.mark(c.substr(j + kThinkEnd.size()));
             }
         }
         out.push_back(m);
     }
-    return {out, mark_deep(tools, tags), true};
+    return {out, all.mark_deep(tools), true};
 }
 
 std::pair<std::string, std::vector<std::pair<size_t, size_t>>> unmark_think_literals(const std::string& prompt,
@@ -656,9 +695,9 @@ json env_to_user(json messages) {
     // re.search((?:[^\n]*environment you are running in:\n)?<env>\n.*?\n</env>\n?, re.S): the first <env> block
     // that closes, from the start of the line before it when that line ends in the phrase
     size_t start = std::string::npos, end = 0;
-    constexpr std::string_view open = "<env>";
+    constexpr std::string_view open = "<env>", shut = "\n</env>";
     for (size_t o = s.find("<env>\n"); o != std::string::npos; o = s.find("<env>\n", o + 1)) {
-        const size_t close = s.find("\n</env>", o + open.size());
+        const size_t close = s.find(shut, o + open.size());
         if (close == std::string::npos) continue;
         start = o;
         const std::string_view lead = "environment you are running in:\n";
@@ -667,7 +706,7 @@ json env_to_user(json messages) {
             const size_t nl = phrase == 0 ? std::string::npos : s.rfind('\n', phrase - 1);
             start = nl == std::string::npos ? 0 : nl + 1;
         }
-        end = close + 7;
+        end = close + shut.size();
         if (end < s.size() && s[end] == '\n') ++end;
         break;
     }
@@ -771,14 +810,8 @@ json tool_list(const json& value, const std::string& wrapper) {
             throw RequestError("tools[" + std::to_string(i) + "] has no name: each tool must be " + shape);
         const json& schema = jget(fn, key);
         if (!schema.is_null() && !schema.is_object()) {
-            static const std::map<json::value_t, std::string> names_of = {
-                {json::value_t::string, "str"},          {json::value_t::array, "list"},
-                {json::value_t::boolean, "bool"},        {json::value_t::number_integer, "int"},
-                {json::value_t::number_unsigned, "int"}, {json::value_t::number_float, "float"}};
-            const auto it = names_of.find(schema.type());
             throw RequestError("tools[" + std::to_string(i) + "] (" + jstr(fn, "name") + "): \"" + key +
-                               "\" must be an object (the JSON schema of its parameters), not " +
-                               (it == names_of.end() ? "NoneType" : it->second));
+                               "\" must be an object (the JSON schema of its parameters), not " + py_type_name(schema));
         }
         names.push_back(jstr(fn, "name"));
     }
@@ -982,66 +1015,48 @@ long param_end(std::string_view text, bool final) {
     return -1;
 }
 
-long call_end(std::string_view text) {
-    std::string_view s = lstrip(text);
-    size_t pos = text.size() - s.size();
-    if (!starts_with(s, kFuncStart)) {
-        if (starts_with(kFuncStart, s)) return -1;
-        const size_t f = text.find(kCallEnd);
-        return f == std::string_view::npos ? -1 : (long) f;
-    }
+namespace {
+/// how far a <function=NAME>...</function> at the start of a text goes
+struct FunctionWalk {
+    enum { kOpen, kDone, kOther } end;   ///< not complete, past its </function>, or not that form from `at` on
+    size_t at = 0;
+};
+FunctionWalk walk_function(std::string_view text) {
+    size_t pos = text.size() - lstrip(text).size();
+    std::string_view s = text.substr(pos);
+    if (!starts_with(s, kFuncStart)) return {starts_with(kFuncStart, s) ? FunctionWalk::kOpen : FunctionWalk::kOther};
     size_t gt = text.find('>', pos);
-    if (gt == std::string_view::npos) return -1;
-    pos = gt + 1;
-    while (true) {
-        const std::string_view rest = text.substr(pos);
-        s = lstrip(rest);
-        pos += rest.size() - s.size();
-        if (starts_with(s, kParamStart)) {
-            gt = text.find('>', pos);
-            if (gt == std::string_view::npos) return -1;
-            const long end = param_end(text.substr(gt + 1));
-            if (end < 0) return -1;
-            pos = gt + 1 + (size_t) end + kParamEnd.size();
-        } else if (starts_with(s, kFuncEnd)) {
-            const std::string_view r2 = text.substr(pos + kFuncEnd.size());
-            const std::string_view s2 = lstrip(r2);
-            if (starts_with(s2, kCallEnd)) return (long) (pos + kFuncEnd.size() + r2.size() - s2.size());
-            if (starts_with(kCallEnd, s2)) return -1;
-            const size_t f = text.find(kCallEnd, pos);
-            return f == std::string_view::npos ? -1 : (long) f;
-        } else if (s.empty() || starts_with(kParamStart, s) || starts_with(kFuncEnd, s)) {
-            return -1;
-        } else {
-            const size_t f = text.find(kCallEnd, pos);
-            return f == std::string_view::npos ? -1 : (long) f;
-        }
+    while (gt != std::string_view::npos) {
+        pos = text.size() - lstrip(text.substr(gt + 1)).size();
+        s = text.substr(pos);
+        if (starts_with(s, kFuncEnd)) return {FunctionWalk::kDone, pos + kFuncEnd.size()};
+        if (s.empty() || starts_with(kParamStart, s) || starts_with(kFuncEnd, s)) break;
+        if (!starts_with(s, kParamStart)) return {FunctionWalk::kOther, pos};
+        gt = text.find('>', pos);
+        if (gt == std::string_view::npos) break;
+        const long end = param_end(text.substr(gt + 1));
+        if (end < 0) break;
+        gt += (size_t) end + kParamEnd.size();   // (its '>')
     }
+    return {FunctionWalk::kOpen};
+}
+}   // namespace
+
+long call_end(std::string_view text) {
+    const FunctionWalk w = walk_function(text);
+    if (w.end == FunctionWalk::kOpen) return -1;
+    if (w.end == FunctionWalk::kDone) {
+        const std::string_view rest = lstrip(text.substr(w.at));
+        if (starts_with(rest, kCallEnd)) return (long) (text.size() - rest.size());
+        if (starts_with(kCallEnd, rest)) return -1;
+    }
+    const size_t f = text.find(kCallEnd, w.at);
+    return f == std::string_view::npos ? -1 : (long) f;
 }
 
 long function_end(std::string_view text) {
-    std::string_view s = lstrip(text);
-    size_t pos = text.size() - s.size();
-    if (!starts_with(s, kFuncStart)) return -1;
-    size_t gt = text.find('>', pos);
-    if (gt == std::string_view::npos) return -1;
-    pos = gt + 1;
-    while (true) {
-        const std::string_view rest = text.substr(pos);
-        s = lstrip(rest);
-        pos += rest.size() - s.size();
-        if (starts_with(s, kParamStart)) {
-            gt = text.find('>', pos);
-            if (gt == std::string_view::npos) return -1;
-            const long end = param_end(text.substr(gt + 1));
-            if (end < 0) return -1;
-            pos = gt + 1 + (size_t) end + kParamEnd.size();
-        } else if (starts_with(s, kFuncEnd)) {
-            return (long) (pos + kFuncEnd.size());
-        } else {
-            return -1;
-        }
-    }
+    const FunctionWalk w = walk_function(text);
+    return w.end == FunctionWalk::kDone ? (long) w.at : -1;
 }
 
 std::pair<std::string, std::string> tool_choice_of(const json& tc) {
@@ -1295,16 +1310,15 @@ QwenParser::QwenParser(bool thinking, const json& tools, bool stream_tools, bool
     reset_scan();
 }
 
-bool QwenParser::ok_at(size_t p) {
-    // buf[p] would open a call: at the start of a line, outside a code fence and inline code
+QwenParser::Place QwenParser::place_of(size_t p) {
     const std::string fence = fence_, line = line_;
     const long ticks = ticks_;
     track(buf_.substr(0, p));
-    const bool ok = opener_ok();
+    const Place at{opener_ok(), in_code()};
     fence_ = fence;
     line_ = line;
     ticks_ = ticks;
-    return ok;
+    return at;
 }
 
 QwenParser::Follower QwenParser::follower(std::string_view after) const {
@@ -1336,7 +1350,7 @@ QwenParser::Follower QwenParser::follower(std::string_view after) const {
 std::pair<long, bool> QwenParser::bare_opener() {
     size_t p = buf_.find(kFuncStart);
     while (p != std::string::npos) {
-        if (ok_at(p)) {
+        if (place_of(p).opener) {
             const size_t gt = buf_.find('>', p);
             const std::string name(strip(std::string_view(buf_).substr(
                 p + kFuncStart.size(), (gt == std::string::npos ? buf_.size() : gt) - p - kFuncStart.size())));
@@ -1711,7 +1725,7 @@ std::vector<Event> QwenParser::read(std::string_view delta) {
                     const size_t nl = buf_.rfind('\n');
                     const size_t k = nl == std::string::npos ? 0 : nl + 1;
                     const std::string_view tail = lstrip(std::string_view(buf_).substr(k));   // after its indent
-                    if (!tail.empty() && starts_with(kFuncStart, tail) && ok_at(k)) j = std::min(j, k);
+                    if (!tail.empty() && starts_with(kFuncStart, tail) && place_of(k).opener) j = std::min(j, k);
                 }
                 while (j > 0 && buf_[j - 1] == '\n') --j;
                 if (j > 0) {
@@ -1721,19 +1735,10 @@ std::vector<Event> QwenParser::read(std::string_view delta) {
                 return out;
             }
             // an opener inside a code fence or inline code is text (a quoted example), never a call
-            {
-                const std::string fence = fence_, line = line_;
-                const long ticks = ticks_;
-                track(buf_.substr(0, i));
-                const bool code = in_code();
-                fence_ = fence;
-                line_ = line;
-                ticks_ = ticks;
-                if (code) {
-                    out.push_back({EventKind::kContent, track(buf_.substr(0, i + kCallStart.size())), nullptr});
-                    buf_ = buf_.substr(i + kCallStart.size());
-                    continue;
-                }
+            if (place_of(i).code) {
+                out.push_back({EventKind::kContent, track(buf_.substr(0, i + kCallStart.size())), nullptr});
+                buf_ = buf_.substr(i + kCallStart.size());
+                continue;
             }
             // a call is <tool_call> and then (after whitespace) <function=; the tag with anything else after it is
             // prose that names the format; until its follower has arrived it is held, like a partial tag
@@ -1923,39 +1928,38 @@ bool args_key(std::string_view k) { return k == "args" || k == "arguments" || k 
 }   // namespace
 
 bool BlockParser::ArgScan::push(char c) {
-    // st: 0 before the object, 1 between members, 2 in a key, 3 after a key, 4 before a value, 5 in a value
     switch (st) {
-        case 0:
-            if (c == '{') st = 1;
+        case St::kStart:
+            if (c == '{') st = St::kBetween;
             return false;
-        case 1:
+        case St::kBetween:
             if (c == '"') {
-                st = 2;
+                st = St::kKey;
                 key.clear();
                 esc = false;
             }
             return false;
-        case 2:
+        case St::kKey:
             if (esc) {
                 esc = false;
                 key.push_back(c);
             } else if (c == '\\') {
                 esc = true;
             } else if (c == '"') {
-                st = 3;
+                st = St::kAfterKey;
             } else {
                 key.push_back(c);
             }
             return false;
-        case 3:
+        case St::kAfterKey:
             if (c == ':') {
-                st = 4;
+                st = St::kBeforeValue;
                 is_args = !done && args_key(key);
             }
             return false;
-        case 4:
+        case St::kBeforeValue:
             if (c == ' ' || c == '\n' || c == '\t' || c == '\r') return false;
-            st = 5;
+            st = St::kValue;
             depth = 0;
             in_str = esc = false;
             if (c == '"') {
@@ -1970,7 +1974,7 @@ bool BlockParser::ArgScan::push(char c) {
             streams = is_args && c == '{';   // an object is streamed as written;
                                              // anything else is read at the call's end
             return streams;
-        case 5: {
+        case St::kValue: {
             const bool mine = streams;
             if (kind == 's') {   // a number or a literal: up to the next separator
                 if (c == ',' || c == '}' || c == ' ' || c == '\n' || c == '\t' || c == '\r') {
@@ -2000,7 +2004,7 @@ bool BlockParser::ArgScan::push(char c) {
 void BlockParser::ArgScan::end_value() {
     if (is_args) done = true;   // the first arguments' key is the call's, whatever its value
     is_args = streams = false;
-    st = 1;
+    st = St::kBetween;
 }
 
 void BlockParser::block_text(std::string& text, std::vector<Event>& out) {

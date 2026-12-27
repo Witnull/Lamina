@@ -2,15 +2,16 @@
 // Gemma 4's BPE over characters.
 //
 // A port of tools/lamina_tokenizer.py (checked against llama.cpp's tokenizer as its oracle): the pre-tokenizer splits
-// as llama.cpp's does (pretokenize.hpp), the merges are applied lowest rank first (for inkling2 and qwen4 a piece that
-// is a token is that token, as llama.cpp's ignore_merges has it, where the merges would build it of others), and the
-// literals (GGUF token types 3 CONTROL and 4 USER_DEFINED) are matched on the raw text first: type 4 always, type 3
-// with parse_special. Gemma 4's (tokenizer.ggml.model "gemma4"): a space is U+2581, a piece is a line or a run of line
-// breaks (a run that is a token is that token), its symbols are characters, and a character outside the vocabulary
-// is its bytes' <0xNN> tokens. Text positions are byte offsets into UTF-8 text.
+// as llama.cpp's does (pretokenize.hpp), the merges are applied lowest rank first (for inkling2, qwen4 and tekken-num3
+// a piece that is a token is that token, as llama.cpp's ignore_merges has it, where the merges would build it of
+// others), and the literals (GGUF token types 3 CONTROL and 4 USER_DEFINED) are matched on the raw text first: type 4
+// always, type 3 with parse_special. Gemma 4's (tokenizer.ggml.model "gemma4"): a space is U+2581, a piece is a line or
+// a run of line breaks (a run that is a token is that token), its symbols are characters, and a character outside the
+// vocabulary is its bytes' <0xNN> tokens. Text positions are byte offsets into UTF-8 text.
 #pragma once
 
 #include "dialect.hpp"
+#include "json.hpp"
 #include "pretokenize.hpp"
 
 #include <array>
@@ -55,8 +56,6 @@ public:
     /// the text of these ids, an invalid UTF-8 sequence as U+FFFD (as Python's errors="replace")
     std::string decode(const std::vector<int32_t>& ids) const;
     int32_t n_vocab() const { return (int32_t) bytes_.size(); }
-    /// the id of a literal's text, or -1
-    int32_t literal_id(std::string_view text) const;
     /// the CONTROL literals' texts, in id order
     const std::vector<std::string>& control_tokens() const { return control_; }
     /// every literal's text (types 3 and 4)
@@ -89,7 +88,6 @@ private:
         bool always;        ///< type 4: matched without parse_special
     };
     std::vector<std::string> bytes_;   ///< each token's raw bytes
-    std::unordered_map<std::string, int32_t> literal_ids_;
     std::vector<std::string> literal_texts_, control_;
     std::vector<Literal> lits_;
     std::array<std::vector<uint32_t>, 256> by_first_;                    ///< lits_ by their first byte, longest first
@@ -100,24 +98,13 @@ private:
     std::unordered_map<std::string, int32_t> symbol_ids_;
     size_t max_special_len_ = 1;
     PreTokenizer split_ = PreTokenizer::Qwen35;   ///< `pre`'s
-    /// inkling2's and qwen4's: each token's bytes (a view of bytes_) -> the token, which such a piece is without its
-    /// merges
+    /// where a piece that is a token is that token (from_gguf's whole_pieces): each token's bytes (a view of bytes_)
+    /// -> the token
     std::unordered_map<std::string_view, int32_t> whole_;
 
     mutable std::mutex cache_mu_;
     mutable std::unordered_map<std::string, std::vector<int32_t>> piece_cache_;
     mutable size_t piece_cache_bytes_ = 0;
-};
-
-/// UTF-8 decoding in pieces: complete characters out, a character split across pieces held until it completes, an
-/// invalid sequence as U+FFFD (Python's incremental decoder with errors="replace")
-class Utf8Decoder {
-public:
-    std::string push(std::string_view bytes, bool final = false);
-    bool pending() const { return !held_.empty(); }
-
-private:
-    std::string held_;
 };
 
 /// the text of ids one at a time
@@ -156,7 +143,6 @@ public:
     bool remember_reply(const std::vector<int32_t>& prompt_ids, const std::vector<int32_t>& gen_ids);
     /// the prompt with these ids was refused: it is not kept
     void forget(const std::vector<int32_t>& ids);
-    size_t last_reused() const { return last_reused_; }
 
 private:
     struct Entry {
@@ -172,7 +158,6 @@ private:
     size_t keep_;
     std::mutex mu_;
     std::vector<std::shared_ptr<const Entry>> entries_;
-    size_t last_reused_ = 0;
 };
 
 size_t common_prefix_len(std::string_view a, std::string_view b);

@@ -402,40 +402,67 @@ void utf8_append(std::string& out, uint32_t cp) {
     }
 }
 
-std::string decode_replace(std::string_view b) {
+std::string Utf8Decoder::push(std::string_view bytes, bool final) {
+    // Python's UTF-8 decoder with errors="replace": each maximal invalid subpart becomes one U+FFFD
+    std::string in = held_;
+    in.append(bytes);
+    held_.clear();
     std::string out;
-    out.reserve(b.size());
-    for (size_t i = 0; i < b.size();) {
-        const auto c = (unsigned char) b[i];
+    size_t i = 0;
+    const size_t n = in.size();
+    while (i < n) {
+        const unsigned char c = (unsigned char) in[i];
         if (c < 0x80) {
             out += (char) c;
             ++i;
             continue;
         }
-        size_t need = 0;                      // continuation bytes
+        size_t need;
         unsigned char lo = 0x80, hi = 0xBF;   // the second byte's range
-        if (c >= 0xC2 && c <= 0xDF) {
-            need = 1;
-        } else if (c >= 0xE0 && c <= 0xEF) {
-            need = 2;
+        if (c >= 0xC2 && c <= 0xDF) need = 2;
+        else if (c >= 0xE0 && c <= 0xEF) {
+            need = 3;
             if (c == 0xE0) lo = 0xA0;
             if (c == 0xED) hi = 0x9F;
         } else if (c >= 0xF0 && c <= 0xF4) {
-            need = 3;
+            need = 4;
             if (c == 0xF0) lo = 0x90;
             if (c == 0xF4) hi = 0x8F;
+        } else {
+            out += kReplacementUtf8;
+            ++i;
+            continue;
         }
-        size_t k = 1;   // the bytes that still form a valid prefix
-        if (need > 0 && i + 1 < b.size() && (unsigned char) b[i + 1] >= lo && (unsigned char) b[i + 1] <= hi) {
-            k = 2;
-            while (k <= need && i + k < b.size() && ((unsigned char) b[i + k] & 0xC0) == 0x80) ++k;
+        size_t k = 1;
+        bool bad = false;
+        for (; k < need; ++k) {
+            if (i + k >= n) break;
+            const unsigned char d = (unsigned char) in[i + k];
+            if (k == 1 ? (d < lo || d > hi) : (d < 0x80 || d > 0xBF)) {
+                bad = true;
+                break;
+            }
         }
-        if (need > 0 && k == need + 1) out.append(b.data() + i, k);
-        else utf8_append(out, kReplacementChar);
-        i += k;
+        if (bad) {   // the valid prefix so far is one replacement; the byte that broke it starts afresh
+            out += kReplacementUtf8;
+            i += k;
+            continue;
+        }
+        if (k < need) {   // the input ends inside a character
+            if (final) {
+                out += kReplacementUtf8;
+            } else {
+                held_ = in.substr(i);
+            }
+            break;
+        }
+        out.append(in, i, need);
+        i += need;
     }
     return out;
 }
+
+std::string decode_replace(std::string_view b) { return Utf8Decoder().push(b, true); }
 
 std::string_view lstrip(std::string_view s) {
     size_t i = 0;
@@ -489,12 +516,6 @@ bool ends_with(std::string_view s, std::string_view p) {
 bool digits(std::string_view s, bool sign) {
     if (sign && !s.empty() && s[0] == '-') s.remove_prefix(1);
     return !s.empty() && s.find_first_not_of("0123456789") == std::string_view::npos;
-}
-
-bool starts_with_any(std::string_view s, std::initializer_list<std::string_view> ps) {
-    for (const std::string_view p : ps)
-        if (starts_with(s, p)) return true;
-    return false;
 }
 
 bool contains_space(std::string_view s) {

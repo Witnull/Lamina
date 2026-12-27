@@ -191,19 +191,6 @@ void finite_floats(const json& root) {
         visit(v);
     }
 }
-
-const char* json_type_name(const json& v) {
-    switch (v.type()) {
-        case json::value_t::null: return "NoneType";
-        case json::value_t::boolean: return "bool";
-        case json::value_t::number_integer:
-        case json::value_t::number_unsigned: return "int";
-        case json::value_t::number_float: return "float";
-        case json::value_t::string: return "str";
-        case json::value_t::array: return "list";
-        default: return "dict";
-    }
-}
 }   // namespace
 
 /// how answers are checked
@@ -346,7 +333,7 @@ std::pair<json, std::shared_ptr<const Validator>> prepare_format(const json& res
             if (truthy(content)) {
                 if (!content.is_string())
                     throw std::runtime_error(std::string("unsupported operand type(s) for +: '") +
-                                             json_type_name(content) + "' and 'str'");
+                                             py_type_name(content) + "' and 'str'");
                 text = content.get<std::string>();
             }
             first["content"] = text + "\n\n" + directive;
