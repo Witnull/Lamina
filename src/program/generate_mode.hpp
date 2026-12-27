@@ -33,11 +33,21 @@ private:
     /// The prompt's conditioning positions [0, n_prompt - 1) in batched chunks.  The verify windows then start at
     /// the last prompt position (0: a one-token prompt), whose prediction is the first generated token.
     int prompt();
+    bool take_buffers(int64_t n_batched);
+    bool read_batched(int64_t n_batched);
+    bool give_back();
+    void print_prompt();
     /// Speculative decoding: each round verifies [the last emitted token, drafts...] in one window; the window's
     /// argmax after token t is exactly what greedy decode would emit there, so the first draft that differs ends the
     /// round and the round emits (accepted drafts + 1) tokens.  `commit` keeps the state of the tokens that were
     /// emitted.
     int decode();
+    struct WindowLogs;
+    struct DecodeCounts;
+    bool start_windows(lamina::core::Verifier& ver, lamina::core::Drafter* drafter);
+    void print_decode(const DecodeCounts& c, lamina::core::Verifier& ver, const lamina::core::Drafter* drafter);
+    void print_tier(int t, int64_t rounds, const lamina::core::Verifier& ver);
+    void print_concentration();
     void report();   ///< --dump-routing's close, the prompt and output, their rates, --stats
 
     FlashEngine& eng;
@@ -58,7 +68,7 @@ private:
     int64_t& n_vocab = eng.n_vocab;
     lamina::core::NativeHead& native_head = eng.native_head;
     Drive& drive = eng.drive;
-    std::unique_ptr<std::FILE, FlashEngine::FileClose>& routing = eng.routing;
+    OwnedFile& routing = eng.routing;
     Clock::time_point& t_start = eng.t_start;
     int64_t& n_prompt = eng.n_prompt;
     int64_t& tok = eng.tok;

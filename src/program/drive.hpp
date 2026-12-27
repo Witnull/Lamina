@@ -26,7 +26,7 @@ struct Drive {
     double cpu_ms = 0;
     int64_t calls = 0;
     int64_t records = 0;   // --dump-routing's
-    /// THE ROUTING TRACE (--dump-routing).  `drive_pool_multi` is called once a layer and token group from the window's
+    /// The routing trace (--dump-routing).  `drive_pool_multi` is called once a layer and token group from the window's
     /// ring - the workers live inside `expert_pool_dispatch_multi` - so a single FILE* here needs no locking.
     std::FILE* routing = nullptr;
     /// The first GPU's adaptive tier: its copies cross that GPU's link, and while they ran they slowed the window's

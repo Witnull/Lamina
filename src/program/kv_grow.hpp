@@ -20,7 +20,7 @@
 
 namespace lamina::program {
 
-/// THE ELASTIC K/V (--kv-grow; vmm.hpp; after Niko1221/Strata).  A K/V allocated for the whole --max-context takes VRAM
+/// The elastic K/V (--kv-grow; vmm.hpp; after Niko1221/Strata).  A K/V allocated for the whole --max-context takes VRAM
 /// the expert cache could hold more experts in (at 200K, int8: 7,222 -> 6,142 slots on a 3090, -14% decode): the K/V
 /// pools hold physical memory only for the cells the requests reach.
 /// When a request needs more, the slots just below the prompt path's loan give up their experts (the CPU computes those
