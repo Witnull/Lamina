@@ -51,6 +51,7 @@
 #include "lamina/kernels/native_mmvq.hpp"
 #include "lamina/kernels/qsa_select.hpp"
 #include "lamina/ngram/ple_reader.hpp"
+#include "lamina/platform/env.hpp"
 #include "lamina/platform/memory.hpp"
 #include "lamina/platform/units.hpp"
 #include "lamina/prefill/moe_mmq.hpp"
@@ -121,6 +122,9 @@ using lamina::kWeightPad;                      // zero bytes after each dense we
     std::fprintf(stderr, "lamina: the Engram table: %s\n", err.c_str());
     throw Fatal{1};
 }
+
+/// The blocks of `per` threads that n values take
+inline unsigned blocks(int64_t n, int per = hy4k::kThreads) { return (unsigned) ((n + per - 1) / per); }
 
 // ------------------------------------------------------------------------------------------------ pictures
 using ImgReq = lamina::program::ImageCells;   // a request's pictures (--vision)
@@ -224,8 +228,7 @@ struct Engine : CardSession, Session, lamina::core::Sessions<Engine, Session, Ca
     float *qa = nullptr, *q = nullptr, *qnope = nullptr, *qabs = nullptr, *kva = nullptr, *gt = nullptr,
           *part = nullptr, *att = nullptr, *o = nullptr;
     float *fg = nullptr, *fu = nullptr, *fh = nullptr;
-    float *logits_r = nullptr, *rin = nullptr, *sg = nullptr, *su = nullptr, *sh = nullptr, *parts = nullptr,
-          *moe = nullptr, *wts = nullptr;
+    float *logits_r = nullptr, *rin = nullptr, *parts = nullptr, *moe = nullptr, *wts = nullptr;
     int32_t* ids = nullptr;
     uint8_t* eraw = nullptr;
     float *erows = nullptr, *ekv = nullptr, *evalid = nullptr;
@@ -483,24 +486,19 @@ struct Engine : CardSession, Session, lamina::core::Sessions<Engine, Session, Ca
     void quant(const float* x, int64_t rows, int64_t n, uint8_t* out, cudaStream_t s_ = nullptr);
     // the decode's branches: sb1 and sb2 forked from st at a layer's points and joined (fork(): the branch streams wait
     // for st; join(): st waits for them), events made at the start and used again by every layer and capture
-    bool branches = [] {
-        const char* v = std::getenv("LAMINA_HY4_BRANCHES");
-        return v == nullptr || std::atoi(v) != 0;
-    }();
+    bool branches = lamina::platform::switch_on("LAMINA_HY4_BRANCHES");
     cudaStream_t sb1 = nullptr, sb2 = nullptr;
     // the decode's chain with fewer kernels (quantizations in the kernel before them, the MoE's end and the post norm
     // with iHC's post each one kernel): the same bytes (LAMINA_HY4_FUSE=0: the kernels apart)
-    bool fuse = [] {
-        const char* v = std::getenv("LAMINA_HY4_FUSE");
-        return v == nullptr || std::atoi(v) != 0;
-    }();
+    bool fuse = lamina::platform::switch_on("LAMINA_HY4_FUSE");
     cudaEvent_t ev_fork = nullptr, ev_j1 = nullptr, ev_j2 = nullptr, ev_q = nullptr;
     bool br_on() const { return branches && sb1 != nullptr && trace < 3; }
     void fork(cudaStream_t a, cudaStream_t b = nullptr);
     void join(cudaStream_t a, cudaStream_t b = nullptr);
     void mmvq(const Mat& w, const uint8_t* xq_, float* y_, int T, cudaStream_t s_);
     void mmvq(const Mat& w, const uint8_t* xq_, float* y_, int T);
-    unsigned blocks(int64_t n, int per = hy4k::kThreads) const { return (unsigned) ((n + per - 1) / per); }
+    /// down(silu(gate x) * up x) of T rows, their q8_1 rows in `in`; the products between in fg, fu, fh and hq
+    void gated_ffn(const Mat& gate, const Mat& up, const Mat& down, const uint8_t* in, int T, float* out);
 
     // ---- a forward.  Its GPU work runs in segments between the CPU's parts: segment 0 is the embedding and the layers
     // up to the first MoE layer's routing; segment s > 0 the s-th MoE layer's end (the CPU's rows merged, the weighted
@@ -537,8 +535,6 @@ struct Engine : CardSession, Session, lamina::core::Sessions<Engine, Session, Ca
     /// Engram, the attention, and the FFN's input (xn, its q8_1 rows in xq; iHC's post weights in `post`)
     void front(Layer& l, int T);
 
-    /// The wide row kernels' blocks a row of n values
-    static unsigned row_blocks(int64_t n) { return (unsigned) ((n + hy4k::kRowThreads - 1) / hy4k::kRowThreads); }
     /// out = rms(x) * w over a window's `rows` rows of n (out may be x, its rows ld apart, 0: n) and with `q` their
     /// q8_1 rows (out null: those alone)
     void rms_rows(const float* x, const float* w, float* out, uint8_t* image, int n, int rows, int ld = 0);
@@ -597,10 +593,7 @@ struct Engine : CardSession, Session, lamina::core::Sessions<Engine, Session, Ca
     // trunk's state row copied out of the ring; the pass's graphs by block size (LAMINA_HY4_DFLY_GRAPH=0: none)
     int32_t *dfly_prm_d = nullptr, *h_dfly_prm = nullptr;
     float* dfly_ring = nullptr;
-    bool dfly_graph_on = [] {
-        const char* v = std::getenv("LAMINA_HY4_DFLY_GRAPH");
-        return v == nullptr || std::atoi(v) != 0;
-    }();
+    bool dfly_graph_on = lamina::platform::switch_on("LAMINA_HY4_DFLY_GRAPH");
     /// The block's W rows through DFly's layers into dfly_out: the cells, the embeddings fused with the trunk's state
     /// (the first rows), the layers, the final norm; the window's values from dfly_prm_d.  `dump`: the embeddings to
     /// the host (not under capture)
@@ -979,9 +972,9 @@ struct Prompt {
           *tmp = nullptr;
     // the tiers' sums cross the links as halves (LAMINA_HY4_SUM_F16=0: floats): half the bytes, an error well under
     // the q8_1 rounding of routed_up's input
-    bool sum_f16 = true;
+    bool sum_f16 = lamina::platform::switch_on("LAMINA_HY4_SUM_F16");
     // a chunk of two sub-chunks or more in two halves overlapped (LAMINA_HY4_HALVES=0: its MoE in one piece)
-    bool halves_on = true;
+    bool halves_on = lamina::platform::switch_on("LAMINA_HY4_HALVES");
     int32_t* sel_steps = nullptr;   // the scored rows' records for topk_cells
     int32_t *ids = nullptr, *cells = nullptr, *ncells = nullptr, *hids = nullptr, *hb = nullptr, *tok_d = nullptr,
             *pos_d = nullptr;
@@ -1066,7 +1059,6 @@ struct Prompt {
     /// after a part (they come back empty, the mover fills them)
     void pass_end();
 
-    unsigned blocks(int64_t n, int per = hy4k::kThreads) const { return (unsigned) ((n + per - 1) / per); }
     void dense(const Mat& w, const uint8_t* x, int T, float* out, int64_t rows = 0, size_t row0 = 0, int64_t ld = 0);
     void q8(const float* x, int64_t rows, int64_t cols, uint8_t* out, int type = GgmlType::Q8_0,
             const int32_t* map = nullptr, int64_t ld = 0);

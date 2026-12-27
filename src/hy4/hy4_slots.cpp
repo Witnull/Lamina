@@ -95,10 +95,7 @@ void Engine::place_slots(double main_gib, const std::vector<int>& tier_devs) {
         }
         lamina::core::PeerLinks::get().setup(crossings, "the GPU tiers' rows");
     }
-    static const bool tier_rows = [] {
-        const char* v = std::getenv("LAMINA_P2P_TIER_ROWS");
-        return v == nullptr || std::atoi(v) != 0;
-    }();
+    static const bool tier_rows = lamina::platform::switch_on("LAMINA_P2P_TIER_ROWS");
     for (const int d : tier_devs) {
         lamina::core::OnDevice ds(d);
         Gpu t;

@@ -1,5 +1,6 @@
-// include/lamina/platform/env.hpp - the process's environment set: a variable given a value or taken out, over one
-// already there or only where there is none.  Header-only: the tests and CUDA-free programs compile it alone.
+// include/lamina/platform/env.hpp - the process's environment: a variable given a value or taken out, over one already
+// there or only where there is none; the switches read from it.  Header-only: the tests and CUDA-free programs compile
+// it alone.
 #pragma once
 
 #include <cstdlib>
@@ -18,6 +19,12 @@ inline void set_env(const std::string& name, const std::string& value, bool over
     if (value.empty()) unsetenv(name.c_str());
     else setenv(name.c_str(), value.c_str(), 1);
 #endif
+}
+
+/// Whether the switch `name`, on by default, is on: not where the environment sets it to 0
+inline bool switch_on(const char* name) {
+    const char* const v = std::getenv(name);
+    return v == nullptr || std::atoi(v) != 0;
 }
 
 }   // namespace lamina::platform

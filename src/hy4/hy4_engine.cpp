@@ -145,10 +145,8 @@ void Engine::init(Model& model, int64_t max_ctx, int threads) {
     pool = std::make_unique<C::ExpertPool>(threads);
     std::string err;
     if (!reader.open(m->table.path, m->table.offset, m->g.eng_rows, 256, (uint64_t) 1 << 20, err, true,
-                     (uint32_t) m->table.row_bytes)) {
-        std::fprintf(stderr, "lamina: the Engram table: %s\n", err.c_str());
-        throw Fatal{1};
-    }
+                     (uint32_t) m->table.row_bytes))
+        engram_failed(err);
     if (ssd_keepalive) reader.set_keepalive(100.0, 30.0);
 }
 
@@ -194,17 +192,15 @@ void Engine::make_buffers() {
     attq = dalloc<uint8_t>(T * hmax * hy4k::kLatent / 32 * q81);
     o = dalloc<float>(T * VH);
     oq = dalloc<uint8_t>(T * VH / 32 * q81);
-    fg = dalloc<float>(T * (size_t) g.n_ff);
-    fu = dalloc<float>(T * (size_t) g.n_ff);
-    fh = dalloc<float>(T * (size_t) g.n_ff);
-    hq = dalloc<uint8_t>(T * (size_t) std::max(g.n_ff, g.n_ff_exp) / 32 * q81);
+    const size_t hidden = (size_t) std::max(g.n_ff, g.n_ff_exp);   // (the shared expert's too)
+    fg = dalloc<float>(T * hidden);
+    fu = dalloc<float>(T * hidden);
+    fh = dalloc<float>(T * hidden);
+    hq = dalloc<uint8_t>(T * hidden / 32 * q81);
     logits_r = dalloc<float>(T * (size_t) g.n_expert);
     ids = dalloc<int32_t>(T * (size_t) g.top_k);
     wts = dalloc<float>(T * (size_t) g.top_k);
     rin = dalloc<float>(T * (size_t) g.n_latent);
-    sg = dalloc<float>(T * (size_t) g.n_ff_exp);
-    su = dalloc<float>(T * (size_t) g.n_ff_exp);
-    sh = dalloc<float>(T * (size_t) g.n_ff_exp);
     parts = dalloc<float>(T * (size_t) g.top_k * (size_t) g.n_latent);
     moe = dalloc<float>(T * (size_t) g.n_latent);
     moeq = dalloc<uint8_t>(T * (size_t) g.n_latent / 32 * q81);
@@ -1273,8 +1269,6 @@ void Prompt::mark(int k) {
 }
 
 bool Prompt::init(int rows, const std::vector<int>& tier_devs, int pass_rows) {
-    if (const char* v = std::getenv("LAMINA_HY4_SUM_F16")) sum_f16 = std::atoi(v) != 0;
-    if (const char* v = std::getenv("LAMINA_HY4_HALVES")) halves_on = std::atoi(v) != 0;
     lend_base = E.lend_after > 0 && E.elastic;
     ranges.resize(1);
     all_layers();

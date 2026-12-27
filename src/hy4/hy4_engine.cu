@@ -77,8 +77,8 @@ void Engine::front(Layer& l, int T) {
     const bool post_fused = fuse && trace < 3;
     attend(l, T, xq_made, post_fused);
     if (post_fused)   // the post-attention norm and iHC's post in one
-        hy4k::k_rms_post<<<dim3(row_blocks(N), T), hy4k::kRowThreads, 0, st>>>(y, nullptr, l.post_attn, X, post, hc, N,
-                                                                               g.eps);
+        hy4k::k_rms_post<<<dim3(blocks(N, hy4k::kRowThreads), T), hy4k::kRowThreads, 0, st>>>(y, nullptr, l.post_attn,
+                                                                                              X, post, hc, N, g.eps);
     else hc_post(T);
     if (!hc_pre(l.hcf_fn, l.hcf_scale, l.hcf_base, 2 * hc, g.hc_mag, post, l.ffn_norm, T, true)) quant(xn, T, N, xq);
     ph(2);
@@ -200,21 +200,24 @@ void Engine::indexer(Layer& l, int T, cudaStream_t is) {
     K::topk_cells(scores, sel_steps, T, ld, g.idx_top_k, pool_n, cells_sel, is);
 }
 
+void Engine::gated_ffn(const Mat& gate, const Mat& up, const Mat& down, const uint8_t* in, int T, float* out) {
+    const int64_t F = gate.n_out;
+    mmvq(gate, in, fg, T);
+    mmvq(up, in, fu, T);
+    hy4k::k_swiglu<<<blocks(T * F), hy4k::kThreads, 0, st>>>(fg, fu, fh, T * F);
+    quant(fh, T, F, hq);
+    mmvq(down, hq, out, T);
+}
+
 void Engine::dense_ffn(Layer& l, int T) {
-    const auto& g = m->g;
-    const int N = (int) g.n_embd;
-    mmvq(l.f_gate, xq, fg, T);
-    mmvq(l.f_up, xq, fu, T);
-    hy4k::k_swiglu<<<blocks((int64_t) T * g.n_ff), hy4k::kThreads, 0, st>>>(fg, fu, fh, (int64_t) T * g.n_ff);
-    quant(fh, T, g.n_ff, hq);
-    mmvq(l.f_down, hq, y, T);
-    rms_rows(y, l.post_ffw, y, nullptr, N, T);
+    gated_ffn(l.f_gate, l.f_up, l.f_down, xq, T, y);
+    rms_rows(y, l.post_ffw, y, nullptr, (int) m->g.n_embd, T);
     hc_post(T);
 }
 
 void Engine::moe_front(Layer& l, int T) {
     const auto& g = m->g;
-    const int N = (int) g.n_embd, E = (int) g.n_expert, Kk = (int) g.top_k, Ld = (int) g.n_latent, F = (int) g.n_ff_exp;
+    const int N = (int) g.n_embd, E = (int) g.n_expert, Kk = (int) g.top_k, Ld = (int) g.n_latent;
     const bool br = br_on();
     cudaStream_t s1 = br ? sb1 : st;
     if (br) fork(sb1);   // the router and its picks beside routed_down
@@ -243,11 +246,7 @@ void Engine::moe_front(Layer& l, int T) {
                                  (int64_t) (Ld / 32) * kQ8_1Bytes, escr, parts, st);
         ph(9);
     }
-    mmvq(l.s_gate, xq, sg, T);
-    mmvq(l.s_up, xq, su, T);
-    hy4k::k_swiglu<<<blocks((int64_t) T * F), hy4k::kThreads, 0, st>>>(sg, su, sh, (int64_t) T * F);
-    quant(sh, T, F, hq);
-    mmvq(l.s_down, hq, sy, T);
+    gated_ffn(l.s_gate, l.s_up, l.s_down, xq, T, sy);
     ph(10);
 }
 
@@ -255,7 +254,7 @@ void Engine::moe_end(Layer& l, int T) {
     const bool post_fused = fuse && trace < 3;
     moe_out(l, T, post_fused);
     if (post_fused)   // y + the shared expert's, the FFN's norm and iHC's post in one
-        hy4k::k_rms_post<<<dim3(row_blocks(m->g.n_embd), T), hy4k::kRowThreads, 0, st>>>(
+        hy4k::k_rms_post<<<dim3(blocks(m->g.n_embd, hy4k::kRowThreads), T), hy4k::kRowThreads, 0, st>>>(
             y, sy, l.post_ffw, X, post, (int) m->g.hc, (int) m->g.n_embd, m->g.eps);
     else hc_post(T);
 }
@@ -370,12 +369,7 @@ void Engine::dfly_block(int W, bool dump) {
         attend(l, W, /*xq_made=*/true);
         hy4k::k_add<<<blocks(WN), hy4k::kThreads, 0, st>>>(dfly_res, y, WN);
         rms_rows(dfly_res, l.ffn_norm, xn, xq, N, W);
-        const int F = l.f_gate.n_out;
-        mmvq(l.f_gate, xq, fg, W);
-        mmvq(l.f_up, xq, fu, W);
-        hy4k::k_swiglu<<<blocks((int64_t) W * F), hy4k::kThreads, 0, st>>>(fg, fu, fh, (int64_t) W * F);
-        quant(fh, W, F, hq);
-        mmvq(l.f_down, hq, dfly_h, W);
+        gated_ffn(l.f_gate, l.f_up, l.f_down, xq, W, dfly_h);
     }
     hy4k::k_add<<<blocks(WN), hy4k::kThreads, 0, st>>>(dfly_h, dfly_res, WN);
     rms_rows(dfly_h, d.norm, dfly_out, nullptr, N, W);
@@ -383,16 +377,12 @@ void Engine::dfly_block(int W, bool dump) {
 
 void Engine::dfly_correct(const float* state, const int32_t* prev) {
     const auto& d = m->dfly;
-    const int N = (int) m->g.n_embd, F = d.c_gate.n_out;
+    const int N = (int) m->g.n_embd;
     K::iq_embed_rows(m->embd_type, m->embd, m->embd_row, m->g.n_vocab, prev, 1, N, emb, st);
     rms_rows(state, d.c_hnorm, dfly_cat, nullptr, N, 1);
     rms_rows(emb, d.c_enorm, dfly_cat + N, nullptr, N, 1);
     quant(dfly_cat, 1, 2 * N, dfly_catq);
-    mmvq(d.c_gate, dfly_catq, fg, 1);
-    mmvq(d.c_up, dfly_catq, fu, 1);
-    hy4k::k_swiglu<<<blocks(F), hy4k::kThreads, 0, st>>>(fg, fu, fh, F);
-    quant(fh, 1, F, hq);
-    mmvq(d.c_down, hq, dfly_d, 1);
+    gated_ffn(d.c_gate, d.c_up, d.c_down, dfly_catq, 1, dfly_d);
 }
 
 void Engine::dfly_slots(int n) {
