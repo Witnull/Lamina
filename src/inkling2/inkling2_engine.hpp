@@ -1306,8 +1306,8 @@ struct Engine : CardState, Session, lamina::core::Sessions<Engine, Session, Card
     /// the start had (Flash-Next's learned profile, the experts routed in general kept near the front after a run on
     /// one subject), both over all pairs rather than a layer's: the looped layers' heat counts each visit.
     void profile_write(bool now);
-    /// The start's rates for a chunk's split: an upload's time a MB (64 MB of the RAM experts to the card), and each
-    /// layer's CPU job of one row and of kMaxT (a few jobs of experts in RAM, random rows)
+    /// The start's rates for a chunk's split: an upload's time a MB (the GPUs' probe's, until the uploads measure their
+    /// own), and each layer's CPU job of one row and what each row more adds (a few jobs of experts in RAM)
     void rates();
     /// LAMINA_INK_POOLBENCH=1: the CPU pool on a layer's experts in RAM, n experts of t rows each at a time (random
     /// rows): the time a set takes, an entry's share of it, the blobs' bytes a second

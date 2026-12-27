@@ -232,9 +232,57 @@ void Engine::profile_write(bool now) {
     profile_new = false;
 }
 
+namespace {
+
+/// Sets of jobs on a layer's experts in RAM, by random rows, to time the CPU pool with
+class PoolTrial {
+public:
+    PoolTrial(const Model& m, int most) : N((size_t) m.g.n_embd), x(kMaxT * N), out((size_t) most * kMaxT * N) {
+        std::mt19937 rng(1);
+        std::normal_distribution<float> nd(0.f, 1.f);
+        for (float& v : x) v = nd(rng);
+        acts.resize((size_t) kMaxT * C::kNativeActBytes);
+    }
+    /// Layer L's from here on: the experts RAM has
+    size_t layer(const Layer& L) {
+        fmt = &L.fmt;
+        blobs.clear();
+        for (const uint8_t* b : L.blob_h)
+            if (b != nullptr) blobs.push_back(b);
+        for (size_t t = 0; t < (size_t) kMaxT; ++t)
+            C::native_quant_act(L.fmt, x.data() + t * N, acts.data() + t * C::kNativeActBytes);
+        return blobs.size();
+    }
+    /// The next `ne` experts by nt rows each: the pool's ms
+    double run(C::ExpertPool& pool, int ne, int nt) {
+        jobs.clear();
+        for (int e = 0; e < ne; ++e) {
+            C::ExpertJobMulti j;
+            j.blob = blobs[at++ * 7 % blobs.size()];   // (others each time, and apart: none in a cache)
+            for (int t = 0; t < nt; ++t) {
+                j.nact[t] = acts.data() + (size_t) t * C::kNativeActBytes;
+                j.out[t] = out.data() + ((size_t) e * kMaxT + (size_t) t) * N;
+            }
+            j.nt = nt;
+            jobs.push_back(j);
+        }
+        const auto t0 = Clock::now();
+        pool.run_native(*fmt, jobs.data(), ne);
+        return ms_since(t0);
+    }
+
+private:
+    size_t N, at = 0;
+    std::vector<float> x, out;
+    std::vector<uint8_t> acts;
+    std::vector<const uint8_t*> blobs;
+    std::vector<C::ExpertJobMulti> jobs;
+    const C::NativeFmt* fmt = nullptr;
+};
+
+}   // namespace
+
 void Engine::rates() {
-    const Geometry& g = m->g;
-    const int N = (int) g.n_embd;
     cpu_job_ms.assign(m->layers.size(), 0.12f);
     cpu_row_ms.assign(m->layers.size(), 0.035f);
     {   // the link's rate as the GPUs' probe saw it (kept for the boot), until the uploads measure their own
@@ -243,38 +291,17 @@ void Engine::rates() {
         const std::vector<lamina::core::GpuProbe> pr = lamina::core::probe_gpus({dev}, dev);
         if (!pr.empty() && pr[0].h2d_gbps > 0) up_ms_mb = 1.0 / pr[0].h2d_gbps;   // (GB/s: MB a ms)
     }
-    std::vector<float> x((size_t) kMaxT * N), out((size_t) 8 * kMaxT * N);
-    std::mt19937 rng(1);
-    std::normal_distribution<float> nd(0.f, 1.f);
-    for (float& v : x) v = nd(rng);
+    constexpr int kSet = 8, kSets = 3;   // the best of three sets of other experts each
+    PoolTrial trial(*m, kSet);
     for (size_t li = 0; li < m->layers.size(); ++li) {
-        const Layer& L = m->layers[li];
-        std::vector<const uint8_t*> blobs;
-        for (const uint8_t* b : L.blob_h)
-            if (b != nullptr) blobs.push_back(b);
-        if (blobs.size() < 32) continue;
-        for (int t = 0; t < kMaxT; ++t)
-            C::native_quant_act(L.fmt, x.data() + (size_t) t * N, acts.data() + (size_t) t * C::kNativeActBytes);
-        double ms[2] = {1e9, 1e9};   // (the best of three sets of other experts each)
-        for (int pass = 0; pass < 6; ++pass) {
-            const int nt = pass & 1 ? kMaxT : 1;
-            jobs.clear();
-            for (int e = 0; e < 8; ++e) {
-                C::ExpertJobMulti j;
-                j.blob = blobs[(size_t) ((pass * 8 + e) * 7) % blobs.size()];
-                for (int t = 0; t < nt; ++t) {
-                    j.nact[t] = acts.data() + (size_t) t * C::kNativeActBytes;
-                    j.out[t] = out.data() + ((size_t) e * kMaxT + (size_t) t) * N;
-                }
-                j.nt = nt;
-                jobs.push_back(j);
-            }
-            const auto t0 = Clock::now();
-            pool->run_native(L.fmt, jobs.data(), 8);
-            ms[pass & 1] = std::min(ms[pass & 1], ms_since(t0) / 8.0);
+        if (trial.layer(m->layers[li]) < 4 * (size_t) kSet) continue;
+        double one = 1e9, full = 1e9;   // a job of one row, and of kMaxT
+        for (int s = 0; s < kSets; ++s) {
+            one = std::min(one, trial.run(*pool, kSet, 1) / kSet);
+            full = std::min(full, trial.run(*pool, kSet, kMaxT) / kSet);
         }
-        cpu_job_ms[li] = (float) ms[0];
-        cpu_row_ms[li] = (float) std::max(0.0, (ms[1] - ms[0]) / (kMaxT - 1));
+        cpu_job_ms[li] = (float) one;
+        cpu_row_ms[li] = (float) std::max(0.0, (full - one) / (kMaxT - 1));
     }
     std::fprintf(stderr,
                  "lamina: a RAM expert's upload %.2f ms (%.1f GB/s), the CPU's job of it %.3f ms and %.3f ms a row "
@@ -283,40 +310,16 @@ void Engine::rates() {
 }
 
 void Engine::pool_bench() {
-    const Geometry& g = m->g;
-    const int N = (int) g.n_embd;
-    std::vector<float> x((size_t) kMaxT * N), out((size_t) 64 * kMaxT * N);
-    std::mt19937 rng(1);
-    std::normal_distribution<float> nd(0.f, 1.f);
-    for (float& v : x) v = nd(rng);
+    constexpr int kMost = 64;   // experts a set at most
+    PoolTrial trial(*m, kMost);
     for (const size_t li : {(size_t) 0, m->layers.size() - 1}) {
         const Layer& L = m->layers[li];
-        std::vector<const uint8_t*> blobs;
-        for (const uint8_t* b : L.blob_h)
-            if (b != nullptr) blobs.push_back(b);
-        if (blobs.size() < 64) continue;
-        for (int t = 0; t < kMaxT; ++t)
-            C::native_quant_act(L.fmt, x.data() + (size_t) t * N, acts.data() + (size_t) t * C::kNativeActBytes);
-        for (const int ne : {1, 2, 4, 8, 16, 64})
+        if (trial.layer(L) < (size_t) kMost) continue;
+        for (const int ne : {1, 2, 4, 8, 16, kMost})
             for (const int nt : {1, 2, 4, 8}) {
                 const int reps = std::max(2, 256 / (ne * nt));
-                size_t at = 0;
-                const auto t0 = Clock::now();
-                for (int r = 0; r < reps; ++r) {
-                    jobs.clear();
-                    for (int e = 0; e < ne; ++e) {
-                        C::ExpertJobMulti j;
-                        j.blob = blobs[at++ % blobs.size()];   // (other experts each time: none in a cache)
-                        for (int t = 0; t < nt; ++t) {
-                            j.nact[t] = acts.data() + (size_t) t * C::kNativeActBytes;
-                            j.out[t] = out.data() + ((size_t) e * kMaxT + (size_t) t) * N;
-                        }
-                        j.nt = nt;
-                        jobs.push_back(j);
-                    }
-                    pool->run_native(L.fmt, jobs.data(), ne);
-                }
-                const double ms = ms_since(t0) / reps;
+                double ms = 0;
+                for (int r = 0; r < reps; ++r) ms += trial.run(*pool, ne, nt) / reps;
                 std::fprintf(
                     stderr,
                     "lamina: pool, layer %zu (types %d/%d, %.2f MB an expert): %2d experts x %d rows %7.3f ms, "
