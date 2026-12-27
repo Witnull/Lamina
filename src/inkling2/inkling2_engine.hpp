@@ -1443,9 +1443,34 @@ struct Engine : CardState, Session, lamina::core::Sessions<Engine, Session, Card
     /// A chunk's routed entries through their experts: R.rows [T * top_k][N] without the down rows' scales.  v: the
     /// visit (its RAM experts sent ahead; the next visit's are sent from here).
     void experts_batch(Rows& R, const Layer& L, int T, int v);
+    struct ChunkExperts;
+    void experts_routed(ChunkExperts& x);
+    void take_ahead(ChunkExperts& x);
+    void choose_cpu(ChunkExperts& x);
+    void send_experts(ChunkExperts& x);
+    void group_on_host(ChunkExperts& x);
+    void list_tiles(ChunkExperts& x);
+    void mmq_product(const ChunkExperts& x, MMQ::Product& p, size_t off);
+    void tc_product(const ChunkExperts& x, size_t off, size_t row_bytes, int w_rows, int w_cols, const float* in,
+                    const int32_t* map, void* xh, const int32_t* ids, float* y);
+    void bf16_product(const ChunkExperts& x, size_t off, int w_rows, int w_cols, const float* in, float* y);
+    void expert_products(ChunkExperts& x);
+    void run_cpu_experts(ChunkExperts& x);
 
     /// Visit v over T rows of R at positions p0 ..: x in, x out
     void visit(int v, int T, Rows& R, int64_t p0);
+    struct Pass;
+    void convolve(const Pass& s, const char* what, const float* raw, const float* state, const float* taps, int fresh);
+    void visit_start(Pass& s);
+    void loop_gates(Pass& s, const float** u, int first, int n, const char* h_name, const char* apply_name);
+    void attention_inputs(Pass& s);
+    void attention_products(Pass& s);
+    void attention_cells(Pass& s);
+    void attend_chunk(Pass& s);
+    void attend_rows(Pass& s);
+    void attention_output(Pass& s);
+    void visit_moe(Pass& s);
+    void keep_marks(Pass& s);
 
     /// The final normed state of rows [r0, r0 + T) of R's last forward, into R.nrm's rows [0, T) (`image`: with their
     /// q8_1 image in R.img; `rows`: by the chunks' kernel)

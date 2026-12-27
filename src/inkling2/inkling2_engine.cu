@@ -284,237 +284,277 @@ void Engine::group_on_card(Rows& R, const Layer& L, int T) {
     if (++lag_n[c] >= kLag) event_wait(lag_ev[c][lag_n[c] % kLag]);   // (recorded kLag - 1 applications ago)
 }
 
-void Engine::experts_batch(Rows& R, const Layer& L, int T, int v) {
-    const Geometry& g = m->g;
-    const int N = (int) g.n_embd, E = (int) g.n_expert, top_k = (int) g.top_k, F = (int) g.n_ff;
-    const int n_ent = T * top_k;
-    // An NVFP4 matrix on the FP16 tensor cores (a card without FP4 tensor cores): the card's places in tiles of 64
-    // entries, the entries' rows as halves
-    const bool tc = tc_on && T >= tc_min;
-    const bool tc_gu = tc && L.gl.gu_type == GgmlType::NVFP4 && K::nvfp4_gemm_fits(2 * F, N);
-    const bool tc_d = tc && L.gl.d_type == GgmlType::NVFP4 && K::nvfp4_gemm_fits(N, F);
-    // The entries by expert: each expert's bounds, an entry's token row and its row of the output.  A chunk of up
-    // to group_rows rows outside a staged run has them grouped on the card where every expert is in its own slot,
-    // and the host goes on without the routing; else (and for MMQ on FP4 tensor cores, whose grid for an expert
-    // with every row costs more than the wait) the host groups them.  MMQ's grid is then the bound's, its tile
-    // for an expert's mean.
-    const bool fp4 = (!tc_gu && MMQ::native_fp4(L.gl.gu_type)) || (!tc_d && MMQ::native_fp4(L.gl.d_type));
-    const bool dev = T <= group_rows && !staging && !m->in_ram && !prof && route_f == nullptr &&
-                     L.gl.gu_type != GgmlType::BF16 && L.gl.d_type != GgmlType::BF16 && !fp4;
-    if (dev) {
-        group_on_card(R, L, T);
+/// A chunk's routed entries on their way through a layer's experts
+struct Engine::ChunkExperts {
+    ChunkExperts(Engine& e, Rows& R, const Layer& L, int T, int v)
+        : v(v), T(T), R(R), L(L), g(e.m->g), ns(e.m->in_ram ? e.on_card[(size_t) L.il] : E),
+          at_of(e.m->in_ram ? e.slot_at[(size_t) L.il].data() : L.slot_at.data()) {
+        // An NVFP4 matrix on the FP16 tensor cores (a card without FP4 tensor cores): the card's places in tiles of 64
+        // entries, the entries' rows as halves
+        const bool tc = e.tc_on && T >= e.tc_min;
+        tc_gu = tc && L.gl.gu_type == GgmlType::NVFP4 && K::nvfp4_gemm_fits(2 * F, N);
+        tc_d = tc && L.gl.d_type == GgmlType::NVFP4 && K::nvfp4_gemm_fits(N, F);
+        // A chunk of up to group_rows rows outside a staged run has its entries grouped on the card where every expert
+        // is in its own slot, and the host goes on without the routing; else (and for MMQ on FP4 tensor cores, whose
+        // grid for an expert with every row costs more than the wait) the host groups them.  MMQ's grid is then the
+        // bound's, its tile for an expert's mean.
+        const bool fp4 = (!tc_gu && MMQ::native_fp4(L.gl.gu_type)) || (!tc_d && MMQ::native_fp4(L.gl.d_type));
+        dev = T <= e.group_rows && !e.staging && !e.m->in_ram && !e.prof && e.route_f == nullptr &&
+              L.gl.gu_type != GgmlType::BF16 && L.gl.d_type != GgmlType::BF16 && !fp4;
+    }
+
+    const int v, T;
+    Rows& R;
+    const Layer& L;
+    const Geometry& g;
+    const int N = (int) g.n_embd, E = (int) g.n_expert, top_k = (int) g.top_k, F = (int) g.n_ff, n_ent = T * top_k;
+    const int ns;   ///< the experts in the layer's slots (every one, each in its own, where the card holds
+                    ///< them all)
+    const int32_t* const at_of;         ///< each expert's slot, or -1
+    bool tc_gu, tc_d;                   ///< gate/up, down in tiles on the FP16 tensor cores
+    bool dev;                           ///< the entries are grouped on the card
+    int rows_of[ik::kExpertMax] = {};   ///< each expert's entries (none known where the card groups them)
+    /// The experts in the launches' order: the layer's slots, then, with experts in RAM, those of the others this
+    /// chunk routes, in the scratch, then the CPU's; -1: not routed
+    int place[ik::kExpertMax] = {};
+    bool ahead[ik::kExpertMax] = {};   ///< sent ahead for this visit, in the scratch (most often: the products wait for
+                                       ///< the rest)
+    bool cpus[ik::kExpertMax] = {};    ///< the CPU's
+    int n_ahead = 0, hit = 0;          ///< the experts sent ahead, and those of them this chunk routes
+    int n_sent = 0, n_cpu = 0;         ///< the experts sent now; the CPU's entries
+    int n_gpu = 0;                     ///< the places the card's products take
+    int max_rows = 0, max_x = 0;       ///< the most entries of an expert in the slots, in the scratch
+    int n_tiles = 0;
+    uint8_t* scratch_at = nullptr;   ///< the visit's block of the scratch
+
+    const uint8_t* blob_at(int i) const {
+        return i < ns ? L.slots + (size_t) i * L.stride : scratch_at + (size_t) (i - ns) * L.stride;
+    }
+};
+
+/// The entries by expert - each expert's bounds, an entry's token row and its row of the output - on the card, or their
+/// routing on the host
+void Engine::experts_routed(ChunkExperts& x) {
+    Rows& R = x.R;
+    const Layer& L = x.L;
+    if (x.dev) {
+        group_on_card(R, L, x.T);
     } else {
-        CK(cudaMemcpyAsync(R.ids_h, R.ids, (size_t) n_ent * 4, cudaMemcpyDeviceToHost, st));
+        CK(cudaMemcpyAsync(R.ids_h, R.ids, (size_t) x.n_ent * 4, cudaMemcpyDeviceToHost, st));
         stream_wait();
         tick_part("experts: the routing, to the host");
     }
     if (m->in_ram) up_rate();   // (the stream's last timed uploads and products are through)
-    // The experts in the launches' order: the layer's slots (every expert's own where the card holds them all),
-    // then, with experts in RAM, those of the others this chunk routes, their blobs sent to the scratch - slots in
-    // a row in one copy (their blobs are in a row in RAM too).
-    route_dump(0, L.il, n_ent, R.ids_h);
-    const int ns = m->in_ram ? on_card[(size_t) L.il] : E;
-    const int32_t* const at_of = m->in_ram ? slot_at[(size_t) L.il].data() : L.slot_at.data();
-    int rows_of[ik::kExpertMax] = {}, place[ik::kExpertMax];
-    if (!dev)
-        for (int i = 0; i < n_ent; ++i) ++rows_of[R.ids_h[i]];
-    for (int e = 0; e < E; ++e) place[e] = at_of[e];
-    // The experts sent ahead for this visit are in the scratch (most often: the products wait for the rest)
-    bool ahead[ik::kExpertMax] = {};
-    int n_ahead = 0, hit = 0;   // (and those of them this application routes)
-    if (ns < E) {
-        // (a set the layer's slots still leave off the card - a forward between may have swapped one in - else
-        // its copies are through before this application's own go to the scratch)
-        const bool take = ahead_v == v && ahead_ns == ns &&
-                          std::all_of(ahead_exp.begin(), ahead_exp.end(), [&](int e) { return at_of[e] < 0; });
-        if (ahead_v >= 0 && !take) CK(cudaStreamSynchronize(st_up));
-        if (take) {
-            const auto tw = Clock::now();
-            CK(cudaStreamSynchronize(st_up));
-            // (the products waited for what went ahead: the budget a tenth less; else a twentieth more)
-            ahead_k = std::clamp(ms_since(tw) > 0.2 ? ahead_k * 0.9 : ahead_k * 1.05, 0.5, 4.0);
-            n_ahead = (int) ahead_exp.size();
-            for (const int e : ahead_exp) {
-                ahead[e] = true;
-                hit += rows_of[e] > 0;
-                ck_entries += rows_of[e];
-            }
-            ck_ahead += n_ahead;
-            ck_hit += hit;
+    route_dump(0, L.il, x.n_ent, R.ids_h);
+    if (!x.dev)
+        for (int i = 0; i < x.n_ent; ++i) ++x.rows_of[R.ids_h[i]];
+    for (int e = 0; e < x.E; ++e) x.place[e] = x.at_of[e];
+}
+
+/// The experts sent ahead for this visit taken
+void Engine::take_ahead(ChunkExperts& x) {
+    const int32_t* const at_of = x.at_of;
+    // (a set the layer's slots still leave off the card - a forward between may have swapped one in - else
+    // its copies are through before this application's own go to the scratch)
+    const bool take = ahead_v == x.v && ahead_ns == x.ns &&
+                      std::all_of(ahead_exp.begin(), ahead_exp.end(), [&](int e) { return at_of[e] < 0; });
+    if (ahead_v >= 0 && !take) CK(cudaStreamSynchronize(st_up));
+    if (take) {
+        const auto tw = Clock::now();
+        CK(cudaStreamSynchronize(st_up));
+        // (the products waited for what went ahead: the budget a tenth less; else a twentieth more)
+        ahead_k = std::clamp(ms_since(tw) > 0.2 ? ahead_k * 0.9 : ahead_k * 1.05, 0.5, 4.0);
+        x.n_ahead = (int) ahead_exp.size();
+        for (const int e : ahead_exp) {
+            x.ahead[e] = true;
+            x.hit += x.rows_of[e] > 0;
+            ck_entries += x.rows_of[e];
         }
-        ahead_v = -1;
-        for (int e = 0; e < E; ++e) sent_rows[(size_t) v][(size_t) e] = at_of[e] < 0 ? rows_of[e] : 0;
+        ck_ahead += x.n_ahead;
+        ck_hit += x.hit;
     }
-    // The CPU's of the other RAM experts this chunk routes: those with the fewest rows, while their jobs take it
-    // no longer than the uploads of the others take the link (those sent ahead among them: the link's time all
-    // the same).  The MoE's input rows go to the host for them.
-    bool cpus[ik::kExpertMax] = {};
-    int n_cpu = 0;   // their entries
-    if (ns < E) {
-        int cand[ik::kExpertMax], nc = 0;
-        const double up = up_ms_mb * (double) L.stride / 1e6;
-        double t_up = up * (double) hit;
-        for (int e = 0; e < E; ++e)
-            if (place[e] < 0 && rows_of[e] > 0 && !ahead[e]) {
-                cand[nc++] = e;
-                t_up += up;
-                ck_entries += rows_of[e];
-            }
-        std::sort(cand, cand + nc, [&](int a, int b) { return rows_of[a] < rows_of[b]; });
-        double t_cpu = 0;
-        for (int i = 0; i < nc; ++i) {
-            const int r = rows_of[cand[i]], nj = (r + kMaxT - 1) / kMaxT;
-            const double c = (double) cpu_job_ms[(size_t) L.il] * nj + (double) cpu_row_ms[(size_t) L.il] * (r - nj);
-            if (n_cpu + r > kChunkCpu || t_cpu + c > t_up - up) break;
-            t_cpu += c;
-            t_up -= up;
-            cpus[cand[i]] = true;
-            n_cpu += r;
+    ahead_v = -1;
+    for (int e = 0; e < x.E; ++e) sent_rows[(size_t) x.v][(size_t) e] = at_of[e] < 0 ? x.rows_of[e] : 0;
+}
+
+/// The CPU's of the other RAM experts this chunk routes: those with the fewest rows, while their jobs take it no longer
+/// than the uploads of the others take the link (those sent ahead among them: the link's time all the same).  The MoE's
+/// input rows go to the host for them.
+void Engine::choose_cpu(ChunkExperts& x) {
+    const Layer& L = x.L;
+    int cand[ik::kExpertMax], nc = 0;
+    const double up = up_ms_mb * (double) L.stride / 1e6;
+    double t_up = up * (double) x.hit;
+    for (int e = 0; e < x.E; ++e)
+        if (x.place[e] < 0 && x.rows_of[e] > 0 && !x.ahead[e]) {
+            cand[nc++] = e;
+            t_up += up;
+            ck_entries += x.rows_of[e];
         }
-        ck_cpu += n_cpu;
-        if (n_cpu > 0) {
-            *bell_h = -1;
-            CK(cudaMemcpyAsync(nrm_p, R.nrm, (size_t) T * N * 4, cudaMemcpyDeviceToHost, st));
-            CK(cudaMemcpyAsync(bell_h, R.ids, 4, cudaMemcpyDeviceToHost, st));
-        }
+    std::sort(cand, cand + nc, [&](int a, int b) { return x.rows_of[a] < x.rows_of[b]; });
+    double t_cpu = 0;
+    for (int i = 0; i < nc; ++i) {
+        const int r = x.rows_of[cand[i]], nj = (r + kMaxT - 1) / kMaxT;
+        const double c = (double) cpu_job_ms[(size_t) L.il] * nj + (double) cpu_row_ms[(size_t) L.il] * (r - nj);
+        if (x.n_cpu + r > kChunkCpu || t_cpu + c > t_up - up) break;
+        t_cpu += c;
+        t_up -= up;
+        x.cpus[cand[i]] = true;
+        x.n_cpu += r;
     }
-    // The visit's block of the scratch: the experts sent ahead and the ones sent now, in a row - from the
-    // scratch's start, those sent ahead first (an even visit), or up to its end, those sent ahead last
-    auto sent = [&](int k) {
+    ck_cpu += x.n_cpu;
+    if (x.n_cpu > 0) {
+        *bell_h = -1;
+        CK(cudaMemcpyAsync(nrm_p, x.R.nrm, (size_t) x.T * x.N * 4, cudaMemcpyDeviceToHost, st));
+        CK(cudaMemcpyAsync(bell_h, x.R.ids, 4, cudaMemcpyDeviceToHost, st));
+    }
+}
+
+/// The rest sent, in a row with those sent ahead - from the scratch's start, those sent ahead first (an even visit), or
+/// up to its end, those sent ahead last; slots in a row in one copy (their blobs are in a row in RAM too)
+void Engine::send_experts(ChunkExperts& x) {
+    const Layer& L = x.L;
+    const int E = x.E, ns = x.ns;
+    const auto sent = [&](int k) {
         const int e = k < E ? L.order[(size_t) k] : 0;
-        return k < E && place[e] < 0 && rows_of[e] > 0 && !cpus[e] && !ahead[e];
+        return k < E && x.place[e] < 0 && x.rows_of[e] > 0 && !x.cpus[e] && !x.ahead[e];
     };
-    int n_sent = 0;
-    for (int k = L.n_slots; ns < E && k < E; ++k) n_sent += sent(k);
-    const bool top = (v & 1) != 0;
-    const size_t x_cap = ns < E ? scratch_cap(L) : 0;
-    uint8_t* const xs = !x_vm ? nullptr : x_vm->base() + (top ? (x_cap - (size_t) (n_ahead + n_sent)) * L.stride : 0);
-    if (ns < E) {
-        blk_lo = (size_t) (xs - x_vm->base());
-        blk_hi = blk_lo + (size_t) (n_ahead + n_sent) * L.stride;
-        CK(cudaEventRecord(up_ev[0], st));
-    } else {
-        blk_lo = blk_hi = 0;   // (a layer with every expert on the card: no block)
-    }
-    for (int i = 0; i < n_ahead; ++i) place[ahead_exp[(size_t) i]] = ns + (top ? n_sent : 0) + i;
-    int n_place = ns + (top ? 0 : n_ahead);
-    for (int k = L.n_slots; ns < E && k < E;) {   // (the order's experts after those
-                                                  // in VRAM alone: their blobs' order)
+    for (int k = L.n_slots; k < E; ++k) x.n_sent += sent(k);
+    const bool top = (x.v & 1) != 0;
+    const size_t in_use = (size_t) (x.n_ahead + x.n_sent);
+    x.scratch_at = x_vm->base() + (top ? (scratch_cap(L) - in_use) * L.stride : 0);
+    blk_lo = (size_t) (x.scratch_at - x_vm->base());
+    blk_hi = blk_lo + in_use * L.stride;
+    CK(cudaEventRecord(up_ev[0], st));
+    for (int i = 0; i < x.n_ahead; ++i) x.place[ahead_exp[(size_t) i]] = ns + (top ? x.n_sent : 0) + i;
+    int n_place = ns + (top ? 0 : x.n_ahead);
+    for (int k = L.n_slots; k < E;) {   // (the order's experts after those in VRAM alone: their blobs' order)
         if (!sent(k)) {
             ++k;
             continue;
         }
         const int k0 = k, p0 = n_place;
-        for (; sent(k); ++k) place[L.order[(size_t) k]] = n_place++;
-        CK(cudaMemcpyAsync(xs + (size_t) (p0 - ns) * L.stride, L.blob_h[(size_t) L.order[(size_t) k0]],
+        for (; sent(k); ++k) x.place[L.order[(size_t) k]] = n_place++;
+        CK(cudaMemcpyAsync(x.scratch_at + (size_t) (p0 - ns) * L.stride, L.blob_h[(size_t) L.order[(size_t) k0]],
                            (size_t) (k - k0) * L.stride, cudaMemcpyHostToDevice, st));
         ck_sent += k - k0;
     }
-    if (ns < E) {
-        CK(cudaEventRecord(up_ev[1], st));
-        up_mb = (double) n_sent * (double) L.stride / 1e6;
-        tick_part("experts: the uploads");
+    CK(cudaEventRecord(up_ev[1], st));
+    up_mb = (double) x.n_sent * (double) L.stride / 1e6;
+    tick_part("experts: the uploads");
+}
+
+/// The entries in the launches' order, by the routing on the host
+void Engine::group_on_host(ChunkExperts& x) {
+    Rows& R = x.R;
+    const int E = x.E, n_ent = x.n_ent;
+    std::fill(R.bounds_h, R.bounds_h + E + 1, 0);
+    for (int e = 0; e < E; ++e) {
+        if (x.place[e] < 0) continue;   // (an expert in RAM that this chunk does not route)
+        R.bounds_h[x.place[e] + 1] = x.rows_of[e];
+        if (x.cpus[e]) continue;
+        int& most = x.place[e] < x.ns ? x.max_rows : x.max_x;
+        most = std::max(most, x.rows_of[e]);
     }
-    if (m->in_ram) CK(cudaEventRecord(up_ev[2], st));
-    n_place = ns + n_ahead + n_sent;
-    const int n_gpu = n_place;   // the places the card's products take; the CPU's
-                                 // experts after them (no launch reads those)
-    for (int e = 0; e < E; ++e)
-        if (cpus[e]) place[e] = n_place++;
-    int max_rows = dev ? T : 0, max_x = 0;   // (grouped on the card: an expert has a token's entry at most)
-    if (!dev) {
-        std::fill(R.bounds_h, R.bounds_h + E + 1, 0);
-        for (int e = 0; e < E; ++e) {
-            if (place[e] < 0) continue;   // (an expert in RAM that this chunk does not route)
-            R.bounds_h[place[e] + 1] = rows_of[e];
-            if (cpus[e]) continue;
-            int& most = place[e] < ns ? max_rows : max_x;
-            most = std::max(most, rows_of[e]);
-        }
-        for (int i = 0; i < E; ++i) R.bounds_h[i + 1] += R.bounds_h[i];
-        std::vector<int32_t> at(R.bounds_h, R.bounds_h + E);
-        for (int i = 0; i < n_ent; ++i) {
-            const int e = R.ids_h[i], p = at[(size_t) place[e]]++;
-            R.ent_row_h[p] = i / top_k;
-            R.ent_dst_h[p] = i;
-            R.ent_exp_h[p] = e;
-        }
-        CK(cudaMemcpyAsync(R.bounds, R.bounds_h, (size_t) (E + 1) * 4, cudaMemcpyHostToDevice, st));
-        CK(cudaMemcpyAsync(R.ent_row, R.ent_row_h, (size_t) n_ent * 4, cudaMemcpyHostToDevice, st));
-        CK(cudaMemcpyAsync(R.ent_dst, R.ent_dst_h, (size_t) n_ent * 4, cudaMemcpyHostToDevice, st));
-        CK(cudaMemcpyAsync(R.ent_exp, R.ent_exp_h, (size_t) n_ent * 4, cudaMemcpyHostToDevice, st));
+    for (int i = 0; i < E; ++i) R.bounds_h[i + 1] += R.bounds_h[i];
+    std::vector<int32_t> at(R.bounds_h, R.bounds_h + E);
+    for (int i = 0; i < n_ent; ++i) {
+        const int e = R.ids_h[i], p = at[(size_t) x.place[e]]++;
+        R.ent_row_h[p] = i / x.top_k;
+        R.ent_dst_h[p] = i;
+        R.ent_exp_h[p] = e;
     }
-    auto blob_at = [&](int i) { return i < ns ? L.slots + (size_t) i * L.stride : xs + (size_t) (i - ns) * L.stride; };
+    CK(cudaMemcpyAsync(R.bounds, R.bounds_h, (size_t) (E + 1) * 4, cudaMemcpyHostToDevice, st));
+    CK(cudaMemcpyAsync(R.ent_row, R.ent_row_h, (size_t) n_ent * 4, cudaMemcpyHostToDevice, st));
+    CK(cudaMemcpyAsync(R.ent_dst, R.ent_dst_h, (size_t) n_ent * 4, cudaMemcpyHostToDevice, st));
+    CK(cudaMemcpyAsync(R.ent_exp, R.ent_exp_h, (size_t) n_ent * 4, cudaMemcpyHostToDevice, st));
+}
+
+/// The FP16 tiles' list: the card's own (its tail tiles of no entries), or made here
+void Engine::list_tiles(ChunkExperts& x) {
+    Rows& R = x.R;
+    if (x.dev) {
+        x.n_tiles = x.n_ent / K::kNvfp4GemmEntries + x.E;
+        return;
+    }
+    for (int i = 0; i < x.n_gpu; ++i) {
+        R.pptr_h[i] = (unsigned long long) (uintptr_t) x.blob_at(i);
+        const int n = R.bounds_h[i + 1] - R.bounds_h[i];
+        for (int k = 0; k * K::kNvfp4GemmEntries < n; ++k) R.tiles_h[x.n_tiles++] = i << 16 | k;
+    }
+    CK(cudaMemcpyAsync(R.pptr, R.pptr_h, (size_t) x.n_gpu * 8, cudaMemcpyHostToDevice, st));
+    CK(cudaMemcpyAsync(R.tiles, R.tiles_h, (size_t) std::max(x.n_tiles, 1) * 4, cudaMemcpyHostToDevice, st));
+}
+
+/// The entries' rows through one matrix of their experts, `off` in a blob, [w_rows, w_cols]
+void Engine::mmq_product(const ChunkExperts& x, MMQ::Product& p, size_t off) {
+    const Rows& R = x.R;
+    p.w = x.L.slots + off;
+    p.n = x.ns;
+    p.bounds = R.bounds;
+    p.bounds_h = x.dev ? nullptr : R.bounds_h;   // (grouped on the card: the bounds are the card's alone)
+    p.max_rows = x.max_rows;
+    mmq->run(p, st);
+    if (x.n_gpu == x.ns) return;
+    p.w = x.scratch_at + off;
+    p.n = x.n_gpu - x.ns;
+    p.bounds = R.bounds + x.ns;
+    p.bounds_h = x.dev ? nullptr : R.bounds_h + x.ns;
+    p.max_rows = x.max_x;
+    mmq->run(p, st);
+}
+/// ... on the FP16 tensor cores: `in` their floats, `map` an entry's row of them, `xh` room for the halves
+void Engine::tc_product(const ChunkExperts& x, size_t off, size_t row_bytes, int w_rows, int w_cols, const float* in,
+                        const int32_t* map, void* xh, const int32_t* ids, float* y) {
+    const Rows& R = x.R;
+    K::nvfp4_gemm_halves(in, map, xh, x.n_ent, w_cols, st);
+    K::Nvfp4Gemm q;
+    q.ptr = R.pptr;
+    q.off = off;
+    q.row_bytes = row_bytes;
+    q.w_rows = w_rows;
+    q.w_cols = w_cols;
+    q.bounds = R.bounds;
+    q.tiles = R.tiles;
+    q.n_tiles = x.n_tiles;
+    q.x = xh;
+    q.ids = ids;
+    q.y = y;
+    q.ld = w_rows;
+    K::nvfp4_gemm(q, st);
+}
+/// ... of a BF16 matrix (MMQ has none): an expert's rows widened to floats, a GEMM over the rows routed to it
+void Engine::bf16_product(const ChunkExperts& x, size_t off, int w_rows, int w_cols, const float* in, float* y) {
+    Rows& R = x.R;
+    for (int i = 0; i < x.n_gpu; ++i) {
+        const int b0 = R.bounds_h[i], n = R.bounds_h[i + 1] - b0;
+        if (n == 0) continue;
+        const long long cnt = (long long) w_rows * w_cols;
+        ik::bf16_floats_kernel<<<(unsigned) ((cnt + (ik::kTB - 1)) / ik::kTB), ik::kTB, 0, st>>>(
+            (const uint16_t*) (x.blob_at(i) + off), R.wf, cnt);
+        gemm(R, R.wf, w_rows, w_cols, in + (size_t) b0 * w_cols, n, y + (size_t) b0 * w_rows);
+    }
+}
+
+/// The entries' rows through gate and up, SiTU, then down
+void Engine::expert_products(ChunkExperts& x) {
+    Rows& R = x.R;
+    const Layer& L = x.L;
+    const int N = x.N, F = x.F, n_ent = x.n_ent;
+    const Geometry& g = x.g;
     MMQ::Product p{};
     p.expert_bytes = L.stride;
     p.ids_rows = R.ids_rows;
     p.total_rows = n_ent;
-    if (dev) p.opt_rows = (n_ent + E - 1) / E;   // (MMQ's tile for an expert's mean rows, its grid for the bound)
-    // a product's launches: over the slots, then over the scratch's experts (`off`: the matrix in a blob)
-    auto launch = [&](size_t off) {
-        p.w = L.slots + off;
-        p.n = ns;
-        p.bounds = R.bounds;
-        p.bounds_h = dev ? nullptr : R.bounds_h;   // (grouped on the card: the bounds are the card's alone)
-        p.max_rows = max_rows;
-        mmq->run(p, st);
-        if (n_gpu == ns) return;
-        p.w = xs + off;
-        p.n = n_gpu - ns;
-        p.bounds = R.bounds + ns;
-        p.bounds_h = dev ? nullptr : R.bounds_h + ns;
-        p.max_rows = max_x;
-        mmq->run(p, st);
-    };
-    // (the tiles' products: x their floats, map an entry's row of them, xh room for the halves)
-    int n_tiles = 0;
-    if ((tc_gu || tc_d) && dev) {
-        n_tiles = n_ent / K::kNvfp4GemmEntries + E;   // (the card's list, its tail tiles of no entries)
-    } else if (tc_gu || tc_d) {
-        for (int i = 0; i < n_gpu; ++i) {
-            R.pptr_h[i] = (unsigned long long) (uintptr_t) blob_at(i);
-            const int n = R.bounds_h[i + 1] - R.bounds_h[i];
-            for (int k = 0; k * K::kNvfp4GemmEntries < n; ++k) R.tiles_h[n_tiles++] = i << 16 | k;
-        }
-        CK(cudaMemcpyAsync(R.pptr, R.pptr_h, (size_t) n_gpu * 8, cudaMemcpyHostToDevice, st));
-        CK(cudaMemcpyAsync(R.tiles, R.tiles_h, (size_t) std::max(n_tiles, 1) * 4, cudaMemcpyHostToDevice, st));
-    }
-    auto tc_product = [&](size_t off, size_t row_bytes, int w_rows, int w_cols, const float* x, const int32_t* map,
-                          void* xh, const int32_t* ids, float* y) {
-        K::nvfp4_gemm_halves(x, map, xh, n_ent, w_cols, st);
-        K::Nvfp4Gemm q;
-        q.ptr = R.pptr;
-        q.off = off;
-        q.row_bytes = row_bytes;
-        q.w_rows = w_rows;
-        q.w_cols = w_cols;
-        q.bounds = R.bounds;
-        q.tiles = R.tiles;
-        q.n_tiles = n_tiles;
-        q.x = xh;
-        q.ids = ids;
-        q.y = y;
-        q.ld = w_rows;
-        K::nvfp4_gemm(q, st);
-    };
-    // a BF16 matrix (MMQ has none): an expert's rows widened to floats, a GEMM over the rows routed to it
-    auto bf16_product = [&](size_t off, int w_rows, int w_cols, const float* x, float* y) {
-        for (int i = 0; i < n_gpu; ++i) {
-            const int b0 = R.bounds_h[i], n = R.bounds_h[i + 1] - b0;
-            if (n == 0) continue;
-            const long long cnt = (long long) w_rows * w_cols;
-            ik::bf16_floats_kernel<<<(unsigned) ((cnt + (ik::kTB - 1)) / ik::kTB), ik::kTB, 0, st>>>(
-                (const uint16_t*) (blob_at(i) + off), R.wf, cnt);
-            gemm(R, R.wf, w_rows, w_cols, x + (size_t) b0 * w_cols, n, y + (size_t) b0 * w_rows);
-        }
-    };
+    if (x.dev) p.opt_rows = (n_ent + x.E - 1) / x.E;   // (MMQ's tile for an expert's mean rows, its grid for the bound)
+    if (x.tc_gu || x.tc_d) list_tiles(x);
     if (L.gl.gu_type == GgmlType::BF16) {   // the entries' inputs in their experts' order first
         const long long cnt = (long long) n_ent * N;
         ik::rows_index_kernel<<<(unsigned) ((cnt + (ik::kTB - 1)) / ik::kTB), ik::kTB, 0, st>>>(R.nrm, R.ent_row,
                                                                                                 R.rows, n_ent, N, 0);
-        bf16_product(0, 2 * F, N, R.rows, R.gu);
-    } else if (tc_gu) {   // (the halves in the rows' buffer, which the down product fills after)
-        tc_product(0, L.gl.gu_row, 2 * F, N, R.nrm, R.ent_row, R.rows, nullptr, R.gu);
+        bf16_product(x, 0, 2 * F, N, R.rows, R.gu);
+    } else if (x.tc_gu) {   // (the halves in the rows' buffer, which the down product fills after)
+        tc_product(x, 0, L.gl.gu_row, 2 * F, N, R.nrm, R.ent_row, R.rows, nullptr, R.gu);
     } else {
         MMQ::quantize(R.nrm, R.ent_row, R.tq, L.gl.gu_type, N, N, n_ent, st, R.tqs);
         p.type = L.gl.gu_type;
@@ -525,19 +565,19 @@ void Engine::experts_batch(Rows& R, const Layer& L, int T, int v) {
         p.ids = R.ident;
         p.dst = R.gu;
         p.ld_dst = 2 * F;
-        launch(0);
+        mmq_product(x, p, 0);
     }
     const long long cnt = (long long) n_ent * F;
     ik::situ_rows_kernel<<<(unsigned) ((cnt + (ik::kTB - 1)) / ik::kTB), ik::kTB, 0, st>>>(
         R.gu, R.ent_exp, L.gu_scale, R.h, n_ent, F, g.situ_beta, g.situ_lbeta);
     if (L.gl.d_type == GgmlType::BF16) {   // (gu is free again: the down rows in the experts' order, then to their
                                            // entries)
-        bf16_product(L.gl.down_off, N, F, R.h, R.gu);
+        bf16_product(x, L.gl.down_off, N, F, R.h, R.gu);
         const long long all = (long long) n_ent * N;
         ik::rows_index_kernel<<<(unsigned) ((all + (ik::kTB - 1)) / ik::kTB), ik::kTB, 0, st>>>(R.gu, R.ent_dst, R.rows,
                                                                                                 n_ent, N, 1);
-    } else if (tc_d) {   // (h's halves in the gate/up product's MMQ image, free by now)
-        tc_product(L.gl.down_off, L.gl.d_row, N, F, R.h, nullptr, R.tq, R.ent_dst, R.rows);
+    } else if (x.tc_d) {   // (h's halves in the gate/up product's MMQ image, free by now)
+        tc_product(x, L.gl.down_off, L.gl.d_row, N, F, R.h, nullptr, R.tq, R.ent_dst, R.rows);
     } else {
         MMQ::quantize(R.h, nullptr, R.hq, L.gl.d_type, F, F, n_ent, st, R.hqs);
         p.type = L.gl.d_type;
@@ -548,30 +588,23 @@ void Engine::experts_batch(Rows& R, const Layer& L, int T, int v) {
         p.ids = R.ent_dst;
         p.dst = R.rows;
         p.ld_dst = N;
-        launch(L.gl.down_off);
+        mmq_product(x, p, L.gl.down_off);
     }
-    // the next visit's experts go up beside these products (and the CPU's work here)
-    if (m->in_ram) {
-        CK(cudaEventRecord(up_ev[3], st));
-        gpu_timed = true;
-    }
-    if (ahead_on && m->in_ram && !prof) {
-        if (v + 1 < (int) visits.size()) ahead_send(v + 1);
-        else if (ahead_next) {   // (the next chunk's first application)
-            ahead_send(0);
-            ahead_sent_next = ahead_v == 0;
-        }
-    }
-    if (n_cpu == 0) return;
-    // the CPU's experts, while the card works: jobs of up to kMaxT of an expert's rows, their rows packed in the
-    // jobs' order, then to their entries behind the card's own
+}
+
+/// The CPU's experts, while the card works: jobs of up to kMaxT of an expert's rows, their rows packed in the jobs'
+/// order, then to their entries behind the card's own
+void Engine::run_cpu_experts(ChunkExperts& x) {
+    Rows& R = x.R;
+    const Layer& L = x.L;
+    const int N = x.N;
     (void) bell_wait();
     ++cvisit;
     jobs.clear();
     int k = 0;
-    for (int e = 0; e < E; ++e) {
-        if (!cpus[e]) continue;
-        for (int i = R.bounds_h[place[e]]; i < R.bounds_h[place[e] + 1]; ++i) {
+    for (int e = 0; e < x.E; ++e) {
+        if (!x.cpus[e]) continue;
+        for (int i = R.bounds_h[x.place[e]]; i < R.bounds_h[x.place[e] + 1]; ++i) {
             const int row = R.ent_row_h[i];
             uint8_t* const act = cacts.data() + (size_t) row * C::kNativeActBytes;
             if (cact_of[(size_t) row] != cvisit) {
@@ -598,31 +631,144 @@ void Engine::experts_batch(Rows& R, const Layer& L, int T, int v) {
                                                                                             1);
 }
 
-void Engine::visit(int v, int T, Rows& R, int64_t p0) {
-    const Geometry& g = m->g;
-    Visit& V = visits[(size_t) v];
-    const Layer& L = m->layer_at(v);
-    const bool batch = R.batch;
-    const int l = V.layer, pass = V.pass, res = (int) g.res_block;
-    const int N = (int) g.n_embd, H = (int) g.n_head, HK = (int) g.n_head_kv, D_ = (int) g.head_dim, C = (int) g.n_conv;
-    const int KV = HK * D_, Rr = (int) g.n_rel, E = (int) g.n_expert, top_k = (int) g.top_k, win = (int) g.n_swa;
+void Engine::experts_batch(Rows& R, const Layer& L, int T, int v) {
+    ChunkExperts x(*this, R, L, T, v);
+    experts_routed(x);
+    blk_lo = blk_hi = 0;   // (a layer with every expert on the card: no block)
+    if (x.ns < x.E) {
+        take_ahead(x);
+        choose_cpu(x);
+        send_experts(x);
+    }
+    if (m->in_ram) CK(cudaEventRecord(up_ev[2], st));
+    x.n_gpu = x.ns + x.n_ahead + x.n_sent;
+    int n_place = x.n_gpu;   // (the CPU's experts after the card's: no launch reads those)
+    for (int e = 0; e < x.E; ++e)
+        if (x.cpus[e]) x.place[e] = n_place++;
+    if (x.dev) x.max_rows = T;   // (an expert has a token's entry at most)
+    else group_on_host(x);
+    expert_products(x);
+    // the next visit's experts go up beside these products (and the CPU's work here)
+    if (m->in_ram) {
+        CK(cudaEventRecord(up_ev[3], st));
+        gpu_timed = true;
+    }
+    if (ahead_on && m->in_ram && !prof) {
+        if (v + 1 < (int) visits.size()) ahead_send(v + 1);
+        else if (ahead_next) {   // (the next chunk's first application)
+            ahead_send(0);
+            ahead_sent_next = ahead_v == 0;
+        }
+    }
+    if (x.n_cpu > 0) run_cpu_experts(x);
+}
+
+/// One visit of a forward's rows: its sizes, its buffers and what a step leaves the next ones
+struct Engine::Pass {
+    Pass(Engine& e, int v, int T, Rows& R, int64_t p0)
+        : v(v), T(T), R(R), p0(p0), V(e.visits[(size_t) v]), L(e.m->layer_at(v)), g(e.m->g),
+          one_row(!R.batch && T == 1 && e.parts.empty()) {
+        // a decode forward of several rows leaves the convolutions' inputs a visit, a shared pass of any number, and
+        // the states are taken from them once it is known how many rows stay (conv_commit)
+        if (batch || one_row) return;
+        kraw = e.win_raw + (size_t) v * e.win_raw_floats();
+        vraw = kraw + (size_t) kMaxT * KV;
+        oraw = vraw + (size_t) kMaxT * KV;
+        fraw = oraw + (size_t) kMaxT * N;
+    }
+
+    const int v, T;
+    Rows& R;
+    const int64_t p0;
+    Visit& V;
+    const Layer& L;
+    const Geometry& g;
+    const int N = (int) g.n_embd, H = (int) g.n_head, HK = (int) g.n_head_kv, D_ = (int) g.head_dim, C = (int) g.n_conv,
+              KV = HK * D_, Rr = (int) g.n_rel, E = (int) g.n_expert, top_k = (int) g.top_k, win = (int) g.n_swa;
     const size_t TN = (size_t) T * (size_t) N, TB = (size_t) T * (size_t) (N / 32);
-    const bool msgs = pass > 0;
-    float *ck = V.conv, *cv = ck + (size_t) (C - 1) * KV, *ca = cv + (size_t) (C - 1) * KV,
-          *cf = ca + (size_t) (C - 1) * N;
-    // the convolutions' inputs: a decode forward of several rows leaves them a visit, a shared pass of any number, and
-    // the states are taken from them once it is known how many rows stay (conv_commit)
-    const bool one_row = !batch && T == 1 && parts.empty();
-    float* const wr = !batch && !one_row ? win_raw + (size_t) v * win_raw_floats() : nullptr;
-    float* const kraw = wr ? wr : R.kraw;
-    float* const vraw = wr ? wr + (size_t) kMaxT * KV : R.vraw;
-    float* const oraw = wr ? wr + (size_t) kMaxT * 2 * KV : R.oraw;
-    float* const fraw = wr ? oraw + (size_t) kMaxT * N : R.fraw;
+    const bool batch = R.batch;
+    const bool msgs = V.pass > 0;   ///< a pass of the loop after its first
+    const bool one_row;
+    const bool marked = batch && !R.marks.empty();   ///< checkpoints inside the chunk (Rows::marks)
+    /// a chunk's window visit scores a range in position order (the win - 1 cells before the chunk out of the ring,
+    /// then the chunk's)
+    const bool slide = batch && V.cells.ring;
+    // the convolutions' states and their inputs
+    float *const ck = V.conv, *const cv = ck + (size_t) (C - 1) * KV, *const ca = cv + (size_t) (C - 1) * KV,
+                 *const cf = ca + (size_t) (C - 1) * N;
+    float *kraw = R.kraw, *vraw = R.vraw, *oraw = R.oraw, *fraw = R.fraw;
+    const float* blks[ik::kBlk] = {};                          ///< the residual blocks before this layer's
+    float* newblk = nullptr;                                   ///< the block this layer starts
+    const float *fq = nullptr, *fk = nullptr, *fv = nullptr;   ///< the attention inputs' norms
+    int ki = 0, vi = 0;                                        ///< ... k's and v's places among them
+    const void* il[3] = {};                                    ///< ... their interleaved columns (none: the images)
+    ik::Cells cells{};                                         ///< the cells the rows attend
+    dim3 grid(int rows) const { return {(unsigned) ((N + ik::kTB - 1) / ik::kTB), (unsigned) rows}; }
+};
+
+/// A sublayer's output into the stream, over the rows before (`state`: the selected session's in V.conv)
+void Engine::convolve(const Pass& s, const char* what, const float* raw, const float* state, const float* taps,
+                      int fresh) {
+    each_part(s.T, [&](int p, int first, int rows) {
+        const size_t row = (size_t) first * s.N;
+        run(what, [&] {
+            if (parts.empty())
+                ik::post_conv_kernel<<<s.grid(rows), ik::kTB, 0, st>>>(raw, state, taps, s.R.x, s.N, s.C, fresh);
+            else
+                ik::post_conv_shared_kernel<<<s.grid(rows), ik::kTB, 0, st>>>(
+                    raw + row, place_of(s.R, p, s.v), (int) (state - s.V.conv), taps, s.R.x + row, s.N, s.C, fresh);
+        });
+    });
+}
+
+/// The loop's gates [first, first + n) on u, by the messages of the pass before, into R.ctl: u then points there
+void Engine::loop_gates(Pass& s, const float** u, int first, int n, const char* h_name, const char* apply_name) {
+    Rows& R = s.R;
+    const Layer& L = s.L;
+    const int T = s.T, N = s.N;
+    const size_t TN = s.TN;
+    if (s.batch) {
+        for (int c = 0; c < n; ++c) {
+            const int k = first + c;
+            float* const out = R.ctl + (size_t) c * TN;
+            ctrl_batch(R, u[c], R.msg + (size_t) k * TN, L.cD[k], L.cG[k], L.cF[k], out, T);
+            u[c] = out;
+        }
+        return;
+    }
+    ik::CtrlIn a{};
+    for (int c = 0; c < n; ++c) {
+        const int k = first + c;
+        a.u[c] = u[c];
+        a.m[c] = R.msg + (size_t) k * TN;
+        a.D[c] = L.cD[k];
+        a.G[c] = L.cG[k];
+        a.F[c] = L.cF[k];
+        a.out[c] = R.ctl + (size_t) c * TN;
+        u[c] = a.out[c];
+    }
+    a.h = R.ctl_h;
+    a.n = n;
+    a.N = N;
+    a.R = (int) s.g.gate_rank;
+    run(h_name, [&] { ctrl_h(a, T); });
+    run(apply_name, [&] { ctrl_apply(a, T); });
+}
+
+/// The visit's stream and residual blocks, and in a later pass of the loop the messages of the one before
+void Engine::visit_start(Pass& s) {
+    Rows& R = s.R;
+    Visit& V = s.V;
+    const Layer& L = s.L;
+    const Geometry& g = m->g;
+    const int v = s.v, l = V.layer, pass = V.pass, res = (int) g.res_block;
+    const int T = s.T, C = s.C;
+    const size_t TN = s.TN;
+    const bool msgs = s.msgs, marked = s.marked;
     // The checkpoints inside the chunk (Rows::marks): this visit's part of each as the chunk passes its row - a
     // window visit's ring before the chunk's cells go into it (below), the convolutions' states at the visit's end;
     // one within C - 1 rows of the chunk's start takes those from before the chunk, which conv_keep writes over.
     MarkBufs& mb = mark_bufs();
-    const bool marked = batch && !R.marks.empty();
     for (size_t k = 0; marked && k < R.marks.size(); ++k)
         if (R.marks[k].row < C - 1)
             CK(cudaMemcpyAsync(mark_conv(mb, k), V.conv, conv_floats * 4, cudaMemcpyDeviceToDevice, st));
@@ -640,10 +786,9 @@ void Engine::visit(int v, int T, Rows& R, int64_t p0) {
         for (size_t k = 0; k + 1 < sp->taps.size(); ++k)
             if (sp->taps[k] == v) run("d: tap", [&] { spark_tap(R, (int) k, T, R.x); });
     const int use_pass = l >= g.loop_end ? (int) g.n_pass - 1 : pass;
-    const float* blks[ik::kBlk] = {};
     const int nb = (l + res - 1) / res;
-    for (int j = 0; j < nb; ++j) blks[j] = blk_at(R, j, use_pass);
-    float* newblk = L.first ? blk_at(R, l / res, use_pass) : nullptr;
+    for (int j = 0; j < nb; ++j) s.blks[j] = blk_at(R, j, use_pass);
+    s.newblk = L.first ? blk_at(R, l / res, use_pass) : nullptr;
     if (msgs) {
         const float* bank[ik::kBlk] = {};
         int nbank = 0;
@@ -653,43 +798,30 @@ void Engine::visit(int v, int T, Rows& R, int64_t p0) {
         run("a: mix of the messages", [&] { mix_launch(mx_msg); });
         tick_part("inputs: the messages' mix");
     }
+}
 
-    // ---- attention: its inputs (a decode forward without the
-    // loop's gate: the mix and the norm in one launch, below)
+/// Attention's inputs: the mixes over the blocks, the loop's gates, the norms
+void Engine::attention_inputs(Pass& s) {
+    Rows& R = s.R;
+    const Layer& L = s.L;
+    Visit& V = s.V;
+    const Geometry& g = m->g;
+    const int T = s.T, N = s.N;
+    const size_t TN = s.TN, TB = s.TB;
+    const bool batch = s.batch, msgs = s.msgs;
+    const int nb = (V.layer + (int) g.res_block - 1) / (int) g.res_block;
+    // (a decode forward without the loop's gate: the mix and the norm in one launch, below)
     const float* u[3];
     const int n_in = msgs || L.full ? 3 : 1;
     const bool mix_norm = fuse_mix && !batch && !msgs && (L.nq == 0 ? n_in == 1 : L.nq == n_in);
     const ik::MixIn mx =
-        mix_in(blks, nb, R.x, L.nq == 0 ? nullptr : L.attn_query, L.nq, L.nq == 0 ? nullptr : R.mixed, newblk, T);
+        mix_in(s.blks, nb, R.x, L.nq == 0 ? nullptr : L.attn_query, L.nq, L.nq == 0 ? nullptr : R.mixed, s.newblk, T);
     if (L.nq == 0) u[0] = u[1] = u[2] = R.x;
     else
         for (int c = 0; c < 3; ++c) u[c] = R.mixed + (size_t) (L.nq == 3 ? c : 0) * TN;
     if (!mix_norm) run("a: mix", [&] { mix_launch(mx); });
     tick_part("inputs: the mix");
-    if (msgs && batch) {
-        for (int c = 0; c < 3; ++c) {
-            float* out = R.ctl + (size_t) c * TN;
-            ctrl_batch(R, u[c], R.msg + (size_t) c * TN, L.cD[c], L.cG[c], L.cF[c], out, T);
-            u[c] = out;
-        }
-    } else if (msgs) {
-        ik::CtrlIn a{};
-        for (int c = 0; c < 3; ++c) {
-            a.u[c] = u[c];
-            a.m[c] = R.msg + (size_t) c * TN;
-            a.D[c] = L.cD[c];
-            a.G[c] = L.cG[c];
-            a.F[c] = L.cF[c];
-            a.out[c] = R.ctl + (size_t) c * TN;
-            u[c] = a.out[c];
-        }
-        a.h = R.ctl_h;
-        a.n = 3;
-        a.N = N;
-        a.R = (int) g.gate_rank;
-        run("a: gates' h", [&] { ctrl_h(a, T); });
-        run("a: gates applied", [&] { ctrl_apply(a, T); });
-    }
+    if (msgs) loop_gates(s, u, 0, 3, "a: gates' h", "a: gates applied");
     tick_part("inputs: the loop gates");
     bool quantized = false, uniform = true;
     for (const Mat* W : {&L.wq, &L.wgate, &L.wrel, &L.wk, &L.wv}) {
@@ -721,11 +853,29 @@ void Engine::visit(int v, int T, Rows& R, int64_t p0) {
         else run("a: norm", [&] { norm(a, T, batch); });
     }
     tick("attention inputs");
-    nan_visit = v;
+    nan_visit = s.v;
     probe("the visit's input x", R.x, (size_t) T, (size_t) N);
     probe("the attention inputs' norms", R.nrm, (size_t) T * (size_t) n_in, (size_t) N);
-    const int ki = n_in == 3 ? 1 : 0, vi = n_in == 3 ? 2 : 0;
-    const float *fq = R.nrm, *fk = R.nrm + (size_t) ki * TN, *fv = R.nrm + (size_t) vi * TN;
+    s.ki = n_in == 3 ? 1 : 0;
+    s.vi = n_in == 3 ? 2 : 0;
+    s.fq = R.nrm;
+    s.fk = R.nrm + (size_t) s.ki * TN;
+    s.fv = R.nrm + (size_t) s.vi * TN;
+    if (ilp)
+        for (int c = 0; c < 3; ++c) s.il[c] = il_att[c == 0 ? 0 : c == 1 ? s.ki : s.vi];
+}
+
+/// Attention's projections, its sinks and, on a full visit, its convolutions' taps
+void Engine::attention_products(Pass& s) {
+    Rows& R = s.R;
+    const Layer& L = s.L;
+    const Geometry& g = m->g;
+    const float *const fq = s.fq, *const fk = s.fk, *const fv = s.fv;
+    const int ki = s.ki, vi = s.vi;
+    const int T = s.T, N = s.N, H = s.H, HK = s.HK, D_ = s.D_, C = s.C, KV = s.KV, Rr = s.Rr;
+    const size_t TB = s.TB;
+    const bool batch = s.batch;
+    float *const kraw = s.kraw, *const vraw = s.vraw;
     if (batch) {
         std::memset(R.have, 0, sizeof R.have);
         mmb(R, L.wq, 0, fq, R.qraw, T);
@@ -735,7 +885,7 @@ void Engine::visit(int v, int T, Rows& R, int64_t p0) {
         mmb(R, L.wv, vi, fv, vraw, T);
     } else {
         const K::BlockQ8_1 *iq = R.img, *ikk = R.img + (size_t) ki * TB, *iv = R.img + (size_t) vi * TB;
-        const void *lq = ilp ? il_att[0] : nullptr, *lk = ilp ? il_att[ki] : nullptr, *lv = ilp ? il_att[vi] : nullptr;
+        const void *lq = s.il[0], *lk = s.il[1], *lv = s.il[2];
         run("a: the projections", [&] {
             mm_group({{L.wq, iq, fq, lq, R.qraw},
                       {L.wgate, iq, fq, lq, R.graw},
@@ -768,9 +918,18 @@ void Engine::visit(int v, int T, Rows& R, int64_t p0) {
     probe("the distance projection", R.rraw, (size_t) T, (size_t) H * Rr);
     probe("k's projection", kraw, (size_t) T, (size_t) KV);
     probe("v's projection", vraw, (size_t) T, (size_t) KV);
-    // a chunk's window visit scores a range in position order (the win - 1 cells before the chunk out of the ring,
-    // then the chunk's)
-    const bool slide = batch && V.cells.ring;
+}
+
+/// q and the bias of each row; K and V convolved into the visit's cells; the cells the rows attend
+void Engine::attention_cells(Pass& s) {
+    Rows& R = s.R;
+    Visit& V = s.V;
+    const Layer& L = s.L;
+    const Geometry& g = m->g;
+    const int64_t p0 = s.p0;
+    const int v = s.v, T = s.T, N = s.N, H = s.H, HK = s.HK, D_ = s.D_, C = s.C, KV = s.KV, Rr = s.Rr, win = s.win;
+    const bool batch = s.batch, one_row = s.one_row, slide = s.slide;
+    float *const ck = s.ck, *const cv = s.cv, *const kraw = s.kraw, *const vraw = s.vraw;
     if (batch) {   // r clipped in place; the bias by cell of the range the rows score, and -sink
         run("a: q's clip", [&] {
             ik::q_clip_kernel<<<dim3((unsigned) T, (unsigned) H), (unsigned) D_, 0, st>>>(
@@ -797,7 +956,7 @@ void Engine::visit(int v, int T, Rows& R, int64_t p0) {
     }
     // (a decode forward: q and the bias with the cells' store below, one launch where fuse_qkv)
     const ik::QbIn qb{R.qraw,      L.q_scale,  R.rraw,      L.rel_scale,
-                      L.rel_table, L.sink,     fq,          R.pos_d,
+                      L.rel_table, L.sink,     s.fq,        R.pos_d,
                       R.q,         R.bias,     H,           D_,
                       Rr,          L.ext,      N,           L.full ? 1 : 0,
                       g.qk_clip,   g.rel_clip, g.log_alpha, (float) g.log_floor};
@@ -808,7 +967,8 @@ void Engine::visit(int v, int T, Rows& R, int64_t p0) {
             else ik::q_bias_kernel<0><<<dim3((unsigned) T, (unsigned) H), ik::kWide, 0, st>>>(qb);
         });
     // the cells the rows attend: the visit's own, or for a chunk's window visit the range
-    ik::Cells cells = V.cells;
+    ik::Cells& cells = s.cells;
+    cells = V.cells;
     {
         ik::KvIn a{};
         a.raw[0] = kraw;
@@ -884,9 +1044,69 @@ void Engine::visit(int v, int T, Rows& R, int64_t p0) {
     probe("the bias", R.bias, (size_t) T, (size_t) H * (L.ext + (batch ? 0 : 1)));
     probe("k", R.kc, (size_t) T, (size_t) KV);
     probe("v", R.vc, (size_t) T, (size_t) KV);
-    // ---- attention over the cells
+}
+
+/// The scores and sums of a chunk's rows, on the tensor cores: 16 rows of a query head a warp, 4 or 8 warps a block
+/// (tc_warps), over the cells its rows see
+void Engine::attend_chunk(Pass& s) {
+    Rows& R = s.R;
+    const Layer& L = s.L;
+    const int64_t p0 = s.p0;
+    const int v = s.v, T = s.T, H = s.H, HK = s.HK, D_ = s.D_, win = s.win;
+    const bool slide = s.slide;
+    const ik::Cells& cells = s.cells;
+    // cells on cards: the chunk's q and -sink go to them, each scores its cells while this card scores its
+    // own from `lo`, and the partial sums are joined; so are this card's own where it scores a few rows'
+    // cells in segments
+    const bool carded = L.full && lo > 0;
+    if (carded) {
+        if (q_half) {   // (the cards' kernel rounds q to halves itself: they go as halves)
+            const long long n2 = (long long) T * H * D_ / 2;
+            ik::q_halves_kernel<<<(unsigned) ((n2 + (ik::kTB - 1)) / ik::kTB), ik::kTB, 0, st>>>(
+                R.q, reinterpret_cast<__half2*>(R.qh), n2);
+            CK(cudaMemcpyAsync(second() ? pq_h2 : pq_h, R.qh, (size_t) T * H * D_ * 2, cudaMemcpyDeviceToHost, st));
+        } else {
+            CK(cudaMemcpyAsync(second() ? pq_h2 : pq_h, R.q, (size_t) T * H * D_ * 4, cudaMemcpyDeviceToHost, st));
+        }
+        CK(cudaMemcpyAsync(second() ? ps_h2 : ps_h, R.ns, (size_t) T * H * 4, cudaMemcpyDeviceToHost, st));
+        stream_wait();
+        cards_scan_chunk(full_of[(size_t) v], T);
+    }
+    const long long in_use = slide ? (long long) (T + win - 1) : (long long) (p0 + T);
+    const long long from = L.full ? (long long) lo : 0LL;
+    const int n_seg = tc_segments(T, slide ? (long long) win : in_use - from, !L.full);
+    float* const part = carded ? R.tpart : n_seg > 1 ? R.spart : nullptr;
+    float* const seg = n_seg > 1 ? R.spart + (carded ? 0 : (size_t) T * H * (D_ + 2)) : nullptr;
+    ik::TcIn a{cells, R.q,   R.bias,           R.ns,   R.graw, R.pos_d, R.aout, T,  H,
+               HK,    L.ext, L.full ? 0 : win, in_use, part,   0,       from,   seg};
+    tc_launch(a, n_seg, st, main_arch());
+    if (carded) {
+        (void) cudaStreamQuery(st);
+        cards_wait();
+        const size_t one = (size_t) R.cap * H * (D_ + 2);
+        for (size_t ci = 0; ci < cards.size(); ++ci) {   // (a card without cells: sums of nothing)
+            const size_t bytes = (size_t) T * H * (D_ + 2) * 4;
+            if (cards[ci].cells > 0)
+                CK(cudaMemcpyAsync(R.rpart + ci * one, second() ? cards[ci].csum_h2 : cards[ci].csum_h, bytes,
+                                   cudaMemcpyHostToDevice, st));
+            else CK(cudaMemsetAsync(R.rpart + ci * one, 0, bytes, st));
+        }
+    }
+    if (part != nullptr) {
+        ik::TcMergeIn mg{part,  R.rpart,   seg, R.graw, R.aout, H, D_, carded ? (int) cards.size() : 0,
+                         R.cap, n_seg - 1, T};
+        ik::tc_merge_kernel<<<dim3((unsigned) T, (unsigned) H), (unsigned) D_, 0, st>>>(mg);
+    }
+}
+
+/// ... of a decode forward's rows
+void Engine::attend_rows(Pass& s) {
+    Rows& R = s.R;
+    Visit& V = s.V;
+    const Layer& L = s.L;
+    const int v = s.v, T = s.T, H = s.H, HK = s.HK, D_ = s.D_, win = s.win;
     ik::AttnIn at{};
-    at.c = cells;
+    at.c = s.cells;
     at.q = R.q;
     at.bias = R.bias;
     at.pos = R.pos_d;
@@ -896,135 +1116,100 @@ void Engine::visit(int v, int T, Rows& R, int64_t p0) {
     at.HK = HK;
     at.ext = L.ext;
     at.win = L.full ? 0 : win;
-    if (batch) {   // on the tensor cores: 16 rows of a query head a warp, 4 or
-                   // 8 warps a block (tc_warps), over the cells its rows see
-        // cells on cards: the chunk's q and -sink go to them, each scores its cells while this card scores its
-        // own from `lo`, and the partial sums are joined; so are this card's own where it scores a few rows'
-        // cells in segments
-        const bool carded = L.full && lo > 0;
-        if (carded) {
-            if (q_half) {   // (the cards' kernel rounds q to halves itself: they go as halves)
-                const long long n2 = (long long) T * H * D_ / 2;
-                ik::q_halves_kernel<<<(unsigned) ((n2 + (ik::kTB - 1)) / ik::kTB), ik::kTB, 0, st>>>(
-                    R.q, reinterpret_cast<__half2*>(R.qh), n2);
-                CK(cudaMemcpyAsync(second() ? pq_h2 : pq_h, R.qh, (size_t) T * H * D_ * 2, cudaMemcpyDeviceToHost, st));
-            } else {
-                CK(cudaMemcpyAsync(second() ? pq_h2 : pq_h, R.q, (size_t) T * H * D_ * 4, cudaMemcpyDeviceToHost, st));
-            }
-            CK(cudaMemcpyAsync(second() ? ps_h2 : ps_h, R.ns, (size_t) T * H * 4, cudaMemcpyDeviceToHost, st));
-            stream_wait();
-            cards_scan_chunk(full_of[(size_t) v], T);
-        }
-        const long long in_use = slide ? (long long) (T + win - 1) : (long long) (p0 + T);
-        const long long from = L.full ? (long long) lo : 0LL;
-        const int n_seg = tc_segments(T, slide ? (long long) win : in_use - from, !L.full);
-        float* const part = carded ? R.tpart : n_seg > 1 ? R.spart : nullptr;
-        float* const seg = n_seg > 1 ? R.spart + (carded ? 0 : (size_t) T * H * (D_ + 2)) : nullptr;
-        ik::TcIn a{cells, R.q,   R.bias,           R.ns,   R.graw, R.pos_d, R.aout, T,  H,
-                   HK,    L.ext, L.full ? 0 : win, in_use, part,   0,       from,   seg};
-        tc_launch(a, n_seg, st, main_arch());
-        if (carded) {
-            (void) cudaStreamQuery(st);
-            cards_wait();
-            const size_t one = (size_t) R.cap * H * (D_ + 2);
-            for (size_t ci = 0; ci < cards.size(); ++ci) {   // (a card without cells: sums of nothing)
-                const size_t bytes = (size_t) T * H * (D_ + 2) * 4;
-                if (cards[ci].cells > 0)
-                    CK(cudaMemcpyAsync(R.rpart + ci * one, second() ? cards[ci].csum_h2 : cards[ci].csum_h, bytes,
-                                       cudaMemcpyHostToDevice, st));
-                else CK(cudaMemsetAsync(R.rpart + ci * one, 0, bytes, st));
-            }
-        }
-        if (part != nullptr) {
-            ik::TcMergeIn mg{part,  R.rpart,   seg, R.graw, R.aout, H, D_, carded ? (int) cards.size() : 0,
-                             R.cap, n_seg - 1, T};
-            ik::tc_merge_kernel<<<dim3((unsigned) T, (unsigned) H), (unsigned) D_, 0, st>>>(mg);
-        }
-    } else {
-        if (V.cells.ring) {   // three tiles a block, where the ring divides so
-            at.chunk = ring_cap % (3 * kRingSub) == 0 ? 3 * kRingSub : kRingSub;
-            at.n_chunks = (int) (ring_cap / at.chunk);
-        } else {   // the stretches from the step record: the same launch for any number of cells
-            at.dyn = R.dyn_d();
-            at.n_chunks = R.n_part;
-        }
-        // cells on cards: the rows' q and -sink go to them (pinned memory), they score their cells while this card
-        // scores its own, and their sums come back for the join
-        const bool carded = far_mode && L.full;
-        const bool cells_across = cells_peer[at_sat ? 1 : 0];   // the cell cards read and write this card's rows
-        if (carded) {
-            ik::nsink_kernel<<<(unsigned) ((T * H + (ik::kTB - 1)) / ik::kTB), ik::kTB, 0, st>>>(R.bias, R.ns, T * H,
-                                                                                                 L.ext);
-            if (!cells_across) {
-                CK(cudaMemcpyAsync(xq_h, R.q, (size_t) T * H * D_ * 4, cudaMemcpyDeviceToHost, st));
-                CK(cudaMemcpyAsync(xs_h, R.ns, (size_t) T * H * 4, cudaMemcpyDeviceToHost, st));
-            }
-            cell_q = R.q;
-            cell_ns = R.ns;
-            cell_sums = R.rpart;
-            cell_home = cur_dev();
-            seg_end(full_of[(size_t) v], T);
-            if (capturing) {
-                Seg& sg = cur_segs->back();
-                sg.at = at;
-                sg.q = R.q;
-                sg.ns = R.ns;
-                sg.sums = R.rpart;
-                sg.home = cur_dev();
-            }
-        }
-        const size_t per_row = (size_t) H * at.n_chunks * (D_ + 2);   // (a row's partial sums)
-        each_part(T, [&](int p, int first, int rows) {
-            ik::AttnIn s = at;
-            s.q += (size_t) first * H * D_;
-            s.bias += (size_t) first * H * (L.ext + 1);
-            s.pos += first;
-            s.live = R.live_d(p);
-            if (at.dyn != nullptr) s.dyn = R.dyn_d(p);
-            s.part += (size_t) first * per_row;
-            const ik::PlaceRef place = place_of(R, p, v);
-            run(L.full ? "a: attention's sums, full" : "a: attention's sums, window",
-                [&] { scan(s, rows, st, parts.empty() ? nullptr : &place); });
-        });
-        ik::AttnOutIn a{R.part, R.graw,     L.wo.type == GgmlType::BF16 ? R.aout : nullptr, R.aimg, at.dyn, H,
-                        D_,     at.n_chunks};
-        if (carded) {
-            (void) cudaStreamQuery(st);   // (this card's scan runs beside theirs)
-            seg_begin();
-            const size_t one = (size_t) kMaxT * H * (D_ + 2);
-            for (size_t ci = 0; ci < cards.size() && !cells_across; ++ci)
-                CK(cudaMemcpyAsync(R.rpart + ci * one, cards[ci].sum_h, (size_t) T * H * (D_ + 2) * 4,
-                                   cudaMemcpyHostToDevice, st));
-            a.extra = R.rpart;
-            a.n_extra = (int) cards.size();
-            a.T = kMaxT;
-        }
-        const auto output = [&](const ik::AttnOutIn& o, int rows) {
-            run("a: attention's output",
-                [&] { ik::attn_out_kernel<<<dim3((unsigned) rows, (unsigned) H), (unsigned) D_, 0, st>>>(o); });
-        };
-        if (at.dyn == nullptr) output(a, T);
-        else   // (the stretches in use: the session's)
-            each_part(T, [&](int p, int first, int rows) {
-                ik::AttnOutIn o = a;
-                const size_t q = (size_t) first * H * D_;
-                o.part += (size_t) first * per_row;
-                o.gate += q;
-                if (o.out != nullptr) o.out += q;
-                o.q += q / 32;
-                o.dyn = R.dyn_d(p);
-                output(o, rows);
-            });
+    if (V.cells.ring) {   // three tiles a block, where the ring divides so
+        at.chunk = ring_cap % (3 * kRingSub) == 0 ? 3 * kRingSub : kRingSub;
+        at.n_chunks = (int) (ring_cap / at.chunk);
+    } else {   // the stretches from the step record: the same launch for any number of cells
+        at.dyn = R.dyn_d();
+        at.n_chunks = R.n_part;
     }
+    // cells on cards: the rows' q and -sink go to them (pinned memory), they score their cells while this card
+    // scores its own, and their sums come back for the join
+    const bool carded = far_mode && L.full;
+    const bool cells_across = cells_peer[at_sat ? 1 : 0];   // the cell cards read and write this card's rows
+    if (carded) {
+        ik::nsink_kernel<<<(unsigned) ((T * H + (ik::kTB - 1)) / ik::kTB), ik::kTB, 0, st>>>(R.bias, R.ns, T * H,
+                                                                                             L.ext);
+        if (!cells_across) {
+            CK(cudaMemcpyAsync(xq_h, R.q, (size_t) T * H * D_ * 4, cudaMemcpyDeviceToHost, st));
+            CK(cudaMemcpyAsync(xs_h, R.ns, (size_t) T * H * 4, cudaMemcpyDeviceToHost, st));
+        }
+        cell_q = R.q;
+        cell_ns = R.ns;
+        cell_sums = R.rpart;
+        cell_home = cur_dev();
+        seg_end(full_of[(size_t) v], T);
+        if (capturing) {
+            Seg& sg = cur_segs->back();
+            sg.at = at;
+            sg.q = R.q;
+            sg.ns = R.ns;
+            sg.sums = R.rpart;
+            sg.home = cur_dev();
+        }
+    }
+    const size_t per_row = (size_t) H * at.n_chunks * (D_ + 2);   // (a row's partial sums)
+    each_part(T, [&](int p, int first, int rows) {
+        ik::AttnIn own = at;
+        own.q += (size_t) first * H * D_;
+        own.bias += (size_t) first * H * (L.ext + 1);
+        own.pos += first;
+        own.live = R.live_d(p);
+        if (at.dyn != nullptr) own.dyn = R.dyn_d(p);
+        own.part += (size_t) first * per_row;
+        const ik::PlaceRef place = place_of(R, p, v);
+        run(L.full ? "a: attention's sums, full" : "a: attention's sums, window",
+            [&] { scan(own, rows, st, parts.empty() ? nullptr : &place); });
+    });
+    ik::AttnOutIn a{R.part, R.graw, L.wo.type == GgmlType::BF16 ? R.aout : nullptr, R.aimg, at.dyn, H, D_, at.n_chunks};
+    if (carded) {
+        (void) cudaStreamQuery(st);   // (this card's scan runs beside theirs)
+        seg_begin();
+        const size_t one = (size_t) kMaxT * H * (D_ + 2);
+        for (size_t ci = 0; ci < cards.size() && !cells_across; ++ci)
+            CK(cudaMemcpyAsync(R.rpart + ci * one, cards[ci].sum_h, (size_t) T * H * (D_ + 2) * 4,
+                               cudaMemcpyHostToDevice, st));
+        a.extra = R.rpart;
+        a.n_extra = (int) cards.size();
+        a.T = kMaxT;
+    }
+    const auto output = [&](const ik::AttnOutIn& o, int rows) {
+        run("a: attention's output",
+            [&] { ik::attn_out_kernel<<<dim3((unsigned) rows, (unsigned) H), (unsigned) D_, 0, st>>>(o); });
+    };
+    if (at.dyn == nullptr) output(a, T);
+    else   // (the stretches in use: the session's)
+        each_part(T, [&](int p, int first, int rows) {
+            ik::AttnOutIn o = a;
+            const size_t q = (size_t) first * H * D_;
+            o.part += (size_t) first * per_row;
+            o.gate += q;
+            if (o.out != nullptr) o.out += q;
+            o.q += q / 32;
+            o.dyn = R.dyn_d(p);
+            output(o, rows);
+        });
+}
+
+/// The attention's output into the stream; a window chunk's cells into the ring
+void Engine::attention_output(Pass& s) {
+    Rows& R = s.R;
+    Visit& V = s.V;
+    const Layer& L = s.L;
+    const int64_t p0 = s.p0;
+    const int v = s.v, T = s.T, N = s.N, H = s.H, D_ = s.D_, C = s.C, top_k = s.top_k, win = s.win;
+    const bool batch = s.batch, one_row = s.one_row, slide = s.slide, marked = s.marked;
+    float *const oraw = s.oraw, *const ca = s.ca;
+    MarkBufs& mb = mark_bufs();
     for (size_t k = 0; slide && marked && k < R.marks.size(); ++k) {   // (the ring as it stands at each mark's row)
-        const int s = mark_ring(mb);
+        const int slot = mark_ring(mb);
         const size_t side = (size_t) ring_cap * cell_bytes;
-        uint8_t* const kp = mb.ring + (size_t) s * 2 * side;
+        uint8_t* const kp = mb.ring + (size_t) slot * 2 * side;
         ik::ring_at_kernel<<<dim3((unsigned) ring_cap, 2), ik::kTB, 0, st>>>(
             V.cells, R.wk, R.wv, kp, kp + side, (long long) p0, (long long) (p0 + R.marks[k].row), win,
             (int) cell_bytes);
-        mark_out(mb, R.marks[k].host, (size_t) V.ring_at * 2 * side, kp, 2 * side, mb.ev_ring[s]);
-        mb.ring_used[s] = true;
+        mark_out(mb, R.marks[k].host, (size_t) V.ring_at * 2 * side, kp, 2 * side, mb.ev_ring[slot]);
+        mb.ring_used[slot] = true;
     }
     if (slide)
         ik::range_to_ring_kernel<<<dim3((unsigned) std::min<int64_t>(T, ring_cap), 2), ik::kTB, 0, st>>>(
@@ -1033,61 +1218,39 @@ void Engine::visit(int v, int T, Rows& R, int64_t p0) {
     if (batch || L.wo.type == GgmlType::BF16) probe("the attention's output", R.aout, (size_t) T, (size_t) H * D_);
     if (batch) mmb(R, L.wo, 3, R.aout, oraw, T);
     else run("a: the output's product", [&] { mm(L.wo, R.aimg, R.aout, oraw, T); });
-    const dim3 gN((unsigned) ((N + ik::kTB - 1) / ik::kTB), (unsigned) T);
-    // a sublayer's output into the stream, over the rows before (`state`: the selected session's in V.conv)
-    const auto convolve = [&](const char* what, const float* raw, const float* state, const float* taps, int fresh) {
-        each_part(T, [&](int p, int first, int rows) {
-            const size_t row = (size_t) first * N;
-            const dim3 grid(gN.x, (unsigned) rows);
-            run(what, [&] {
-                if (parts.empty()) ik::post_conv_kernel<<<grid, ik::kTB, 0, st>>>(raw, state, taps, R.x, N, C, fresh);
-                else
-                    ik::post_conv_shared_kernel<<<grid, ik::kTB, 0, st>>>(
-                        raw + row, place_of(R, p, v), (int) (state - V.conv), taps, R.x + row, N, C, fresh);
-            });
-        });
-    };
     if (one_row) {   // (a sublayer's end is one launch)
         run("a: convolved into the stream", [&] {
-            ik::post_one_kernel<<<gN.x, ik::kTB, 0, st>>>(nullptr, nullptr, oraw, ca, L.a_conv, R.x, N, C, top_k,
-                                                          L.first ? 1 : 0);
+            ik::post_one_kernel<<<s.grid(1).x, ik::kTB, 0, st>>>(nullptr, nullptr, oraw, ca, L.a_conv, R.x, N, C, top_k,
+                                                                 L.first ? 1 : 0);
         });
     } else {
-        convolve("a: convolved into the stream", oraw, ca, L.a_conv, L.first ? 1 : 0);
+        convolve(s, "a: convolved into the stream", oraw, ca, L.a_conv, L.first ? 1 : 0);
         if (batch) run("a: output's state kept", [&] { conv_keep(ca, oraw, N, T); });
     }
     tick("attention output");
     probe("the output projection", oraw, (size_t) T, (size_t) N);
     probe("x after the attention", R.x, (size_t) T, (size_t) N);
     xrow("ffn_inp", v, R.x, T);
+}
 
-    // ---- the MoE
+/// The MoE's input, its experts' rows and their sums into the stream
+void Engine::visit_moe(Pass& s) {
+    Rows& R = s.R;
+    const Layer& L = s.L;
+    const Geometry& g = m->g;
+    const int v = s.v, T = s.T, N = s.N, E = s.E, C = s.C, top_k = s.top_k;
+    const size_t TN = s.TN;
+    const bool batch = s.batch, msgs = s.msgs, one_row = s.one_row;
+    float *const fraw = s.fraw, *const cf = s.cf;
+    const int l = s.V.layer, res = (int) g.res_block;
     const int nb2 = l / res + 1;
-    if (L.first) blks[nb2 - 1] = newblk;
+    if (L.first) s.blks[nb2 - 1] = s.newblk;
     const bool mix_norm_f = fuse_mix && !batch && !msgs;   // (the mix and the norm in one launch, below)
-    const ik::MixIn mxf = mix_in(blks, nb2, R.x, L.ffn_query, 1, R.mixed, nullptr, T);
+    const ik::MixIn mxf = mix_in(s.blks, nb2, R.x, L.ffn_query, 1, R.mixed, nullptr, T);
     if (!mix_norm_f) run("f: mix", [&] { mix_launch(mxf); });
     tick_part("MoE: the mix");
     const float* fu = R.mixed;
-    if (msgs && batch) {
-        ctrl_batch(R, R.mixed, R.msg + (size_t) 3 * TN, L.cD[3], L.cG[3], L.cF[3], R.ctl, T);
-        fu = R.ctl;
-    } else if (msgs) {
-        ik::CtrlIn a{};
-        a.u[0] = R.mixed;
-        a.m[0] = R.msg + (size_t) 3 * TN;
-        a.D[0] = L.cD[3];
-        a.G[0] = L.cG[3];
-        a.F[0] = L.cF[3];
-        a.out[0] = R.ctl;
-        a.h = R.ctl_h;
-        a.n = 1;
-        a.N = N;
-        a.R = (int) g.gate_rank;
-        run("f: gate's h", [&] { ctrl_h(a, T); });
-        run("f: gate applied", [&] { ctrl_apply(a, T); });
-        fu = R.ctl;
-    }
+    if (msgs) loop_gates(s, &fu, 3, 1, "f: gate's h", "f: gate applied");
     {
         ik::NormIn a{};
         a.x[0] = fu;
@@ -1117,7 +1280,7 @@ void Engine::visit(int v, int T, Rows& R, int64_t p0) {
         probe("the experts' gate/up rows", R.gu, (size_t) n_ent, (size_t) 2 * g.n_ff);
         probe("the experts' hidden rows", R.h, (size_t) n_ent, (size_t) g.n_ff);
         probe("the experts' rows", R.rows, (size_t) n_ent, (size_t) N);
-        ik::expert_sum_kernel<<<gN, ik::kTB, 0, st>>>(R.rows, R.w, fraw, N, top_k, L.d_scale, R.ids);
+        ik::expert_sum_kernel<<<s.grid(T), ik::kTB, 0, st>>>(R.rows, R.w, fraw, N, top_k, L.d_scale, R.ids);
     } else {
         run("f: router's products", [&] {
             ik::route_dot_kernel<<<dim3((unsigned) E, (unsigned) T), ik::kTB, 0, st>>>(L.router, R.nrm, R.probs, E, N);
@@ -1158,18 +1321,28 @@ void Engine::visit(int v, int T, Rows& R, int64_t p0) {
         }
         tick("experts");
         if (!one_row)
-            run("f: experts' rows summed",
-                [&] { ik::expert_sum_kernel<<<gN, ik::kTB, 0, st>>>(R.rows, R.w, fraw, N, top_k, nullptr, nullptr); });
+            run("f: experts' rows summed", [&] {
+                ik::expert_sum_kernel<<<s.grid(T), ik::kTB, 0, st>>>(R.rows, R.w, fraw, N, top_k, nullptr, nullptr);
+            });
     }
     if (one_row) {
         run("f: summed, convolved into the stream", [&] {
-            ik::post_one_kernel<<<gN.x, ik::kTB, 0, st>>>(R.rows, R.w, fraw, cf, L.f_conv, R.x, N, C, top_k, 0);
+            ik::post_one_kernel<<<s.grid(1).x, ik::kTB, 0, st>>>(R.rows, R.w, fraw, cf, L.f_conv, R.x, N, C, top_k, 0);
         });
     } else {
-        convolve("f: convolved into the stream", fraw, cf, L.f_conv, 0);
+        convolve(s, "f: convolved into the stream", fraw, cf, L.f_conv, 0);
         if (batch) run("f: output's state kept", [&] { conv_keep(cf, fraw, N, T); });
     }
-    for (size_t k = 0; marked && k < R.marks.size(); ++k) {   // (the convolutions' states at each mark's row)
+}
+
+/// The convolutions' states at each checkpoint inside the chunk
+void Engine::keep_marks(Pass& s) {
+    Rows& R = s.R;
+    const Geometry& g = m->g;
+    const int v = s.v, N = s.N, C = s.C, KV = s.KV;
+    float *const kraw = s.kraw, *const vraw = s.vraw, *const oraw = s.oraw, *const fraw = s.fraw;
+    MarkBufs& mb = mark_bufs();
+    for (size_t k = 0; s.marked && k < R.marks.size(); ++k) {
         float* const cp = mark_conv(mb, k);
         const int per = (int) g.conv_channels();
         ik::conv_at_kernel<<<(unsigned) ((per + (ik::kTB - 1)) / ik::kTB), ik::kTB, 0, st>>>(cp, kraw, vraw, oraw, fraw,
@@ -1177,9 +1350,22 @@ void Engine::visit(int v, int T, Rows& R, int64_t p0) {
         mark_out(mb, R.marks[k].host, ring_bytes + (size_t) v * conv_floats * 4, cp, conv_floats * 4, mb.ev_conv[k]);
         mb.conv_used[k] = true;
     }
+}
+
+void Engine::visit(int v, int T, Rows& R, int64_t p0) {
+    Pass s(*this, v, T, R, p0);
+    visit_start(s);
+    attention_inputs(s);
+    attention_products(s);
+    attention_cells(s);
+    if (s.batch) attend_chunk(s);
+    else attend_rows(s);
+    attention_output(s);
+    visit_moe(s);
+    keep_marks(s);
     tick("MoE output");
-    probe("the MoE's output", fraw, (size_t) T, (size_t) N);
-    probe("x after the MoE", R.x, (size_t) T, (size_t) N);
+    probe("the MoE's output", s.fraw, (size_t) T, (size_t) s.N);
+    probe("x after the MoE", R.x, (size_t) T, (size_t) s.N);
     xrow("l_out", v, R.x, T);
 }
 
