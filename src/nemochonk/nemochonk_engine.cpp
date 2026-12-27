@@ -380,7 +380,7 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, const std::vector<
         ram.start(ram_opt, m->stages.dev, streams, (int) g.n_latent, (int) g.top_k, kMaxT);
     }
     // the context: --max-context's, else what each card's free VRAM above its reserve and its rows' buffers holds
-    // (the verify windows' inputs, the MTP block's or the prompt lookup's; the drafts' buffers)
+    // (the sessions' states, the verify windows' inputs, the MTP block's or the prompt lookup's; the drafts' buffers)
     // (the slack counts with the reserve: --max-context's may take it)
     std::vector<uint64_t> keep((size_t) S, 0), above = reserve;
     each_card([&](int s) {
@@ -395,6 +395,8 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, const std::vector<
     for (size_t li = 0; li < m->layers.size(); ++li) {
         const int s = m->stages.of((int64_t) li);
         if (m->layers[li].attn) continue;
+        keep[(size_t) s] += layer_state_bytes(g) * (uint64_t) n_sessions();
+        if (expert_split() && s + 1 < S) keep[(size_t) s] += layer_state_bytes(g) * (uint64_t) S;   // (Home::kept)
         if (pass_blocks(s)) keep[(size_t) s] += (uint64_t) (S + 1) * gdp_window_bytes(g);
         else if (li >= slots) keep[(size_t) s] += gdp_window_bytes(g);
     }
