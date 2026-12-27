@@ -18,6 +18,8 @@ namespace {
 // Qwen's form: a call's start (its tag, then the function's), a thinking block's end before the answer
 const std::string kQwenCallOpen = std::string(kCallStart) + "\n" + std::string(kFuncStart);
 const std::string kQwenThinkClose = std::string(kThinkEnd) + "\n\n";
+const std::string kQwenParamClose = "\n" + std::string(kParamEnd) + "\n";
+const std::string kQwenCallClose = std::string(kFuncEnd) + "\n" + std::string(kCallEnd);
 // Qwen's effort levels, lowest first (effort_kwargs')
 const char* const kQwenEfforts[] = {"low", "medium", "high", "xhigh"};
 // Qwen's vision tags: a picture's start and its pad, a video group's pad, their end; a video group as its processor
@@ -151,8 +153,8 @@ std::optional<std::string> TagTranslator::tag(std::string_view s) {
     if (s == t_.key_open) return close_name() + std::string(kParamStart);
     if (s == t_.key_close) return std::string(">\n");
     if (s == t_.val_open) return std::string();
-    if (s == t_.val_close) return std::string("\n</parameter>\n");
-    if (s == t_.call_close) return close_name() + "</function>\n</tool_call>";
+    if (s == t_.val_close) return kQwenParamClose;
+    if (s == t_.call_close) return close_name() + kQwenCallClose;
     return std::nullopt;
 }
 
@@ -200,7 +202,7 @@ std::string qwen_to_hy4(std::string_view s, const Hy4Tags& t) {
     return out;
 }
 
-json hy4_kwargs(const json& kwargs, bool takes_low) {
+json hy4_kwargs(const json& kwargs, bool takes_low, bool takes_max) {
     json out = kwargs.is_object() ? kwargs : json::object();
     out.erase("enable_thinking");
     if (thinking_off(kwargs)) {
@@ -211,7 +213,8 @@ json hy4_kwargs(const json& kwargs, bool takes_low) {
     if (e.is_string()) {
         const std::string v = e.get<std::string>();
         // (Qwen's levels: Hy4 has low, high and max, some conversions of its template high alone)
-        if (v == "medium" || v == "xhigh" || (v == "low" && !takes_low)) out["reasoning_effort"] = "high";
+        if (v == "xhigh") out["reasoning_effort"] = takes_max ? "max" : "high";
+        else if (v == "medium" || (v == "low" && !takes_low)) out["reasoning_effort"] = "high";
     }
     return out;
 }
@@ -302,8 +305,6 @@ constexpr std::string_view kG4Tags[] = {g4::kChannelOpen, g4::kChannelClose, g4:
                                         g4::kTurnClose,   g4::kResponseOpen, g4::kResponseClose};
 // a call's opening up to its name: "<|tool_call>call:"
 const std::string kG4CallHead = std::string(g4::kCallOpen) + std::string(g4::kCallName);
-const std::string kQwenParamClose = "\n</parameter>\n";
-const std::string kQwenCallClose = std::string(kFuncEnd) + "\n" + std::string(kCallEnd);
 
 bool is_space(char c) { return c == ' ' || c == '\n' || c == '\t' || c == '\r'; }
 
@@ -999,8 +1000,12 @@ ChatForm ChatForm::of_template(std::string_view source) {
     if (std::optional<Hy4Tags> hy4_tags = Hy4Tags::from_template(source)) {
         f.kind_ = Kind::kHy4;
         f.hy4_ = std::move(*hy4_tags);
-        f.hy4_low_ = probe_generation_prompt(source, {{"reasoning_effort", "low"}}).has_value() ||
-                     !probe_generation_prompt(source, {{"reasoning_effort", "high"}});   // (neither: as it is)
+        const auto takes = [&](const char* level) {
+            return probe_generation_prompt(source, {{"reasoning_effort", level}}).has_value();
+        };
+        const bool as_it_is = !takes("high");   // (its levels cannot be told)
+        f.hy4_low_ = as_it_is || takes("low");
+        f.hy4_max_ = as_it_is || takes("max");
     } else if (std::optional<BlockTags> block_tags = BlockTags::from_template(source)) {
         f.kind_ = Kind::kBlocks;
         f.blocks_ = std::move(*block_tags);
@@ -1056,7 +1061,7 @@ std::vector<std::string_view> ChatForm::stop_texts() const {
 
 json ChatForm::kwargs(const json& kwargs) const {
     switch (kind_) {
-        case Kind::kHy4: return hy4_kwargs(kwargs, hy4_low_);
+        case Kind::kHy4: return hy4_kwargs(kwargs, hy4_low_, hy4_max_);
         case Kind::kBlocks: return block_kwargs(kwargs);
         case Kind::kGemma4: return gemma4_kwargs(kwargs);
         case Kind::kMistral: return mistral_kwargs(kwargs);

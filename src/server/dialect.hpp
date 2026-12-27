@@ -49,7 +49,7 @@ private:
 std::string qwen_to_hy4(std::string_view s, const Hy4Tags& t);
 /// a request's template kwargs (Qwen's: enable_thinking false, reasoning_effort low / medium / high / xhigh) as Hy4's
 /// reasoning_effort: no_think, low where the template takes it (`takes_low`), else high
-json hy4_kwargs(const json& kwargs, bool takes_low);
+json hy4_kwargs(const json& kwargs, bool takes_low, bool takes_max);
 
 /// Inkling 2's chat form.  A reply is blocks between special tokens: <|message_model|>[NAME] then
 /// <|content_thinking|>, <|content_text|> or <|content_invoke_tool_json|>, the block's text, <|end_message|>; a
@@ -282,6 +282,7 @@ private:
     bool compact_ = false;               ///< Qwen's form in its compact flavor
     std::vector<std::string> refused_;   ///< Qwen's effort levels the template refuses (Qwen4's: medium)
     bool hy4_low_ = true;                ///< a Hy4 template's effort levels include low
+    bool hy4_max_ = true;                ///< ... and max
 };
 
 /// a prompt's media tokens: ChatForm::MediaTags' tags as their ids (-1: the form has none), a pad's text as plain

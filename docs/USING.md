@@ -106,10 +106,10 @@ request:
 
 Without a setting the model uses its own default, high. A level the model's template lacks is the nearest one above it
 that it has (Qwen4-35B-A3B's levels are low, high and xhigh: medium is its high; Qwen3.8-Flash-Next reads high and xhigh
-alike). The levels are instructions the model was trained with, not a token limit; `"reasoning_budget_tokens": N` in a
-request caps the thinking, the server then ending it with a short wrap-up. By default the thinking also leaves the
-answer room within `max_tokens`. The server-wide defaults and switches (`--reasoning-effort`,
-`--reasoning-budget-tokens`, `--answer-room`, `--effort-position`, `--anthropic-thinking`):
+alike); on Hy4-flash and Mistral 5 Nano xhigh is their max. The levels are instructions the model was trained with, not a
+token limit; `"reasoning_budget_tokens": N` in a request caps the thinking, the server then ending it with a short
+wrap-up. By default the thinking also leaves the answer room within `max_tokens`. The server-wide defaults and switches
+(`--reasoning-effort`, `--reasoning-budget-tokens`, `--answer-room`, `--effort-position`, `--anthropic-thinking`):
 [PARAMETERS.md](PARAMETERS.md#request-defaults).
 
 ## Sampling

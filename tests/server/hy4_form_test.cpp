@@ -1,6 +1,7 @@
 // tests/server/hy4_form_test.cpp - Hy4's chat form: its tags by the template's own suffix (publishers name the same
 // special tokens differently), a reply with a thought and calls through ChatForm::Pieces into the output parser, the
-// server's Qwen-form text in Hy4's tags, a picture's pads, and the effort levels of templates with and without low.
+// server's Qwen-form text in Hy4's tags, a picture's pads, and the effort levels of templates with and without low and
+// max.
 // (CPU only.)
 #include "check.hpp"
 #include "dialect.hpp"
@@ -104,8 +105,9 @@ int main() {
     };
     CHECK(effort(every, "low") == "low");
     CHECK(effort(high, "low") == "high");   // (the template raises on low)
+    CHECK(effort(every, "xhigh") == "max" && effort(high, "xhigh") == "high");
     for (const ChatForm* f : {&every, &high}) {
-        CHECK(effort(*f, "medium") == "high" && effort(*f, "high") == "high" && effort(*f, "xhigh") == "high");
+        CHECK(effort(*f, "medium") == "high" && effort(*f, "high") == "high");
         CHECK(f->kwargs({{"enable_thinking", false}}) == json({{"reasoning_effort", "no_think"}}));
         CHECK(f->kwargs(json::object()) == json::object());
     }
