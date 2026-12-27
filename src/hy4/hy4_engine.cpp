@@ -1218,11 +1218,15 @@ void Engine::maybe_lend(int64_t produced) {
     if (lend_after > 0 && !base_lent && produced >= lend_after && prompt) prompt->base_give();
 }
 
+size_t LentRange::bytes() const {
+    size_t total = 0;
+    for (const auto& [pp, z] : plan) total += z;
+    return total;
+}
+
 int64_t LentRange::chunks() const {
     const uint64_t G = lamina::core::vmm_granularity();
-    uint64_t total = 0;
-    for (const auto& [pp, z] : plan) total += z;
-    return (int64_t) ((total + G - 1) / G);
+    return (int64_t) ((bytes() + G - 1) / G);
 }
 
 bool LentRange::make() {
@@ -1313,17 +1317,13 @@ bool Prompt::init(int rows, const std::vector<int>& tier_devs, int pass_rows) {
     attention_smem();
     base = take();
     rows_now = cap;
-    if (pass > cap && E.elastic) {
-        lent_vm = std::make_unique<lamina::core::VmmRange>();
-        if (!lent_vm->reserve(lent_total())) lent_vm.reset();
-    }
-    if (pass > cap && !lent_vm) pass = cap;   // no VMM: no passes
+    if (pass > cap && !(E.elastic && plan_lent())) pass = cap;   // no VMM: no passes
     char lend_note[192] = "";
     if (pass > cap)
         std::snprintf(lend_note, sizeof lend_note,
                       " (a part of two or more: of up to %d, the experts' pass over them "
                       "all, %.2f GiB of the main GPU's slots lent to it)",
-                      pass, (double) lent_total() / (double) (1ull << 30));
+                      pass, (double) lent_range.bytes() / (double) (1ull << 30));
     std::fprintf(stderr, "lamina: prompts in chunks of up to %d rows%s; the experts no GPU holds on GPU %d%s\n", cap,
                  lend_note, devs[(size_t) streamer].dev,
                  devs.size() > 1 ? (" (" + std::to_string((int) best) + " GB/s from pinned memory)").c_str() : "");
@@ -1698,67 +1698,39 @@ void Prompt::use(const Bufs& b, int rows) {
     rows_now = rows;
 }
 
-std::vector<size_t> Prompt::lent_sizes() const {
+bool Prompt::plan_lent() {
     const auto& g = m->g;
     const size_t Rp = (size_t) pass, N = (size_t) g.n_embd, hc = (size_t) g.hc, Ld = (size_t) g.n_latent,
                  K = (size_t) g.top_k, n_mod = g.eng_layers.size();
-    return {Rp * hc * N * 4,
-            Rp * N * 4,
-            Rp * N * 4,
-            Rp * hc * 4,
-            Rp * 4,
-            Rp * K * 4,
-            Rp * Ld * 4,
-            Rp * Ld * 4,
-            Rp * Ld * 4,
-            n_mod * EngramReads::module_bytes(g, m->table.row_bytes, pass),
-            MMQ::q8_bytes((int64_t) Rp, (int64_t) Ld),
-            MMQ::q8_bytes((int64_t) Rp, (int64_t) Ld),
-            Rp * K * 4,
-            Rp * 4,
-            Rp * 4};
-}
-
-size_t Prompt::lent_total() const {
-    size_t t = 0;
-    for (const size_t z : lent_sizes()) t += (z + 511) / 512 * 512;
-    return t;
+    lent_range.add(lent.X, Rp * hc * N);
+    lent_range.add(lent.y, Rp * N);
+    lent_range.add(lent.sy, Rp * N);
+    lent_range.add(lent.post, Rp * hc);
+    lent_range.add(lent.evalid, Rp);
+    lent_range.add(lent.wts, Rp * K);
+    lent_range.add(lent.rin, Rp * Ld);
+    lent_range.add(lent.tmp, Rp * Ld);
+    lent_range.add(lent.acc, Rp * Ld);
+    lent_range.add(lent.eraw, n_mod * EngramReads::module_bytes(g, m->table.row_bytes, pass));
+    lent_range.add(lent.mq, MMQ::q8_bytes((int64_t) Rp, (int64_t) Ld));
+    lent_range.add(lent.tq, MMQ::q8_bytes((int64_t) Rp, (int64_t) Ld));
+    lent_range.add(lent.ids, Rp * K);
+    lent_range.add(lent.tok_d, Rp);
+    lent_range.add(lent.pos_d, Rp);
+    return lent_range.make();
 }
 
 bool Prompt::pass_begin() {
-    if (pass <= cap || !lent_vm) return false;
+    if (pass <= cap || !lent_range.vm) return false;
     if (lent_live) return true;
     const auto t0 = Clock::now();
-    const int64_t n = lent_vm->chunks();
-    if (!E.lend_chunks(0, n)) return false;
-    auto take = [&] { return E.spare.take(); };
-    if (!lent_vm->map_range(0, n, take)) {
-        E.spare.unmap_from(*lent_vm, 0, n);
+    lamina::core::VmmRange& vm = *lent_range.vm;
+    if (!E.lend_chunks(0, vm.chunks())) return false;
+    if (!vm.map_range(0, vm.chunks(), [&] { return E.spare.take(); })) {
+        E.spare.unmap_from(vm, 0, vm.chunks());
         E.slots_back(0);
         return false;
     }
-    const std::vector<size_t> z = lent_sizes();
-    size_t at = 0;
-    auto carve = [&](size_t i) {
-        uint8_t* q = lent_vm->base() + at;
-        at += (z[i] + 511) / 512 * 512;
-        return q;
-    };
-    lent.X = (float*) carve(0);
-    lent.y = (float*) carve(1);
-    lent.sy = (float*) carve(2);
-    lent.post = (float*) carve(3);
-    lent.evalid = (float*) carve(4);
-    lent.wts = (float*) carve(5);
-    lent.rin = (float*) carve(6);
-    lent.tmp = (float*) carve(7);
-    lent.acc = (float*) carve(8);
-    lent.eraw = carve(9);
-    lent.mq = carve(10);
-    lent.tq = carve(11);
-    lent.ids = (int32_t*) carve(12);
-    lent.tok_d = (int32_t*) carve(13);
-    lent.pos_d = (int32_t*) carve(14);
     use(lent, pass);
     lent_live = true;
     lend_ms = ms_since(t0);
@@ -1770,14 +1742,14 @@ void Prompt::pass_end() {
     CK(cudaStreamSynchronize(st));
     use(base, cap);
     const auto t0 = Clock::now();
-    E.spare.unmap_from(*lent_vm, 0, lent_vm->chunks());
+    E.spare.unmap_from(*lent_range.vm, 0, lent_range.vm->chunks());
     lent_live = false;
     E.slots_back(0);
     const int q = E.queue_restore(0);
     std::fprintf(stderr,
                  "lamina: the prompt's pass buffers %.2f GiB lent by the main GPU's slots (%.0f ms, back %.0f "
                  "ms, %d residents queued back)\n",
-                 (double) lent_total() / (double) (1ull << 30), lend_ms, ms_since(t0), q);
+                 (double) lent_range.bytes() / (double) (1ull << 30), lend_ms, ms_since(t0), q);
 }
 
 void Prompt::dense(const Mat& w, const uint8_t* x, int T, float* out, int64_t rows, size_t row0, int64_t ld) {

@@ -864,7 +864,8 @@ struct LentRange {
     }
     /// The addresses reserved and every planned pointer set to its place there
     bool make();
-    /// The chunks the plan takes
+    /// The bytes the plan takes, and the chunks that hold them
+    size_t bytes() const;
     int64_t chunks() const;
 };
 
@@ -1054,17 +1055,16 @@ struct Prompt {
     /// The prompt attention's shared memory: its kernels' limit raised
     void attention_smem();
     int main_dev = 0;
-    std::unique_ptr<lamina::core::VmmRange> lent_vm;   // the lent set's addresses (mapped while a part runs in passes)
+    LentRange lent_range;   // the lent set (mapped while a part runs in passes)
     double lend_ms = 0;
 
     Bufs take() const;
     void use(const Bufs& b, int rows);
-    /// The lent set's buffers' bytes, in Bufs' order (each rounded to 512 in the allocation)
-    std::vector<size_t> lent_sizes() const;
-    size_t lent_total() const;
+    /// The lent set's places in its range; false: no addresses for them
+    bool plan_lent();
     /// The chunks pass_begin takes for a part of n tokens
     int64_t pass_chunks(int64_t n) const {
-        return lent_vm && !lent_live && n >= 2 * (int64_t) cap ? lent_vm->chunks() : 0;
+        return lent_range.vm && !lent_live && n >= 2 * (int64_t) cap ? lent_range.vm->chunks() : 0;
     }
     /// The pass's buffers for a part, mapped from the chunks the main GPU's last slots give up (Engine::lend_chunks)
     /// and its free VRAM; false: no VMM or too few slots (the part runs in --prefill's chunks)
