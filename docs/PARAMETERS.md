@@ -392,7 +392,7 @@ harness-hub's pi adapter); pi on the Qwen3.8-27B made prompts 6% and generation 
 | --- | --- | --- |
 | `--prefill-min N` | 24 | A prompt part shorter than N tokens goes through the generation's kernels, where the prompt path's fixed cost (~0.3 s) would be the larger. |
 | `--prefill-pass N` | 16,384 | Process long-prompt chunks of up to N rows with the main GPU and tiers in parallel. Uses about 1.56 GiB of borrowed expert-cache VRAM at the default and improved long prompts 16-23%; 0 disables it. |
-| `--prefill-lend N` | 0: off | After N generated tokens, lend prompt buffers to expert slots until the next prompt addition. Useful for long answers after the last long prompt. |
+| `--prefill-lend N` | 0: off | After N generated tokens, lend prompt buffers to expert slots until the next prompt addition. Useful for long answers after the last long prompt. If the context has grown into those slots by then, that addition is read more slowly, through the generation's kernels. |
 | `--tier-doorbell` | off | Queue tier work behind host-signaled doorbells. Kept for measurements; it was no faster and used more power. |
 
 ### Inkling 2 Mini
