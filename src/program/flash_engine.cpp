@@ -49,6 +49,7 @@
 #include "lamina/kernels/verify_kernels.hpp"
 #include "lamina/platform/cpu_arch.hpp"
 #include "lamina/platform/direct_file.hpp"
+#include "lamina/platform/env.hpp"
 #include "lamina/platform/memory.hpp"
 #include "lamina/platform/units.hpp"
 #include "lamina/prefill/experts.hpp"
@@ -260,9 +261,8 @@ int FlashEngine::select_gpus() {
                                             : "the tiers are at most " + std::to_string(lamina::core::kMaxGpuTiers);
             std::fprintf(stderr, "lamina: %s %s left out: %s\n", tier_flag, rv.tier_names[i].c_str(), why.c_str());
             if (card_of(i).has_vram_only()) {   // the experts it would hold have no other home
-                std::fprintf(stderr, "lamina: --gpu %s: its vram-only experts need that GPU\n",
-                             lamina::program::gpu_card_text(card_of(i)).c_str());
-                return 2;
+                return refused("--gpu " + lamina::program::gpu_card_text(card_of(i)) +
+                               ": its vram-only experts need that GPU");
             }
             continue;
         }
@@ -289,8 +289,7 @@ int FlashEngine::select_gpus() {
     if (rv.pcie_mode.empty()) rv.pcie_mode = rv.uma ? "direct" : "kernel";
     if (rv.uma) rv.prefill_borrow = false;
     if (!set_stack_limit(rv.main_gpu)) {   // the second GPU's before its tier sizes itself
-        std::fprintf(stderr, "lamina: cannot set the CUDA stack limit\n");
-        return 2;
+        return refused("cannot set the CUDA stack limit");
     }
     // the GPU tiers' contexts, each made on a thread of its own beside the loads: a first CUDA call took ~2 s here (the
     // head split's or the tier's, whichever came first), there asked whether this build's kernels run on each.  Joined
@@ -302,177 +301,151 @@ int FlashEngine::select_gpus() {
     return 0;
 }
 
-// the model: its file checked, the pack, the experts' layout, the embedding, the weights, the control vector
-int FlashEngine::read_model() {
-    if (o.native_preset.empty()) {
-        std::fprintf(stderr, "lamina: --native MODEL.gguf is required\n");
-        return 2;
+/// The model's shards and its PLE table's file
+int FlashEngine::find_files() {
+    if (o.native_preset.empty()) return refused("--native MODEL.gguf is required");
+    try {
+        // (a PLE table's file named: the model's own table shard may be missing, llama.cpp's --ple)
+        native_shards = lamina::gguf_split_paths(o.native_preset, !rv.ple_gguf.empty());
+    } catch (const std::exception& e) {
+        return refused(std::string("--native: ") + e.what());
     }
-    {
-        try {
-            // (a PLE table's file named: the model's own table shard may be missing, llama.cpp's --ple)
-            native_shards = lamina::gguf_split_paths(o.native_preset, !rv.ple_gguf.empty());
-        } catch (const std::exception& e) {
-            std::fprintf(stderr, "lamina: --native: %s\n", e.what());
-            return 2;
-        }
-        if (rv.ple_gguf.empty()) rv.ple_gguf = lamina::kernels::ple_table_shard(native_shards);
-        if (rv.ple_gguf.empty()) {
-            std::fprintf(stderr, "lamina: no shard of the --native model holds per_layer_token_embd; "
-                                 "name the file with --ple-gguf\n");
-            return 2;
-        }
-        if (lamina::platform::kDirectReadsDropCache && o.ple_io == "direct" && native_shards.size() == 1 &&
-            rv.ple_gguf == native_shards[0])
-            rv.no_file_cache = true;
-    }
-    // positions, cells and pooled-block indices are cast to int32 on the device path.
-    if (o.max_context > 2147483647LL - 8) {
-        std::fprintf(stderr, "lamina: --max-context must be below 2^31\n");
-        return 2;
-    }
-    if (o.max_new <= 0 || o.max_context <= 0 || o.max_new > o.max_context ||
-        o.tokens.size() > (size_t) (o.max_context - o.max_new)) {
-        std::fprintf(stderr, "lamina: positive --max-new and --max-context must fit the prompt and generation\n");
-        return 2;
-    }
-    if (rv.expert_cache < -1 || o.pool_workers < 0) {
-        std::fprintf(stderr, "lamina: invalid --expert-cache or --pool-workers\n");
-        return 2;
-    }
+    if (rv.ple_gguf.empty()) rv.ple_gguf = lamina::kernels::ple_table_shard(native_shards);
+    if (rv.ple_gguf.empty())
+        return refused("no shard of the --native model holds per_layer_token_embd; name the file with --ple-gguf");
+    if (lamina::platform::kDirectReadsDropCache && o.ple_io == "direct" && native_shards.size() == 1 &&
+        rv.ple_gguf == native_shards[0])
+        rv.no_file_cache = true;
+    return 0;
+}
 
-    // what the file must hold for this path, before anything is allocated or read (lamina check says the same of
-    // it): its pack, its experts' and dense matrices' formats, its tables and the tensors the windows read.  The pack
-    // the check builds is the run's (core::PackImage: the index and the expert table, dense.bin's bytes made as the
-    // loader reads them; nothing on disk).
-    {
-        const Clock::time_point t0 = Clock::now();
-        lamina::core::FileCheckOptions fo;
-        fo.ple_gguf = rv.ple_gguf;
-        fo.hc_q8 = o.hc_q8;
-        fo.expert_exact = o.expert_math == "exact";
-        fo.mtp = rv.file_mtp(o);
-        if (const std::string e = lamina::core::flash_file_problem(native_shards, fo, &pack_image); !e.empty()) {
-            std::fprintf(stderr, "lamina: %s\n", e.c_str());
-            return 1;
-        }
-        // the dequantized ones are rounded to the engine's form
-        // (UD-Q4_K_XL's Q8_0 projections; GSQ-RCO files have none)
-        size_t converted = 0, dequantized = 0;
-        for (const lamina::core::PackImage::Piece& p : pack_image.pieces()) {
-            converted += p.conv != lamina::core::PackImage::Conv::Copy;
-            dequantized += p.dequantized();
-        }
-        std::fprintf(stderr,
-                     "lamina: the file checked and %s in %.0f ms: %zu float tensors (dense.bin %.0f MiB; %zu converted "
-                     "to the engine's form, %zu of them dequantized), %zu served from the GGUF\n",
-                     pack_image.where().c_str(), std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
-                     pack_image.pieces().size(), (double) pack_image.dense_bytes() / kMiB, converted, dequantized,
-                     pack_image.served());
+/// The options' own limits, before anything is read
+int FlashEngine::check_limits() {
+    // positions, cells and pooled-block indices are cast to int32 on the device path.
+    if (o.max_context > INT32_MAX - 8) return refused("--max-context must be below 2^31");
+    if (o.max_new <= 0 || o.max_context <= 0 || o.max_new > o.max_context ||
+        o.tokens.size() > (size_t) (o.max_context - o.max_new))
+        return refused("positive --max-new and --max-context must fit the prompt and generation");
+    if (rv.expert_cache < -1 || o.pool_workers < 0) return refused("invalid --expert-cache or --pool-workers");
+    if (o.spec < 2 || (rv.prefill_chunk <= 0 && o.tokens.size() > 1))
+        return refused("the engine needs --spec T (T >= 2) and --prefill CHUNK");
+    return 0;
+}
+
+/// What the file must hold for this path, before anything is allocated or read (lamina check says the same of it): its
+/// pack, its experts' and dense matrices' formats, its tables and the tensors the windows read.  The pack the check
+/// builds is the run's (core::PackImage: the index and the expert table, dense.bin's bytes made as the loader reads
+/// them; nothing on disk)
+int FlashEngine::check_file() {
+    const Clock::time_point t0 = Clock::now();
+    lamina::core::FileCheckOptions fo;
+    fo.ple_gguf = rv.ple_gguf;
+    fo.hc_q8 = o.hc_q8;
+    fo.expert_exact = o.expert_math == "exact";
+    fo.mtp = rv.file_mtp(o);
+    if (const std::string e = lamina::core::flash_file_problem(native_shards, fo, &pack_image); !e.empty())
+        return failed(e);
+    // the dequantized ones are rounded to the engine's form
+    // (UD-Q4_K_XL's Q8_0 projections; GSQ-RCO files have none)
+    size_t converted = 0, dequantized = 0;
+    for (const lamina::core::PackImage::Piece& p : pack_image.pieces()) {
+        converted += p.conv != lamina::core::PackImage::Conv::Copy;
+        dequantized += p.dequantized();
     }
-    {   // the model's tokens: an answer's end (unless --eos-ids names others), the chat grammar's, the PLE hash's end
-        const lamina::GgufFile meta(native_shards[0]);
-        if (rv.eos_ids.empty()) rv.eos_ids = meta.end_ids();
-        rv.chat = meta.chat_tokens();
-        // and its geometry: every size below is the file's (flash_file_problem has checked it against the kernels'),
-        // and its PLE hash's constants
-        std::string e = lamina::read_geometry(meta, g);
-        if (e.empty()) e = lamina::kernels::ple_consts_read(meta, ple_consts);
-        if (const lamina::MetaValue* v = meta.get("qwen4exp.context_length"); v != nullptr && v->is_int() && v->u > 0)
-            trained_ctx = (int64_t) v->u;
-        if (!e.empty()) {
-            std::fprintf(stderr, "lamina: %s\n", e.c_str());
-            return 1;
-        }
+    std::fprintf(stderr,
+                 "lamina: the file checked and %s in %.0f ms: %zu float tensors (dense.bin %.0f MiB; %zu converted "
+                 "to the engine's form, %zu of them dequantized), %zu served from the GGUF\n",
+                 pack_image.where().c_str(), std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
+                 pack_image.pieces().size(), (double) pack_image.dense_bytes() / kMiB, converted, dequantized,
+                 pack_image.served());
+    return 0;
+}
+
+/// The model's tokens - an answer's end (unless --eos-ids names others), the chat grammar's, the PLE hash's end - its
+/// geometry (every size below is the file's: flash_file_problem has checked it against the kernels') and its PLE hash's
+/// constants
+int FlashEngine::read_meta() {
+    const lamina::GgufFile meta(native_shards[0]);
+    if (rv.eos_ids.empty()) rv.eos_ids = meta.end_ids();
+    rv.chat = meta.chat_tokens();
+    std::string e = lamina::read_geometry(meta, g);
+    if (e.empty()) e = lamina::kernels::ple_consts_read(meta, ple_consts);
+    if (const lamina::MetaValue* v = meta.get("qwen4exp.context_length"); v != nullptr && v->is_int() && v->u > 0)
+        trained_ctx = (int64_t) v->u;
+    if (!e.empty()) return failed(e);
+    return 0;
+}
+
+/// The drafter named: not there, another model's or of a kind no path runs, said before the weights load;
+/// Qwen4-35B-A3B's DFlash2 block drafter in the draft layer's place
+int FlashEngine::check_drafter() {
+    if (rv.mtp.empty()) return 0;
+    const int shape = lamina::core::compiled_shape(g);   // (one of them: flash_file_problem refuses another)
+    const bool flash_next = shape == lamina::core::kShapeFlashNext;
+    using K = lamina::DrafterKind;
+    if (const std::string e = lamina::drafter_mismatch(
+            o.mtp_flag, rv.mtp, flash_next ? std::vector<K>{K::DraftLayer} : std::vector<K>{K::DraftLayer, K::DFlash2},
+            lamina::core::kShapeTitles[shape],
+            flash_next
+                ? (std::string("its draft layer, ") + kDraftLayerFile + ", or its MTP head, an mtp-*.gguf").c_str()
+                : "its MTP block, in the model's file or an mtp-*.gguf of its own, or a DFlash2 block "
+                  "drafter");
+        !e.empty())
+        return failed(e);
+    if (lamina::drafter_kind(rv.mtp) == K::DFlash2) rv.dflash = std::exchange(rv.mtp, std::string());
+    return 0;
+}
+
+/// --serve without a --max-context serves the model's trained context (Qwen4-35B-A3B's 1,048,576; Flash-Next's
+/// 262,144, as the option's default) as far as the QSA selection takes cells; KvGrow fits it to the main GPU, and
+/// make_session keeps the default where the K/V cannot grow
+int FlashEngine::fit_context() {
+    const int64_t cells = lamina::kernels::qsa_select_max_cells(lamina::kernels::qsa_shapes(g));
+    if (o.max_context_fit && trained_ctx > rv.max_context)
+        rv.max_context = std::max(rv.max_context, std::min(trained_ctx, cells));
+    if (rv.max_context > cells) {
+        std::fprintf(stderr, "lamina: --max-context %lld is past the QSA selection's %lld cells on this GPU\n",
+                     (long long) rv.max_context, (long long) cells);
+        return 2;
     }
-    // the drafter named: not there, another model's or of a kind no path runs, said before the weights load;
-    // Qwen4-35B-A3B's DFlash2 block drafter in the draft layer's place
-    if (!rv.mtp.empty()) {
-        const int shape = lamina::core::compiled_shape(g);   // (one of them: flash_file_problem refuses another)
-        const bool flash_next = shape == lamina::core::kShapeFlashNext;
-        using K = lamina::DrafterKind;
-        if (const std::string e = lamina::drafter_mismatch(
-                o.mtp_flag, rv.mtp,
-                flash_next ? std::vector<K>{K::DraftLayer} : std::vector<K>{K::DraftLayer, K::DFlash2},
-                lamina::core::kShapeTitles[shape],
-                flash_next
-                    ? (std::string("its draft layer, ") + kDraftLayerFile + ", or its MTP head, an mtp-*.gguf").c_str()
-                    : "its MTP block, in the model's file or an mtp-*.gguf of its own, or a DFlash2 block "
-                      "drafter");
-            !e.empty()) {
-            std::fprintf(stderr, "lamina: %s\n", e.c_str());
-            return 1;
-        }
-        if (lamina::drafter_kind(rv.mtp) == K::DFlash2) rv.dflash = std::exchange(rv.mtp, std::string());
-    }
-    // --serve without a --max-context serves the model's trained context (Qwen4-35B-A3B's 1,048,576; Flash-Next's
-    // 262,144, as the option's default) as far as the QSA selection takes cells; KvGrow fits it to the main GPU, and
-    // make_session keeps the default where the K/V cannot grow
-    {
-        const int64_t cells = lamina::kernels::qsa_select_max_cells(lamina::kernels::qsa_shapes(g));
-        if (o.max_context_fit && trained_ctx > rv.max_context)
-            rv.max_context = std::max(rv.max_context, std::min(trained_ctx, cells));
-        if (rv.max_context > cells) {
-            std::fprintf(stderr, "lamina: --max-context %lld is past the QSA selection's %lld cells on this GPU\n",
-                         (long long) rv.max_context, (long long) cells);
-            return 2;
-        }
-    }
-    const std::string pack_name = pack_image.where();
-    // Where the experts live.  The pack keeps every quantized tensor in its GGUF form (the dense
-    // projections, head and embedding come from the model file), and its experts run in verify windows only (--spec).
-    {
-        if (pack_image.hadamard().any())
-            std::fprintf(stderr, "lamina: Hadamard-folded experts, their inputs rotated per %d values\n",
-                         pack_image.hadamard().block);
-        if (!lamina::kernels::cpu::expert_layout_of(pack_image.experts(), g.n_layers, pack_image.hadamard(), xlay,
-                                                    err)) {
-            std::fprintf(stderr, "lamina: %s\n", err.c_str());
-            return 1;
-        }
-        // the run's expert math, each layer's: the GPU's kernels and the CPU pool's SwiGLU read it there (each
-        // layer's formats have the kernels it asks for: flash_file_problem)
-        for (lamina::kernels::cpu::NativeFmt& f : xlay.fmt) f.exact = o.expert_math == "exact";
-    }
+    return 0;
+}
+
+/// The experts' layout and the run's math, the token embedding in mapped host memory.  The pack keeps every quantized
+/// tensor in its GGUF form (the dense projections, head and embedding come from the model file)
+int FlashEngine::lay_out_experts() {
+    if (pack_image.hadamard().any())
+        std::fprintf(stderr, "lamina: Hadamard-folded experts, their inputs rotated per %d values\n",
+                     pack_image.hadamard().block);
+    if (!lamina::kernels::cpu::expert_layout_of(pack_image.experts(), g.n_layers, pack_image.hadamard(), xlay, err))
+        return failed(err);
+    // the run's expert math, each layer's: the GPU's kernels and the CPU pool's SwiGLU read it there (each
+    // layer's formats have the kernels it asks for: flash_file_problem)
+    for (lamina::kernels::cpu::NativeFmt& f : xlay.fmt) f.exact = o.expert_math == "exact";
 #if LAMINA_X86
     if (!lamina::kernels::cpu::cpu_avx512_ok())
         std::fprintf(stderr, "lamina: this CPU has no AVX-512: the expert kernels run on AVX2\n");
 #endif
-    {
-        if (o.spec < 2 || (rv.prefill_chunk <= 0 && o.tokens.size() > 1)) {
-            std::fprintf(stderr, "lamina: the engine needs --spec T (T >= 2) and --prefill CHUNK\n");
-            return 2;
-        }
-        if (!native_embed.load(native_shards, g.n_embd, g.n_vocab, kLoadThreads, rv.no_file_cache, err)) {
-            std::fprintf(stderr, "lamina: %s\n", err.c_str());
-            return 1;
-        }
-        std::fprintf(stderr,
-                     "lamina: %s: the experts' largest blob %.2f MB, token embedding type %d in mapped "
-                     "host memory (%.0f MiB)\n",
-                     pack_name.c_str(), (double) xlay.max_blob / 1e6, native_embed.type(),
-                     (double) native_embed.bytes() / kMiB);
-    }
+    if (!native_embed.load(native_shards, g.n_embd, g.n_vocab, kLoadThreads, rv.no_file_cache, err)) return failed(err);
+    std::fprintf(stderr,
+                 "lamina: %s: the experts' largest blob %.2f MB, token embedding type %d in mapped "
+                 "host memory (%.0f MiB)\n",
+                 pack_image.where().c_str(), (double) xlay.max_blob / 1e6, native_embed.type(),
+                 (double) native_embed.bytes() / kMiB);
+    return 0;
+}
+
+/// The dense weights on the main GPU
+int FlashEngine::load_weights() {
     // the tensors served in their GGUF form are not loaded from the pack
     std::set<std::string> skip;
-    {
-        if (!lamina::core::NativeDense::served_names(native_shards, true, skip, err)) {
-            std::fprintf(stderr, "lamina: %s\n", err.c_str());
-            return 1;
-        }
-        skip.insert("output.weight");
-        if (o.hc_q8 && !lamina::core::HcQ8::names(native_shards, skip, err)) {   // their 8-bit planes instead
-            std::fprintf(stderr, "lamina: %s\n", err.c_str());
-            return 1;
-        }
-        skip.insert("token_embd.weight");
-    }
+    if (!lamina::core::NativeDense::served_names(native_shards, true, skip, err)) return failed(err);
+    skip.insert("output.weight");
+    if (o.hc_q8 && !lamina::core::HcQ8::names(native_shards, skip, err)) return failed(err);   // their 8-bit planes
+    skip.insert("token_embd.weight");
     uint64_t pool_bytes = 0;
     const std::set<std::string>* skipped = skip.empty() ? nullptr : &skip;
-    if (!lamina::core::WeightTable::pool_bytes(pack_image, pool_bytes, err, skipped)) {
-        std::fprintf(stderr, "lamina: %s\n", err.c_str());
-        return 1;
-    }
+    if (!lamina::core::WeightTable::pool_bytes(pack_image, pool_bytes, err, skipped)) return failed(err);
     // The engine may run in the server's process (lamina), which starts it again after an unload: what it holds outside
     // its objects (device buffers, the main stream, the image position tables, the elastic K/V's ranges) has an owner
     // (device_owners.hpp) declared before the objects that use it, which gives it back at every return.
@@ -480,39 +453,37 @@ int FlashEngine::read_model() {
         std::fprintf(stderr, "lamina: cudaMalloc(%llu) for the weight arena failed\n", (unsigned long long) pool_bytes);
         return 1;
     }
-    if (!wt.load(pack_image, arena.get(), pool_bytes, err, skipped)) {
-        std::fprintf(stderr, "lamina: %s\n", err.c_str());
-        return 1;
-    }
+    if (!wt.load(pack_image, arena.get(), pool_bytes, err, skipped)) return failed(err);
     std::fprintf(stderr,
                  "lamina: %llu MiB of weights loaded from %s (%zu canonical tensors skipped: "
                  "served natively)\n",
-                 (unsigned long long) (pool_bytes >> 20), pack_name.c_str(), skip.size());
-    {
-        if (!native_dense.load(native_shards, wt, err, true)) {
-            std::fprintf(stderr, "lamina: native dense projections: %s\n", err.c_str());
-            return 1;
-        }
-        std::fprintf(stderr, "lamina: %zu native projection matrices, %.2f MiB of weights\n",
-                     native_dense.tensor_count(), (double) native_dense.weight_bytes() / kMiB);
-    }
+                 (unsigned long long) (pool_bytes >> 20), pack_image.where().c_str(), skip.size());
+    if (!native_dense.load(native_shards, wt, err, true)) return failed("native dense projections: " + err);
+    std::fprintf(stderr, "lamina: %zu native projection matrices, %.2f MiB of weights\n", native_dense.tensor_count(),
+                 (double) native_dense.weight_bytes() / kMiB);
     if (o.hc_q8) {
-        if (!hc_q8.load(native_shards, wt, err)) {
-            std::fprintf(stderr, "lamina: %s\n", err.c_str());
-            return 1;
-        }
+        if (!hc_q8.load(native_shards, wt, err)) return failed(err);
         std::fprintf(stderr,
                      "lamina: %zu hyper-connection matrices in 8 bits (%zu as the GGUF stores them), "
                      "%.2f MiB\n",
                      hc_q8.matrices(), hc_q8.stored_q8_0(), (double) hc_q8.bytes() / kMiB);
     }
+    return 0;
+}
 
+// the model: its file checked, the pack, the experts' layout, the embedding, the weights, the control vector
+int FlashEngine::read_model() {
+    if (const int rc = find_files(); rc != 0) return rc;
+    if (const int rc = check_limits(); rc != 0) return rc;
+    if (const int rc = check_file(); rc != 0) return rc;
+    if (const int rc = read_meta(); rc != 0) return rc;
+    if (const int rc = check_drafter(); rc != 0) return rc;
+    if (const int rc = fit_context(); rc != 0) return rc;
+    if (const int rc = lay_out_experts(); rc != 0) return rc;
+    if (const int rc = load_weights(); rc != 0) return rc;
     // a control vector: layer weights the verify windows and the prompt path apply (and a prompt split copies)
     if (!o.cvec.files.empty()) {
-        if (!cvec.load(o.cvec, g, wt, err)) {
-            std::fprintf(stderr, "lamina: %s\n", err.c_str());
-            return 2;
-        }
+        if (!cvec.load(o.cvec, g, wt, err)) return refused(err);
         lamina::core::print_control_vector(o.cvec, cvec.tables());
     }
 
@@ -524,10 +495,7 @@ int FlashEngine::read_model() {
         mrope_host.resize((size_t) cells * 3);
         for (int64_t c = 0; c < cells; ++c)
             mrope_host[(size_t) c * 3] = mrope_host[(size_t) c * 3 + 1] = mrope_host[(size_t) c * 3 + 2] = (int32_t) c;
-        if (!mrope.add(rv.main_gpu, mrope_host)) {
-            std::fprintf(stderr, "lamina: cannot allocate the image position table\n");
-            return 1;
-        }
+        if (!mrope.add(rv.main_gpu, mrope_host)) return failed("cannot allocate the image position table");
     }
     if (rv.max_context < (int64_t) o.tokens.size() + o.max_new) {
         std::fprintf(stderr, "lamina: --max-context %lld cannot hold %zu prompt + %lld new tokens\n",
@@ -565,11 +533,8 @@ int FlashEngine::make_session() {
         if (o.rope_scaling == "none") rope_cfg.type = RST::None;
         else if (o.rope_scaling == "linear") rope_cfg.type = RST::Linear;
         else if (o.rope_scaling == "yarn") rope_cfg.type = RST::YaRN;
-        else if (!o.rope_scaling.empty()) {
-            std::fprintf(stderr, "lamina: --rope-scaling must be none, linear or yarn (got '%s')\n",
-                         o.rope_scaling.c_str());
-            return 2;
-        }
+        else if (!o.rope_scaling.empty())
+            return refused("--rope-scaling must be none, linear or yarn (got '" + o.rope_scaling + "')");
         for (const double v : {o.rope_scale, o.rope_freq_base, o.rope_freq_scale, o.yarn_orig_ctx, o.yarn_ext_factor,
                                o.yarn_attn_factor, o.yarn_beta_fast, o.yarn_beta_slow})
             if (!std::isfinite(v)) {
@@ -580,15 +545,11 @@ int FlashEngine::make_session() {
             std::fprintf(stderr, "lamina: --rope-scale %g must be >= 1 (it extends the context)\n", o.rope_scale);
             return 2;
         }
-        if (o.rope_freq_base != 0 && o.rope_freq_base <= 1.0) {
-            std::fprintf(stderr, "lamina: --rope-freq-base must be a base above 1 (0: the file's)\n");
-            return 2;
-        }
+        if (o.rope_freq_base != 0 && o.rope_freq_base <= 1.0)
+            return refused("--rope-freq-base must be a base above 1 (0: the file's)");
         if (o.rope_freq_scale < 0 || o.yarn_orig_ctx < 0 || o.yarn_ext_factor < -1.0 || o.yarn_attn_factor <= 0 ||
-            o.yarn_beta_fast <= 0 || o.yarn_beta_slow <= 0) {
-            std::fprintf(stderr, "lamina: invalid rope scaling knob (see usage)\n");
-            return 2;
-        }
+            o.yarn_beta_fast <= 0 || o.yarn_beta_slow <= 0)
+            return refused("invalid rope scaling knob (see usage)");
         if (o.rope_scale > 0) rope_cfg.factor = o.rope_scale;
         rope_cfg.freq_base = o.rope_freq_base > 0 ? o.rope_freq_base : g.rope_base;
         rope_cfg.orig_ctx = o.yarn_orig_ctx > 0 ? o.yarn_orig_ctx : (double) trained_ctx;
@@ -631,29 +592,18 @@ int FlashEngine::make_session() {
             std::fprintf(stderr, "lamina: --batch %d: one session, since the K/V does not grow here (--kv-grow)\n",
                          pc.sessions);
     }
-    if (!sbuf.alloc(lamina::core::session_bytes(g, rv.max_context))) {
-        std::fprintf(stderr, "lamina: session state allocation failed\n");
-        return 1;
-    }
+    if (!sbuf.alloc(lamina::core::session_bytes(g, rv.max_context))) return failed("session state allocation failed");
     kv_pools.emplace();
     ss_free.emplace(SessionFree{ss});
     // the engine's own non-blocking stream: on WDDM the legacy default stream costs ~8x a launch
-    if (!main_stream.create(cudaStreamNonBlocking)) {
-        std::fprintf(stderr, "lamina: cannot create the main stream\n");
-        return 1;
-    }
+    if (!main_stream.create(cudaStreamNonBlocking)) return failed("cannot create the main stream");
     main_cs = (void*) main_stream.get();
-    if (lamina::core::session_init(g, rv.max_context, g.n_expert_used, sbuf.get(), ss) == 0) {
-        std::fprintf(stderr, "lamina: session_init failed\n");
-        return 1;
-    }
+    if (lamina::core::session_init(g, rv.max_context, g.n_expert_used, sbuf.get(), ss) == 0)
+        return failed("session_init failed");
     // a run starts from a zeroed state: a native pack's prompt goes through the batched path and verify
     // windows, which zero nothing, and the cudaMalloc'd state holds whatever the allocator last held
     lamina::core::session_zero(ss, g, main_cs);
-    if (cudaStreamSynchronize(main_stream.get()) != cudaSuccess) {
-        std::fprintf(stderr, "lamina: zeroing the session state failed\n");
-        return 1;
-    }
+    if (cudaStreamSynchronize(main_stream.get()) != cudaSuccess) return failed("zeroing the session state failed");
     return 0;
 }
 
@@ -666,10 +616,7 @@ int FlashEngine::open_ple() {
         pio.mode = o.ple_io == "mmap"  ? lamina::kernels::PleIo::Mmap
                    : o.ple_io == "ram" ? lamina::kernels::PleIo::Ram
                                        : lamina::kernels::PleIo::Direct;
-        if (!ple_table.open(rv.ple_gguf, err, pio)) {
-            std::fprintf(stderr, "lamina: %s\n", err.c_str());
-            return 1;
-        }
+        if (!ple_table.open(rv.ple_gguf, err, pio)) return failed(err);
         // a token's 16 rows make one n_embd-wide vector, and every head's rows are in the table
         if ((int64_t) ple_table.head_dim() * lamina::kernels::PLE_N_HEADS != g.n_embd) {
             std::fprintf(stderr, "lamina: the PLE table's rows are %d values; this model's are %lld (n_embd / %d)\n",
@@ -691,22 +638,15 @@ int FlashEngine::open_ple() {
         const lamina::core::WeightRef* wnq = wt.find(pl + "ple_norm_query.weight");
         const lamina::core::WeightRef* wnc = wt.find(pl + "ple_norm_conv.weight");
         const lamina::core::WeightRef* wc = wt.find(pl + "ple_conv1d.weight");
-        if (!wk || !wv || !wnk || !wnq || !wnc || !wc) {
-            std::fprintf(stderr,
-                         "lamina: the pack has no %sple_* tensors, so the PLE cannot be wired - and running without "
-                         "it is a DIFFERENT MODEL\n",
-                         pl.c_str());
-            return 1;
-        }
+        if (!wk || !wv || !wnk || !wnq || !wnc || !wc)
+            return failed("the model has no " + pl + "ple_* tensors, which its per-layer embedding needs");
         if (wk->kind != lamina::core::WeightKind::Native) {
             // the IQ model files' BF16 key (the pack's extra.bin, raw BF16)
             ss.ple.w.key_bf16 = (const uint16_t*) wk->data;
         } else {
             // Q2_0 in the Q2_0 file, Q8_0 in UD-Q4_K_XL
-            if (!wk->native_data || !lamina::kernels::native_mmvq_supported(wk->native_type)) {
-                std::fprintf(stderr, "lamina: native PLE key is absent or incompatible\n");
-                return 1;
-            }
+            if (!wk->native_data || !lamina::kernels::native_mmvq_supported(wk->native_type))
+                return failed("native PLE key is absent or incompatible");
             ss.ple.w.key_native_data = wk->native_data;
             ss.ple.w.key_native_type = wk->native_type;
         }
@@ -718,10 +658,7 @@ int FlashEngine::open_ple() {
         ss.ple.consts = ple_consts;
         ss.ple.table = &ple_table;
         ss.ple.hist = ss.ple_hist;
-        if (!ss.ple.ready()) {
-            std::fprintf(stderr, "lamina: the PLE run is not ready after construction\n");
-            return 1;
-        }
+        if (!ss.ple.ready()) return failed("the PLE run is not ready after construction");
         std::fprintf(stderr, "lamina: PLE on, table %llu rows of %s\n", (unsigned long long) ple_table.rows(),
                      rv.ple_gguf.c_str());
     }
@@ -781,10 +718,7 @@ int FlashEngine::place_experts() {
                   : o.disable_hit ? "vram-only: --disable-hit computes every expert on the CPU, which has no copy "
                                     "of them"
                                   : "";
-        if (!why.empty()) {
-            std::fprintf(stderr, "lamina: %s\n", why.c_str());
-            return 2;
-        }
+        if (!why.empty()) return refused(why);
     }
     arena_src.set_layout(xlay);
     // The RAM the model takes against this PC's, before the arena takes it: the experts in it and, with --ple-io ram,
@@ -837,10 +771,7 @@ int FlashEngine::make_sessions() {
         draft.regions.push_back({dflash.ring(), dflash.ring_bytes()});
         dflash.make_sessions(n);
     }
-    if (!bank.init(g, ss, std::move(trunk), std::move(draft), n, main_cs, err)) {
-        std::fprintf(stderr, "lamina: --batch: %s\n", err.c_str());
-        return 1;
-    }
+    if (!bank.init(g, ss, std::move(trunk), std::move(draft), n, main_cs, err)) return failed("--batch: " + err);
     if (n > 1)
         std::fprintf(stderr, "lamina: %d sessions, up to %lld cells of context each (%.2f GiB of states)\n", n,
                      (long long) rv.max_context, (double) bank.vram_bytes() / kGiB);
@@ -852,10 +783,7 @@ int FlashEngine::load_drafter() {
     // read_model), else the model file's own MTP block (Qwen4-35B-A3B's; not with --no-mtp)
     const bool flash_next = lamina::core::compiled_shape(g) == lamina::core::kShapeFlashNext;
     if (!rv.dflash.empty()) {
-        if (!dflash.load(rv.dflash, g, o.spec, o.max_window(), err)) {
-            std::fprintf(stderr, "lamina: %s\n", err.c_str());
-            return 1;
-        }
+        if (!dflash.load(rv.dflash, g, o.spec, o.max_window(), err)) return failed(err);
         dflash.set_prompt(o.tokens.data(), 0, (int64_t) o.tokens.size());
         return 0;
     }
@@ -864,10 +792,7 @@ int FlashEngine::load_drafter() {
         std::fprintf(stderr, "lamina: the model file's MTP block (blk.%lld) drafts\n", (long long) g.n_layers);
     }
     if (!rv.mtp.empty()) {
-        if (!mtp.load(rv.mtp, g, ss, o.max_window(), err, o.mtp_window)) {
-            std::fprintf(stderr, "lamina: %s\n", err.c_str());
-            return 1;
-        }
+        if (!mtp.load(rv.mtp, g, ss, o.max_window(), err, o.mtp_window)) return failed(err);
         mtp.set_prompt(o.tokens.data(), 0, (int64_t) o.tokens.size());
     } else if (o.serve && !flash_next) {
         std::fprintf(stderr, "lamina: WARNING: no drafter (--no-mtp): every verify window holds one token, or prompt "
@@ -899,20 +824,16 @@ int FlashEngine::probe_tiers() {
             }
             std::fprintf(stderr, "lamina: GPU %d, %s, left out: %s\n", d, gpus[(size_t) d].name.c_str(),
                          tier_unusable[i].c_str());
-            if (rv.tier_cards[i].has_vram_only()) {
-                std::fprintf(stderr, "lamina: --gpu %s: its vram-only experts need that GPU\n",
-                             lamina::program::gpu_card_text(rv.tier_cards[i]).c_str());
-                return 2;
-            }
+            if (rv.tier_cards[i].has_vram_only())
+                return refused("--gpu " + lamina::program::gpu_card_text(rv.tier_cards[i]) +
+                               ": its vram-only experts need that GPU");
         }
         rv.tier_gpus = usable;
         rv.tier_cards = usable_cards;
         rv.second_gpu = usable.empty() ? -1 : usable[0];
     }
-    if (o.second_gpu_pin_gib > 0 && rv.tier_cards.empty()) {
-        std::fprintf(stderr, "lamina: --second-gpu-pin-gib needs a GPU tier, and none is left\n");
-        return 2;
-    }
+    if (o.second_gpu_pin_gib > 0 && rv.tier_cards.empty())
+        return refused("--second-gpu-pin-gib needs a GPU tier, and none is left");
     // Every GPU's link measured, and whether the desktop uses each, while no load reads the RAM: "auto" puts the
     // fastest first (host-to-device rate x multiprocessors) and keeps the first kMaxGpuTiers; a reserve or a prefetch
     // budget not given comes from them.
@@ -1025,17 +946,11 @@ int FlashEngine::make_host() {
     host_pin.emplace(placement->host());
     std::fprintf(stderr, "lamina: session is up; locating the head\n");
     const lamina::core::WeightRef* wo = wt.find("output.weight");
-    if (wo == nullptr) {
-        std::fprintf(stderr, "lamina: output.weight is missing\n");
-        return 1;
-    }
+    if (wo == nullptr) return failed("output.weight is missing");
     n_vocab = wo->ne1;
     {
         const std::vector<std::string>& head_shards = native_shards;
-        if (!native_head.load(head_shards, g.n_embd, n_vocab, err)) {
-            std::fprintf(stderr, "lamina: %s\n", err.c_str());
-            return 1;
-        }
+        if (!native_head.load(head_shards, g.n_embd, n_vocab, err)) return failed(err);
         std::fprintf(stderr, "lamina: native head, type %d, %llu bytes\n", native_head.type(),
                      (unsigned long long) native_head.weight_bytes());
         // the head's last rows on the second GPU (split_head.hpp): each GPU streams its part after the last layer.
@@ -1075,8 +990,7 @@ int FlashEngine::make_host() {
                              (long long) split, (long long) n_vocab, (double) sh->bytes() / kMiB, (long long) split);
                 split_head = std::move(sh);
                 if (!rv.mtp.empty() && !mtp.bind_head(&native_head, err)) {   // before the cache takes what is left
-                    std::fprintf(stderr, "lamina: %s\n", err.c_str());
-                    return 1;
+                    return failed(err);
                 }
             } else {
                 std::fprintf(stderr, "lamina: the head stays on the main GPU: %s\n",
@@ -1100,10 +1014,8 @@ int FlashEngine::size_cache() {
         int64_t pslots = 0;
         if (!lamina::core::read_expert_profile(o.expert_profile, g.n_layers, g.n_expert, profile, pslots, err)) {
             if (o.expert_profile != lamina::core::kBuiltinExpertProfile ||
-                !lamina::core::builtin_expert_profile(g.n_layers, g.n_expert).empty()) {
-                std::fprintf(stderr, "lamina: %s\n", err.c_str());
-                return 1;
-            }
+                !lamina::core::builtin_expert_profile(g.n_layers, g.n_expert).empty())
+                return failed(err);
             // a shape no built-in profile ranks (another model's): every expert alike, each id's across the layers in
             // turn, so every layer keeps a share; the adaptive tier moves the routed ones in, and
             // --expert-profile-save writes the model's own ranking
@@ -1308,10 +1220,7 @@ int FlashEngine::open_cache() {
             const bool ok = slot_sizes.empty() ? xcache.open(rv.expert_cache, g.n_layers, g.n_expert,
                                                              (int64_t) xlay.max_blob, err, kv_elastic)
                                                : xcache.open_sized(slot_sizes, g.n_layers, g.n_expert, err, kv_elastic);
-            if (!ok) {
-                std::fprintf(stderr, "lamina: %s\n", err.c_str());
-                return 1;
-            }
+            if (!ok) return failed(err);
             if (!auto_cache || attempt >= 6) break;
             size_t free_b = 0, total_b = 0;
             lamina::core::device_mem_info(&free_b, &total_b);
@@ -1398,10 +1307,7 @@ int FlashEngine::fill_cache() {
             }
             fills.push_back({slot, b, (int64_t) xlay.blob_bytes(l), srcp->pinned(l, e)});
         }
-        if (!fill_from_model(xcache, rv.main_gpu, from_model, err)) {
-            std::fprintf(stderr, "lamina: the VRAM-only experts: %s\n", err.c_str());
-            return 1;
-        }
+        if (!fill_from_model(xcache, rv.main_gpu, from_model, err)) return failed("the VRAM-only experts: " + err);
         // the pinned experts are the cache's lowest slots, in order (the rest of the engine keeps away from them)
         for (size_t k = 0; k < pin1.size(); ++k)
             if (xcache.slot_of(pin1[k].first, pin1[k].second) != (int32_t) k) {
@@ -1411,22 +1317,17 @@ int FlashEngine::fill_cache() {
                              (long long) xcache.slots(), pin1.size());
                 return 1;
             }
-        // **AND ONE SLOT IS READ BACK AND COMPARED.**  A residency table that is right about indices and wrong
-        // about bytes produces a plausible token, which is this project's most expensive failure mode; the
-        // cache's own `verify_slot` is the check and it costs one 1.38 MB D2H at startup.  Slot 0 here where the
-        // model's file filled it; the arena's first and last once their copies land (land_fills).
+        // One slot is read back and compared (verify_slot): a table right about indices and wrong about bytes still
+        // gives plausible tokens.  Slot 0 here where the model's file filled it; the arena's first and last once their
+        // copies land (land_fills).
         const int32_t slot0 = xcache.slot_of(profile[0].first, profile[0].second);
         if (prefilled > 0 && is_vram_only(profile[0].first, profile[0].second) &&
-            !verify_from_model(xcache, slot0, profile[0].first, profile[0].second, err)) {
-            std::fprintf(stderr, "lamina: %s\n", err.c_str());
-            return 1;
-        }
+            !verify_from_model(xcache, slot0, profile[0].first, profile[0].second, err))
+            return failed(err);
         // and the last pinned one, the far end of the parallel reads
         if (pin1.size() > 1 &&
-            !verify_from_model(xcache, (int32_t) pin1.size() - 1, pin1.back().first, pin1.back().second, err)) {
-            std::fprintf(stderr, "lamina: %s\n", err.c_str());
-            return 1;
-        }
+            !verify_from_model(xcache, (int32_t) pin1.size() - 1, pin1.back().first, pin1.back().second, err))
+            return failed(err);
         // the arena's experts: queued with the tiers' (make_tiers), once the residency table is up (a copy queued
         // after them waits on the card's copy engine)
         main_fill = std::move(fills);
@@ -1446,10 +1347,7 @@ int FlashEngine::make_drive() {
     // every return, the serve loop's too (lamina's process starts the engine again after an unload)
     if (!o.dump_routing.empty()) {
         routing.reset(std::fopen(o.dump_routing.c_str(), "wb"));
-        if (routing == nullptr) {
-            std::fprintf(stderr, "lamina: cannot write %s\n", o.dump_routing.c_str());
-            return 1;
-        }
+        if (routing == nullptr) return failed("cannot write " + o.dump_routing);
         drive.routing = routing.get();
     }
     std::string on;
@@ -1472,8 +1370,7 @@ int FlashEngine::upload_residency() {
     // this table
     const bool graph_hits = rv.expert_cache > 0 && !profile.empty();
     if (pinning && !graph_hits) {   // the residency table is their only path (checked with the options above)
-        std::fprintf(stderr, "lamina: vram-only: the experts only in VRAM need the GPU hit path\n");
-        return 2;
+        return refused("vram-only: the experts only in VRAM need the GPU hit path");
     }
     if (graph_hits) {
         host_res.assign((size_t) (g.n_layers * g.n_expert), lamina::core::kNotResident);
@@ -1485,15 +1382,10 @@ int FlashEngine::upload_residency() {
                 host_res[(size_t) (l * g.n_expert + e)] = slot;
                 if (slot != lamina::core::kNotResident) ++resident;
             }
-        if (!res_buf.alloc(host_res.size() * sizeof(int32_t))) {
-            std::fprintf(stderr, "lamina: the device residency table could not be staged\n");
-            return 1;
-        }
+        if (!res_buf.alloc(host_res.size() * sizeof(int32_t)))
+            return failed("the device residency table could not be staged");
         d_res = (int32_t*) res_buf.get();
-        if (res_put(d_res, host_res) != cudaSuccess) {
-            std::fprintf(stderr, "lamina: the device residency table could not be staged\n");
-            return 1;
-        }
+        if (res_put(d_res, host_res) != cudaSuccess) return failed("the device residency table could not be staged");
         thits.d_res = d_res;
         thits.n_expert = g.n_expert;
         thits.cache_base = (const uint8_t*) xcache.device_slot(0);
@@ -1506,10 +1398,8 @@ int FlashEngine::upload_residency() {
     // moves every --adapt-every rounds on the adapt thread, admitted once their copies have landed
     adaptive = !host_res.empty() && rv.adapt_every > 0 && o.adapt_swaps > 0;
     if (adaptive && !tier.init(xcache, *srcp, host_res, g.n_layers, g.n_expert, o.adapt_swaps, err, rv.main_gpu,
-                               o.deterministic_adapt)) {
-        std::fprintf(stderr, "lamina: %s\n", err.c_str());
-        return 1;
-    }
+                               o.deterministic_adapt))
+        return failed(err);
     tier.set_frozen((int64_t) pin1.size());
     return 0;
 }
@@ -1799,24 +1689,16 @@ int FlashEngine::make_tiers() {
     // the main GPU alone.  The first (the "second GPU") takes the prompt path's share, the head's rows,
     // --prompt-split's second stage.
     second_ctx.join();
-    if (!rv.tier_gpus.empty() && (host_res.empty() || o.spec < 2)) {
-        std::fprintf(stderr, "lamina: the GPU tiers need --expert-profile and --spec\n");
-        return 2;
-    }
+    if (!rv.tier_gpus.empty() && (host_res.empty() || o.spec < 2))
+        return refused("the GPU tiers need --expert-profile and --spec");
     // the main GPU's fill in flight while the tiers are made and filled (land_fills, below)
-    if (!queue_fill(xcache, rv.main_gpu, main_fill, "the main GPU", err)) {
-        std::fprintf(stderr, "lamina: the profile fill: %s\n", err.c_str());
-        return 1;
-    }
+    if (!queue_fill(xcache, rv.main_gpu, main_fill, "the main GPU", err)) return failed("the profile fill: " + err);
     main_fill = {};
     for (size_t ti = 0; ti < rv.tier_gpus.size(); ++ti)
         if (const int rc = add_tier(ti); rc != 0) return rc;
     set_lower_shares();
     // every GPU's fill landed (the arena's placement below moves what they read), its first and last slots checked
-    if (!land_fills(err)) {
-        std::fprintf(stderr, "lamina: the profile fill: %s\n", err.c_str());
-        return 1;
-    }
+    if (!land_fills(err)) return failed("the profile fill: " + err);
     // the tiers that work, in order: the first takes the prompt path's share and the split
     rv.tier_gpus.clear();
     for (int t = 0; t < n_tiers; ++t) rv.tier_gpus.push_back(tiers[(size_t) t].gpu.device());
@@ -2196,10 +2078,7 @@ bool FlashEngine::make_verifier(lamina::core::Verifier& ver) {
     // the split head's input: its GPU's kernel reads the main GPU's rows over its peer access (core::PeerLinks), none
     // through mapped memory (LAMINA_P2P_HEAD=0, an A/B)
     if (split_head != nullptr && split_head->on()) {
-        static const bool head_peer = [] {
-            const char* v = std::getenv("LAMINA_P2P_HEAD");
-            return v == nullptr || std::atoi(v) != 0;
-        }();
+        static const bool head_peer = lamina::platform::switch_on("LAMINA_P2P_HEAD");
         const bool on = head_peer && lamina::core::PeerLinks::get().reaches(split_head->device(), rv.main_gpu);
         split_head->set_source(on ? ver.head_mixed() : nullptr);
         ver.set_head_peer(on);
@@ -2236,10 +2115,7 @@ void FlashEngine::hook_verifier(lamina::core::Verifier& ver) {
         ver.set_watch(&drive_watch, &drive);
         // a tier whose kernels reach the main GPU's memory stores its rows there (LAMINA_P2P_TIER_ROWS=0, an A/B:
         // through host memory as without peer access)
-        static const bool tier_rows = [] {
-            const char* v = std::getenv("LAMINA_P2P_TIER_ROWS");
-            return v == nullptr || std::atoi(v) != 0;
-        }();
+        static const bool tier_rows = lamina::platform::switch_on("LAMINA_P2P_TIER_ROWS");
         for (int t = 0; t < n_tiers; ++t)
             ver.set_tier_peer(t, tier_rows &&
                                      lamina::core::PeerLinks::get().reaches(rv.tier_gpus[(size_t) t], rv.main_gpu));

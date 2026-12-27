@@ -1,5 +1,5 @@
-// src/program/flash_options.hpp - Qwen3.8-Flash-Next's engine's command line as generate.cpp's parse_options reads
-// it (Options), and the names its messages give the GPU tiers.
+// src/program/flash_options.hpp - Qwen3.8-Flash-Next's engine's command line as flash_args.cpp reads it (Options),
+// and the names its messages give the GPU tiers.
 #pragma once
 
 #include "lamina/artifact/chat_tokens.hpp"
@@ -61,10 +61,8 @@ struct Options {
     int pool_workers = 0;   ///< 0 = "all physical cores minus the host's"; >0 overrides
     /// the VRAM tier's slots (--expert-cache: 0 = the profile's count, -1 = auto, sized from the free VRAM)
     int expert_cache = -1;
-    /// A `profile.bin` from `tools/make_profile.py`.  **When given, it decides residency instead of the compulsory-miss
-    /// policy**, which is the whole point: a profile ranked by routing frequency over a whole trace is what the
-    /// measured `h = 0.6447` (expert_cache.hpp) refers to, and compulsory-miss measured 0.4864 because it fills with
-    /// whatever the prompt touched FIRST.  Empty means no profile.
+    /// A `profile.bin` from `tools/make_profile.py`: the experts resident at the start, ranked by routing frequency
+    /// over a whole trace.  Empty: none.
     std::string expert_profile;
     /// With --serve: where to save what the run learned, as a profile `--expert-profile` reads (the routing counted
     /// since the start blended with the profile it started from: blend_learned_profile); at QUIT and, once

@@ -30,6 +30,7 @@
 #include "lamina/kernels/cpu/pool.hpp"
 #include "lamina/kernels/ngram.hpp"
 #include "lamina/prefill/prefill.hpp"
+#include "lamina/program/serve_io.hpp"
 
 #include <array>
 #include <chrono>
@@ -65,10 +66,6 @@ public:
     struct SessionFree {   // what session_init takes outside sbuf, after everything below that uses it
         lamina::core::SessionState& s;
         ~SessionFree() { lamina::core::session_free(s); }
-    };
-    /// --dump-routing's file, closed at every return (lamina's process starts the engine again after an unload)
-    struct FileClose {
-        void operator()(std::FILE* f) const { std::fclose(f); }
     };
     /// A cache's profile fill at the start (queue_fill): its copies from the arena on a stream of its GPU
     struct Fill {
@@ -172,7 +169,7 @@ public:
     std::vector<lamina::core::ExpertCache::SlotFill> main_fill;   // the arena's experts of the profile fill, queued
                                                                   // with the tiers' (make_tiers)
     Drive drive;
-    std::unique_ptr<std::FILE, FileClose> routing;
+    OwnedFile routing;
     Clock::time_point t_start{};
     int64_t n_prompt{};
     int64_t tok{};   // the first verify window's token: the prompt's last, once the batched path read the rest
@@ -227,6 +224,14 @@ private:
                          ///< limit
     int read_model();   ///< the model: its file checked, the pack, the experts' layout, the embedding, the weights, the
                         ///< control vector
+    int find_files();
+    int check_limits();
+    int check_file();
+    int read_meta();
+    int check_drafter();
+    int fit_context();
+    int lay_out_experts();
+    int load_weights();
     int make_session();    ///< the session: the elastic K/V, the rope scaling, the process-wide settings, the state and
                            ///< the main stream
     int open_ple();        ///< the PLE
