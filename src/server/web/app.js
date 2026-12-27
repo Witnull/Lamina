@@ -246,8 +246,8 @@ function renderTotals(t) {
   return `Since ${since}: ${fmt(t.requests)} requests · ${fmt(read)} prompt tokens read${pSpeed} (${fmt(t.reused)} reused) · ` +
          `${fmt(t.output_tokens)} written${oSpeed}`;
 }
-function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
-  // model state
+/** The model's state: its badge, what it reads or writes, how far it is */
+function renderState(live, last) {
   const on = live.queued > 0 ? "queued" : live.state;
   for (const b of document.querySelectorAll("#state-badges .st-badge")) b.classList.toggle("on", b.dataset.s === on || b.dataset.s === live.state);
   const prog = $("state-progress");
@@ -273,9 +273,9 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
   $("state-label").textContent = label;
   $("state-detail").textContent = detail;
   $("state-bar").style.width = `${pct}%`;
-
-  // the eight cards
-  const running = live.state === "reading" || live.state === "generating";
+}
+/** The speeds of the running request, else of the last one */
+function renderSpeeds(live, last, running, h) {
   const speed = live.state === "generating" ? live.tok_s : last ? last.decode_tok_s : null;
   setMetric("speed", speed == null ? null : fmt(speed, 1), "t/s",
             live.state === "generating" ? "Decode now" : last ? "Decode last request" : "Decode");
@@ -285,8 +285,10 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
             live.state === "reading" ? "Prefill now" : live.state === "generating" ? "Prefill this request" : last ? "Prefill last request" : "Prefill");
   spark("sp-speed", h.tok_s);
   spark("sp-prefill", h.prefill_tok_s_mean);
-  // the GPU cards always draw one line per card, so a single card looks like the first line of a multi-card split; the
-  // cards by NVML index (nvidia-smi's numbers), not in the server's order (the engine's own card first)
+}
+/** The GPU cards: always one line per card, so a single card looks like the first line of a multi-card split; the
+    cards by NVML index (nvidia-smi's numbers), not in the server's order (the engine's own card first) */
+function renderGpus(hw, h) {
   const gpus = [...(hw.gpus || [])].sort((a, b) => a.index - b.index);
   // the legend above the grid: what each GPU 0/1 is, shown whenever there is a card to name (a single card gets one entry)
   const legend = $("gpu-legend");
@@ -312,6 +314,9 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
     return `<span class="gpu-lines__gen" title="${link}">${link}</span>` +
            `<span class="gpu-lines__v" title="Rx: data received by the GPU (host to GPU)">${v == null ? "–" : `${fmt(v / 1024, 1)}<span class="u">GB/s</span>`}</span>`;
   }});
+}
+/** The CPU's and the disk's cards */
+function renderHost(hw, st, h) {
   setMetric("cpu", hw.cpu == null ? null : fmt(hw.cpu), "%", st.threads ? `${st.cores ? `${st.cores} cores · ` : ""}${st.threads} threads` : "");
   spark("sp-cpu", h.cpu, 100);
   if (hw.disk_read_mb == null) {
@@ -322,8 +327,9 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
               hw.disk_write_mb == null ? "" : `write ${fmt(hw.disk_write_mb, 1)} MB/s`);
   }
   spark("sp-disk", h.disk_read_mb);
-
-  // context fill: the running request, else the last one
+}
+/** The context's fill: the running request's, else the last one's */
+function renderContext(live, last, running, eng) {
   const ctx = eng.max_context || 0;
   let used = 0;
   if (running) used = (live.prompt_tokens || 0) + (live.generated || 0);
@@ -333,6 +339,9 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
   $("ctx-fill").style.opacity = 235.6 * frac >= 3 ? "1" : "0";         // a near-zero arc would draw just its round cap
   $("ctx-pct").textContent = `${Math.round(frac * 100)}%`;
   $("ctx-sub").textContent = ctx ? `${kfmt(used)} / ${ctxfmt(ctx)}` : "–";
+}
+/** The expert slots, the RAM and the GPU's temperature */
+function renderMemory(hw, eng) {
   const cacheBytes = (eng.expert_cache_mib || 0) * 1048576;
   $("slots-text").textContent = eng.expert_slots ? `${fmt(eng.expert_slots)} · ${gb(cacheBytes)} GB` : "–";
   $("slots-bar").style.width = hw.gpu_mem_total ? `${Math.min(100, (100 * cacheBytes) / hw.gpu_mem_total)}%` : "0%";
@@ -342,55 +351,65 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
   if (ramPct > 92) $("ram-progress").dataset.tone = "danger"; else delete $("ram-progress").dataset.tone;
   $("temp-text").textContent = hw.gpu_temp == null ? "–" : `${fmt(hw.gpu_temp)} °C`;
   $("temp-bar").style.width = hw.gpu_temp == null ? "0%" : `${Math.min(100, hw.gpu_temp)}%`;
-
-  // the prompt cache: the conversations parked in RAM against its budget, and those on its disk tier (the engine's
-  // CACHE line; none: no card)
-  const c = live.cache, cacheRow = $("cache-row"), cacheProg = $("cache-progress");
-  cacheRow.hidden = cacheProg.hidden = c == null;
-  if (c) {
-    const onDisk = c.disk_budget > 0;
-    $("cache-text").textContent = `${fmt(c.parked)}${c.slots ? `/${fmt(c.slots)}` : ""} parked · ${fmt(c.active)} active · ` +
-      `${gb(c.parked_bytes)} GB` + (onDisk ? ` · ${fmt(c.disk)} on disk, ${gb(c.disk_bytes)} GB` : "") +
-      (c.evictions > 0 ? ` · ${fmt(c.evictions)} eviction${c.evictions === 1 ? "" : "s"}` : "");
-    $("cache-text").title = `parked: conversations kept ${onDisk ? "in RAM or on disk" : "in RAM"}, each continuing where it ` +
-      `was at its next request; ` +
-      (c.sessions > 1 ? `active: the ones in the engine's ${fmt(c.sessions)} sessions, one for each request running at once `
-                      : `active: the one in the engine's session `) + `(${fmt(c.live)} cells, ${fmt(c.checkpoints)} checkpoints). ` +
-      `The parked ones take ${gb(c.parked_bytes)} of ${gb(c.parked_budget, 0)} GB of RAM` +
-      (c.slots ? `, at most ${fmt(c.slots)} of them there` : "") +
-      (onDisk ? `; ${fmt(c.disk)} of them are in files of ${gb(c.disk_bytes)} of ${gb(c.disk_budget, 0)} GB` : "") +
-      `; ${fmt(c.evictions)} evicted to make room`;
-    $("cache-bar").style.width = c.parked_budget ? `${Math.min(100, (100 * c.parked_bytes) / c.parked_budget)}%` : "0%";
-    if (c.evictions > 0) cacheProg.dataset.tone = "warn"; else delete cacheProg.dataset.tone;   // a conversation lost its cache
-  }
-
-  // recent requests
-  const body = $("req-body");
-  if (!requests.length) {
-    body.innerHTML = `<tr><td colspan="9" class="muted">No requests yet</td></tr>`;
-  } else {
-    const badge = {stop: ["", "Done"], length: ["", "Max tokens"], cancel: ["st-badge--queued", "Stopped"],
-                   disconnect: ["st-badge--queued", "Closed"], error: ["st-badge--error", "Error"]};
-    body.innerHTML = requests.slice(0, reqShowAll ? requests.length : 12).map((r) => {
-      const [cls, text] = badge[r.finish] || ["", r.finish || "–"];
-      const t = new Date(r.time * 1000).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit", second: "2-digit"});
-      // the VRAM share; the PCIe share (--pcie-frac) beside it when there is one
-      const hit = r.hit_rate == null ? "–" : `${(r.hit_rate * 100).toFixed(1)}%` +
-        (r.pcie_share ? ` <span class="muted" title="routed experts the GPU read over PCIe (--pcie-frac) or another GPU computed">+${(r.pcie_share * 100).toFixed(1)}% PCIe</span>` : "");
-      // Reused tokens are not prefetched again. Match the Monitor's existing Prefill metric.
-      const fresh = r.prompt_tokens == null ? null : Math.max(0, r.prompt_tokens - (r.reused || 0));
-      const prefillRate = fresh > 0 && r.prompt_ms > 0 ? fresh / (r.prompt_ms / 1000) : null;
-      return `<tr><td>${esc(t)}</td><td><span class="st-badge ${cls}">${esc(text)}</span></td><td class="num">${fmt(r.prompt_tokens)}</td>
-        <td class="num">${fmt(r.reused)}</td><td class="num">${fmt(r.output_tokens)}</td><td class="num">${fmt(prefillRate)}</td><td class="num">${fmt(r.decode_tok_s, 1)}</td>
-        <td class="num">${hit}</td><td class="num">${fmt(r.duration_s, 1)} s</td></tr>`;
-    }).join("");
-  }
+}
+/** The prompt cache `c`: the conversations parked in RAM against its budget, and those on its disk tier (the engine's
+    CACHE line; none: no card) */
+function renderCache(c) {
+  const cacheProg = $("cache-progress");
+  $("cache-row").hidden = cacheProg.hidden = c == null;
+  if (c == null) return;
+  const onDisk = c.disk_budget > 0;
+  $("cache-text").textContent = `${fmt(c.parked)}${c.slots ? `/${fmt(c.slots)}` : ""} parked · ${fmt(c.active)} active · ` +
+    `${gb(c.parked_bytes)} GB` + (onDisk ? ` · ${fmt(c.disk)} on disk, ${gb(c.disk_bytes)} GB` : "") +
+    (c.evictions > 0 ? ` · ${fmt(c.evictions)} eviction${c.evictions === 1 ? "" : "s"}` : "");
+  $("cache-text").title = `parked: conversations kept ${onDisk ? "in RAM or on disk" : "in RAM"}, each continuing where it ` +
+    `was at its next request; ` +
+    (c.sessions > 1 ? `active: the ones in the engine's ${fmt(c.sessions)} sessions, one for each request running at once `
+                    : `active: the one in the engine's session `) + `(${fmt(c.live)} cells, ${fmt(c.checkpoints)} checkpoints). ` +
+    `The parked ones take ${gb(c.parked_bytes)} of ${gb(c.parked_budget, 0)} GB of RAM` +
+    (c.slots ? `, at most ${fmt(c.slots)} of them there` : "") +
+    (onDisk ? `; ${fmt(c.disk)} of them are in files of ${gb(c.disk_bytes)} of ${gb(c.disk_budget, 0)} GB` : "") +
+    `; ${fmt(c.evictions)} evicted to make room`;
+  $("cache-bar").style.width = c.parked_budget ? `${Math.min(100, (100 * c.parked_bytes) / c.parked_budget)}%` : "0%";
+  if (c.evictions > 0) cacheProg.dataset.tone = "warn"; else delete cacheProg.dataset.tone;   // a conversation lost its cache
+}
+const REQUESTS_SHOWN = 12;
+const FINISHES = {stop: ["", "Done"], length: ["", "Max tokens"], cancel: ["st-badge--queued", "Stopped"],
+                  disconnect: ["st-badge--queued", "Closed"], error: ["st-badge--error", "Error"]};
+function requestRow(r) {
+  const [cls, text] = FINISHES[r.finish] || ["", r.finish || "–"];
+  const t = new Date(r.time * 1000).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit", second: "2-digit"});
+  // the VRAM share; the PCIe share (--pcie-frac) beside it when there is one
+  const hit = r.hit_rate == null ? "–" : `${(r.hit_rate * 100).toFixed(1)}%` +
+    (r.pcie_share ? ` <span class="muted" title="routed experts the GPU read over PCIe (--pcie-frac) or another GPU computed">+${(r.pcie_share * 100).toFixed(1)}% PCIe</span>` : "");
+  // Reused tokens are not prefetched again. Match the Monitor's existing Prefill metric.
+  const fresh = r.prompt_tokens == null ? null : Math.max(0, r.prompt_tokens - (r.reused || 0));
+  const prefillRate = fresh > 0 && r.prompt_ms > 0 ? fresh / (r.prompt_ms / 1000) : null;
+  return `<tr><td>${esc(t)}</td><td><span class="st-badge ${cls}">${esc(text)}</span></td><td class="num">${fmt(r.prompt_tokens)}</td>
+    <td class="num">${fmt(r.reused)}</td><td class="num">${fmt(r.output_tokens)}</td><td class="num">${fmt(prefillRate)}</td><td class="num">${fmt(r.decode_tok_s, 1)}</td>
+    <td class="num">${hit}</td><td class="num">${fmt(r.duration_s, 1)} s</td></tr>`;
+}
+/** The recent requests' table and the totals under it; `kept`: how many the server has */
+function renderRequests(requests, totals, kept) {
+  $("req-body").innerHTML = !requests.length ? `<tr><td colspan="9" class="muted">No requests yet</td></tr>`
+    : requests.slice(0, reqShowAll ? requests.length : REQUESTS_SHOWN).map(requestRow).join("");
   const all = $("req-all");
   kept = kept == null ? requests.length : kept;
-  all.hidden = kept <= 12;
+  all.hidden = kept <= REQUESTS_SHOWN;
   all.textContent = reqShowAll ? "Show fewer" : `Show all (${kept})`;
   $("req-wrap").classList.toggle("all", reqShowAll);
   $("req-totals").textContent = renderTotals(totals);
+}
+function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
+  const running = live.state === "reading" || live.state === "generating";
+  renderState(live, last);
+  renderSpeeds(live, last, running, h);
+  renderGpus(hw, h);
+  renderHost(hw, st, h);
+  renderContext(live, last, running, eng);
+  renderMemory(hw, eng);
+  renderCache(live.cache);
+  renderRequests(requests, totals, kept);
 }
 
 function facts(el, rows) {
@@ -907,6 +926,72 @@ async function uploadMedia(signal) {
   }
 }
 
+/** The chat's request, as the settings say */
+function requestBody() {
+  const body = {model: health.model, messages: apiMessages(), stream: true, reasoning_effort: settings.thinking};
+  if (!(settings.temperature > 0)) {
+    body.temperature = 0;
+  } else if (!samplingUntouched(settings)) {
+    Object.assign(body, {temperature: +settings.temperature, top_p: +settings.top_p, top_k: +settings.top_k});
+  }
+  if (settings.seed) body.seed = +settings.seed;
+  if (settings.max) body.max_tokens = +settings.max;
+  if (settings.mcp !== false && mcpInfo.tools > 0) body.lamina_mcp = true;   // this server may run MCP tools for it
+  return body;
+}
+/** The JSON of each `data:` line of a server's stream (its ": keep-alive" comments left out) */
+async function* streamEvents(stream) {
+  const reader = stream.getReader(), dec = new TextDecoder();
+  let buf = "";
+  for (;;) {
+    const {value, done} = await reader.read();
+    if (done) return;
+    buf += dec.decode(value, {stream: true});
+    let nl;
+    while ((nl = buf.indexOf("\n")) >= 0) {
+      const line = buf.slice(0, nl).trim();
+      buf = buf.slice(nl + 1);
+      if (!line.startsWith("data:")) continue;
+      const data = line.slice(5).trim();
+      if (data === "[DONE]") continue;
+      let j;
+      try { j = JSON.parse(data); } catch (e) { continue; }
+      yield j;
+    }
+  }
+}
+/** `text` after `before`, as a paragraph of its own where a tool's call came between them */
+function joined(before, text, afterTool) { return before + (before && afterTool ? "\n\n" : "") + text; }
+/** A piece of the answer into the message `m`; `clock`: when the answer and its thinking began */
+function takeDelta(m, d, clock) {
+  const lastTool = m.tools && m.tools.length ? m.tools[m.tools.length - 1] : null;
+  if ((d.reasoning_content || d.content) && !clock.first) clock.first = performance.now();
+  if (d.reasoning_content) {
+    if (!clock.think) clock.think = performance.now();
+    m.reasoning = joined(m.reasoning, d.reasoning_content, lastTool && lastTool.rat === m.reasoning.length);
+  }
+  if (d.content) {
+    endThinking(m, clock);
+    m.text = joined(m.text, d.content, lastTool && lastTool.at === m.text.length);
+  }
+}
+function endThinking(m, clock) {
+  if (clock.think && m.thinkSecs == null) m.thinkSecs = (performance.now() - clock.think) / 1000;
+}
+/** The line under an answer that has ended: its tokens and speed, its tool calls, what stopped it */
+function endMessage(m, tokens, clock) {
+  endThinking(m, clock);
+  if (tokens && clock.first) {
+    const secs = (performance.now() - clock.first) / 1000;
+    m.meta = `${fmt(tokens)} tokens${secs > 0.25 ? ` · ${fmt(tokens / secs, 1)} tok/s` : ""}${m.stopped ? " · stopped" : ""}`;
+  } else if (m.stopped) {
+    m.meta = "Stopped";
+  }
+  for (const t of m.tools || []) if (t.state === "writing" || t.state === "running") { t.state = "skipped"; t.ms = null; }
+  const ran = (m.tools || []).filter((t) => t.state === "done" || t.state === "error").length;
+  if (ran) m.meta = `${m.meta ? `${m.meta} · ` : ""}${ran} tool call${ran > 1 ? "s" : ""}`;
+  if (m.limit) m.meta = `${m.meta || ""} · stopped at the limit of ${m.limit} tool rounds (mcp.max_rounds)`;
+}
 async function send() {
   const text = $("input").value.trim();
   if ((!text && !attachments.length) || busy) return;
@@ -924,76 +1009,29 @@ async function send() {
   busy = {controller, msg: m};
   setBusy(true);
 
-  let firstAt = null, thinkStart = null, usage = null, frame = 0;
+  const clock = {first: null, think: null};
+  let usage = null, frame = 0, finished = false;
   const paint = () => { frame = 0; updateAssistant(el, m, true); scrollDown(); };
   try {
     await uploadMedia(controller.signal);
-    const body = {model: health.model, messages: apiMessages(), stream: true,
-                  reasoning_effort: settings.thinking};
-    if (!(settings.temperature > 0)) {
-      body.temperature = 0;
-    } else if (!samplingUntouched(settings)) {
-      Object.assign(body, {temperature: +settings.temperature, top_p: +settings.top_p, top_k: +settings.top_k});
-    }
-    if (settings.seed) body.seed = +settings.seed;
-    if (settings.max) body.max_tokens = +settings.max;
-    if (settings.mcp !== false && mcpInfo.tools > 0) body.lamina_mcp = true;   // this server may run MCP tools for it
-    const r = await fetch("v1/chat/completions", {method: "POST", headers: headers(true), body: JSON.stringify(body),
+    const r = await fetch("v1/chat/completions", {method: "POST", headers: headers(true), body: JSON.stringify(requestBody()),
                                                    signal: controller.signal});
     if (!r.ok) throw new Error(await failure(r));
-    const reader = r.body.getReader(), dec = new TextDecoder();
-    let buf = "", finished = false;
-    for (;;) {
-      const {value, done} = await reader.read();
-      if (done) break;
-      buf += dec.decode(value, {stream: true});
-      let nl;
-      while ((nl = buf.indexOf("\n")) >= 0) {
-        const line = buf.slice(0, nl).trim();
-        buf = buf.slice(nl + 1);
-        if (!line.startsWith("data:")) continue;              // ": keep-alive" comments while a long prompt is read
-        const data = line.slice(5).trim();
-        if (data === "[DONE]") continue;
-        let j;
-        try { j = JSON.parse(data); } catch (e) { continue; }
-        if (j.error) throw new Error(j.error.message || "the engine reported an error");
-        if (j.usage) usage = j.usage;
-        if (j.lamina_mcp) onTool(m, j.lamina_mcp);
-        if (j.choices && j.choices[0] && j.choices[0].finish_reason) finished = true;
-        const d = (j.choices && j.choices[0] && j.choices[0].delta) || {};
-        const lastTool = m.tools && m.tools.length ? m.tools[m.tools.length - 1] : null;   // a new round after a tool
-        if (d.reasoning_content) {
-          if (!firstAt) firstAt = performance.now();
-          if (!thinkStart) thinkStart = performance.now();
-          if (lastTool && m.reasoning && lastTool.rat === m.reasoning.length) m.reasoning += "\n\n";
-          m.reasoning += d.reasoning_content;
-        }
-        if (d.content) {
-          if (!firstAt) firstAt = performance.now();
-          if (thinkStart && m.thinkSecs == null) m.thinkSecs = (performance.now() - thinkStart) / 1000;
-          if (lastTool && m.text && lastTool.at === m.text.length) m.text += "\n\n";
-          m.text += d.content;
-        }
-        if (!frame) frame = requestAnimationFrame(paint);
-      }
+    for await (const j of streamEvents(r.body)) {
+      if (j.error) throw new Error(j.error.message || "the engine reported an error");
+      if (j.usage) usage = j.usage;
+      if (j.lamina_mcp) onTool(m, j.lamina_mcp);
+      const choice = (j.choices && j.choices[0]) || {};
+      if (choice.finish_reason) finished = true;
+      takeDelta(m, choice.delta || {}, clock);
+      if (!frame) frame = requestAnimationFrame(paint);
     }
     if (!finished) throw new Error("the answer was cut off: the server closed the connection");
   } catch (e) {
     if (e.name === "AbortError") m.stopped = true;
     else { m.error = e.message || String(e); toast("error", "The request failed", m.error, 6000); }
   }
-  if (thinkStart && m.thinkSecs == null) m.thinkSecs = (performance.now() - thinkStart) / 1000;
-  const n = usage ? usage.completion_tokens : null;
-  if (n && firstAt) {
-    const secs = (performance.now() - firstAt) / 1000;
-    m.meta = `${fmt(n)} tokens${secs > 0.25 ? ` · ${fmt(n / secs, 1)} tok/s` : ""}${m.stopped ? " · stopped" : ""}`;
-  } else if (m.stopped) {
-    m.meta = "Stopped";
-  }
-  for (const t of m.tools || []) if (t.state === "writing" || t.state === "running") { t.state = "skipped"; t.ms = null; }
-  const ran = (m.tools || []).filter((t) => t.state === "done" || t.state === "error").length;
-  if (ran) m.meta = `${m.meta ? `${m.meta} · ` : ""}${ran} tool call${ran > 1 ? "s" : ""}`;
-  if (m.limit) m.meta = `${m.meta || ""} · stopped at the limit of ${m.limit} tool rounds (mcp.max_rounds)`;
+  endMessage(m, usage ? usage.completion_tokens : null, clock);
   busy = null;
   setBusy(false);
   if (frame) cancelAnimationFrame(frame);
@@ -1044,23 +1082,24 @@ function isTextFile(f) {
   return f.type.startsWith("text/") || /json|xml|javascript|yaml|toml|x-sh|x-python/.test(f.type) ||
          TEXT_EXT.test(f.name) || /(^|[\\/])(makefile|dockerfile|readme|license)$/i.test(f.name);
 }
+// (a video's upload is a request of its own: the server's request limit, 256 MiB, holds 250 MB)
+const MEDIA = {
+  video: {on: () => health.videos, off: ["Videos are off", "This model was set up without videos (or ffmpeg is missing)."],
+          large: "Video too large", most: 250, name: "video"},
+  image: {on: () => health.images, off: ["Pictures are off", "This model was set up for text only."],
+          large: "Picture too large", most: 20, name: "pasted image"},
+};
+function addMedia(f, kind) {
+  const k = MEDIA[kind];
+  if (!k.on()) { toast("warn", ...k.off); return; }
+  if (f.size > k.most * 1e6) { toast("warn", k.large, `${f.name} is over ${k.most} MB.`); return; }
+  attachments.push({kind, name: f.name || k.name, file: f, url: URL.createObjectURL(f)});
+  renderAttachments();
+}
 function addFiles(files) {
   for (const f of files) {
-    if (f.type.startsWith("video/")) {
-      if (!health.videos) { toast("warn", "Videos are off", "This model was set up without videos (or ffmpeg is missing)."); continue; }
-      // (its upload is a request of its own: the server's request limit, 256 MiB, holds 250 MB)
-      if (f.size > 250e6) { toast("warn", "Video too large", `${f.name} is over 250 MB.`); continue; }
-      attachments.push({kind: "video", name: f.name || "video", file: f, url: URL.createObjectURL(f)});
-      renderAttachments();
-      continue;
-    }
-    if (f.type.startsWith("image/")) {
-      if (!health.images) { toast("warn", "Pictures are off", "This model was set up for text only."); continue; }
-      if (f.size > 20e6) { toast("warn", "Picture too large", `${f.name} is over 20 MB.`); continue; }
-      attachments.push({kind: "image", name: f.name || "pasted image", file: f, url: URL.createObjectURL(f)});
-      renderAttachments();
-      continue;
-    }
+    const kind = Object.keys(MEDIA).find((k) => f.type.startsWith(`${k}/`));
+    if (kind) { addMedia(f, kind); continue; }
     if (!isTextFile(f)) { toast("warn", "Not a text file", `${f.name}: attach text files (code, notes, logs, data)${health.videos ? ", pictures or videos" : health.images ? " or pictures" : ""}.`); continue; }
     if (f.size > MAX_TEXT_FILE) { toast("warn", "File too large", `${f.name} is over 512 KB.`); continue; }
     const r = new FileReader();
