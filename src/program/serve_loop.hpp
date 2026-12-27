@@ -122,7 +122,16 @@ private:
     struct Failed {};
 
     int start();   ///< up to READY: the prompt path, the elastic K/V, the verifier, the prompt cache, the input, the
-                   ///< warm-up, the windows' graphs, INFO
+    // start's steps (false: said why)
+    bool start_kv();          ///< the elastic K/V, below every loan the prompt path can take
+    void start_cache();       ///< the prompt cache, its conversations and the slots' sessions
+    bool warm_prompt();       ///< a throw-away part through the prompt path
+    void hook_prompt();       ///< a read's progress, its clocks and its stop
+    bool capture_windows();   ///< every verify window's graph and the draft layer's
+    void say_vram_left() const;
+    void print_info() const;              ///< the INFO line
+    void wait_for_ple();                  ///< --ple-io ram: until the table is there
+                                          ///< warm-up, the windows' graphs, INFO
     void lend(const std::string& line);   ///< LEND: the image encoder's loan (enc_loan), or its refusal
     /// The last slots of GPU `dev`'s cache that hold `bytes` into enc_loan: "", or why not
     std::string lend_slots(int dev, uint64_t bytes);

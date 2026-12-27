@@ -107,40 +107,7 @@ int ServeLoop::start() {
         std::fprintf(stderr,
                      "lamina serve: the prompt path allocates its own buffers (too few cache slots to borrow)\n");
     mem_mark("the head and the prompt path");
-    // ---- the elastic K/V (--kv-grow, kv_grow.hpp).  The slots it takes must stay below every loan the prompt path
-    // can take.  Its buffers grow with the experts the cache does NOT hold (the prefetch area holds a layer's
-    // streamed experts, Prefill::bytes_for), and every slot given up adds one: so the bound is the loan for the
-    // longest chunk with a whole layer streamed, not the loan at start (that one let a later, larger loan reach the
-    // given-up slots).
-    {
-        int64_t top = xcache.slots();
-        if (pbuf.lend) {
-            SlotLoan probe;
-            probe.cache = &xcache;
-            top = probe.plan(eng.worst_loan(pbuf.offload != nullptr))
-                      ? std::min<int64_t>(probe.first, pbuf.loan.first >= 0 ? pbuf.loan.first : top)
-                      : 0;   // no room for the worst loan: nothing can be given up
-        }
-        KvGrow::Home home;
-        home.cache = &xcache;
-        home.res = &host_res;
-        home.d_res = d_res;
-        home.profile = &profile;
-        home.usage = &drive.d.usage;
-        home.src = srcp;
-        home.lay = &xlay;
-        home.n_expert = g.n_expert;
-        home.tier = &tier;
-        home.quiesce = [&] {
-            drive.join_adapt();
-            cudaDeviceSynchronize();
-            land_moves();
-            cudaDeviceSynchronize();
-        };
-        if (!kvg.init(home, top, (int64_t) pin1.size(), rv.max_context, rv.vram_reserve_mib, o.max_context_fit))
-            return 1;
-        rv.max_context = kvg.context();
-    }
+    if (!start_kv()) return 1;
     // Windows' VRAM budget (platform/vram_budget.hpp): the slots the K/V may take give VRAM back while it is short
     if (const lamina::core::OnDevice on(rv.main_gpu); kvg.on && vram.open(rv.main_gpu))
         std::fprintf(stderr,
@@ -165,7 +132,79 @@ int ServeLoop::start() {
         }
     }
     profile_saved_at = Clock::now();
-    // ---- the prompt cache (lamina/core/prompt_cache.hpp)
+    start_cache();
+    in.emplace(true);
+    const char* replace_env = std::getenv("LAMINA_ARENA_REPLACE");   // =0: the A/B arm without it
+    replace = o.arena_place && srcp == &arena_src && !profile_rank.empty() &&
+              !(replace_env != nullptr && std::atoi(replace_env) == 0);
+    if (!o.no_warmup && !warm_prompt()) return 1;
+    pp_t0 = Clock::now();
+    trace = std::getenv("LAMINA_TRACE") != nullptr;
+    trace_t0 = Clock::now();
+    hook_prompt();
+    if (!capture_windows()) return 1;
+    say_vram_left();
+    constexpr size_t kHistSlots = (size_t) lamina::program::kPenaltyWindow * (size_t) lamina::kernels::kVerifyMaxT;
+    if (!hist_buf.alloc(kHistSlots * sizeof(int32_t)) || !hist_rows.alloc(kHistSlots * sizeof(int32_t))) {
+        std::fprintf(stderr, "lamina serve: the penalty-history allocation failed\n");
+        return 1;
+    }
+    d_hist = (int32_t*) hist_buf.get();
+    print_info();
+    if (slots.on()) print_slots(slots.count());
+    print_cache();
+    wait_for_ple();
+    std::string words;
+    if (slots.on()) {
+        std::vector<int32_t> ends;
+        for (const int64_t id : rv.eos_ids) ends.push_back((int32_t) id);
+        words = slot_words(ends, (int32_t) rv.chat.im_start);
+    }
+    serve_print("READY %lld stop%s\n", (long long) rv.max_context, words.c_str());   // "stop": it honours STOP
+    for (int k = slots.on() ? slots.count() : 0; k >= 0; --k) {
+        lookups.push_back(std::make_unique<lamina::spec::SuffixDrafter>(
+            lamina::spec::SuffixDrafter::for_context(o.spec_lookup, o.spec_lookup > 0 ? rv.max_context : 0)));
+        bias_rows.push_back(std::make_unique<lamina::program::BiasRow>());
+    }
+    return 0;
+}
+
+bool ServeLoop::start_kv() {
+    // The slots it takes must stay below every loan the prompt path can take.  Its buffers grow with the experts the
+    // cache does NOT hold (the prefetch area holds a layer's streamed experts, Prefill::bytes_for), and every slot
+    // given up adds one: so the bound is the loan for the longest chunk with a whole layer streamed, not the loan at
+    // start (that one let a later, larger loan reach the given-up slots).
+    int64_t top = xcache.slots();
+    if (pbuf.lend) {
+        SlotLoan probe;
+        probe.cache = &xcache;
+        top = probe.plan(eng.worst_loan(pbuf.offload != nullptr))
+                  ? std::min<int64_t>(probe.first, pbuf.loan.first >= 0 ? pbuf.loan.first : top)
+                  : 0;   // no room for the worst loan: nothing can be given up
+    }
+    KvGrow::Home home;
+    home.cache = &xcache;
+    home.res = &host_res;
+    home.d_res = d_res;
+    home.profile = &profile;
+    home.usage = &drive.d.usage;
+    home.src = srcp;
+    home.lay = &xlay;
+    home.n_expert = g.n_expert;
+    home.tier = &tier;
+    home.quiesce = [&] {
+        drive.join_adapt();
+        cudaDeviceSynchronize();
+        land_moves();
+        cudaDeviceSynchronize();
+    };
+    if (!kvg.init(home, top, (int64_t) pin1.size(), rv.max_context, rv.vram_reserve_mib, o.max_context_fit))
+        return false;
+    rv.max_context = kvg.context();
+    return true;
+}
+
+void ServeLoop::start_cache() {
     pcache.emplace(g, ss, eng.kv_states, main_cs, o.cache, slots.count());
     // the elastic K/V: a parked conversation's restore copies all its cells, and the request that takes it back goes on
     // past them
@@ -188,35 +227,32 @@ int ServeLoop::start() {
             "%.2f s from RAM)\n",
             share.rows((int) rv.prefill_chunk), stream_s());
     }
-    in.emplace(true);
-    const char* replace_env = std::getenv("LAMINA_ARENA_REPLACE");   // =0: the A/B arm without it
-    replace = o.arena_place && srcp == &arena_src && !profile_rank.empty() &&
-              !(replace_env != nullptr && std::atoi(replace_env) == 0);
+}
+
+bool ServeLoop::warm_prompt() {
     // A throw-away part of one chunk through the prompt path before READY: a fresh engine's first prompt loads
     // each kernel it launches on each GPU (CUDA's lazy loading: a first 2K-token part 0.5 s slower than the next
     // on IQ3_S), so the first request does not.  The lent slots come back from the arena as they were (not by the
     // part's routing), the session is as at load, and the tiers and the learned profile do not count its routing.
-    if (!o.no_warmup) {
-        const Clock::time_point w0 = Clock::now();
-        const int64_t wn = std::min<int64_t>(2048, rv.prefill_chunk);
-        const std::vector<int64_t> wtok((size_t) wn, 198);   // newlines: any token does
-        land_moves();
-        pbuf.use_helper(true);
-        if ((kvg.on && !kvg.ensure(wn + kKvAhead)) || !pbuf.take(wn, err) || !prefill.run(wtok.data(), wn, 0, err) ||
-            !pbuf.give_back(*srcp, err)) {
-            std::fprintf(stderr, "lamina serve: the warm-up: %s\n",
-                         err.empty() ? "no VRAM for its cells" : err.c_str());
-            return 1;
-        }
-        prefill.clear_routed();
-        lamina::core::session_zero(ss, g, main_cs);
-        cudaStreamSynchronize((cudaStream_t) main_cs);
-        std::fprintf(stderr, "lamina serve: warmed up in %.0f ms (a prompt part of %lld tokens)\n",
-                     std::chrono::duration<double, std::milli>(Clock::now() - w0).count(), (long long) wn);
+    const Clock::time_point w0 = Clock::now();
+    const int64_t wn = std::min<int64_t>(2048, rv.prefill_chunk);
+    const std::vector<int64_t> wtok((size_t) wn, 198);   // newlines: any token does
+    land_moves();
+    pbuf.use_helper(true);
+    if ((kvg.on && !kvg.ensure(wn + kKvAhead)) || !pbuf.take(wn, err) || !prefill.run(wtok.data(), wn, 0, err) ||
+        !pbuf.give_back(*srcp, err)) {
+        std::fprintf(stderr, "lamina serve: the warm-up: %s\n", err.empty() ? "no VRAM for its cells" : err.c_str());
+        return false;
     }
-    pp_t0 = Clock::now();
-    trace = std::getenv("LAMINA_TRACE") != nullptr;
-    trace_t0 = Clock::now();
+    prefill.clear_routed();
+    lamina::core::session_zero(ss, g, main_cs);
+    cudaStreamSynchronize((cudaStream_t) main_cs);
+    std::fprintf(stderr, "lamina serve: warmed up in %.0f ms (a prompt part of %lld tokens)\n",
+                 std::chrono::duration<double, std::milli>(Clock::now() - w0).count(), (long long) wn);
+    return true;
+}
+
+void ServeLoop::hook_prompt() {
     prefill.on_progress = [&](double done) {
         if (!lead_split) lead_tick(((double) (pp_at - lead_from) + done * (double) lead_seg) / (double) lead_total);
     };
@@ -228,61 +264,60 @@ int ServeLoop::start() {
         if (pp_at + pp_chunks++ * pp_chunk >= hold_from) clocks.hold();
         return in->stop.load();
     };
-    {
-        // every verify window's graph and the draft layer's, captured now rather than by the first request that
-        // needs each: the VRAM line below counts their instantiates and the kernels they load
-        const Clock::time_point c0 = Clock::now();
-        if (!ver.capture_all(err) || (drafter != nullptr && !drafter->capture_all(err))) {
-            std::fprintf(stderr, "lamina serve: %s\n", err.c_str());
-            return 1;
+}
+
+bool ServeLoop::capture_windows() {
+    // every verify window's graph and the draft layer's, captured now rather than by the first request that
+    // needs each: the VRAM line below counts their instantiates and the kernels they load
+    const Clock::time_point c0 = Clock::now();
+    if (!ver.capture_all(err) || (drafter != nullptr && !drafter->capture_all(err))) {
+        std::fprintf(stderr, "lamina serve: %s\n", err.c_str());
+        return false;
+    }
+    std::fprintf(stderr, "lamina serve: the windows' graphs captured in %.0f ms\n",
+                 std::chrono::duration<double, std::milli>(Clock::now() - c0).count());
+    return true;
+}
+
+void ServeLoop::say_vram_left() const {
+    // what is left once everything is allocated: under WDDM a GPU filled to the brim does not fail, it pages -
+    // and a page-in while the verify graph spins on a host flag stalls the request for good
+    size_t free_b = 0, total_b = 0;
+    lamina::core::device_mem_info(&free_b, &total_b);
+    std::string others;
+    for (int t = 0; t < n_tiers; ++t) {
+        size_t free_t = 0, total_t = 0;
+        {
+            const lamina::core::OnDevice on(rv.tier_gpus[(size_t) t]);
+            lamina::core::device_mem_info(&free_t, &total_t);
         }
-        std::fprintf(stderr, "lamina serve: the windows' graphs captured in %.0f ms\n",
-                     std::chrono::duration<double, std::milli>(Clock::now() - c0).count());
+        others += ", " + std::to_string(free_t >> 20) + " MiB on the " + kTierName[t] + " GPU";
     }
-    {
-        // what is left once everything is allocated: under WDDM a GPU filled to the brim does not fail, it pages -
-        // and a page-in while the verify graph spins on a host flag stalls the request for good
-        size_t free_b = 0, total_b = 0;
-        lamina::core::device_mem_info(&free_b, &total_b);
-        std::string others;
-        for (int t = 0; t < n_tiers; ++t) {
-            size_t free_t = 0, total_t = 0;
-            {
-                const lamina::core::OnDevice on(rv.tier_gpus[(size_t) t]);
-                lamina::core::device_mem_info(&free_t, &total_t);
-            }
-            others += ", " + std::to_string(free_t >> 20) + " MiB on the " + kTierName[t] + " GPU";
-        }
-        std::fprintf(stderr, "lamina serve: %lld MiB of VRAM free with everything loaded%s%s\n",
-                     (long long) (free_b >> 20), others.c_str(),
-                     free_b < ((size_t) 128 << 20)
-                         ? " - LOW: requests may stall; lower --max-context or raise --vram-reserve-mib"
-                         : "");
+    std::fprintf(stderr, "lamina serve: %lld MiB of VRAM free with everything loaded%s%s\n", (long long) (free_b >> 20),
+                 others.c_str(),
+                 free_b < ((size_t) 128 << 20)
+                     ? " - LOW: requests may stall; lower --max-context or raise --vram-reserve-mib"
+                     : "");
+}
+
+void ServeLoop::print_info() const {
+    // what the server's Monitor tab shows; the experts in VRAM are every GPU's, as its VRAM figures
+    size_t free_b = 0, total_b = 0;
+    lamina::core::device_mem_info(&free_b, &total_b);
+    int64_t vram_slots = xcache.slots(), vram_bytes = xcache.bytes();
+    for (int t = 0; t < n_tiers; ++t) {
+        vram_slots += tiers[(size_t) t].gpu.cache().slots();
+        vram_bytes += tiers[(size_t) t].gpu.cache().bytes();
     }
-    constexpr size_t kHistSlots = (size_t) lamina::program::kPenaltyWindow * (size_t) lamina::kernels::kVerifyMaxT;
-    if (!hist_buf.alloc(kHistSlots * sizeof(int32_t)) || !hist_rows.alloc(kHistSlots * sizeof(int32_t))) {
-        std::fprintf(stderr, "lamina serve: the penalty-history allocation failed\n");
-        return 1;
-    }
-    d_hist = (int32_t*) hist_buf.get();
-    {
-        // what the server's Monitor tab shows; the experts in VRAM are every GPU's, as its VRAM figures
-        size_t free_b = 0, total_b = 0;
-        lamina::core::device_mem_info(&free_b, &total_b);
-        int64_t vram_slots = xcache.slots(), vram_bytes = xcache.bytes();
-        for (int t = 0; t < n_tiers; ++t) {
-            vram_slots += tiers[(size_t) t].gpu.cache().slots();
-            vram_bytes += tiers[(size_t) t].gpu.cache().bytes();
-        }
-        serve_print("INFO context=%lld kv=%s kv_resident=0 expert_slots=%lld expert_cache_mib=%lld spec=%d "
-                    "mtp_max=%d lookup=%d vram_free_mib=%lld arena_mib=%lld pool_workers=%d pcie_frac=%.2f "
-                    "spec_min_p=%.2f second_gpu=%d tail_role_token=%lld engine=" LAMINA_VERSION " fork=lamina\n",
-                    (long long) rv.max_context, o.kv.c_str(), (long long) vram_slots, (long long) (vram_bytes >> 20),
-                    o.spec, o.spec, o.spec_lookup, (long long) (free_b >> 20), (long long) (xlay.total >> 20),
-                    pool.workers(), rv.pcie_frac, o.spec_min_p, rv.second_gpu, (long long) o.cache.tail_role);
-    }
-    if (slots.on()) print_slots(slots.count());
-    print_cache();
+    serve_print("INFO context=%lld kv=%s kv_resident=0 expert_slots=%lld expert_cache_mib=%lld spec=%d "
+                "mtp_max=%d lookup=%d vram_free_mib=%lld arena_mib=%lld pool_workers=%d pcie_frac=%.2f "
+                "spec_min_p=%.2f second_gpu=%d tail_role_token=%lld engine=" LAMINA_VERSION " fork=lamina\n",
+                (long long) rv.max_context, o.kv.c_str(), (long long) vram_slots, (long long) (vram_bytes >> 20),
+                o.spec, o.spec, o.spec_lookup, (long long) (free_b >> 20), (long long) (xlay.total >> 20),
+                pool.workers(), rv.pcie_frac, o.spec_min_p, rv.second_gpu, (long long) o.cache.tail_role);
+}
+
+void ServeLoop::wait_for_ple() {
     // --ple-io ram: READY only once the table is in RAM.  While it loads, its 28.8 GB of reads compete with the
     // requests and the rows still come from the SSD: a first chat right after READY decoded at ~21 tok/s instead
     // of ~95 and a 32K prompt read 13% slower.  LAMINA_PLE_RAM_NOWAIT=1: READY without the wait.
@@ -294,19 +329,6 @@ int ServeLoop::start() {
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - w0).count(),
                      ple_table.ram_ready() ? "in RAM" : "its rows stay on the SSD");
     }
-    std::string words;
-    if (slots.on()) {
-        std::vector<int32_t> ends;
-        for (const int64_t id : rv.eos_ids) ends.push_back((int32_t) id);
-        words = slot_words(ends, (int32_t) rv.chat.im_start);
-    }
-    serve_print("READY %lld stop%s\n", (long long) rv.max_context, words.c_str());   // "stop": it honours STOP
-    for (int k = slots.on() ? slots.count() : 0; k >= 0; --k) {
-        lookups.push_back(std::make_unique<lamina::spec::SuffixDrafter>(
-            lamina::spec::SuffixDrafter::for_context(o.spec_lookup, o.spec_lookup > 0 ? rv.max_context : 0)));
-        bias_rows.push_back(std::make_unique<lamina::program::BiasRow>());
-    }
-    return 0;
 }
 
 void ServeLoop::save_profile(const char* why) {

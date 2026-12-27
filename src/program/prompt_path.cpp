@@ -23,6 +23,24 @@ using Clock = std::chrono::steady_clock;
 
 }   // namespace
 
+/// The experts a layer streams, in the order they are copied ahead: the profile's of it, then the others by id
+static std::vector<int32_t> copy_order(const std::vector<std::pair<int32_t, int32_t>>& profile, int64_t n_layers,
+                                       int64_t n_expert) {
+    const size_t ne = (size_t) n_expert;
+    std::vector<int32_t> order((size_t) n_layers * ne);
+    std::vector<size_t> at((size_t) n_layers, 0);
+    std::vector<uint8_t> seen(order.size(), 0);
+    for (const auto& [l, x] : profile)
+        if (!seen[(size_t) l * ne + (size_t) x]) {
+            seen[(size_t) l * ne + (size_t) x] = 1;
+            order[(size_t) l * ne + at[(size_t) l]++] = x;
+        }
+    for (size_t l = 0; l < (size_t) n_layers; ++l)
+        for (size_t x = 0; x < ne; ++x)
+            if (!seen[l * ne + x]) order[l * ne + at[l]++] = (int32_t) x;
+    return order;
+}
+
 bool PromptPath::setup(const Options& o, const Resolved& rv, const Inputs& in, std::string& e) {
     o_ = &o;
     rv_ = &rv;
@@ -30,53 +48,21 @@ bool PromptPath::setup(const Options& o, const Resolved& rv, const Inputs& in, s
     adapt_[0] = in.main.adapt;
     adapt_[1] = in.tiers[0].adapt;
     adapt_[2] = in.tiers[1].adapt;
-    // the start's parts, as its code names them
-    const lamina::core::WeightTable& wt = *in.wt;
     const lamina::core::ModelGeometry& g = *in.g;
-    lamina::core::SessionState& ss = *in.ss;
-    lamina::core::ExpertSource* const srcp = in.src;
-    const lamina::kernels::cpu::ExpertLayout& xlay = *in.lay;
-    const std::vector<std::pair<int32_t, int32_t>>& profile = *in.profile;
-    void* const main_cs = in.stream;
-    lamina::core::ExpertCache& xcache = *in.main.cache;
-    std::vector<int32_t>& host_res = *in.main.res;
-    const std::vector<std::pair<int32_t, int32_t>>& pin1 = *in.main.pins;
-    int32_t* const d_res = in.d_res;
-    lamina::core::ExpertCache& cache2 = *in.tiers[0].cache;   // the second GPU's
-    std::vector<int32_t>& host_res2 = *in.tiers[0].res;
-    const std::vector<std::pair<int32_t, int32_t>>& pins2 = *in.tiers[0].pins;
-    lamina::core::ExpertCache& cache3 = *in.tiers[1].cache;   // the tier after it
-    std::vector<int32_t>& res3 = *in.tiers[1].res;
-    const std::vector<std::pair<int32_t, int32_t>>& pins3 = *in.tiers[1].pins;
-    const int n_tiers = in.n_tiers;
-    MropeTables& mrope = *in.mrope;
-    const std::vector<int32_t>& mrope_host = *in.mrope_host;
-    PromptBuffers& pbuf = buf;
-
+    const std::vector<int32_t>&host_res = *in.main.res, &host_res2 = *in.tiers[0].res;
     const bool off = rv.second_gpu >= 0 && !rv.no_prompt_offload;
     prefill.set_transfer(rv.transfer_for(rv.main_gpu));
     offload.set_transfer(rv.transfer_for(rv.second_gpu));
-    pbuf.offload_mid.set_transfer(rv.transfer_for(rv.second_gpu));
-    if (off && !offload.init(rv.second_gpu, rv.main_gpu, nullptr, srcp, &cache2,
+    buf.offload_mid.set_transfer(rv.transfer_for(rv.second_gpu));
+    if (off && !offload.init(rv.second_gpu, rv.main_gpu, nullptr, src_, in.tiers[0].cache,
                              host_res2.empty() ? nullptr : host_res2.data(), g.n_expert, rv.prefill_chunk, true, e))
         return false;
-    if (!prefill.init(wt, *in.embed, g, ss, srcp, rv.expert_cache > 0 ? &xcache : nullptr,
-                      host_res.empty() ? nullptr : host_res.data(), rv.prefill_chunk, main_cs, off ? &offload : nullptr,
-                      e))
+    if (!prefill.init(*in.wt, *in.embed, g, *in.ss, src_, rv.expert_cache > 0 ? in.main.cache : nullptr,
+                      host_res.empty() ? nullptr : host_res.data(), rv.prefill_chunk, in.stream,
+                      off ? &offload : nullptr, e))
         return false;
-    if (!profile.empty()) {   // the experts a layer streams are copied ahead in the profile's order
-        const size_t ne = (size_t) g.n_expert;
-        std::vector<int32_t> order((size_t) g.n_layers * ne);
-        std::vector<size_t> at((size_t) g.n_layers, 0);
-        std::vector<uint8_t> seen(order.size(), 0);
-        for (const auto& [l, x] : profile)
-            if (!seen[(size_t) l * ne + (size_t) x]) {
-                seen[(size_t) l * ne + (size_t) x] = 1;
-                order[(size_t) l * ne + at[(size_t) l]++] = x;
-            }
-        for (size_t l = 0; l < (size_t) g.n_layers; ++l)
-            for (size_t x = 0; x < ne; ++x)
-                if (!seen[l * ne + x]) order[l * ne + at[l]++] = (int32_t) x;
+    if (!in.profile->empty()) {
+        std::vector<int32_t> order = copy_order(*in.profile, g.n_layers, g.n_expert);
         split.set_order(order);   // (kept for its stages, which init makes)
         prefill.set_order(std::move(order));
     }
@@ -84,139 +70,138 @@ bool PromptPath::setup(const Options& o, const Resolved& rv, const Inputs& in, s
         prefill.set_shift(o.prompt_shift);
         offload.set_shift(o.prompt_shift);
     }
-    pbuf.prefill = &prefill;
-    pbuf.offload = off ? &offload : nullptr;
-    // --prompt-tiers 2: the tier after the first computes the experts its cache holds, for the main GPU's stage
-    if (off && rv.prompt_tiers >= 2 && n_tiers >= 2) {
-        std::string he;
-        if (pbuf.helper.init(rv.tier_gpus[1], rv.main_gpu, nullptr, srcp, &cache3, res3.data(), g.n_expert,
-                             rv.prefill_chunk, false, he)) {
-            pbuf.help = true;
-            prefill.set_helpers({&pbuf.helper});
-        } else {
-            std::fprintf(stderr, "lamina: --prompt-tiers: the %s GPU's share of prompts is off: %s\n", kTierName[1],
-                         he.c_str());
-            pbuf.helper = lamina::prefill::ExpertRunner();
-        }
+    buf.prefill = &prefill;
+    buf.offload = off ? &offload : nullptr;
+    if (off && rv.prompt_tiers >= 2 && in.n_tiers >= 2) start_helper(in);
+    if (off && rv.prompt_split > 0)
+        if (std::string why; !start_split(in, why))
+            std::fprintf(stderr, "lamina: --prompt-split off: %s\n", why.c_str());
+    buf.g = &g;
+    buf.lay = in.lay;
+    buf.ss = in.ss;
+    const auto lends = [&](SlotLoan& loan, const Home& home, int device) {
+        loan.cache = home.cache;
+        loan.res = home.res;
+        loan.device = device;
+        loan.main_device = rv.main_gpu;
+        loan.keep = (int64_t) home.pins->size();
+    };
+    if (in.d_res != nullptr) {
+        lends(buf.loan, in.main, rv.main_gpu);
+        buf.loan.d_res = in.d_res;
     }
-    if (off && rv.prompt_split > 0) {
-        const auto ts = Clock::now();
-        std::string se;
-        // three stages with a later layer and a tier after the first: that tier's GPU runs the middle layers.
-        // Without that tier (a card left out at the start), two stages split halfway between the two layers: the
-        // middle stage's layers go to its neighbours
-        const bool ordered = o.prompt_split2 > rv.prompt_split;
-        const bool three = ordered && n_tiers >= 2;
-        const int64_t split_at = ordered && !three ? (rv.prompt_split + o.prompt_split2) / 2 : rv.prompt_split;
-        if (o.prompt_split2 > 0 && !three)
-            std::fprintf(stderr, "lamina: --prompt-split %lld,%lld: %s: two stages, split at %lld\n",
-                         (long long) rv.prompt_split, (long long) o.prompt_split2,
-                         ordered ? "no GPU tier after the first" : "the second layer is not after the first",
-                         (long long) split_at);
-        // the vision path: a later stage's rope kernels read the image positions from their GPU's copy of the
-        // table, set before any graph there captures one
-        std::vector<int> stage_devs;
-        if (three) stage_devs.push_back(rv.tier_gpus[1]);
-        stage_devs.push_back(rv.second_gpu);
-        for (const int dev : stage_devs) {
-            if (mrope.empty() || mrope.on(dev) || !se.empty()) continue;
-            if (!mrope.add(dev, mrope_host)) se = "no VRAM for the image position table on a stage's GPU";
-        }
-        // a stage's QSA layers select their cells on its GPU, whose shared memory may hold fewer than the main GPU's
-        for (const int dev : stage_devs) {
-            if (!se.empty()) break;
-            const lamina::core::OnDevice on(dev);
-            if (!on.ok) {
-                se = lamina::core::device_refused(dev);
-                break;
-            }
-            const int64_t cells = lamina::kernels::qsa_select_max_cells(lamina::kernels::qsa_shapes(g));
-            if (cells < rv.max_context)
-                se = "GPU " + std::to_string(dev) + "'s QSA selection takes " + std::to_string(cells) +
-                     " cells, fewer than --max-context's " + std::to_string(rv.max_context);
-        }
-        std::vector<lamina::prefill::PromptSplit::Stage> stages;
-        const int32_t* const res2 = host_res2.empty() ? nullptr : host_res2.data();
-        if (three && se.empty()) {
-            // the middle stage's missing experts: a runner of the second GPU's, driven from that stage's thread
-            if (pbuf.offload_mid.init(rv.second_gpu, rv.tier_gpus[1], nullptr, srcp, &cache2, res2, g.n_expert,
-                                      rv.prefill_chunk, true, se)) {
-                stages.push_back({rv.prompt_split, rv.tier_gpus[1], &cache3, res3.data(), &pbuf.offload_mid,
-                                  rv.transfer_for(rv.tier_gpus[1])});
-                stages.push_back(
-                    {o.prompt_split2, rv.second_gpu, &cache2, res2, nullptr, rv.transfer_for(rv.second_gpu)});
-            }
-        } else if (se.empty()) {
-            stages.push_back({split_at, rv.second_gpu, &cache2, res2, nullptr, rv.transfer_for(rv.second_gpu)});
-        }
-        if (se.empty() && split.init(prefill, wt, g, ss, rv.mtp.empty() ? nullptr : in.mtp, stages, rv.main_gpu, srcp,
-                                     rv.prefill_chunk, se)) {
-            pbuf.split = &split;
-            pbuf.mid = three;
-            if (three)
-                std::fprintf(stderr,
-                             "lamina: --prompt-split: the %s GPU runs layers %lld-%lld of a prompt's chunks "
-                             "and the second GPU layers %lld-%lld, their %.0f MiB of weights copied from this "
-                             "GPU at each prompt (%.0f ms)\n",
-                             kTierName[1], (long long) split.at(0), (long long) split.at(1) - 1,
-                             (long long) split.at(1), (long long) g.n_layers - 1, (double) split.weight_bytes / kMiB,
-                             std::chrono::duration<double, std::milli>(Clock::now() - ts).count());
-            else
-                std::fprintf(stderr,
-                             "lamina: --prompt-split: the second GPU runs layers %lld-%lld of a prompt's "
-                             "chunks, their %.0f MiB of weights copied from this GPU at each prompt (%.0f ms)\n",
-                             (long long) split.at(), (long long) g.n_layers - 1, (double) split.weight_bytes / kMiB,
-                             std::chrono::duration<double, std::milli>(Clock::now() - ts).count());
-        } else {
-            std::fprintf(stderr, "lamina: --prompt-split off: %s\n", se.c_str());
-        }
+    if (off) lends(buf.loan2, in.tiers[0], rv.second_gpu);
+    if (buf.help || buf.mid) lends(buf.loan3, in.tiers[1], rv.tier_gpus[1]);
+    if (buf.help) place_helper();
+    return buf.init(rv.prefill_chunk, rv.prefill_borrow, e) && pins_fit(in, off, e);
+}
+
+void PromptPath::start_helper(const Inputs& in) {
+    std::string he;
+    if (buf.helper.init(rv_->tier_gpus[1], rv_->main_gpu, nullptr, src_, in.tiers[1].cache, in.tiers[1].res->data(),
+                        in.g->n_expert, rv_->prefill_chunk, false, he)) {
+        buf.help = true;
+        prefill.set_helpers({&buf.helper});
+    } else {
+        std::fprintf(stderr, "lamina: --prompt-tiers: the %s GPU's share of prompts is off: %s\n", kTierName[1],
+                     he.c_str());
+        buf.helper = lamina::prefill::ExpertRunner();
     }
-    pbuf.g = &g;
-    pbuf.lay = &xlay;
-    pbuf.ss = &ss;
-    if (d_res != nullptr) {
-        pbuf.loan.cache = &xcache;
-        pbuf.loan.res = &host_res;
-        pbuf.loan.d_res = d_res;
-        pbuf.loan.device = pbuf.loan.main_device = rv.main_gpu;
-        pbuf.loan.keep = (int64_t) pin1.size();
+}
+
+void PromptPath::place_helper() {
+    size_t free_b = 0, total_b = 0;
+    {
+        const lamina::core::OnDevice on(rv_->tier_gpus[1]);
+        lamina::core::device_mem_info(&free_b, &total_b);
     }
-    if (off) {
-        pbuf.loan2.cache = &cache2;
-        pbuf.loan2.res = &host_res2;
-        pbuf.loan2.device = rv.second_gpu;
-        pbuf.loan2.main_device = rv.main_gpu;
-        pbuf.loan2.keep = (int64_t) pins2.size();
+    constexpr uint64_t kReserve = 512ull << 20;
+    const uint64_t need = buf.helper_bytes(rv_->prefill_chunk);
+    buf.own3 = free_b >= need + kReserve;
+    std::fprintf(stderr,
+                 "lamina: --prompt-tiers: the %s GPU computes the experts it holds for the main GPU's layers of a "
+                 "prompt%s, %.2f GiB of buffers %s\n",
+                 kTierName[1], buf.mid ? " that runs unsplit" : "", (double) need / kGiB,
+                 buf.own3 ? "of its own" : "in its cache's last slots");
+}
+
+bool PromptPath::stage_ready(const Inputs& in, int dev, std::string& why) {
+    // the vision path: a later stage's rope kernels read the image positions from their GPU's copy of the table, set
+    // before any graph there captures one
+    if (!in.mrope->empty() && !in.mrope->on(dev) && !in.mrope->add(dev, *in.mrope_host)) {
+        why = "no VRAM for the image position table on a stage's GPU";
+        return false;
     }
-    if (pbuf.help || pbuf.mid) {
-        pbuf.loan3.cache = &cache3;
-        pbuf.loan3.res = &res3;
-        pbuf.loan3.device = rv.tier_gpus[1];
-        pbuf.loan3.main_device = rv.main_gpu;
-        pbuf.loan3.keep = (int64_t) pins3.size();
+    // its QSA layers select their cells on its GPU, whose shared memory may hold fewer than the main GPU's
+    const lamina::core::OnDevice on(dev);
+    if (!on.ok) {
+        why = lamina::core::device_refused(dev);
+        return false;
     }
-    if (pbuf.help) {
-        // its own buffers where the card has the room beside its cache and its reserve: nothing to refill
-        size_t free3 = 0, total3 = 0;
-        {
-            const lamina::core::OnDevice on(rv.tier_gpus[1]);
-            lamina::core::device_mem_info(&free3, &total3);
-        }
-        const uint64_t need3 = pbuf.helper_bytes(rv.prefill_chunk);
-        pbuf.own3 = free3 >= need3 + ((uint64_t) 512 << 20);
-        std::fprintf(stderr,
-                     "lamina: --prompt-tiers: the %s GPU computes the experts it holds for the main GPU's "
-                     "layers of a prompt%s, %.2f GiB of buffers %s\n",
-                     kTierName[1], pbuf.mid ? " that runs unsplit" : "", (double) need3 / kGiB,
-                     pbuf.own3 ? "of its own" : "in its cache's last slots");
+    const int64_t cells = lamina::kernels::qsa_select_max_cells(lamina::kernels::qsa_shapes(*in.g));
+    if (cells < rv_->max_context)
+        why = "GPU " + std::to_string(dev) + "'s QSA selection takes " + std::to_string(cells) +
+              " cells, fewer than --max-context's " + std::to_string(rv_->max_context);
+    return why.empty();
+}
+
+bool PromptPath::start_split(const Inputs& in, std::string& why) {
+    const auto began = Clock::now();
+    // three stages with a later layer and a tier after the first: that tier's GPU runs the middle layers.  Without that
+    // tier (a card left out at the start), two stages split halfway between the two layers: the middle stage's layers
+    // go to its neighbours
+    const int64_t first = rv_->prompt_split, second = o_->prompt_split2;
+    const bool ordered = second > first, three = ordered && in.n_tiers >= 2;
+    const int64_t split_at = ordered && !three ? (first + second) / 2 : first;
+    if (second > 0 && !three)
+        std::fprintf(stderr, "lamina: --prompt-split %lld,%lld: %s: two stages, split at %lld\n", (long long) first,
+                     (long long) second,
+                     ordered ? "no GPU tier after the first" : "the second layer is not after the first",
+                     (long long) split_at);
+    if ((three && !stage_ready(in, rv_->tier_gpus[1], why)) || !stage_ready(in, rv_->second_gpu, why)) return false;
+    lamina::core::ExpertCache* const cache2 = in.tiers[0].cache;
+    const int32_t* const res2 = in.tiers[0].res->empty() ? nullptr : in.tiers[0].res->data();
+    std::vector<lamina::prefill::PromptSplit::Stage> stages;
+    if (three) {
+        // the middle stage's missing experts: a runner of the second GPU's, driven from that stage's thread
+        if (!buf.offload_mid.init(rv_->second_gpu, rv_->tier_gpus[1], nullptr, src_, cache2, res2, in.g->n_expert,
+                                  rv_->prefill_chunk, true, why))
+            return false;
+        stages.push_back({first, rv_->tier_gpus[1], in.tiers[1].cache, in.tiers[1].res->data(), &buf.offload_mid,
+                          rv_->transfer_for(rv_->tier_gpus[1])});
     }
-    if (!pbuf.init(rv.prefill_chunk, rv.prefill_borrow, e)) return false;
+    stages.push_back(
+        {three ? second : split_at, rv_->second_gpu, cache2, res2, nullptr, rv_->transfer_for(rv_->second_gpu)});
+    if (!split.init(prefill, *in.wt, *in.g, *in.ss, rv_->mtp.empty() ? nullptr : in.mtp, stages, rv_->main_gpu, src_,
+                    rv_->prefill_chunk, why))
+        return false;
+    buf.split = &split;
+    buf.mid = three;
+    const auto last = (long long) in.g->n_layers - 1;
+    std::string runs;
+    if (three)
+        runs = std::string("the ") + kTierName[1] + " GPU runs layers " + std::to_string(split.at(0)) + "-" +
+               std::to_string(split.at(1) - 1) + " of a prompt's chunks and the second GPU layers " +
+               std::to_string(split.at(1)) + "-" + std::to_string(last);
+    else
+        runs = "the second GPU runs layers " + std::to_string(split.at()) + "-" + std::to_string(last) +
+               " of a prompt's chunks";
+    std::fprintf(
+        stderr, "lamina: --prompt-split: %s, their %.0f MiB of weights copied from this GPU at each prompt (%.0f ms)\n",
+        runs.c_str(), (double) split.weight_bytes / kMiB,
+        std::chrono::duration<double, std::milli>(Clock::now() - began).count());
+    return true;
+}
+
+bool PromptPath::pins_fit(const Inputs& in, bool off, std::string& e) const {
+    const std::vector<std::pair<int32_t, int32_t>>&pin1 = *in.main.pins, &pins2 = *in.tiers[0].pins,
+                                         &pins3 = *in.tiers[1].pins;
     if (pin1.empty() && pins2.empty() && pins3.empty()) return true;
     if (!pins2.empty() && !off) {   // the main GPU's share would stream them from RAM
         e = "the second GPU's vram-only experts need the prompt path's share there";
         return false;
     }
-    if (!pins3.empty() && !pbuf.help) {   // the main GPU's stage would stream them to the second GPU
+    if (!pins3.empty() && !buf.help) {   // the main GPU's stage would stream them to the second GPU
         e = std::string("the ") + kTierName[1] +
             " GPU's vram-only experts need its share of prompts "
             "(--prompt-tiers 2), which is off";
@@ -238,14 +223,14 @@ bool PromptPath::setup(const Options& o, const Resolved& rv, const Inputs& in, s
         e = text;
         return false;
     };
-    if (rv.prefill_borrow && !pin1.empty() &&
-        !check(pbuf.lend, xcache, (int64_t) pin1.size(),
-               lamina::prefill::Prefill::bytes_needed(g, xlay, ss, rv.prefill_chunk, off), "main GPU's",
+    if (rv_->prefill_borrow && !pin1.empty() &&
+        !check(buf.lend, *in.main.cache, (int64_t) pin1.size(),
+               lamina::prefill::Prefill::bytes_needed(*in.g, *in.lay, *in.ss, rv_->prefill_chunk, off), "main GPU's",
                "its vram-only"))
         return false;
-    if (rv.prefill_borrow && !pins2.empty() &&
-        !check(pbuf.lend2, cache2, (int64_t) pins2.size(),
-               lamina::prefill::ExpertRunner::bytes_needed(xlay, rv.prefill_chunk, g.n_expert, true, true),
+    if (rv_->prefill_borrow && !pins2.empty() &&
+        !check(buf.lend2, *in.tiers[0].cache, (int64_t) pins2.size(),
+               lamina::prefill::ExpertRunner::bytes_needed(*in.lay, rv_->prefill_chunk, in.g->n_expert, true, true),
                "second GPU's", "its vram-only"))
         return false;
     return true;

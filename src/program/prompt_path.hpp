@@ -83,6 +83,19 @@ struct PromptPath {
     bool give_back(std::string& err);
 
 private:
+    // setup's steps
+    /// --prompt-tiers 2: the tier after the first computes the experts its cache holds, for the main GPU's stage
+    void start_helper(const Inputs& in);
+    /// ... in buffers of its own where the card has the room beside its cache and its reserve: nothing to refill
+    void place_helper();
+    /// --prompt-split's stages; false (`why`): the prompt runs without
+    bool start_split(const Inputs& in, std::string& why);
+    /// What a stage reads on its GPU: the image positions, a selection that takes the context's cells
+    bool stage_ready(const Inputs& in, int dev, std::string& why);
+    /// Whether the prompt path's buffers fit above the experts that live in VRAM alone, and those are computed where
+    /// they are (`off`: with the second GPU's share)
+    bool pins_fit(const Inputs& in, bool off, std::string& e) const;
+
     const Options* o_ = nullptr;
     const Resolved* rv_ = nullptr;
     lamina::core::ExpertSource* src_ = nullptr;
