@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures as cf
 import difflib
+import functools
 import importlib.util
 import os
 import posixpath
@@ -152,7 +153,7 @@ def check_shell(exe: str, tree: Tree, path: str) -> list[str]:
     return [re.sub(r"^-:", f"{path}:", line) for line in out.splitlines()] or [f"{path}: shellcheck failed"]
 
 
-def check_workflow(exe: str, shellcheck: str, tree: Tree, path: str) -> list[str]:
+def check_workflow(exe: str, tree: Tree, path: str, shellcheck: str) -> list[str]:
     r = piped([exe, "-no-color", "-oneline", f"-shellcheck={shellcheck}", "-pyflakes=", "-stdin-filename", path, "-"],
               tree.read(path))
     if r.returncode == 0:
@@ -202,6 +203,23 @@ def check_links(tree: Tree, path: str) -> list[str]:
     return problems
 
 
+# the files a tool checks
+KINDS = {"clang-format": lambda p: p.endswith(CPP), "ruff": lambda p: p.endswith(".py"),
+         "shellcheck": lambda p: p.endswith(".sh"), "actionlint": WORKFLOWS.match, "node": lambda p: p.endswith(".js")}
+
+
+def checked_paths(tree: Tree) -> list[str]:
+    """every file of the tree; staged, those the commit adds or changes, and every Markdown file if it adds, changes or
+    takes one away"""
+    paths = tree.paths
+    if tree.staged:
+        paths = names(git("diff", "--cached", "--name-only", "-z", "--diff-filter=ACMR"))
+        gone = names(git("diff", "--cached", "--name-only", "-z", "--diff-filter=DR"))
+        if gone or any(p.endswith(".md") and not p.startswith(VENDORED) for p in paths):
+            paths += [p for p in tree.paths if p.endswith(".md") and p not in paths]
+    return [p for p in paths if not p.startswith(VENDORED)]
+
+
 def main() -> int:
     # a problem's line quotes the source (a test's emoji): a console's code page without the character escapes it
     for stream in (sys.stdout, sys.stderr):
@@ -213,39 +231,16 @@ def main() -> int:
     a = ap.parse_args()
 
     tree = Tree(a.staged)
-    if a.staged:   # the files the commit adds or changes; every Markdown file if it adds, changes or takes one away
-        changed = names(git("diff", "--cached", "--name-only", "-z", "--diff-filter=ACMR"))
-        gone = names(git("diff", "--cached", "--name-only", "-z", "--diff-filter=DR"))
-        check = [p for p in changed if not p.startswith(VENDORED)]
-        if any(p.endswith(".md") for p in check) or gone:
-            check += [p for p in tree.paths if p.endswith(".md") and p not in check]
-    else:
-        check = tree.paths
-    check = [p for p in check if not p.startswith(VENDORED)]
-    groups = {
-        "clang-format": [p for p in check if p.endswith(CPP)],
-        "ruff": [p for p in check if p.endswith(".py")],
-        "shellcheck": [p for p in check if p.endswith(".sh")],
-        "actionlint": [p for p in check if WORKFLOWS.match(p)],
-        "node": [p for p in check if p.endswith(".js")],
-    }
-    md = [p for p in check if p.endswith(".md")]
-    exes = {name: tool(name, a.any_version) for name, paths in groups.items()   # actionlint runs shellcheck too
-            if paths or (name == "shellcheck" and groups["actionlint"])}
-    jobs = []
+    paths = checked_paths(tree)
+    groups = {name: [p for p in paths if kind(p)] for name, kind in KINDS.items()}
+    md = [p for p in paths if p.endswith(".md")]
+    exes = {name: tool(name, a.any_version) for name, files in groups.items()   # actionlint runs shellcheck too
+            if files or (name == "shellcheck" and groups["actionlint"])}
+    checks = {"clang-format": check_layout, "ruff": check_python, "shellcheck": check_shell, "node": check_js,
+              "actionlint": functools.partial(check_workflow, shellcheck=exes.get("shellcheck"))}
     with cf.ThreadPoolExecutor(os.cpu_count() or 4) as pool:
-        for p in groups["clang-format"]:
-            jobs.append(pool.submit(check_layout, exes["clang-format"], tree, p))
-        for p in groups["ruff"]:
-            jobs.append(pool.submit(check_python, exes["ruff"], tree, p))
-        for p in groups["shellcheck"]:
-            jobs.append(pool.submit(check_shell, exes["shellcheck"], tree, p))
-        for p in groups["actionlint"]:
-            jobs.append(pool.submit(check_workflow, exes["actionlint"], exes["shellcheck"], tree, p))
-        for p in groups["node"]:
-            jobs.append(pool.submit(check_js, exes["node"], tree, p))
-        for p in md:
-            jobs.append(pool.submit(check_links, tree, p))
+        jobs = [pool.submit(checks[name], exes[name], tree, p) for name, files in groups.items() for p in files]
+        jobs += [pool.submit(check_links, tree, p) for p in md]
         problems = [line for job in jobs for line in job.result()]
     for line in problems:
         print(line)
