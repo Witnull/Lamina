@@ -770,6 +770,13 @@ struct Engine : CardSession, Session, lamina::core::Sessions<Engine, Session, Ca
     /// The main GPU's slots (as many a layer as `main_gib` GiB hold; negative: its free VRAM less a reserve) and each
     /// of `tier_devs`' (its free VRAM less a reserve), filled by the profile's ranking (else experts in order).
     void place_slots(double main_gib, const std::vector<int>& tier_devs);
+    // its steps
+    int slots_for(double gib, size_t reserve) const;
+    Gpu tier_gpu(int d, bool tier_rows);
+    void make_slots(Layer& l, size_t gi);
+    void fill_slots(Layer& l);
+    void time_fill(Clock::time_point begun);
+    void slots_in_arena();
     /// --arena-place: the pinned places of each layer's experts timed (every core reading one at a time); within a
     /// layer the experts the CPU reads (on no GPU), the most used first, take its fast places, swapped with the slow
     /// places' experts (those on a GPU, then the CPU's least used).  `dry`: timed and reported only.

@@ -57,32 +57,164 @@ void CopyQueue::run() {
     }
 }
 
-void Engine::place_slots(double main_gib, const std::vector<int>& tier_devs) {
+static std::string device_name(int dev) {
+    cudaDeviceProp p{};
+    CK(cudaGetDeviceProperties(&p, dev));
+    return p.name;
+}
+
+/// The slots a layer the current GPU holds in `gib` GiB, or (negative) in its free VRAM past `reserve`
+int Engine::slots_for(double gib, size_t reserve) const {
+    size_t fr = 0, tot = 0;
+    CK(lamina::core::device_mem_info(&fr, &tot));
+    const size_t budget = gib >= 0 ? (size_t) (gib * kGiB) : (fr > reserve ? fr - reserve : 0);
+    return (int) std::min<size_t>((size_t) m->g.n_expert, slot_row ? budget / slot_row : 0);
+}
+
+/// Tier GPU d: its buffers and its slots' count.  `tier_rows`: its rows go straight into the main GPU's memory where
+/// its kernels reach that
+Engine::Gpu Engine::tier_gpu(int d, bool tier_rows) {
     const auto& g = m->g;
+    lamina::core::OnDevice ds(d);
+    Gpu t;
+    t.dev = d;
+    t.name = device_name(d);
+    t.st = stream_new();
+    t.ev = event_new();
+    const size_t n_ent = (size_t) kMaxT * (size_t) g.top_k;
+    t.ids_d = dalloc<int32_t>(n_ent);
+    t.rin_d = dalloc<float>((size_t) kMaxT * (size_t) g.n_latent);
+    t.rinq_d = dalloc<uint8_t>((size_t) kMaxT * (size_t) g.n_latent / 32 * kQ8_1Bytes);
+    t.grp_ptr = dalloc<unsigned long long>(n_ent + 1);
+    t.grp_start = dalloc<int32_t>(n_ent + 2);
+    t.n_groups = dalloc<int32_t>(1);
+    t.ent_dst = dalloc<int32_t>(n_ent);
+    t.ent_tok = dalloc<int32_t>(n_ent);
+    t.escr = dalloc<uint8_t>(K::native_expert_scratch_bytes((int64_t) n_ent, g.n_ff_exp));
+    t.rows_d = dalloc<float>(n_ent * (size_t) g.n_latent);
+    t.out_d = dalloc<float*>(1);
+    t.flag_d = dalloc<uint32_t*>(1);
+    t.counter_d = dalloc<unsigned>(1);
+    t.peer_rows = tier_rows && lamina::core::PeerLinks::get().reaches(d, main_dev);
+    float* out = t.peer_rows ? parts : h_out_d;
+    uint32_t* none = nullptr;
+    CK(cudaMemcpy(t.out_d, &out, sizeof out, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(t.flag_d, &none, sizeof none, cudaMemcpyHostToDevice));
+    CK(cudaMemset(t.counter_d, 0, sizeof(unsigned)));
+    t.S = slots_for(-1, kTierReserve);
+    if (elastic && std::find(lend_tiers.begin(), lend_tiers.end(), d) != lend_tiers.end())
+        t.spare = std::make_unique<lamina::core::VmmPool>();
+    return t;
+}
+
+/// The memory of layer l's slots on GPU gi, its slots empty
+void Engine::make_slots(Layer& l, size_t gi) {
+    const Gpu& gp = gpus[gi];
+    SlotSet& s = l.held[gi];
+    s.n = gp.S;
+    s.slot_expert.assign((size_t) s.n, kEmptySlot);
+    if (gi == 0 ? !elastic : gp.spare == nullptr) {
+        s.slots = dalloc<uint8_t>((size_t) s.n * l.stride);
+        return;
+    }
+    s.vm = std::make_shared<lamina::core::VmmRange>();   // a range that lends the last slots' chunks
+    const int64_t mapped = lamina::core::vmm_chunks((uint64_t) s.n * l.stride + kWeightPad);
+    if (!s.vm->reserve((uint64_t) (s.n + (gi == 0 ? lend_slots : 0)) * l.stride + kWeightPad) ||
+        !s.vm->map_range(0, mapped, [] { return (lamina::core::VmmChunk) 0; })) {
+        std::fprintf(stderr, "lamina: %s expert slots could not be mapped\n", whose((int) gi).c_str());
+        throw Fatal{1};
+    }
+    s.slots = s.vm->base();
+}
+
+/// Layer l's slots on every GPU, filled with its most used experts, the main GPU's first
+void Engine::fill_slots(Layer& l) {
+    const auto& g = m->g;
+    l.moving.assign((size_t) g.n_expert, 0);
+    l.gl = K::native_expert_layout(l.fmt.gu_type, l.fmt.d_type, g.n_latent, g.n_ff_exp);
+    l.gl.swiglu_limit = l.fmt.swiglu_limit;
+    if (l.use.empty()) l.use.assign((size_t) g.n_expert, 0.f);
+    l.total.assign((size_t) g.n_expert, 0.f);
+    const bool ok = K::native_expert_supported(l.fmt.gu_type, l.fmt.d_type, g.n_latent, g.n_ff_exp);
+    l.held.assign(gpus.size(), SlotSet{});
+    for (size_t gi = 0; gi < gpus.size(); ++gi) {
+        lamina::core::OnDevice ds(gpus[gi].dev, gi > 0);
+        l.held[gi].slot_of.assign((size_t) g.n_expert, -1);
+        l.held[gi].slot_of_d = dalloc<int32_t>((size_t) g.n_expert);
+        if (ok && gpus[gi].S > 0) make_slots(l, gi);
+    }
+    const std::vector<int32_t> order = ranking(l);
+    size_t at = 0;
+    for (size_t gi = 0; gi < gpus.size(); ++gi)
+        for (int k = 0; k < l.held[gi].n && at < order.size(); ++k) put_slot(l, (int) gi, k, order[at++]);
+    for (size_t gi = 0; gi < gpus.size(); ++gi) upload_table(l, (int) gi);
+}
+
+/// Each GPU's copy rate from the arena, by the slots' fill since `begun` as one stretch
+void Engine::time_fill(Clock::time_point begun) {
+    size_t blob = 0;
+    for (const Layer& l : m->layers)
+        if (!l.dense) blob += l.fmt.bytes;
+    for (Gpu& gp : gpus) {
+        lamina::core::OnDevice ds(gp.dev, gp.dev != main_dev);
+        CK(cudaStreamSynchronize(gp.st));
+        const double sec = ms_since(begun) / 1000.0;
+        if (gp.S > 0 && sec > 0.05) gp.h2d_gbps = std::max(1.0, (double) gp.S * (double) blob / sec / 1e9);
+        CK(cudaDeviceSynchronize());
+    }
+}
+
+/// On a main GPU that shares the system's memory: where a layer's experts lie in one mapped block in their order (the
+/// arena pinned whole, as nothing caps it outside Windows), the main GPU's slot set is that block, expert e in slot e:
+/// every expert held where it lies, none copied, none left to the CPU.  A layer that does not (its hottest experts
+/// pageable past a pin budget) computes them on the CPU.  No moves: the set is the arena, not slots to fill
+void Engine::slots_in_arena() {
+    const int32_t n_expert = (int32_t) m->g.n_expert;
+    int whole = 0, layers = 0;
+    for (Layer& l : m->layers) {
+        if (l.dense || l.blob.empty() || l.held.empty()) continue;
+        ++layers;
+        bool one = true;
+        for (size_t e = 0; e < l.blob.size() && one; ++e)
+            one = l.blob_pinned[e] != 0 && l.blob[e] == l.blob[0] + e * l.stride;
+        void* d = nullptr;
+        if (!one || cudaHostGetDevicePointer(&d, l.blob[0], 0) != cudaSuccess) {
+            (void) cudaGetLastError();
+            continue;
+        }
+        SlotSet& s = l.held[0];
+        s.slots = (uint8_t*) d;
+        s.n = n_expert;
+        s.slot_expert.resize((size_t) s.n);
+        for (int32_t e = 0; e < n_expert; ++e) s.slot_of[(size_t) e] = s.slot_expert[(size_t) e] = e;
+        upload_table(l, 0);
+        ++whole;
+    }
+    adapt = false;
+    std::fprintf(stderr,
+                 "lamina: GPU %d shares the system's memory: %d of %d layers' experts read where they lie in RAM%s, "
+                 "none copied\n",
+                 main_dev, whole, layers,
+                 whole < layers ? " (the others' on the CPU: their arena not one pinned block)" : "");
+}
+
+void Engine::place_slots(double main_gib, const std::vector<int>& tier_devs) {
     CK(cudaGetDevice(&main_dev));
     for (const Layer& l : m->layers) {
         if (l.dense) continue;
         slot_row += l.stride;
         blob_max = std::max(blob_max, l.fmt.bytes);
     }
-    auto slots_for = [&](double gib, size_t reserve) {
-        size_t fr = 0, tot = 0;
-        CK(lamina::core::device_mem_info(&fr, &tot));
-        const size_t budget = gib >= 0 ? (size_t) (gib * kGiB) : (fr > reserve ? fr - reserve : 0);
-        return (int) std::min<size_t>((size_t) g.n_expert, slot_row ? budget / slot_row : 0);
-    };
     gpus.clear();
     Gpu g0;
     g0.dev = main_dev;
+    g0.name = device_name(main_dev);
     g0.st = st;
     g0.ev = ev;
     kReserve = (size_t) lamina::core::gpu_default_reserve(main_dev);
-    // a main GPU that shares the system's memory keeps no copies of the experts: its slots are the arena (below)
+    // a main GPU that shares the system's memory keeps no copies of the experts: its slots are the arena
     const bool uma = lamina::core::gpu_shares_memory(main_dev);
     g0.S = uma ? 0 : slots_for(main_gib, kReserve);
-    cudaDeviceProp pr{};
-    CK(cudaGetDeviceProperties(&pr, main_dev));
-    g0.name = pr.name;
     gpus.push_back(std::move(g0));
     // the tiers' pairs with the main GPU (core::PeerLinks): a tier whose kernels reach its memory stores its rows into
     // the layer's `parts` there, and the merge takes none of them from host memory (LAMINA_P2P_TIER_ROWS=0, an A/B:
@@ -96,39 +228,7 @@ void Engine::place_slots(double main_gib, const std::vector<int>& tier_devs) {
         lamina::core::PeerLinks::get().setup(crossings, "the GPU tiers' rows");
     }
     static const bool tier_rows = lamina::platform::switch_on("LAMINA_P2P_TIER_ROWS");
-    for (const int d : tier_devs) {
-        lamina::core::OnDevice ds(d);
-        Gpu t;
-        t.dev = d;
-        CK(cudaGetDeviceProperties(&pr, d));
-        t.name = pr.name;
-        t.st = stream_new();
-        t.ev = event_new();
-        const size_t n_ent = (size_t) kMaxT * (size_t) g.top_k;
-        t.ids_d = dalloc<int32_t>(n_ent);
-        t.rin_d = dalloc<float>((size_t) kMaxT * (size_t) g.n_latent);
-        t.rinq_d = dalloc<uint8_t>((size_t) kMaxT * (size_t) g.n_latent / 32 * kQ8_1Bytes);
-        t.grp_ptr = dalloc<unsigned long long>(n_ent + 1);
-        t.grp_start = dalloc<int32_t>(n_ent + 2);
-        t.n_groups = dalloc<int32_t>(1);
-        t.ent_dst = dalloc<int32_t>(n_ent);
-        t.ent_tok = dalloc<int32_t>(n_ent);
-        t.escr = dalloc<uint8_t>(K::native_expert_scratch_bytes((int64_t) n_ent, g.n_ff_exp));
-        t.rows_d = dalloc<float>(n_ent * (size_t) g.n_latent);
-        t.out_d = dalloc<float*>(1);
-        t.flag_d = dalloc<uint32_t*>(1);
-        t.counter_d = dalloc<unsigned>(1);
-        t.peer_rows = tier_rows && lamina::core::PeerLinks::get().reaches(d, main_dev);
-        float* out = t.peer_rows ? parts : h_out_d;
-        uint32_t* none = nullptr;
-        CK(cudaMemcpy(t.out_d, &out, sizeof out, cudaMemcpyHostToDevice));
-        CK(cudaMemcpy(t.flag_d, &none, sizeof none, cudaMemcpyHostToDevice));
-        CK(cudaMemset(t.counter_d, 0, sizeof(unsigned)));
-        t.S = slots_for(-1, kTierReserve);
-        if (elastic && std::find(lend_tiers.begin(), lend_tiers.end(), d) != lend_tiers.end())
-            t.spare = std::make_unique<lamina::core::VmmPool>();
-        gpus.push_back(std::move(t));
-    }
+    for (const int d : tier_devs) gpus.push_back(tier_gpu(d, tier_rows));
     for (Gpu& gp : gpus) {   // the slots' copies: a stream and an issuing thread a GPU
         lamina::core::OnDevice ds(gp.dev, gp.dev != main_dev);
         gp.cst = stream_new();
@@ -137,97 +237,19 @@ void Engine::place_slots(double main_gib, const std::vector<int>& tier_devs) {
     if (elastic && slot_row > 0)   // the slots the prompt path's buffers make when lent
         lend_slots = (int) (lend_bytes / slot_row);
     load_profile();
-    const auto fill0 = Clock::now();
-    for (Layer& l : m->layers) {
-        if (l.dense) continue;
-        l.moving.assign((size_t) g.n_expert, 0);
-        l.gl = K::native_expert_layout(l.fmt.gu_type, l.fmt.d_type, g.n_latent, g.n_ff_exp);
-        l.gl.swiglu_limit = l.fmt.swiglu_limit;
-        if (l.use.empty()) l.use.assign((size_t) g.n_expert, 0.f);
-        l.total.assign((size_t) g.n_expert, 0.f);
-        const bool ok = K::native_expert_supported(l.fmt.gu_type, l.fmt.d_type, g.n_latent, g.n_ff_exp);
-        l.held.assign(gpus.size(), SlotSet{});
-        for (size_t gi = 0; gi < gpus.size(); ++gi) {
-            lamina::core::OnDevice ds(gpus[gi].dev, gi > 0);
-            SlotSet& s = l.held[gi];
-            s.slot_of.assign((size_t) g.n_expert, -1);
-            s.slot_of_d = dalloc<int32_t>((size_t) g.n_expert);
-            if (!ok || gpus[gi].S <= 0) continue;
-            s.n = gpus[gi].S;
-            if (gi == 0 ? elastic : gpus[gi].spare != nullptr) {   // a range that lends the last slots' chunks
-                s.vm = std::make_shared<lamina::core::VmmRange>();
-                const int64_t mapped = lamina::core::vmm_chunks((uint64_t) s.n * l.stride + kWeightPad);
-                if (!s.vm->reserve((uint64_t) (s.n + (gi == 0 ? lend_slots : 0)) * l.stride + kWeightPad) ||
-                    !s.vm->map_range(0, mapped, [] { return (lamina::core::VmmChunk) 0; })) {
-                    std::fprintf(stderr, "lamina: %s expert slots could not be mapped\n", whose((int) gi).c_str());
-                    throw Fatal{1};
-                }
-                s.slots = s.vm->base();
-            } else {
-                s.slots = dalloc<uint8_t>((size_t) s.n * l.stride);
-            }
-            s.slot_expert.assign((size_t) s.n, kEmptySlot);
-        }
-        const std::vector<int32_t> order = ranking(l);
-        size_t at = 0;
-        for (size_t gi = 0; gi < gpus.size(); ++gi)
-            for (int k = 0; k < l.held[gi].n && at < order.size(); ++k) put_slot(l, (int) gi, k, order[at++]);
-        for (size_t gi = 0; gi < gpus.size(); ++gi) upload_table(l, (int) gi);
-    }
-    {   // each GPU's fill as one stretch: its copy rate from the arena
-        size_t blob = 0;
-        for (const Layer& l : m->layers)
-            if (!l.dense) blob += l.fmt.bytes;
-        for (Gpu& gp : gpus) {
-            lamina::core::OnDevice ds(gp.dev, gp.dev != main_dev);
-            CK(cudaStreamSynchronize(gp.st));
-            const double sec = ms_since(fill0) / 1000.0;
-            if (gp.S > 0 && sec > 0.05) gp.h2d_gbps = std::max(1.0, (double) gp.S * (double) blob / sec / 1e9);
-            CK(cudaDeviceSynchronize());
-        }
-    }
-    if (uma) {
-        // Where a layer's experts lie in one mapped block in their order (the arena pinned whole, as nothing caps it
-        // outside Windows), the main GPU's slot set is that block, expert e in slot e: every expert held where it
-        // lies, none copied, none left to the CPU. A layer that does not (its hottest experts pageable past a pin
-        // budget) computes them on the CPU. No moves: the set is the arena, not slots to fill.
-        int whole = 0, layers = 0;
-        for (Layer& l : m->layers) {
-            if (l.dense || l.blob.empty() || l.held.empty()) continue;
-            ++layers;
-            bool one = true;
-            for (size_t e = 0; e < l.blob.size() && one; ++e)
-                one = l.blob_pinned[e] != 0 && l.blob[e] == l.blob[0] + e * l.stride;
-            void* d = nullptr;
-            if (!one || cudaHostGetDevicePointer(&d, l.blob[0], 0) != cudaSuccess) {
-                (void) cudaGetLastError();
-                continue;
-            }
-            SlotSet& s = l.held[0];
-            s.slots = (uint8_t*) d;
-            s.n = (int) g.n_expert;
-            s.slot_expert.resize((size_t) s.n);
-            for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) s.slot_of[(size_t) e] = s.slot_expert[(size_t) e] = e;
-            upload_table(l, 0);
-            ++whole;
-        }
-        adapt = false;
-        std::fprintf(
-            stderr,
-            "lamina: GPU %d shares the system's memory: %d of %d layers' experts read where they lie in RAM%s, "
-            "none copied\n",
-            main_dev, whole, layers,
-            whole < layers ? " (the others' on the CPU: their arena not one pinned block)" : "");
-    }
+    const auto begun = Clock::now();
+    for (Layer& l : m->layers)
+        if (!l.dense) fill_slots(l);
+    time_fill(begun);
+    if (uma) slots_in_arena();
     tier_used.assign(gpus.size(), 0);
-    for (Gpu& gp : gpus) gp.s_max = std::max(gp.S, 0);
-    for (size_t gi = 0; gi < gpus.size(); ++gi)
-        std::fprintf(
-            stderr, "lamina: GPU %d, %s: %d of %lld routed experts a layer (%.2f GiB)%s\n", gpus[gi].dev,
-            gpus[gi].name.c_str(), std::max(gpus[gi].S, 0), (long long) g.n_expert,
-            (double) std::max(gpus[gi].S, 0) * (double) slot_row / kGiB,
-            gi == 0 ? (profile_loaded ? ", ranked by " + profile_from : std::string(", in order (no profile)")).c_str()
-                    : "");
+    const std::string ranked = profile_loaded ? ", ranked by " + profile_from : ", in order (no profile)";
+    for (Gpu& gp : gpus) {
+        gp.s_max = std::max(gp.S, 0);
+        std::fprintf(stderr, "lamina: GPU %d, %s: %d of %lld routed experts a layer (%.2f GiB)%s\n", gp.dev,
+                     gp.name.c_str(), gp.s_max, (long long) m->g.n_expert, (double) gp.s_max * (double) slot_row / kGiB,
+                     &gp == &gpus.front() ? ranked.c_str() : "");
+    }
 }
 
 void Engine::place_arena(bool dry) {
