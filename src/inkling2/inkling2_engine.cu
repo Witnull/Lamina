@@ -131,12 +131,22 @@ void Engine::cards_scan_chunk(int fi, int T) {
     CK(cudaSetDevice(cur_dev()));
 }
 
-void Engine::scan(const ik::AttnIn& at, int T, cudaStream_t s, const ik::PlaceRef* place) {
+namespace {
+
+/// The kernel of these cells' format and kind, launched
+template <bool Q8, bool Ring> void rows_launch(const ik::AttnIn& at, int T, cudaStream_t s, const ik::PlaceRef* place) {
     const dim3 grid((unsigned) at.n_chunks, (unsigned) at.HK);
-    if (place != nullptr && kv_q8) ik::attn_rows_shared_kernel<true><<<grid, ik::kRowsThreads, 0, s>>>(at, T, *place);
-    else if (place != nullptr) ik::attn_rows_shared_kernel<false><<<grid, ik::kRowsThreads, 0, s>>>(at, T, *place);
-    else if (kv_q8) ik::attn_rows_kernel<true><<<grid, ik::kRowsThreads, 0, s>>>(at, T);
-    else ik::attn_rows_kernel<false><<<grid, ik::kRowsThreads, 0, s>>>(at, T);
+    if (place != nullptr) ik::attn_rows_shared_kernel<Q8, Ring><<<grid, ik::kRowsThreads, 0, s>>>(at, T, *place);
+    else ik::attn_rows_kernel<Q8, Ring><<<grid, ik::kRowsThreads, 0, s>>>(at, T);
+}
+
+}   // namespace
+
+void Engine::scan(const ik::AttnIn& at, int T, cudaStream_t s, const ik::PlaceRef* place) {
+    if (at.c.q8 && at.c.ring) rows_launch<true, true>(at, T, s, place);
+    else if (at.c.q8) rows_launch<true, false>(at, T, s, place);
+    else if (at.c.ring) rows_launch<false, true>(at, T, s, place);
+    else rows_launch<false, false>(at, T, s, place);
 }
 
 void Engine::probe(const char* what, const float* x, size_t rows, size_t width) {
@@ -1471,12 +1481,7 @@ void Engine::spark_launches(int n1) {
         at.win = (int) (r.see + T);
         at.chunk = r.chunk;
         at.n_chunks = r.n_chunks;
-        if (sp_q8)
-            ik::attn_rows_kernel<true>
-                <<<dim3((unsigned) r.n_chunks, (unsigned) s.HK), ik::kRowsThreads, 0, st>>>(at, T);
-        else
-            ik::attn_rows_kernel<false>
-                <<<dim3((unsigned) r.n_chunks, (unsigned) s.HK), ik::kRowsThreads, 0, st>>>(at, T);
+        scan(at, T, st);
         ik::JoinIn jn{b.part, b.sum, at.dyn, s.H, s.D, r.n_chunks};
         ik::attn_join_kernel<<<dim3((unsigned) T, (unsigned) s.H), (unsigned) s.D, 0, st>>>(jn);
         ik::attn_avg_kernel<<<dim3((unsigned) T, (unsigned) s.H), (unsigned) s.D, 0, st>>>(b.sum, b.ao, b.aimg, s.H,

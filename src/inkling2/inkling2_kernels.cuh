@@ -1917,10 +1917,11 @@ template <int NW, bool Q8, int NP = 0> __global__ void __launch_bounds__((NW + N
 /// past its end to its start (the drafter's rings: the cells in use alone).  The arithmetic is the chunks': q and the
 /// probabilities as halves.  A tile's step is lamina/kernels/fa_tile32.cuh's (warps: scores m-tile w & 1 x cells
 /// (w >> 1) * 8 .. +8; values m-tile w & 1 x dims (w >> 1) * 32 .. +32).  The next tile waits in registers through the
-/// current one's products.  Grid (stretches, K/V heads), block 256.
+/// current one's products.  A kernel for rings and one for ranges (`Ring`: a.c.ring), each without the other's work a
+/// cell.  Grid (stretches, K/V heads), block 256.
 constexpr int kRowsThreads = 256;   // attn_rows_kernel's block: 8 warps, a cell's eighth (Q8) or two of its chunks each
 static_assert(kRowsThreads == 8 * kTcCells && 2 * kRowsThreads == kTcCells * (kHeadDim / 8), "attn_rows_kernel's tile");
-template <bool Q8> __device__ __forceinline__ void attn_rows_do(const AttnIn& a, int T) {
+template <bool Q8, bool Ring> __device__ __forceinline__ void attn_rows_do(const AttnIn& a, int T) {
     constexpr int D = kHeadDim;
     __shared__ TcSmem sm;
     const int cb = blockIdx.x, g = blockIdx.y;
@@ -1930,10 +1931,10 @@ template <bool Q8> __device__ __forceinline__ void attn_rows_do(const AttnIn& a,
     const int tig = lane & 3;
     const long long live = *a.live, last = live - 1, cap = (long long) a.c.cap, first = (long long) a.c.first;
     // the block's cells: slots [s_lo, s_lo + cnt) - a range's stretch_lo's, a ring's with `dyn` modulo its size
-    const bool wrap = a.c.ring && a.dyn != nullptr;
+    const bool wrap = Ring && a.dyn != nullptr;
     long long s_lo;
     int cnt;
-    if (!a.c.ring) {
+    if (!Ring) {
         const int i = a.dyn[2] + cb;
         s_lo = max(stretch_lo(i), (long long) a.dyn[0]);
         cnt = (int) (min(stretch_lo(i + 1), live) - s_lo);
@@ -1942,8 +1943,14 @@ template <bool Q8> __device__ __forceinline__ void attn_rows_do(const AttnIn& a,
         s_lo = (a.dyn ? a.dyn[2] : 0) + (long long) cb * chunk;
         cnt = wrap ? chunk : (int) (min(s_lo + chunk, cap) - s_lo);
     }
+    // a ring's remainders, taken here once: from here a slot or a distance back passes its end at most once
+    if (wrap) s_lo %= cap;
+    const long long at_last = Ring ? (last % cap + cap) % cap : 0;   // the slot of the last position
     const size_t cbytes = cell_bytes(a.c, a.HK, D);
-    auto slot_of = [&](int col) { return wrap ? (s_lo + col) % cap : s_lo + col; };
+    auto slot_of = [&](int col) {
+        const long long slot = s_lo + col;
+        return wrap && slot >= cap ? slot - cap : slot;
+    };
     // the queries as halves
     for (int i = tid; i < kTcRows * (D / 4); i += kRowsThreads) {
         const int r = i / (D / 4), c4 = i % (D / 4);
@@ -2024,7 +2031,8 @@ template <bool Q8> __device__ __forceinline__ void attn_rows_do(const AttnIn& a,
     // a cell's logit: q . k / sqrt(D) + the bias of its distance, where the row sees it
     const auto logit = [&](int col, float& sa, float& sb) {
         const long long slot = slot_of(col);
-        const long long cp = a.c.ring ? last - ((last - slot) % cap + cap) % cap : first + slot;
+        const long long back = at_last - slot;   // (a ring's: positions before the last one)
+        const long long cp = Ring ? last - (back < 0 ? back + cap : back) : first + slot;
         const long long dA = pA - cp, dB = pB - cp;
         const bool okA = inA && col < cnt && cp >= 0 && dA >= 0 && (a.win == 0 || dA < a.win);
         const bool okB = inB && col < cnt && cp >= 0 && dB >= 0 && (a.win == 0 || dB < a.win);
@@ -2056,13 +2064,13 @@ template <bool Q8> __device__ __forceinline__ void attn_rows_do(const AttnIn& a,
     }
 }
 
-template <bool Q8> __global__ void __launch_bounds__(kRowsThreads, 1) attn_rows_kernel(AttnIn a, int T) {
-    attn_rows_do<Q8>(a, T);
+template <bool Q8, bool Ring> __global__ void __launch_bounds__(kRowsThreads, 1) attn_rows_kernel(AttnIn a, int T) {
+    attn_rows_do<Q8, Ring>(a, T);
 }
-template <bool Q8>
+template <bool Q8, bool Ring>
 __global__ void __launch_bounds__(kRowsThreads, 1) attn_rows_shared_kernel(AttnIn a, int T, PlaceRef p) {
     a.c = p.here().cells;
-    attn_rows_do<Q8>(a, T);
+    attn_rows_do<Q8, Ring>(a, T);
 }
 
 /// A chunk's attention where cells are on cards: this card's partial sums (with the zero sink) and the cards' joined,
@@ -2101,7 +2109,7 @@ __global__ void __launch_bounds__(128) tc_merge_kernel(TcMergeIn a) {
 }
 
 // ---------------------------------------------------------------------------------------------- BF16 in a chunk
-/// n BF16 values as floats
+/// n BF16 values as floats (iq_dequant_f32's values: its blocks of 32 threads take longer on the RTX 50s)
 __global__ void bf16_floats_kernel(const uint16_t* __restrict__ w, float* __restrict__ out, long long n) {
     const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = __uint_as_float((unsigned) w[i] << 16);
