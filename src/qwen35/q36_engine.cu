@@ -19,6 +19,7 @@
 #include "lamina/kernels/verify_kernels.hpp"
 #include "lamina/kernels/warp.cuh"
 #include "lamina/prefill/kernels.hpp"
+#include "lamina/program/picture_rows.hpp"
 
 // ------------------------------------------------------------------------------------------------ the kernels
 // (an anonymous namespace: q36_engine_kernels.cuh's kernels keep their names; what they read declared there, and
@@ -688,7 +689,7 @@ void Engine::forward(int T, int64_t p0, int heads, bool graph_mode) {
     if (l0 == 0) {
         const int32_t* const from = in_window() ? words(d_rows, kToken) : tok;
         K::iq_embed_rows(m->embd_type, m->embd, m->embd_row, m->embd_rows, from, T, N, x, st);
-        if (map_on) K::put_rows<<<T, kThreads, 0, st>>>(x, d_img, d_map, N);   // a picture's cells take its rows
+        if (img_now != nullptr) lamina::program::lay_picture_rows(*img_now, p0, T, x, N, st);
     }
     // the stage's first layer's norm (later layers: from k_moe_out; a later stage: over the residual handed in),
     // its q8_1 image made by the layer
@@ -746,7 +747,7 @@ void Engine::forward_mtp(int T, int64_t p0, const float* seeds, bool graph_mode)
     const int N = (int) g.n_embd;
     const int32_t* const from = in_window() ? words(d_rows, kToken) : tok_m;
     K::iq_embed_rows(m->embd_type, m->embd_mtp, m->embd_row, m->embd_rows, from, T, N, y, st);
-    if (map_on) K::put_rows<<<T, kThreads, 0, st>>>(y, d_img, d_map, N);
+    if (img_now != nullptr) lamina::program::lay_picture_rows(*img_now, p0, T, y, N, st);
     k_rms_ld<<<T, kThreads, 0, st>>>(y, N, m->mtp_enorm, mtp_cat, 2 * N, N, m->eps);           // [e | ...]
     k_rms_ld<<<T, kThreads, 0, st>>>(seeds, N, m->mtp_hnorm, mtp_cat + N, 2 * N, N, m->eps);   // [... | h]
     mm(m->eh_proj, mtp_cat, x, T);
@@ -800,7 +801,7 @@ int64_t Engine::process_tokens(const int32_t* toks, int64_t n, const std::functi
         // a prompt cell of a picture request (its rotary position
         // is in the table, its row a picture's) runs eagerly
         bool eager = false;
-        for (Engine* e = this; e != nullptr; e = e->nxt) eager = eager || e->mtab_now || e->map_on;
+        for (Engine* e = this; e != nullptr; e = e->nxt) eager = eager || e->mtab_now || e->img_now;
         pass(!eager, 1, pos(), 1);
         pictures_off();
         L.on();
@@ -811,82 +812,53 @@ int64_t Engine::process_tokens(const int32_t* toks, int64_t n, const std::functi
         on_chunk(1);
         return 1;
     }
-    static const bool serial = std::getenv("LAMINA_Q36_SERIAL_CHUNKS") != nullptr;   // A/B: the stages in turn
-    const bool overlap = split && img_session != cur && !serial;
-    auto cap_of = [&](int j) { return overlap && j < (int) ramp.size() ? ramp[(size_t) j] : tmax; };   // chunk j's
+    // chunk j's rows at most: a text's grow over a layer split
+    const auto cap_of = [&](int j) {
+        return overlaps() && img_session != cur && j < (int) ramp.size() ? ramp[(size_t) j] : tmax;
+    };
     const Chunk first = chunk_at(0, cap_of(0));
-    if (overlap && first.T < n) {
-        // several chunks over a layer split, no picture: the stages overlap (pass_chunk); a chunk goes in once the
-        // callback of the one before is done, so a cancel leaves every stage at the same chunk
-        pictures_off();
-        sync_all();
-        int64_t i = 0;
-        for (int slot = 0, j = 0; i < n; slot ^= 1, ++j) {
-            const Chunk ck = j == 0 ? first : chunk_at(i, cap_of(j));
-            const int T = ck.T;
-            CK(cudaMemcpyAsync(tok, toks + i, (size_t) T * 4, cudaMemcpyHostToDevice, st));
-            for_each([&](Engine& e) { k_set_i32<<<1, 1, 0, e.st>>>(e.pos0, (int32_t) pos()); });
-            snap_rows(ck.snap);
-            mark_rows(ck.marks);
-            pass_chunk(T, pos(), i + T == n ? 1 : 0, slot);
-            L.on();
-            if (m->has_mtp && mtp_d > 0) {
-                CK(cudaMemcpyAsync(L.mtp_seed(), L.hlast, (size_t) N * 4, cudaMemcpyDeviceToDevice, L.st));
-                if (T > 1)
-                    CK(cudaMemcpyAsync(L.mtp_seed() + N, L.hmain, (size_t) (T - 1) * N * 4, cudaMemcpyDeviceToDevice,
-                                       L.st));
-                CK(cudaMemcpyAsync(L.tok_m, toks + i, (size_t) T * 4, cudaMemcpyHostToDevice, L.st));
-                k_set_i32<<<1, 1, 0, L.st>>>(L.pos0_m, (int32_t) pos());
-                L.forward_mtp(T, pos(), L.mtp_seed(), false);
-            }
-            if (timing) CK(cudaEventRecord(L.ev_te, L.st));
-            CK(cudaMemcpyAsync(L.hlast, L.hmain + (size_t) (T - 1) * N, (size_t) N * 4, cudaMemcpyDeviceToDevice,
-                               L.st));
-            on();
-            if (ck.snap > 0 && !snap_send(ck.host, ck.snap, ck.pinned)) marks_lost.push_back(ck.host);
-            if (!ck.marks.empty()) mark_tails();
-            advance(T);
-            i += T;
-            if (!on_chunk(i)) break;
-        }
-        sync_all();
-        return i;
-    }
+    // several chunks over a layer split: the stages overlap (pass_chunk); a chunk goes in once the callback of the one
+    // before is done, so a cancel leaves every stage at the same chunk
+    const bool ahead = overlaps() && first.T < n;
     ram.begin_feed((n + tmax - 1) / tmax);
+    sync_all();
     int64_t i = 0;
-    while (i < n) {
-        const Chunk ck = i == 0 ? first : chunk_at(i, tmax);
-        const int T = ck.T;
-        sync_all();
+    for (int slot = 0, j = 0; i < n; slot ^= 1, ++j) {
+        const Chunk ck = j == 0 ? first : chunk_at(i, cap_of(j));
+        const int T = ck.T, heads = i + T == n ? 1 : 0;
         CK(cudaMemcpyAsync(tok, toks + i, (size_t) T * 4, cudaMemcpyHostToDevice, st));
-        put_pos(pos());
+        for_each([&](Engine& e) { k_set_i32<<<1, 1, 0, e.st>>>(e.pos0, (int32_t) pos()); });
         pictures(pos(), T);
         snap_rows(ck.snap);
         mark_rows(ck.marks);
-        pass(false, T, pos(), i + T == n ? 1 : 0);
+        if (ahead) pass_chunk(T, pos(), heads, slot);
+        else pass(false, T, pos(), heads);
         L.on();
-        if (m->has_mtp && mtp_d > 0) {
-            // seeds: h_{q-1} for each row q: hlast, then this chunk's rows 0 .. T - 2 (in `y`, free here)
-            CK(cudaMemcpyAsync(L.mtp_seed(), L.hlast, (size_t) N * 4, cudaMemcpyDeviceToDevice, L.st));
-            if (T > 1)
-                CK(cudaMemcpyAsync(L.mtp_seed() + N, L.hmain, (size_t) (T - 1) * N * 4, cudaMemcpyDeviceToDevice,
-                                   L.st));
-            CK(cudaMemcpyAsync(L.tok_m, toks + i, (size_t) T * 4, cudaMemcpyHostToDevice, L.st));
-            CK(cudaMemcpyAsync(L.pos0_m, L.hpin + 1, 4, cudaMemcpyHostToDevice, L.st));
-            L.forward_mtp(T, pos(), L.mtp_seed(), false);
-        }
+        if (m->has_mtp && mtp_d > 0) L.mtp_chunk(toks + i, T);
+        pictures_off();
+        if (timing) CK(cudaEventRecord(L.ev_te, L.st));
         CK(cudaMemcpyAsync(L.hlast, L.hmain + (size_t) (T - 1) * N, (size_t) N * 4, cudaMemcpyDeviceToDevice, L.st));
         on();
         if (ck.snap > 0 && !snap_send(ck.host, ck.snap, ck.pinned)) marks_lost.push_back(ck.host);
         if (!ck.marks.empty()) mark_tails();
         advance(T);
-        sync_all();
-        pictures_off();
+        if (!ahead) sync_all();
         i += T;
         if (!on_chunk(i)) break;
     }
+    if (ahead) sync_all();
     ram.end_feed();
     return i;
+}
+
+void Engine::mtp_chunk(const int32_t* toks, int T) {
+    const size_t N = (size_t) m->g.n_embd;
+    // the seeds: h_{q-1} for each row q: hlast, then this chunk's rows 0 .. T - 2
+    CK(cudaMemcpyAsync(mtp_seed(), hlast, N * 4, cudaMemcpyDeviceToDevice, st));
+    if (T > 1) CK(cudaMemcpyAsync(mtp_seed() + N, hmain, (size_t) (T - 1) * N * 4, cudaMemcpyDeviceToDevice, st));
+    CK(cudaMemcpyAsync(tok_m, toks, (size_t) T * 4, cudaMemcpyHostToDevice, st));
+    k_set_i32<<<1, 1, 0, st>>>(pos0_m, (int32_t) pos());
+    forward_mtp(T, pos(), mtp_seed(), false);
 }
 
 bool Engine::snap_send(uint8_t* host, int row, bool pinned, bool end) {

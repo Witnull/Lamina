@@ -52,14 +52,17 @@ void serve_vprint(const char* fmt, va_list ap);
 /// lamina shows in its window
 void serve_warn(bool serving, const std::string& text);
 
+/// TurnSlots::stop's slot for all of them
+inline constexpr int kEverySlot = -1;
+
 /// The serve loop's input.  A thread of its own reads the lines (serve_io()'s, a line's CR dropped), so a STOP line
 /// reaches a request that is still running: it sets `stop` at once (a request looks at it between its steps), and
 /// every other line is queued for the loop with the count of STOP lines read before it.  A request's start clears
 /// `stop` unless a STOP came after its line (start_request): one before the line, between requests, is stale; one
 /// after it is the request's, though read before the loop took the line.  Out of the process and with `console_quit`
-/// (a loop with exit work), Ctrl+C in the console stands for a QUIT ahead of every line queued, a STOP too; in-process
-/// the host handles it.  At its end the input is ended and the reader joined in-process; stdin's reader ends with the
-/// process.
+/// (a loop with exit work), Ctrl+C in the console stands for a QUIT ahead of every line queued, a STOP and each slot's
+/// BSTOP too; in-process the host handles it.  At its end the input is ended and the reader joined in-process; stdin's
+/// reader ends with the process.
 class ServeInput {
 public:
     /// A queued line and the STOP lines read before it
@@ -76,6 +79,7 @@ private:
         bool eof = false;
         uint64_t stops = 0;   // the STOP lines read (and Ctrl+C's)
         std::atomic<bool> stop{false};
+        bool stop_slots = false;   // a Ctrl+C, for take_slot_stops
     };
     std::shared_ptr<Queue> q_;   // the reader's too: a reader left to the process's end reads no freed memory
     uint64_t taken_stops_ = 0;   // the STOPs read before the line next() or poll() gave last
@@ -102,7 +106,7 @@ public:
     bool wait_until(std::chrono::steady_clock::time_point until);
     /// A QUIT line's work: the input ends there, the lines queued behind it dropped
     void quit();
-    /// The BSTOP lines queued, taken out of turn: stop(slot) for each
+    /// The BSTOP lines queued, taken out of turn: stop(slot) for each, stop(kEverySlot) after a Ctrl+C
     void take_slot_stops(const std::function<void(int slot)>& stop);
 
     /// The queue under its lock (`eof`: the input has ended), for a loop that takes lines out of turn; `wait_for` waits
@@ -179,6 +183,7 @@ struct ImageCells {
     struct Picture {
         int64_t cell = 0, n = 0;
         uint64_t key = 0;
+        bool operator==(const Picture&) const = default;
     };
     std::vector<Picture> pictures;
     int32_t row(int64_t p) const { return p >= 0 && p < (int64_t) cell_row.size() ? cell_row[(size_t) p] : -1; }
@@ -197,11 +202,6 @@ struct GenRequest {
 /// GENI's file, then the ids (parse_id_list's rule)
 std::string parse_gen(const char* p, bool geni, GenRequest& r,
                       const std::function<void(const std::string& key, const char* value)>& own = nullptr);
-/// parse_gen over a GEN line's fields (`geni`: a GENI line's)
-inline std::string parse_gen_line(const std::string& line, bool geni, GenRequest& r,
-                                  const std::function<void(const std::string& key, const char* value)>& own = nullptr) {
-    return parse_gen(proto::fields_of(line, geni ? proto::kGenI : proto::kGen).data(), geni, r, own);
-}
 /// A request line's start: whether it has pictures (GENI, BGENI), its batch slot (-1: GEN's and GENI's, no slot named)
 /// and what follows them, which parse_gen reads
 struct GenHead {

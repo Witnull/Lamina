@@ -6,6 +6,7 @@
 #include "lamina/core/state_copy.hpp"
 #include "lamina/core/weight_loan.hpp"
 #include "lamina/kernels/expert_exchange.hpp"
+#include "lamina/program/picture_rows.hpp"
 
 namespace lamina::qwen35 {
 
@@ -26,6 +27,11 @@ void Engine::on() const {
 
 void Engine::sync_all() {
     for_each([](Engine& e) { CK(cudaStreamSynchronize(e.st)); });
+}
+
+bool Engine::overlaps() const {
+    static const bool serial = std::getenv("LAMINA_Q36_SERIAL_CHUNKS") != nullptr;
+    return split && !serial;
 }
 
 void Engine::put_pos(int64_t p) {
@@ -117,11 +123,7 @@ void Engine::init(const Model& model, int ctx_, int tmax_, int n_sessions, bool 
     make_window_gdn();
     if (m->has_mtp) make_mtp();
     make_sessions();
-    if (vision) {
-        d_mtab = dzero<int32_t>((size_t) ctx * 3);
-        d_map = dzero<int32_t>(T);
-        CK(hmalloc((void**) &h_map, T * sizeof(int32_t), cudaHostAllocDefault));
-    }
+    if (vision) d_mtab = dzero<int32_t>((size_t) ctx * 3);
     d_delta = dzero<int32_t>(1);
     if (nxt != nullptr) ev_hand = event_new();
     if (split) {
@@ -582,67 +584,35 @@ void Engine::pass_chunk(int T, int64_t p0, int heads, int slot) {
     on();
 }
 
-void Engine::set_images(const std::vector<float>& rows, const std::vector<int32_t>& cell_row,
-                        const std::vector<int32_t>& mrope, int64_t n_prompt, int32_t delta) {
-    for_each([&](Engine& e) { e.set_images_own(rows, cell_row, mrope, n_prompt, delta); });
+void Engine::set_images(const ImageCells* ir) {
+    img = ir;
+    img_session = ir != nullptr ? cur : -1;
+    const int32_t delta = ir != nullptr ? (int32_t) (ir->next - (int64_t) ir->cell_row.size()) : 0;
+    for_each([&](Engine& e) {
+        if (ir != nullptr)
+            CK(cudaMemcpyAsync(e.d_mtab, ir->mrope.data(), ir->mrope.size() * 4, cudaMemcpyHostToDevice, e.st));
+        e.set_delta_own(delta);
+    });
 }
 
-void Engine::set_images_own(const std::vector<float>& rows, const std::vector<int32_t>& cell_row,
-                            const std::vector<int32_t>& mrope, int64_t n_prompt, int32_t delta) {
-    const size_t need = takes_rows() ? rows.size() : 0;
-    if (need > img_cap) {
-        CK(cudaDeviceSynchronize());
-        if (d_img) CK(dfree(d_img));
-        CK(dmalloc((void**) &d_img, need * 4));
-        img_cap = need;
-    }
-    if (need > 0) CK(cudaMemcpy(d_img, rows.data(), need * 4, cudaMemcpyHostToDevice));
-    CK(cudaMemcpy(d_mtab, mrope.data(), mrope.size() * 4, cudaMemcpyHostToDevice));
-    img_map = cell_row;
-    img_prompt_cells = n_prompt;
-    img_session = cur;
-    set_delta_own(delta);
-}
-
-void Engine::clear_images() {
-    for_each([](Engine& e) { e.clear_images_own(); });
-}
-
-void Engine::clear_images_own() {
-    img_map.clear();
+void Engine::images_read() {
+    img = nullptr;
     img_session = -1;
-    img_prompt_cells = 0;
-    mtab_now = nullptr;
-    map_on = false;
-    set_delta_own(0);
 }
 
 void Engine::pictures(int64_t c0, int T) {
-    for_each([&](Engine& e) { e.chunk_pictures(c0, T); });
+    const bool mine = img_session == cur, prompt = mine && c0 < (int64_t) img->cell_row.size();
+    const bool rows = mine && !lamina::program::picture_runs(*img, c0, T).empty();
+    for (Engine* e = this; e != nullptr; e = e->nxt) {
+        e->mtab_now = prompt ? e->d_mtab : nullptr;
+        e->img_now = rows ? img : nullptr;
+    }
 }
 
 void Engine::pictures_off() {
     for (Engine* e = this; e != nullptr; e = e->nxt) {
         e->mtab_now = nullptr;
-        e->map_on = false;
-    }
-}
-
-void Engine::chunk_pictures(int64_t c0, int T) {
-    mtab_now = nullptr;
-    map_on = false;
-    if (img_session != cur) return;
-    if (c0 < img_prompt_cells) mtab_now = d_mtab;
-    bool any = false;
-    for (int j = 0; j < T; ++j) {
-        const int64_t c = c0 + j;
-        const int32_t v = c < (int64_t) img_map.size() ? img_map[(size_t) c] : -1;
-        h_map[j] = v;
-        any = any || v >= 0;
-    }
-    if (any && takes_rows()) {
-        CK(cudaMemcpyAsync(d_map, h_map, (size_t) T * 4, cudaMemcpyHostToDevice, st));
-        map_on = true;
+        e->img_now = nullptr;
     }
 }
 
@@ -676,7 +646,7 @@ void Engine::begin_rows(const std::vector<SessionRows>& of) {
     groups.clear();
     for (const SessionRows& r : of) groups.push_back(r.rows);
     mtab_now = nullptr;
-    map_on = false;
+    img_now = nullptr;
 }
 
 namespace {

@@ -117,12 +117,7 @@ using lamina::core::ms_since;
 
 // ------------------------------------------------------------------------------------------------ the engine
 
-/// A picture in a prompt: its first cell, its rows, and the hash the conversation cache compares it by.
-struct ImgKey {
-    int64_t cell = 0, n = 0;
-    uint64_t hash = 0;
-    bool operator==(const ImgKey& o) const { return cell == o.cell && n == o.n && hash == o.hash; }
-};
+using lamina::program::ImageCells;
 
 struct Engine {
     using SessionRows = lamina::core::SessionRows;
@@ -303,8 +298,6 @@ struct Engine {
     /// every stage's position on its device (pos0)
     void put_pos(int64_t p);
     void advance(int64_t n);
-    /// a picture's rows replace embeddings: the main model's on the first stage, the MTP block's on the last
-    bool takes_rows() const { return l0 == 0 || (lst == this && m->has_mtp); }
     int mtp_d = 0;   // the MTP block's drafts a window (0: none)
 
     // ---- sessions: the conversation states.  One for a single-request engine; --batch N keeps N, each with its own
@@ -315,11 +308,11 @@ struct Engine {
         std::vector<__half*> kc, vc;
         float* hlast = nullptr;
         int64_t pos = 0;
-        int32_t rdelta = 0;          // rotary offset of the text after the last picture (see k_attn_prep)
-        std::vector<int32_t> live;   // the tokens whose state it holds (cell i = live[i])
-        std::vector<ImgKey> imgs;    // the pictures among them
-        std::vector<float> lora;     // the adapters' scales its state was read with (its request's)
-        uint64_t used = 0;           // when it was last used (the LRU pick)
+        int32_t rdelta = 0;                      // rotary offset of the text after the last picture (see k_attn_prep)
+        std::vector<int32_t> live;               // the tokens whose state it holds (cell i = live[i])
+        std::vector<ImageCells::Picture> imgs;   // the pictures among them
+        std::vector<float> lora;                 // the adapters' scales its state was read with (its request's)
+        uint64_t used = 0;                       // when it was last used (the LRU pick)
         // the MTP block has yet to read the drafts the last window kept: the tokens (stage 0's) and the main model's
         // hidden state before each (the last stage's, [kVerify][N]); then hlast's
         std::vector<int32_t> unread;
@@ -341,18 +334,12 @@ struct Engine {
     std::vector<int> groups;   // the window under way: each session's rows (none: the forward
                                // is of the current session's consecutive cells)
     bool in_window() const { return !groups.empty(); }
-    // pictures (--vision): the request's rows replace the embeddings of its <|image_pad|> cells; M-RoPE
+    // pictures (--vision): a request's rows replace the embeddings of its <|image_pad|> cells; M-RoPE
     bool vision = false;
-    int32_t* d_mtab = nullptr;           // [ctx][3] t, h, w of the current request's prompt cells (vision)
-    const int32_t* mtab_now = nullptr;   // set for a forward over prompt cells that need it, else null
-    int32_t* d_delta = nullptr;          // device scalar: the current session's rotary offset (decode graphs read it)
-    float* d_img = nullptr;              // the request's picture rows [n][N]
-    size_t img_cap = 0;                  // floats
-    int32_t* d_map = nullptr;            // [tmax] a chunk's row -> picture row (or -1)
-    int32_t* h_map = nullptr;            // pinned
-    bool map_on = false;                 // this forward's embeddings take picture rows
-    std::vector<int32_t> img_map;        // the request's cell -> picture row (-1: text)
-    int64_t img_prompt_cells = 0;        // the request's prompt length: cells below it use the table
+    int32_t* d_mtab = nullptr;             // [ctx][3] t, h, w of the current request's prompt cells (vision)
+    const int32_t* mtab_now = nullptr;     // set for a forward over prompt cells that need it, else null
+    const ImageCells* img_now = nullptr;   // set for a forward with cells of a picture's, else null
+    int32_t* d_delta = nullptr;            // device scalar: the current session's rotary offset (decode graphs read it)
 
     // ---- the layers whose experts do not all fit in VRAM: the others in RAM, computed by the CPU or brought over the
     // link (by layer index, the MTP block's at n_layers)
@@ -599,23 +586,20 @@ struct Engine {
         ram.window(0, by_host.T, [&] { lamina::core::graph_launch(st, gx, body); }, by_host.first, by_host.end);
     }
 
-    // ---- pictures (--vision).  A request with pictures hands the engine its rows (the encoder's, in prompt order),
-    // the cell -> row map of its <|image_pad|> cells and the M-RoPE table of its prompt cells; the cells below the
-    // prompt length take their rotary positions from the table, the text after it continues at cell + delta (what the
+    // ---- pictures (--vision).  A request with pictures hands the engine the encoder's rows (in prompt order), the
+    // <|image_pad|> cells they go to and the M-RoPE table of its prompt cells (ImageCells); the cells below the prompt
+    // length take their rotary positions from the table, the text after it continues at cell + delta (what the
     // pictures did not use of their cells: llama.cpp's mtmd advances the text position by max(nx, ny) per picture).
-    int img_session = -1;   // whose prompt has them (-1: none): the other sessions' steps beside its read are text
-    void set_images(const std::vector<float>& rows, const std::vector<int32_t>& cell_row,
-                    const std::vector<int32_t>& mrope, int64_t n_prompt, int32_t delta);
-    void set_images_own(const std::vector<float>& rows, const std::vector<int32_t>& cell_row,
-                        const std::vector<int32_t>& mrope, int64_t n_prompt, int32_t delta);
-    void clear_images();
-    void clear_images_own();
-    /// every stage's pictures for a forward over [c0, c0 + T), and none after it
+    const ImageCells* img = nullptr;   // the pictures of the prompt being read, stage 0's (null: none) ...
+    int img_session = -1;              // ... whose it is: the other sessions' steps beside its read are text
+    /// The current session's prompt has `ir`'s pictures (null: none), which stay until images_read()
+    void set_images(const ImageCells* ir);
+    /// The prompt is read: its text goes on without them
+    void images_read();
+    /// every stage's pictures for a forward over the current session's cells [c0, c0 + T): the table where they are the
+    /// prompt's, the pictures where some of them are a picture's; and none after it
     void pictures(int64_t c0, int T);
     void pictures_off();
-    /// A forward over the current session's cells [c0, c0 + T): the picture rows of its cells, and the table when it is
-    /// a prompt's.
-    void chunk_pictures(int64_t c0, int T);
 
     /// The tokens at the current position: a prompt in chunks (eager), one token from the decode graph.  The last
     /// token's logits stay in `logits` (its greedy pick in `pick`), hlast its normed hidden.  With the MTP block the
@@ -646,6 +630,10 @@ struct Engine {
             },
             plan);
     }
+    /// A layer split's stages work on a prompt's chunks at once (LAMINA_Q36_SERIAL_CHUNKS, A/B: in turn)
+    bool overlaps() const;
+    /// The prompt chunk just queued through the MTP block too (the last stage's): its T tokens
+    void mtp_chunk(const int32_t* toks, int T);
     /// process() past its callback's adapter: on_chunk(done) false ends the read
     int64_t process_tokens(const int32_t* toks, int64_t n, const std::function<bool(int64_t)>& on_chunk,
                            const std::function<Chunk(int64_t, int)>* plan);

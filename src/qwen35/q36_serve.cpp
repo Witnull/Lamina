@@ -32,6 +32,7 @@ using lamina::program::Sampling;
 /// request replaced, parked in RAM with its K / V cells.  With batch slots every session holds a conversation, each
 /// with checkpoints of its own, and the park takes the ones the sessions do not hold.
 using CacheOpts = lamina::core::CacheOptions;
+using Pictures = std::vector<ImageCells::Picture>;
 // (a session a batch row: each a bit of cache_begin's busy mask)
 static_assert(Engine::kVerify <= lamina::core::kMaxSessions);
 
@@ -96,33 +97,13 @@ protected:
 };
 
 // ------------------------------------------------------------------------------------------------ pictures
-/// A request's pictures: the encoder's rows in prompt order, each picture's cell run, and the positions.
-struct ImgReq {
-    std::vector<float> rows;
-    std::vector<ImgKey> imgs;
-    std::vector<int32_t> cell_row;   // per prompt cell: its row in `rows`, or -1 (text)
-    std::vector<int32_t> mrope;      // [cell][3] t, h, w of every prompt cell (llama.cpp's mtmd positions)
-    int32_t delta = 0;               // the text after the prompt: rotary position = cell + delta
-};
-
-/// Reads a lamina-vision file (one or more records: int32 'SVE1', n, nx, ny, n_embd, then n x n_embd floats, in prompt
-/// order; or a list of such files: read_vision_records) and lays the pictures over the prompt's <|image_pad|> runs (a
-/// video's groups over its <|video_pad|> runs, a record each).  Positions as mtmd's: text counts up by one; a picture's
-/// cells take (t, h, w) = (p, p + row, p + column) and the text after it continues at p + max(nx, ny).  "" or the
-/// error.  `keys`: the server's key for each picture (img_keys=), else the embeddings' hash.
-std::string build_images(const std::string& path, const std::vector<int32_t>& ids, int64_t n_embd,
-                         const std::vector<uint64_t>& keys, const lamina::ChatTokens& chat, ImgReq& r) {
-    lamina::program::ImageCells c;
-    if (std::string ve = lamina::program::picture_cells(path, ids, {(int32_t) chat.image_pad, (int32_t) chat.video_pad},
-                                                        n_embd, keys, c);
-        !ve.empty())
-        return ve;
-    r.rows = std::move(c.rows);
-    r.cell_row = std::move(c.cell_row);
-    r.mrope = std::move(c.mrope);
-    for (const auto& pic : c.pictures) r.imgs.push_back({pic.cell, pic.n, pic.key});
-    r.delta = (int32_t) (c.next - (int64_t) ids.size());
-    return "";
+/// The pictures of a lamina-vision file (picture_cells) over the prompt's <|image_pad|> runs, a video's groups over its
+/// <|video_pad|> runs, a record each: "" or the error.  `keys`: the server's key for each picture (img_keys=), else the
+/// embeddings' hash.
+std::string build_images(const std::string& path, const std::vector<int32_t>& ids, const Model& m,
+                         const std::vector<uint64_t>& keys, ImageCells& r) {
+    return lamina::program::picture_cells(path, ids, {(int32_t) m.chat.image_pad, (int32_t) m.chat.video_pad},
+                                          m.g.n_embd, keys, r);
 }
 
 // ------------------------------------------------------------------------------------------------ serve
@@ -282,8 +263,8 @@ struct Serve {
     /// empty sequence.  A new conversation takes the session that holds nothing, else the one whose conversation is
     /// the smallest, which is parked.  -1: every session decodes.  A conversation is continued by requests with its
     /// adapters' scales only.
-    int64_t cache_begin(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
-                        const std::vector<float>& lora, int& session) {
+    int64_t cache_begin(const std::vector<int32_t>& ids, const Pictures& imgs, const std::vector<float>& lora,
+                        int& session) {
         E.snap_wait();   // (the last request's checkpoints are in their buffers before the cache moves or frees any)
         size_t tag = 0;
         while (tag < scale_sets.size() && scale_sets[tag] != lora) ++tag;
@@ -293,9 +274,9 @@ struct Serve {
     }
 
     /// The pictures as the conversation cache compares them: a picture is its rows' hash and their count.
-    static std::vector<lamina::core::ImgKey> cache_keys(const std::vector<ImgKey>& imgs) {
+    static std::vector<lamina::core::ImgKey> cache_keys(const Pictures& imgs) {
         std::vector<lamina::core::ImgKey> keys;
-        for (const ImgKey& k : imgs) keys.push_back({k.cell, lamina::core::picture_key(k.hash, k.n)});
+        for (const ImageCells::Picture& k : imgs) keys.push_back({k.cell, lamina::core::picture_key(k.key, k.n)});
         return keys;
     }
 
@@ -318,8 +299,8 @@ struct Serve {
     /// is not near.)  A message starts at an <|im_start|> right after the one before ends (its <|im_end|> and a
     /// newline), or at the prompt's first token: that token inside a message's text (code that quotes a chat template,
     /// which the server's tokenizer reads as the token) starts none.
-    std::vector<int64_t> checkpoint_marks(const std::vector<int32_t>& ids, int64_t reuse,
-                                          const std::vector<ImgKey>& imgs, int64_t& optional) {
+    std::vector<int64_t> checkpoint_marks(const std::vector<int32_t>& ids, int64_t reuse, const Pictures& imgs,
+                                          int64_t& optional) {
         const int64_t n = (int64_t) ids.size();
         const lamina::ChatTokens& tk = E.m->chat;
         const auto opens = [&](int64_t i) {
@@ -347,12 +328,12 @@ struct Serve {
         prev_keys = keys;
         lamina::core::near_start(fork, last_msg);
         int64_t pic = 0;
-        for (const ImgKey& k : imgs) pic = std::max(pic, k.cell + k.n + 1);
+        for (const ImageCells::Picture& k : imgs) pic = std::max(pic, k.cell + k.n + 1);
         std::vector<int64_t> want{q, fork, msg_end, pic};
         if (ckpt_cut && n - 2 - std::max(q, reuse) > kEndNear) want.push_back(n - 2);
         auto fits = [&](int64_t p) {
             if (p < reuse + 2 || p > n - 2) return false;
-            for (const ImgKey& k : imgs)
+            for (const ImageCells::Picture& k : imgs)
                 if (k.cell < p && p < k.cell + k.n) return false;
             return true;
         };
@@ -453,13 +434,13 @@ struct Serve {
 
     /// The length of session ss's held tokens when they are a proper start of `ids` with the same pictures, read with
     /// the same adapters' scales (`lora`), else 0.
-    size_t match_len(const Engine::Sess& ss, const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
+    size_t match_len(const Engine::Sess& ss, const std::vector<int32_t>& ids, const Pictures& imgs,
                      const std::vector<float>& lora) const {
         const size_t L = ss.live.size();
         if (L == 0 || L >= ids.size() || ss.lora != lora || !std::equal(ss.live.begin(), ss.live.end(), ids.begin()))
             return 0;
-        std::vector<ImgKey> in_live;
-        for (const ImgKey& k : imgs) {
+        Pictures in_live;
+        for (const ImageCells::Picture& k : imgs) {
             if (k.cell + k.n <= (int64_t) L) in_live.push_back(k);
             else if (k.cell < (int64_t) L) return 0;   // the held tokens end inside a picture
         }
@@ -468,8 +449,7 @@ struct Serve {
 
     /// Without the cache, the session a request takes: the one holding the longest start of its prompt, else an empty
     /// one, else the least recently used of those no slot decodes in (-1: none)
-    int pick_session(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
-                     const std::vector<float>& lora) const {
+    int pick_session(const std::vector<int32_t>& ids, const Pictures& imgs, const std::vector<float>& lora) const {
         int best = -1, free_empty = -1, lru = -1;
         size_t bl = 0;
         for (int i = 0; i < E.n_sess; ++i) {
@@ -496,7 +476,7 @@ struct Serve {
         int session = -1;
         std::vector<float> lsc;           // the adapters' scales (lora=: the request's, in their order)
         lamina::program::GenRequest rq;   // max_new, the sampler's keys, img_keys, GENI's file, the ids
-        ImgReq ir;
+        ImageCells ir;
         size_t reuse = 0;
         double begin_ms = 0.0;   // the cache's own work: a conversation parked or taken back
         int64_t fresh = 0;       // the prompt's tokens past `reuse`
@@ -597,7 +577,7 @@ struct Serve {
         const std::vector<uint64_t>& img_keys = r.rq.img_keys;
         const std::string& emb = r.rq.emb;
         if (r.geni) {
-            const std::string ve = build_images(emb, ids, E.m->g.n_embd, img_keys, E.m->chat, r.ir);
+            const std::string ve = build_images(emb, ids, *E.m, img_keys, r.ir);
             if (!ve.empty()) {
                 serve_print("ERR %s\n", ve.c_str());
                 return false;
@@ -618,17 +598,17 @@ struct Serve {
         int64_t held = 0;
         if (cache) {
             const auto tb = Clock::now();
-            held = cache_begin(ids, r.ir.imgs, r.lsc, r.session);
+            held = cache_begin(ids, r.ir.pictures, r.lsc, r.session);
             r.begin_ms = ms_since(tb);
         } else {
-            held = r.session = pick_session(ids, r.ir.imgs, r.lsc);   // (-1: none)
+            held = r.session = pick_session(ids, r.ir.pictures, r.lsc);   // (-1: none)
         }
         if (held < 0) {
             lamina::program::print_sessions_busy();
             return false;
         }
         Engine::Sess& ss = E.sess[(size_t) r.session];
-        r.reuse = cache ? (size_t) held : match_len(ss, ids, r.ir.imgs, r.lsc);
+        r.reuse = cache ? (size_t) held : match_len(ss, ids, r.ir.pictures, r.lsc);
         if (cache) {
             ss.live.assign(ids.begin(), ids.begin() + (long) r.reuse);
             ss.imgs.clear();
@@ -641,10 +621,7 @@ struct Serve {
             ss.imgs.clear();
         }
         E.set_scales(r.lsc);   // the scales its state is read with from here (the same ones when it continues)
-        if (r.geni) {
-            const lamina::core::WarmUp::Pause wp(&warm);   // (a larger buffer for the rows: the device's sync)
-            E.set_images(r.ir.rows, r.ir.cell_row, r.ir.mrope, (int64_t) ids.size(), r.ir.delta);
-        } else E.clear_images();
+        E.set_images(r.geni ? &r.ir : nullptr);
         if (r.reuse > 0) serve_print("RESUME %zu\n", r.reuse);
         return true;
     }
@@ -667,7 +644,7 @@ struct Serve {
         // one, checkpoint_marks, is dropped instead).
         std::vector<int64_t> marks;
         int64_t optional = 0;
-        if (cache) marks = checkpoint_marks(ids, (int64_t) r.reuse, r.ir.imgs, optional);
+        if (cache) marks = checkpoint_marks(ids, (int64_t) r.reuse, r.ir.pictures, optional);
         const int64_t every = std::max<int64_t>(1, copt.every / E.tmax) * E.tmax;
         int64_t noted = (int64_t) r.reuse, saved = (int64_t) r.reuse;   // the cache has the tokens up to `noted`
         auto note = [&](int64_t upto) {
@@ -745,7 +722,7 @@ struct Serve {
                                        if (!take && here - saved >= every &&
                                            (next != marks.end() ? *next : (int64_t) ids.size()) - here >= E.tmax) {
                                            take = true;
-                                           for (const ImgKey& k : r.ir.imgs)
+                                           for (const ImageCells::Picture& k : r.ir.pictures)
                                                take = take && !(k.cell < here && here < k.cell + k.n);
                                        }
                                        if (take) checkpoint(here);
@@ -766,6 +743,7 @@ struct Serve {
                                    return true;
                                },
                                &plan);
+        E.images_read();
         if (cache) settle_inside((int64_t) r.reuse + got);
         inside.clear();
         note((int64_t) r.reuse + got);
@@ -781,7 +759,7 @@ struct Serve {
         ss.live.insert(ss.live.end(), ids.begin() + (long) r.reuse, ids.begin() + (long) r.reuse + (long) got);
         ss.imgs.clear();
         bool cut = false;
-        for (const ImgKey& k : r.ir.imgs) {
+        for (const ImageCells::Picture& k : r.ir.pictures) {
             if (k.cell + k.n <= (int64_t) ss.live.size()) ss.imgs.push_back(k);
             else if (k.cell < (int64_t) ss.live.size()) cut = true;
         }
@@ -815,7 +793,7 @@ struct Serve {
         // token emitted
         std::vector<int32_t> hist;
         size_t at = 0;
-        for (const ImgKey& k : r.ir.imgs) {
+        for (const ImageCells::Picture& k : r.ir.pictures) {
             hist.insert(hist.end(), ids.begin() + (std::ptrdiff_t) at, ids.begin() + (std::ptrdiff_t) k.cell);
             at = (size_t) (k.cell + k.n);
         }
@@ -1327,20 +1305,20 @@ int generate(Engine& E, const Model& m, Args& o) {
     if (!follow.empty()) o.gen.n_gen = std::min(o.gen.n_gen, (int) follow.size());
     std::vector<float> lg;
     std::vector<int32_t> gen;
+    ImageCells ir;
     if (!o.gen.emb.empty()) {
         if (!o.vision) {
             std::fprintf(stderr, "lamina: --emb needs --vision\n");
             return 2;
         }
-        ImgReq ir;
-        const std::string ve = build_images(o.gen.emb, prompt, m.g.n_embd, {}, m.chat, ir);
+        const std::string ve = build_images(o.gen.emb, prompt, m, {}, ir);
         if (!ve.empty()) {
             std::fprintf(stderr, "lamina: %s\n", ve.c_str());
             return 2;
         }
-        E.set_images(ir.rows, ir.cell_row, ir.mrope, (int64_t) prompt.size(), ir.delta);
-        std::fprintf(stderr, "lamina: %zu picture(s), %zu rows, text after them at cell + %d\n", ir.imgs.size(),
-                     ir.rows.size() / (size_t) m.g.n_embd, (int) ir.delta);
+        E.set_images(&ir);
+        std::fprintf(stderr, "lamina: %zu picture(s), %zu rows, text after them at cell + %d\n", ir.pictures.size(),
+                     ir.rows.size() / (size_t) m.g.n_embd, (int) (ir.next - (int64_t) prompt.size()));
     }
     struct FileClose {
         void operator()(std::FILE* f) const { std::fclose(f); }
@@ -1355,6 +1333,7 @@ int generate(Engine& E, const Model& m, Args& o) {
     }
     const auto t0 = Clock::now();
     E.process(prompt.data(), (int64_t) prompt.size(), [](int64_t) {});
+    E.images_read();
     const double pp_ms = ms_since(t0);
     const auto t1 = Clock::now();
     if (E.mtp_d > 0 && forced.empty() && !ff) {
