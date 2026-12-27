@@ -805,7 +805,7 @@ PrefillBudget Engine::chunk_budget() {
     b.beside = states + kChunkFixed + kLater;
     b.reserve = reserve;
     b.sat_keep = sat_keep;
-    b.extra_main = (uint64_t) scratch_most() + m->twin_bytes;   // (a twin's weights: VRAM twice)
+    b.extra_main = (uint64_t) scratch_most();
     b.split = sat != nullptr;
     b.trained_ctx = (uint64_t) m->trained_ctx;
     size_t fr = 0, tot = 0;

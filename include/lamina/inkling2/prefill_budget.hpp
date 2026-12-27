@@ -20,8 +20,7 @@ struct PrefillBudget {
     uint64_t beside = 0;       // what must sit beside the cells on either card (rings, image, scratch)
     uint64_t reserve = 0;      // the VRAM the first card leaves free
     uint64_t sat_keep = 0;     // ... the split's card leaves free
-    uint64_t extra_main = 0;   // VRAM the first card carries that is not its share of the model:
-                               // a --layer-split-back twin copy, an in-RAM expert's scratch
+    uint64_t extra_main = 0;   // what else the first card is to hold: with experts in RAM, a chunk's scratch
     uint64_t free_main = 0;    // the card's free VRAM at the moment a chunk would be made
     uint64_t free_sat = 0;
     bool split = false;

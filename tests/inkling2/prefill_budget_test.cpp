@@ -37,7 +37,7 @@ constexpr uint64_t kReserve = 700 * MiB;   // --vram-reserve-mib
 constexpr uint64_t kSatKeep = 4 * GiB;     // the split card's reserve=4G
 
 /// Two cards: free_main running the layers left behind, free_sat running the split.
-PrefillBudget pair(int rows, uint64_t full_sat, uint64_t twin, uint64_t free_main, uint64_t free_sat) {
+PrefillBudget pair(int rows, uint64_t full_sat, uint64_t extra, uint64_t free_main, uint64_t free_sat) {
     PrefillBudget b;
     b.per_sat = full_sat * 2 * kCell;
     b.per_pos = kPerAll - b.per_sat;
@@ -47,7 +47,7 @@ PrefillBudget pair(int rows, uint64_t full_sat, uint64_t twin, uint64_t free_mai
     b.beside = kBeside;
     b.reserve = kReserve;
     b.sat_keep = kSatKeep;
-    b.extra_main = twin;
+    b.extra_main = extra;
     b.free_main = free_main;
     b.free_sat = free_sat;
     b.split = true;
@@ -112,18 +112,15 @@ int main() {
         check(b.held() > 786432 && b.held() < 1300000, "single card: its own room beside the chunk bounds it");
     }
 
-    // 3. --layer-split-back's twin weights are VRAM the cells do not get: they bite, so a
-    //    split that moves visits without paying for them cannot look better than it is.
+    // 3. What the first card is to hold besides (a chunk's scratch for the experts in RAM) is VRAM the cells do not
+    // get.
     {
-        const uint64_t twin = 5710 * MiB;   // the log's "the weights of layers 8-17 a second time"
+        const uint64_t scratch = 5710 * MiB;
         const auto plain = pair(1024, 6, 0, 16 * GiB, 6 * GiB);
-        const auto twice = pair(1024, 4, twin, 16 * GiB, 6 * GiB);
-        check(plain.room(false) - twice.room(false) == twin,
-              "twin weights cut the first card's room by exactly their size");
-        std::printf("    held: without twins %llu, with twins %llu\n", (unsigned long long) plain.held(),
-                    (unsigned long long) twice.held());
-        check(twice.held() < plain.held(),
-              "moving visits back while paying twin weights lowers the capacity: the trade is counted");
+        const auto with = pair(1024, 6, scratch, 16 * GiB, 6 * GiB);
+        check(plain.room(false) - with.room(false) == scratch, "it cuts the first card's room by exactly its size");
+        check(with.room(true) == plain.room(true), "and leaves the split card's as it is");
+        check(with.held() < plain.held(), "the pair holds fewer tokens");
     }
 
     // 4. A card that cannot pay for the chunk at all: zero room, not a wrapped total.
