@@ -36,8 +36,8 @@ bool Engine::overlaps() const {
 
 void Engine::put_pos(int64_t p) {
     for_each([&](Engine& e) {
-        e.hpin[1] = (int32_t) p;
-        CK(cudaMemcpyAsync(e.pos0, e.hpin + 1, 4, cudaMemcpyHostToDevice, e.st));
+        e.hpin[kPinPos] = (int32_t) p;
+        CK(cudaMemcpyAsync(e.pos0, e.hpin + kPinPos, 4, cudaMemcpyHostToDevice, e.st));
     });
 }
 
@@ -92,8 +92,8 @@ void Engine::load_cur() {
 void Engine::set_delta_own(int32_t d) {
     now().rdelta = d;
     if (!d_delta) return;
-    hpin[60] = d;
-    CK(cudaMemcpyAsync(d_delta, hpin + 60, 4, cudaMemcpyHostToDevice, st));
+    hpin[kPinDelta] = d;
+    CK(cudaMemcpyAsync(d_delta, hpin + kPinDelta, 4, cudaMemcpyHostToDevice, st));
     CK(cudaStreamSynchronize(st));   // (the pinned word is reused)
 }
 
@@ -180,8 +180,8 @@ void Engine::make_activations() {
     CK(dmalloc(&q8, K::native_q8_1_bytes(max_in, 1) * T));
     CK(dmalloc(&xq, K::native_q8_1_bytes((int) N, 1) * T));
     if (il_mode) {
-        CK(dmalloc(&q8_il, K::native_q8_1_il_bytes(max_in, 8)));
-        CK(dmalloc(&xq_il, K::native_q8_1_il_bytes((int) N, 8)));
+        CK(dmalloc(&q8_il, K::native_q8_1_il_bytes(max_in, K::kMmvqMaxCols)));
+        CK(dmalloc(&xq_il, K::native_q8_1_il_bytes((int) N, K::kMmvqMaxCols)));
         for (const Layer& L : m->layers)
             for (const Mat* w : L.mats())
                 il_quant = il_quant || (w->d != nullptr && w->type != GgmlType::Q8_0 && il_pays(*w, 4));
@@ -321,7 +321,7 @@ void Engine::make_grouping() {
     pick = dzero<int32_t>(kVerify);
     amv = dzero<float>((size_t) kArgBlocks * kVerify);
     ami = dzero<int32_t>((size_t) kArgBlocks * kVerify);
-    CK(hmalloc((void**) &hpin, 64 * sizeof(int32_t), cudaHostAllocDefault));
+    CK(hmalloc((void**) &hpin, kPinWords * sizeof(int32_t), cudaHostAllocDefault));
 }
 
 void Engine::make_window_gdn() {
@@ -498,7 +498,7 @@ void Engine::prep(const float* xin, int n, int T, void* xq81) {
 
 void Engine::quant(const float* xin, int n, int T, void* xq81) {
     bool* ok = il_ok(xq81);
-    if (ok && il_mode && il_quant && T >= 2 && T <= 8) {
+    if (ok && il_mode && il_quant && T >= 2 && T <= K::kMmvqMaxCols) {
         K::native_quantize_q8_1_il(xin, xq81, il_buf(xq81), n, T, st);
         *ok = true;
         return;
@@ -537,7 +537,7 @@ void Engine::prep_post(int T) {
 }
 
 bool Engine::on_il(const Mat& w, const void* xq81, int T) {
-    return il_ok(xq81) != nullptr && il_mode && T >= 2 && T <= 8 && il_pays(w, T);
+    return il_ok(xq81) != nullptr && il_mode && T >= 2 && T <= K::kMmvqMaxCols && il_pays(w, T);
 }
 
 void Engine::il_ready(const void* xq81, std::initializer_list<const Mat*> ws, int T) {
@@ -568,8 +568,8 @@ void Engine::mmq(const Mat& w, const void* xq81, float* out, int T) {
         return;
     }
     const size_t qb = K::native_q8_1_bytes(w.n_in, 1);
-    for (int c0 = 0; c0 < T; c0 += 8) {
-        const int nc = std::min(8, T - c0);
+    for (int c0 = 0; c0 < T; c0 += K::kMmvqMaxCols) {
+        const int nc = std::min(K::kMmvqMaxCols, T - c0);
         K::native_mmvq(w.type, w.d, (const char*) xq81 + (size_t) c0 * qb, out + (size_t) c0 * w.n_out, w.n_in, w.n_out,
                        nc, st);
     }
@@ -1183,10 +1183,10 @@ void Engine::warmup() {
 int Engine::greedy() {
     Engine& L = *lst;
     L.on();
-    CK(cudaMemcpyAsync(L.hpin + 2, L.pick, 4, cudaMemcpyDeviceToHost, L.st));
+    CK(cudaMemcpyAsync(L.hpin + kPinPick, L.pick, 4, cudaMemcpyDeviceToHost, L.st));
     CK(cudaStreamSynchronize(L.st));
     on();
-    return L.hpin[2];
+    return L.hpin[kPinPick];
 }
 
 int Engine::sampled(const lamina::kernels::SamplerParams& sp, const std::vector<int32_t>& hist) {

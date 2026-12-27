@@ -145,7 +145,9 @@ struct Engine {
                         : std::atoi(std::getenv("LAMINA_Q36_IL"))              ? 2
                                                                                : 0;
     int32_t *ids, *grp_start, *n_groups, *ent_dst, *ent_tok, *tok, *pos0, *pick;
-    int32_t* hpin = nullptr;   // pinned staging: [0] decode token, [1] position, [2] pick, [10] max rows
+    /// hpin's words: a step's token and position, its pick, the most rows an expert of a chunk has, the rotary offset
+    enum Pinned { kPinToken, kPinPos, kPinPick, kPinMaxRows, kPinDelta, kPinWords };
+    int32_t* hpin = nullptr;   // pinned staging
     unsigned long long* grp_ptr;
     float *pacc, *pm, *pl, *amv;
     int32_t* ami;
@@ -197,8 +199,8 @@ struct Engine {
     int32_t* rrel = nullptr;   // a part's bounds (MMQ::Context::run_part)
     int64_t ident_rows = 0;    // ident's entries: a chunk's rows and what a launch reads past them
     void *mq_x = nullptr, *mq_hq = nullptr;
-    // a prompt chunk's projection input (prep), converted on first use (apply): to q8_1 for MMQ (mq_dx, for the weight
-    // type pq; -1: not yet) or to the GEMMs' halves (x16, in the type p16: F16, BF16; -1: not yet)
+    // a prompt chunk's projection input (prep), converted on first use (apply): to q8_1 for MMQ (mq_dx, in the image
+    // layout pq, MMQ::ds_layout; -1: not yet) or to the GEMMs' halves (x16, in the type p16: F16, BF16; -1: not yet)
     const float* px = nullptr;
     int pn = 0, pq = -1, p16 = -1;
     void* mq_dx = nullptr;
@@ -264,9 +266,9 @@ struct Engine {
     // buffers (`ring`), which goes out to the checkpoint's pinned buffer on st_snap: the state changes on right after,
     // and nothing waits for the copy to the host but that device buffer's next use.  Once the chunk is done, mark_tails
     // sends the rest of each one - hlast's part, the hidden state of the row before (the last stage's), and the image's
-    // word that says it holds no output (0 from the allocation on) - through `tail`.  So a chunk takes kMaxMarks more,
-    // its arithmetic one launch's.  (The image takes the first: its copy waits for the chunk's end, where copies to
-    // the host between the layers cost a turn of 23 tokens 1 ms more; a buffer's next use is a layer on.)
+    // word that says it holds no output (0 from the allocation on) - through `tail`.  So a chunk takes kMaxMarks
+    // more.  (The image takes the first, whose copy waits for the chunk's end: one checkpoint alone puts no copy to the
+    // host between the layers.  A buffer's next use is a layer on.)
     static constexpr int kRingSlots = 2, kMaxMarks = 8;
     struct Mark {
         int row = 0;               // the state after the chunk's first `row` rows ...
@@ -450,6 +452,8 @@ struct Engine {
     /// logits_r. `slot_of`: the experts' cells on the card (null: every expert in its own).  Returns false when the old
     /// kernels must run.
     bool route_group(const Layer& L, const int32_t* slot_of, int T, int ld);
+    /// It takes a batch of T rows: rows of 257 logits, the shared expert's gate last, are for it alone
+    bool routes_grouped(int T) const;
     /// The entries `picks` of T rows grouped per expert (expert_groups.cuh: the rank or the serial form), the blobs at
     /// `blobs`; with `cell` those alone of the experts that have one there.
     void group_entries(const Layer& L, const uint8_t* blobs, const int32_t* cell, const int32_t* picks, int T);
@@ -758,9 +762,8 @@ struct Engine {
     /// conversation lends another one in a session of its own (the cells below a position do not change while the
     /// lender decodes on).
     bool kv_from(int src, int64_t cells);
-    /// The first prompt after load ran at about half speed (pp4096 rep 0: ~1770 tok/s against ~3290): the GPU's code
-    /// objects and the decode graph are made on first use.  A throw-away prompt of one
-    /// chunk, a decode step and (with drafts) a speculative step at load do that before the first request; then the
+    /// The GPU's code objects and the decode graph are made on first use, which the first request would wait for: a
+    /// throw-away prompt of one chunk, a decode step and (with drafts) a speculative step at load make them; then the
     /// state, the cache position and the experts' places are as after load.
     void warmup();
 

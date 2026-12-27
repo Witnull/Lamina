@@ -29,6 +29,7 @@
 
 namespace lamina::qwen35 {
 
+using lamina::block_name;
 using lamina::GgmlType;
 using lamina::kMiB;
 using lamina::core::Fatal;
@@ -334,9 +335,6 @@ bool lora_f32(const LoraPair& p) {
 uint64_t lora_pair_bytes(const LoraPair& p) {
     return (p.a->shape[0] + p.b->shape[1]) * (uint64_t) lora_rank_pad((int) p.a->shape[1]) * (lora_f32(p) ? 4 : 2);
 }
-/// blk.N's N (the MTP block's too), else -1
-int64_t lora_block(const std::string& name) { return lamina::block_layer(name); }
-
 /// The adapters' bytes on the GPUs per block (the MTP block at n_layers), the head's at n_layers + 1: the split's plan.
 bool lora_scan(const std::vector<LoraSpec>& specs, int64_t n_layers, std::vector<uint64_t>& cost, std::string& err) {
     cost.assign((size_t) n_layers + 2, 0);
@@ -347,7 +345,7 @@ bool lora_scan(const std::vector<LoraSpec>& specs, int64_t n_layers, std::vector
             std::vector<LoraPair> pairs;
             lora_read(f, ad, pairs);   // (lora_file_problem took it before: the load's first step)
             for (const LoraPair& p : pairs) {
-                const int64_t l = p.name == "output.weight" ? n_layers + 1 : lora_block(p.name);
+                const int64_t l = p.name == "output.weight" ? n_layers + 1 : lamina::block_layer(p.name);
                 if (l >= 0 && l <= n_layers + 1) cost[(size_t) l] += lora_pair_bytes(p);
             }
         } catch (const std::exception& e) {
@@ -372,12 +370,11 @@ bool lora_target(Model& m, const std::string& name, const LoraMat**& slot, int& 
         return true;
     };
     if (name == "output.weight") return take(m.head, m.stage_dev.back());
-    const int64_t l = lora_block(name);
-    const size_t dot = name.find('.', 4);
-    if (l < 0 || l > g.n_layers || (l == g.n_layers && !m.has_mtp) || dot == std::string::npos) return false;
+    std::string_view s;   // its name in the block
+    const int64_t l = lamina::block_layer(name, &s);
+    if (l < 0 || l > g.n_layers || (l == g.n_layers && !m.has_mtp)) return false;
     Layer& L = l == g.n_layers ? m.mtp : m.layers[(size_t) l];
     const int d = m.dev_of(l);
-    const std::string s = name.substr(dot + 1);
     if (s == "attn_qkv.weight") return take(L.qkv, d);
     if (s == "attn_gate.weight") return take(L.zg, d);
     if (s == "ssm_out.weight") return take(L.ssm_out, d);
@@ -562,7 +559,6 @@ bool load(const std::string& path, Model& m, std::string& err, const std::vector
         bytes += lamina::tensor_payload_bytes(*t);
         return w;
     };
-    auto L = [](int64_t l, const char* s) { return "blk." + std::to_string(l) + "." + s; };
     m.layers.resize((size_t) g.n_layers);
     // the MTP block whenever the file has one, with or without drafts (--drafts-per-step): the VRAM it takes is then
     // the same either way, so which experts lie in RAM - and with it the greedy text - does not depend on drafts
@@ -572,37 +568,37 @@ bool load(const std::string& path, Model& m, std::string& err, const std::vector
         CK(cudaSetDevice(m.dev_of(l)));   // a layer's tensors on its stage's GPU
         Layer& y = is_mtp ? m.mtp : m.layers[(size_t) l];
         y.attn = is_mtp || lamina::core::is_qsa_layer(g, l);
-        y.attn_norm = f32(L(l, "attn_norm.weight"));
-        y.post_norm = f32(L(l, "post_attention_norm.weight"));
+        y.attn_norm = f32(block_name(l, "attn_norm.weight"));
+        y.post_norm = f32(block_name(l, "post_attention_norm.weight"));
         if (!y.attn) {
-            y.qkv = mat(L(l, "attn_qkv.weight"));
-            y.zg = mat(L(l, "attn_gate.weight"));
-            y.ssm_out = mat(L(l, "ssm_out.weight"));
-            y.alpha = f32(L(l, "ssm_alpha.weight"));
-            y.beta = f32(L(l, "ssm_beta.weight"));
-            y.dt = f32(L(l, "ssm_dt.bias"));
-            y.ssm_a = f32(L(l, "ssm_a"));
-            y.conv = f32(L(l, "ssm_conv1d.weight"));
-            y.ssm_norm = f32(L(l, "ssm_norm.weight"));
+            y.qkv = mat(block_name(l, "attn_qkv.weight"));
+            y.zg = mat(block_name(l, "attn_gate.weight"));
+            y.ssm_out = mat(block_name(l, "ssm_out.weight"));
+            y.alpha = f32(block_name(l, "ssm_alpha.weight"));
+            y.beta = f32(block_name(l, "ssm_beta.weight"));
+            y.dt = f32(block_name(l, "ssm_dt.bias"));
+            y.ssm_a = f32(block_name(l, "ssm_a"));
+            y.conv = f32(block_name(l, "ssm_conv1d.weight"));
+            y.ssm_norm = f32(block_name(l, "ssm_norm.weight"));
         } else {
-            y.wq = mat(L(l, "attn_q.weight"));
-            y.wk = mat(L(l, "attn_k.weight"));
-            y.wv = mat(L(l, "attn_v.weight"));
-            y.wo = mat(L(l, "attn_output.weight"));
-            y.q_norm = f32(L(l, "attn_q_norm.weight"));
-            y.k_norm = f32(L(l, "attn_k_norm.weight"));
+            y.wq = mat(block_name(l, "attn_q.weight"));
+            y.wk = mat(block_name(l, "attn_k.weight"));
+            y.wv = mat(block_name(l, "attn_v.weight"));
+            y.wo = mat(block_name(l, "attn_output.weight"));
+            y.q_norm = f32(block_name(l, "attn_q_norm.weight"));
+            y.k_norm = f32(block_name(l, "attn_k_norm.weight"));
         }
         if (!m.moe) {   // a dense FFN
-            y.ffn_gate = mat(L(l, "ffn_gate.weight"));
-            y.ffn_up = mat(L(l, "ffn_up.weight"));
-            y.ffn_down = mat(L(l, "ffn_down.weight"));
+            y.ffn_gate = mat(block_name(l, "ffn_gate.weight"));
+            y.ffn_up = mat(block_name(l, "ffn_up.weight"));
+            y.ffn_down = mat(block_name(l, "ffn_down.weight"));
             continue;
         }
-        y.router = f32(L(l, "ffn_gate_inp.weight"));
-        y.sh_gate = mat(L(l, "ffn_gate_shexp.weight"));
-        y.sh_up = mat(L(l, "ffn_up_shexp.weight"));
-        y.sh_down = mat(L(l, "ffn_down_shexp.weight"));
-        y.sh_gate_inp = f32(L(l, "ffn_gate_inp_shexp.weight"));
+        y.router = f32(block_name(l, "ffn_gate_inp.weight"));
+        y.sh_gate = mat(block_name(l, "ffn_gate_shexp.weight"));
+        y.sh_up = mat(block_name(l, "ffn_up_shexp.weight"));
+        y.sh_down = mat(block_name(l, "ffn_down_shexp.weight"));
+        y.sh_gate_inp = f32(block_name(l, "ffn_gate_inp_shexp.weight"));
         y.router_ext = reinterpret_cast<float*>(m.weights.take((size_t) (g.n_expert + 1) * g.n_embd * 4));
         CK(cudaMemcpy(y.router_ext, y.router, (size_t) g.n_expert * g.n_embd * 4, cudaMemcpyDeviceToDevice));
         CK(cudaMemcpy(y.router_ext + (size_t) g.n_expert * g.n_embd, y.sh_gate_inp, (size_t) g.n_embd * 4,
@@ -610,9 +606,9 @@ bool load(const std::string& path, Model& m, std::string& err, const std::vector
         bytes += (size_t) (g.n_expert + 1) * g.n_embd * 4;
         // the routed experts: [gate | up | down] per expert, the native expert layout
         size_t sg = 0, su = 0, sd = 0;
-        const lamina::TensorInfo* tg = find(L(l, "ffn_gate_exps.weight"), sg);
-        const lamina::TensorInfo* tu = find(L(l, "ffn_up_exps.weight"), su);
-        const lamina::TensorInfo* td = find(L(l, "ffn_down_exps.weight"), sd);
+        const lamina::TensorInfo* tg = find(block_name(l, "ffn_gate_exps.weight"), sg);
+        const lamina::TensorInfo* tu = find(block_name(l, "ffn_up_exps.weight"), su);
+        const lamina::TensorInfo* td = find(block_name(l, "ffn_down_exps.weight"), sd);
         // (gate and up of one type, a format the expert kernels take: qwen35_file_problem)
         y.L = K::native_expert_layout((int) tg->type, (int) td->type, g.n_embd, g.n_ff);
         const size_t gsz = (size_t) g.n_ff * y.L.gu_row, dsz = (size_t) g.n_embd * y.L.d_row;
@@ -627,10 +623,10 @@ bool load(const std::string& path, Model& m, std::string& err, const std::vector
     }
     if (m.has_mtp) {
         const int64_t l = g.n_layers;
-        m.eh_proj = mat(L(l, "nextn.eh_proj.weight"));
-        m.mtp_enorm = f32(L(l, "nextn.enorm.weight"));
-        m.mtp_hnorm = f32(L(l, "nextn.hnorm.weight"));
-        m.mtp_shnorm = f32(L(l, "nextn.shared_head_norm.weight"));
+        m.eh_proj = mat(block_name(l, "nextn.eh_proj.weight"));
+        m.mtp_enorm = f32(block_name(l, "nextn.enorm.weight"));
+        m.mtp_hnorm = f32(block_name(l, "nextn.hnorm.weight"));
+        m.mtp_shnorm = f32(block_name(l, "nextn.shared_head_norm.weight"));
     }
     CK(cudaSetDevice(m.stage_dev.back()));
     m.out_norm = f32("output_norm.weight");

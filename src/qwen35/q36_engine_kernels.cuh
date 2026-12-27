@@ -1,8 +1,8 @@
 // src/qwen35/q36_engine_kernels.cuh - the Qwen3.6 engine's own kernels beside the shared ones: the norms, the MoE
 // output's sum, SwiGLU, the GDN's gates, conv and recurrence for a prompt, the attention's preparation (the K/V
-// cells' rows), decode and merge, the routed entries' grouping, the argmax and the top probability, the F32
-// products and conversions. A part of q36_engine.cu: included there alone, inside an anonymous namespace after the
-// using-declarations of what they read (q36_types.hpp's constants among them), so the kernels keep their names.
+// cells' rows), decode and merge, the argmax and the top probability, the F32 products and conversions. A part of
+// q36_engine.cu: included there alone, inside an anonymous namespace after the using-declarations of what they read
+// (q36_types.hpp's constants among them), so the kernels keep their names.
 #pragma once
 
 constexpr int kGemvRows = kThreads / 32;   // the warp-a-row kernels' rows a block of kThreads
@@ -80,14 +80,6 @@ __global__ void k_gdn_ab(const float* Wa, const float* Wb, const float* x, const
 __global__ void k_swiglu(const float* g, const float* u, float* h, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) h[i] = silu_expf(g[i]) * u[i];
-}
-/// y[t][o] = W[o] . x[t] for f32 W [n_out][n_in], n_in a multiple of 128: one warp per row, float4 loads, 8 rows per
-/// block (grid (ceil(n_out / 8), T)).
-__global__ void k_gemv_f32(const float* W, const float* x, float* y, int n_in, int n_out) {
-    const int o = blockIdx.x * kGemvRows + threadIdx.x / 32;
-    if (o >= n_out) return;
-    const float acc = warp_dot_f32(W + (size_t) o * n_in, x + (size_t) blockIdx.y * n_in, n_in);
-    if (threadIdx.x % 32 == 0) y[(size_t) blockIdx.y * n_out + o] = acc;
 }
 unsigned rows8(int n) { return (unsigned) ((n + (kGemvRows - 1)) / kGemvRows); }
 /// GDN gate / beta in place for T rows of HV: alpha -> softplus(alpha + dt) * ssm_a, beta -> sigmoid(beta).
@@ -278,8 +270,8 @@ __global__ void k_argmax(const float* x, int n, int32_t* out, float* pv, int32_t
     __shared__ int bi[kThreads];
     // row blockIdx.y: its logits (stage 1, n = the vocabulary) and its kArgBlocks partials
     x += (size_t) blockIdx.y * (stage2 ? 0 : n);
-    pv += (size_t) blockIdx.y * 128;
-    pi += (size_t) blockIdx.y * 128;
+    pv += (size_t) blockIdx.y * kArgBlocks;
+    pi += (size_t) blockIdx.y * kArgBlocks;
     out += blockIdx.y;
     float v = -INFINITY;
     int id = 0x7fffffff;
@@ -323,8 +315,7 @@ unsigned grid1(int64_t n, int b = kThreads) { return (unsigned) ((n + b - 1) / b
 
 /// out[t][o] = W[o] . x[t] in FP32 for a prompt chunk's small F32 projections (the router, the GDN alpha / beta,
 /// the shared expert's gate: n_out <= 256): a (16 TM) x 64 output tile per block, K in steps of 16 through shared
-/// memory, TM x 4 outputs per thread (TM = 4 for the router, 1 for the 32-wide alpha / beta: more blocks).  hipBLAS
-/// picked 8 x 8 / 16 x 16 tiles for these shapes (~10% of a prompt).  K % 4 == 0.
+/// memory, TM x 4 outputs per thread (TM = 4 for the router, 1 for the 32-wide alpha / beta: more blocks).  K % 4 == 0.
 template <int TM>
 __global__ void __launch_bounds__(256) k_sgemm_nt(const float* __restrict__ W, const float* __restrict__ x,
                                                   float* __restrict__ out, int K, int n_out, int T, int ldo, int kz) {
@@ -465,9 +456,9 @@ constexpr int kGdnColGroups = 4;
 __global__ void __launch_bounds__(512) k_gdn_seq_cols(float* state, const float* h, int C, const float* gate,
                                                       const float* beta, float* o_raw, int h_k, int h_v, int T) {
     constexpr int S = 128, NC = S / kGdnColGroups, RG = 16, RPG = S / RG;
-    // two barriers per token (was three): sk / sq are double-buffered, and the output sum of token t is done after
-    // token t + 1's first barrier, off the chain of the recurrence (red_o
-    // is read between that barrier and the next one, written after it)
+    // two barriers per token: sk / sq are double-buffered, and the output sum of token t is done after token t + 1's
+    // first barrier, off the chain of the recurrence (red_o is read between that barrier and the next one, written
+    // after it)
     __shared__ float sk[2][S], sq[2][S];
     __shared__ float red_kv[RG][NC];
     __shared__ float red_o[RG][NC];
@@ -479,7 +470,7 @@ __global__ void __launch_bounds__(512) k_gdn_seq_cols(float* state, const float*
     const size_t row_stride = (size_t) h_v * S;
 #pragma unroll
     for (int r = 0; r < RPG; ++r) sv[r] = base[r * row_stride];
-    // the next token's inputs are loaded while this one is computed (the loads were the head of every iteration)
+    // the next token's inputs are loaded while this one is computed
     float nsk = 0.0f, nsq = 0.0f, nvv = 0.0f, ngate = 0.0f, nbeta = 0.0f;
     auto load = [&](int t) {
         const float* ht = h + (size_t) t * C;

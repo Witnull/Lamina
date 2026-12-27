@@ -13,6 +13,7 @@
 #include "lamina/kernels/expert_groups.cuh"
 #include "lamina/kernels/fa_dec.cuh"
 #include "lamina/kernels/gdn_norm.cuh"
+#include "lamina/kernels/gemv_f32.cuh"
 #include "lamina/kernels/mrope.hpp"
 #include "lamina/kernels/per_device.cuh"
 #include "lamina/kernels/q8_halves.cuh"
@@ -27,6 +28,7 @@
 namespace {
 using lamina::kernels::block128_sum;
 using lamina::kernels::gated;
+using lamina::kernels::k_gemv_f32;
 using lamina::kernels::sigmoid_expf;
 using lamina::kernels::silu_expf;
 using lamina::kernels::silu_rn;
@@ -63,7 +65,7 @@ void Engine::make_attention() {
 
 void Engine::f32mm(const float* W, const float* xin, float* out, int n_in, int n_out, int T) {
     if (T <= kGemmT) {
-        k_gemv_f32<<<dim3(rows8(n_out), T), kThreads, 0, st>>>(W, xin, out, n_in, n_out);
+        k_gemv_f32<<<dim3(rows8(n_out), T), kThreads, 0, st>>>(W, xin, out, n_in, n_out, 1.f);
         return;
     }
     if (n_in % 4 == 0) {
@@ -95,9 +97,9 @@ void Engine::apply(const Mat& w, const float* xin, const void* xq81, float* out,
         if (w.type != GgmlType::F32) image16(w.type == GgmlType::BF16, T);
         lamina::prefill::float_chunk(w, px, reinterpret_cast<const uint16_t*>(x16), out, T, gscratch, st);
     } else if (!on_gemm(w)) {
-        if (pq != w.type) {
+        if (const int layout = MMQ::ds_layout(w.type); pq != layout) {
             MMQ::quantize(px, nullptr, mq_dx, w.type, pn, pn, T, st);
-            pq = w.type;
+            pq = layout;
         }
         mctx->run_dense(w.d, w.type, w.n_out, w.n_in, mq_dx, T, out, w.n_out, st);
     } else {
@@ -128,11 +130,14 @@ bool Engine::row_end(const float* wr, const float* cv, const float* wn, float* h
     return mkq;
 }
 
+bool Engine::routes_grouped(int T) const {
+    return fast_k && T <= q36k::kRouteGroupTokens && m->g.n_expert == K::kRouteA3BExperts &&
+           m->top_k == K::kRouteA3BPicks;
+}
+
 bool Engine::route_group(const Layer& L, const int32_t* slot_of, int T, int ld) {
-    const int Kp = (int) m->top_k;
     grouped_by_route = false;
-    if (!fast_k || T > q36k::kRouteGroupTokens || m->g.n_expert != K::kRouteA3BExperts || Kp != K::kRouteA3BPicks)
-        return false;
+    if (!routes_grouped(T)) return false;
     if (slot_of)
         q36k::k_route_group<true><<<1, dim3(32, q36k::kRouteGroupTokens), 0, st>>>(
             logits_r, ids, ewts, T, ld, slot_of, L.ex.card, L.ex.stride, grp_ptr, grp_start, n_groups, ent_dst,
@@ -206,9 +211,9 @@ void Engine::experts_mmq(const Layer& L, int li, int T) {
         for (int e = 0; e < E; ++e)
             gu.max_rows = std::max<int64_t>(e == 0 ? 0 : gu.max_rows, h_bounds[e + 1] - h_bounds[e]);
     } else {
-        CK(cudaMemcpyAsync(hpin + 10, rmax, 4, cudaMemcpyDeviceToHost, st));
+        CK(cudaMemcpyAsync(hpin + kPinMaxRows, rmax, 4, cudaMemcpyDeviceToHost, st));
         CK(lamina::core::wait_stream(st));
-        gu.max_rows = hpin[10];
+        gu.max_rows = hpin[kPinMaxRows];
     }
     if (L.L.gu_type != GgmlType::BF16) MMQ::quantize(h, ent_tok, mq_x, L.L.gu_type, N, N, n_ent, st);
     gu.w = L.ex.card;
@@ -485,18 +490,17 @@ void Engine::mixer_gdn(const Layer& L, size_t li, int T) {
     } else {
         // one token, a window or a chunk: the same kernels (every token in one launch each), so a decode step
         // and a verify window compute bitwise the same rows and the MTP's greedy text is the plain greedy text.
-        // (Flash-Next's one-token conv is not used here: gdn_conv_l2_multi's 4-tap sum contracts into FMAs
-        // differently from k_conv_seq's, a 1-ulp difference in h that the Q8_1 activation rounding can turn
-        // into a flipped near-tie later; with it the KL is the same, 1.05x / 0.81x the floor, but MTP would
-        // not be exact.) a prompt chunk: tiles of kConvTile tokens
-        // side by side (tile mode); else one block per head walks the tokens
+        // (gdn_conv_l2_multi, Flash-Next's one-token conv, sums its four taps in other FMAs: drafts kept would then
+        // leave another state than the plain steps.)  A prompt chunk: tiles of kConvTile tokens side by side; else one
+        // block a head walks the tokens
         const int tiles = (fast_k && T > kGemmT) ? (T + kConvTile - 1) / kConvTile : 1;
         // the checkpoints inside the chunk: the state after its first `sr` rows goes into the image
         // (snap_row), after each later one's rows out through the ring (`marks`).  The scan walks the tokens
-        // one after the other, so it runs in pieces between their rows with the state copied out between two,
-        // the same arithmetic as one launch; the conv history there is the last three inputs before the row
-        // (the image's taken before k_conv_seq moves the history on, which a row under 3 reads; the ring's rows
-        // are 2 or more past it)
+        // one after the other, so it runs in pieces between their rows with the state copied out between two:
+        // k_gdn_seq_cols' arithmetic is then one launch's, the tensor cores' scan rounds otherwise at a cut (its
+        // products' tiles start there); the conv history there is the last three inputs before the row (the image's
+        // taken before k_conv_seq moves the history on, which a row under 3 reads; the ring's rows are 2 or more
+        // past it)
         const int sr = snap_row > 0 && snap_row < T ? snap_row : 0;
         float* const image = sr ? reinterpret_cast<float*>(snap + snap_at[li]) : nullptr;
         const bool mk = sr > 0 && !marks.empty();
@@ -619,10 +623,8 @@ void Engine::ffn_moe(const Layer& L, size_t l, int T, const float* wn, float* ho
     // routed experts (one token: the router and the shared expert's gate in one product, the gate its last row)
     const bool one = T == 1;
     // a decode batch of up to kGemmT rows takes the router and the shared expert's gate in one product too (rows of
-    // 257) when the fused router follows; the prompt chunks keep the separate products
-    static_assert(kGemmT <= q36k::kRouteGroupTokens, "route_group alone reads the rows of 257");
-    const bool ext =
-        one || (fast_k && std::getenv("LAMINA_Q36_NO_EXT") == nullptr && window && g.n_expert == 256 && Kp == 8);
+    // 257, which route_group alone reads); the prompt chunks keep the separate products
+    const bool ext = one || (window && std::getenv("LAMINA_Q36_NO_EXT") == nullptr && routes_grouped(T));
     if (ext) f32mm(L.router_ext, h, logits_r, N, (int) g.n_expert + 1, T);
     else f32mm(L.router, h, logits_r, N, (int) g.n_expert, T);
     const bool mmq_rows = !window && use_mmq;
@@ -793,8 +795,8 @@ int64_t Engine::process_tokens(const int32_t* toks, int64_t n, const std::functi
     Engine& L = *lst;   // the head, the MTP block and hlast are the last stage's
     if (n == 1) {
         sync_all();   // the pinned staging is free again
-        hpin[0] = toks[0];
-        CK(cudaMemcpyAsync(tok, hpin, 4, cudaMemcpyHostToDevice, st));
+        hpin[kPinToken] = toks[0];
+        CK(cudaMemcpyAsync(tok, hpin + kPinToken, 4, cudaMemcpyHostToDevice, st));
         put_pos(pos());
         pictures(pos(), 1);
         // a prompt cell of a picture request (its rotary position

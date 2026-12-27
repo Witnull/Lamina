@@ -49,7 +49,8 @@ using lamina::kernels::silu_rn;
 using lamina::kernels::warp_dot_f32;
 using lamina::kernels::warp_max;
 using lamina::kernels::warp_sum;
-using lamina::qwen35::kChunkCells;   // (the constants q36_engine.cu's kernel block takes)
+using lamina::qwen35::kArgBlocks;   // (the constants q36_engine.cu's kernel block takes)
+using lamina::qwen35::kChunkCells;
 using lamina::qwen35::kConvTile;
 using lamina::qwen35::kKvQ8Row;
 using lamina::qwen35::kThreads;

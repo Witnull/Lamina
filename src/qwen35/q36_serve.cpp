@@ -5,6 +5,7 @@
 #include "lamina/core/peer_link.hpp"
 #include "lamina/core/prompt_cache.hpp"
 #include "lamina/core/sessions.hpp"
+#include "lamina/core/split_start.hpp"
 #include "lamina/core/warm_up.hpp"
 #include "lamina/core/weight_loan.hpp"
 #include "lamina/program/answer.hpp"
@@ -929,7 +930,6 @@ int serve(Engine& E, const CacheOpts& cache, int lookup, int warm_ms) {
     return sv.run();
 }
 
-/// The engine's run, or with `check_only` its command line's parse alone (no CUDA call, nothing loaded).
 /// The engine's command line (run_engine's parse: lamina-engine's flag names where they mean the same thing)
 struct Args {
     std::string model, kv = "fp16";
@@ -1217,9 +1217,7 @@ int setup(Args& o, Model& m, std::vector<std::unique_ptr<Engine>>& stages) {
         }
     }
     // each stage's hand-off to the next (its x, by cudaMemcpyPeerAsync): the pair's peer access (core::PeerLinks)
-    std::vector<std::pair<int, int>> crossings;
-    for (size_t i = 0; i + 1 < stages.size(); ++i) crossings.emplace_back(stages[i]->dev, stages[i + 1]->dev);
-    if (!crossings.empty()) lamina::core::PeerLinks::get().setup(crossings, "the layer split's hand-offs between them");
+    lamina::core::link_stages(m.stage_dev);
     E.on();
     // every tensor is in VRAM or the pinned arena: the file's mapping goes (its pages stay in the OS's file cache, out
     // of the process's working set)
@@ -1388,6 +1386,7 @@ int generate(Engine& E, const Model& m, Args& o) {
     return 0;
 }
 
+/// The engine's run, or with `check_only` its command line's parse alone (no CUDA call, nothing loaded)
 static int run_engine(int argc, char** argv, bool check_only) {
     Args o;
     if (const int rc = parse_args(argc, argv, o); rc != 0) return rc;
