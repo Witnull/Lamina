@@ -1100,12 +1100,7 @@ __global__ void __launch_bounds__(kTB) pick_one_kernel(PlanIn a) {
     __shared__ float pw[kTopMax];
     __shared__ int32_t sid[kTopMax], held[kTopMax];
     const int i = threadIdx.x;
-    if (i < a.E) sel[i] = a.prob[i] + (a.bias ? a.bias[i] : 0.f);
-    if (i < a.top_k) {   // (a row of NaN ranks nothing: its picks stay in range)
-        sid[i] = 0;
-        pw[i] = 0.f;
-        held[i] = 0;
-    }
+    if (i < a.E) sel[i] = pick_score(a.prob[i] + (a.bias ? a.bias[i] : 0.f));
     __syncthreads();
     const int per = 2 * a.E <= kTB ? 2 : 1;
     const int e = i / per, half = (a.E + 1) / 2;
