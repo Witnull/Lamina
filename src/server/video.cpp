@@ -32,6 +32,22 @@ namespace lamina {
 namespace fs = std::filesystem;
 namespace {
 
+/// The demuxers ffprobe and ffmpeg may open a file with: the containers and pictures that hold what they show.  A DASH
+/// manifest, an HLS playlist or a concat list names other files, which a request would have the server read.  (image2,
+/// which opens a numbered picture's neighbours too, goes by a picture's file extension, which no copy of a request's
+/// bytes has; an ffmpeg passes over the names it does not know.)
+constexpr const char* kFormats =
+    // containers
+    "mov,matroska,avi,mpegts,mpeg,asf,flv,ogg,rm,ivr,swf,nut,mxf,gxf,lxf,wtv,dv,nsv,nuv,pva,ivf,dhav,kux,cine,ser,r3d,"
+    "flic,bink,smk,smjpeg,mpjpeg,yuv4mpegpipe,"
+    // a video's stream alone
+    "mpegvideo,m4v,h261,h263,h264,hevc,vvc,evc,obu,av1,vc1,vc1test,cavsvideo,avs2,avs3,dirac,dnxhd,mjpeg,mjpeg_2000,"
+    // animations and pictures
+    "gif,apng,jpegxl_anim,ico,iff,fits,image2,bmp_pipe,cri_pipe,dds_pipe,dpx_pipe,exr_pipe,gem_pipe,gif_pipe,hdr_pipe,"
+    "j2k_pipe,jpeg_pipe,jpegls_pipe,jpegxl_pipe,jpegxs_pipe,pam_pipe,pbm_pipe,pcx_pipe,pfm_pipe,pgm_pipe,pgmyuv_pipe,"
+    "pgx_pipe,phm_pipe,photocd_pipe,pictor_pipe,png_pipe,ppm_pipe,psd_pipe,qdraw_pipe,qoi_pipe,sgi_pipe,sunrast_pipe,"
+    "svg_pipe,tiff_pipe,vbn_pipe,webp_pipe,xbm_pipe,xpm_pipe,xwd_pipe";
+
 void write_video(const fs::path& p, std::string_view data) {
     std::ofstream f(p, std::ios::binary | std::ios::trunc);
     if (f) f.write(data.data(), (std::streamsize) data.size());
@@ -68,6 +84,15 @@ double number(const json& v) {
     return 0;
 }
 
+/// the reason `p` (ffmpeg, ffprobe) gave on its error output, for a message's end (its own words for a format not on
+/// kFormats repeat that list whole)
+std::string reason(Process& p) {
+    const std::string tail = p.stderr_tail();
+    if (tail.find("not on whitelist") != std::string::npos)
+        return ": its format is not one this server opens (a manifest or a playlist names other files)";
+    return tail.empty() ? tail : ": " + tail;
+}
+
 /// a program's standard output whole (its lines joined by \n), or std::invalid_argument with its error output
 std::string run_output(const std::vector<std::string>& args, const char* what, const char* file = "the video") {
     SpawnOptions o;
@@ -85,11 +110,7 @@ std::string run_output(const std::vector<std::string>& args, const char* what, c
     std::string out, line;
     while (p->read_line(line, -1) == 1) out += line + "\n";
     const std::optional<int> code = p->wait();
-    if (!code || *code != 0) {
-        const std::string tail = p->stderr_tail();
-        throw std::invalid_argument(std::string(what) + " could not read " + file +
-                                    (tail.empty() ? std::string() : ": " + tail));
-    }
+    if (!code || *code != 0) throw std::invalid_argument(std::string(what) + " could not read " + file + reason(*p));
     return out;
 }
 
@@ -366,7 +387,8 @@ VideoInfo probe_video(const FfmpegTools& t, const std::string& path) {
     if (const std::string no = version_refusal(t.ffprobe, "ffprobe"); !no.empty())
         throw std::invalid_argument("the video could not be read: " + no);
     const auto probe = [&](const std::vector<std::string>& more) {
-        std::vector<std::string> args = {t.ffprobe, "-v", "error", "-select_streams", "v:0"};
+        std::vector<std::string> args = {t.ffprobe,         "-v", "error", "-format_whitelist", kFormats,
+                                         "-select_streams", "v:0"};
         args.insert(args.end(), more.begin(), more.end());
         args.insert(args.end(), {"-of", "json", path});
         json j;
@@ -458,8 +480,9 @@ FfmpegPicture read_picture(const FfmpegTools& t, const std::string& path, uint64
     // older one, asked again without them, reads no HEIF and no grid)
     const auto probe = [&](const char* entries) {
         json j;
-        if (!py_loads(run_output({t.ffprobe, "-v", "error", "-show_entries", entries, "-of", "json", path}, "ffprobe",
-                                 "the picture"),
+        if (!py_loads(run_output({t.ffprobe, "-v", "error", "-format_whitelist", kFormats, "-show_entries", entries,
+                                  "-of", "json", path},
+                                 "ffprobe", "the picture"),
                       j) ||
             !j.is_object())
             throw std::invalid_argument("ffprobe's report on the picture could not be read");
@@ -500,8 +523,8 @@ FfmpegPicture read_picture(const FfmpegTools& t, const std::string& path, uint64
     }
     // its first frame as PAM (a header that gives the size, then RGBA): a grid's assembled, a rotated one turned
     SpawnOptions o;
-    o.args = {t.ffmpeg, "-nostdin",   "-v",   "error", "-i",       path,   "-frames:v", "1",
-              "-f",     "image2pipe", "-c:v", "pam",   "-pix_fmt", "rgba", "pipe:1"};
+    o.args = {t.ffmpeg, "-nostdin",   "-v",   "error", "-format_whitelist", kFormats, "-i",    path, "-frames:v", "1",
+              "-f",     "image2pipe", "-c:v", "pam",   "-pix_fmt",          "rgba",   "pipe:1"};
     o.in = SpawnOptions::null;
     o.out = SpawnOptions::pipe;
     o.raw_out = true;
@@ -533,10 +556,8 @@ FfmpegPicture read_picture(const FfmpegTools& t, const std::string& path, uint64
     }
     if (!shaped || pic.rgba.empty()) p->kill();
     const std::optional<int> code = p->wait(30);
-    if (!shaped || pic.rgba.empty() || !code || *code != 0) {
-        const std::string tail = p->stderr_tail();
-        throw std::invalid_argument("ffmpeg could not decode it" + (tail.empty() ? std::string() : ": " + tail));
-    }
+    if (!shaped || pic.rgba.empty() || !code || *code != 0)
+        throw std::invalid_argument("ffmpeg could not decode it" + reason(*p));
     return pic;
 }
 
@@ -603,9 +624,10 @@ size_t read_video_frames(const FfmpegTools& t, const std::string& path, const Vi
             cut = std::string("trim=start=") + buf + ",";
         }
     }
-    o.args.insert(o.args.end(), {"-i", path, "-map", "0:v:0", "-an", "-sn", "-dn", "-vf", cut + select + "," + scale,
-                                 "-fps_mode", "passthrough", "-frames:v", std::to_string(frames.size()), "-f",
-                                 "rawvideo", "-pix_fmt", info.alpha ? "rgba" : "rgb24", "pipe:1"});
+    o.args.insert(o.args.end(), {"-format_whitelist", kFormats, "-i", path});
+    o.args.insert(o.args.end(), {"-map", "0:v:0", "-an", "-sn", "-dn", "-vf", cut + select + "," + scale, "-fps_mode",
+                                 "passthrough", "-frames:v", std::to_string(frames.size()), "-f", "rawvideo",
+                                 "-pix_fmt", info.alpha ? "rgba" : "rgb24", "pipe:1"});
     o.in = SpawnOptions::null;
     o.out = SpawnOptions::pipe;
     o.raw_out = true;
@@ -630,10 +652,8 @@ size_t read_video_frames(const FfmpegTools& t, const std::string& path, const Vi
         on_frame(k, std::move(px));
     }
     const std::optional<int> code = p->wait(k == frames.size() ? 30 : -1);
-    if (k == 0 || (code && *code != 0 && k < frames.size())) {
-        const std::string tail = p->stderr_tail();
-        throw std::invalid_argument("ffmpeg could not decode the video" + (tail.empty() ? std::string() : ": " + tail));
-    }
+    if (k == 0 || (code && *code != 0 && k < frames.size()))
+        throw std::invalid_argument("ffmpeg could not decode the video" + reason(*p));
     return k;
 }
 

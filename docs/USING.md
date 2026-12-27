@@ -252,7 +252,8 @@ Qwen3.8-Flash-Next, Qwen3.6-35B-A3B, Qwen3.8-27B and Hy4-flash read videos throu
 (Inkling 2 Mini's and Gemma 4's take none): an OpenAI-style `video_url` part (vLLM's form), llama.cpp's `input_video` part
 (`{"data": ...}` or `{"url": ...}`), a Responses API `input_video` part (its `video_url`) or a `video` block shaped as
 an Anthropic `image` block, each a data: URL, an http(s) URL (up to 1 GiB) or a file path (a network share's too, as
-a picture's). ffmpeg and ffprobe, 5.1 or newer, read the file (any format they read): on the PATH, or
+a picture's). ffmpeg and ffprobe, 5.1 or newer, read the file (any container they read; not a DASH manifest, an HLS
+playlist or a concat list, which name other files to read): on the PATH, or
 `--vision-ffmpeg` and `--vision-ffprobe` name them (ffprobe beside a named ffmpeg by default). Without them the
 server says so as the model loads (`videos are off: ...`, with what to install or name) and takes pictures alone; each
 one's version is read before its first use, and one older than 5.1 is refused with the same advice.
