@@ -72,8 +72,6 @@ public:
     size_t read_raw(void* dst, size_t n);
     /// the last lines of its stderr (err == pipe), newline-joined
     std::string stderr_tail();
-    /// its stderr has been read to its end (err == pipe; true otherwise)
-    bool stderr_done() const;
     /// the exit code once it has ended
     std::optional<int> poll();
     /// waits up to timeout_s (< 0: no limit); the exit code, or nullopt while it still runs

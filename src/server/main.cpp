@@ -73,27 +73,23 @@ constexpr double kCancelledDrainS = 5;   // a drain's cancelled requests (or a s
 // a config or a command line that asks for replicas (an engine on each group of the cards) is refused
 constexpr const char* kOneEngine = "replicas are no longer supported, a server runs one engine";
 
-std::atomic<int> g_stops{0};   // stop requests so far (a second Ctrl+C ends the engine at once)
-std::atomic<const char*> g_reason{"sigint"};
+std::atomic<int> g_stops{0};           // stop requests so far (a second Ctrl+C ends the engine at once)
 std::atomic<bool> g_finished{false};   // the clean stop is over (a Windows console event waits for it)
 
-void request_stop(const char* reason) {
-    g_reason = reason;
+void request_stop() {
     if (g_stops.fetch_add(1) >= 1) std::_Exit(kExitInterrupted);   // no waiting for the engine to free its memory
 }
 
 #ifdef _WIN32
 BOOL WINAPI on_console(DWORD event) {
     switch (event) {
-        case CTRL_C_EVENT: request_stop("sigint"); return TRUE;
-        case CTRL_BREAK_EVENT: request_stop("sigbreak"); return TRUE;
+        case CTRL_C_EVENT:
+        case CTRL_BREAK_EVENT: request_stop(); return TRUE;
         case CTRL_CLOSE_EVENT:
         case CTRL_LOGOFF_EVENT:
         case CTRL_SHUTDOWN_EVENT:
             // the system ends the process a few seconds after this returns: wait for the clean stop (up to 4.5 s)
-            request_stop(event == CTRL_CLOSE_EVENT    ? "console-close"
-                         : event == CTRL_LOGOFF_EVENT ? "logoff"
-                                                      : "shutdown");
+            request_stop();
             for (const auto until = std::chrono::steady_clock::now() + kConsoleCloseWait;
                  !g_finished && std::chrono::steady_clock::now() < until;)
                 Sleep(100);
@@ -102,7 +98,7 @@ BOOL WINAPI on_console(DWORD event) {
     }
 }
 #else
-void on_signal(int sig) { request_stop(sig == SIGTERM ? "sigterm" : sig == SIGHUP ? "sighup" : "sigint"); }
+void on_signal(int) { request_stop(); }
 #endif
 
 void install_stop_handlers() {
@@ -116,6 +112,7 @@ void install_stop_handlers() {
     struct sigaction old{};
     sigaction(SIGHUP, nullptr, &old);
     if (old.sa_handler != SIG_IGN) std::signal(SIGHUP, on_signal);   // nohup: a hangup ignored at start stays ignored
+    std::signal(SIGPIPE, SIG_IGN);   // a write to a program that has ended fails instead (an MCP server's stdin)
 #endif
 }
 
@@ -363,9 +360,6 @@ struct RunConfig {
     bool options_ok = true;                 // the engine of this model takes the command line's options (else said)
 };
 
-/// a run config: the preset's (from_preset), the file's settings over it, the command line's over both; its args in
-/// one form; the command line's engine options in place of the preset's or the config's, read as the engine reads them;
-/// the vision section settled. ConfigError
 /// Whether the run names a PLE table's file (--ple-gguf: the command line's, the config file's or the settings' args)
 bool names_ple_table(const RunSources& s) {
     for (const EngineOption& o : *s.engine)
@@ -377,6 +371,9 @@ bool names_ple_table(const RunSources& s) {
     return false;
 }
 
+/// a run config: the preset's (from_preset), the file's settings over it, the command line's over both; its args in
+/// one form; the command line's engine options in place of the preset's or the config's, read as the engine reads them;
+/// the vision section settled. ConfigError
 RunConfig build_run_config(const RunSources& s, std::vector<GpuInfo>& gpus) {
     RunConfig rc;
     json& cfg = rc.cfg;

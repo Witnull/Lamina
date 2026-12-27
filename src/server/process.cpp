@@ -4,7 +4,6 @@
 #include "log.hpp"
 
 #include <algorithm>
-#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -46,11 +45,12 @@ constexpr size_t kTailLines = 40;   // stderr lines kept for a child's error mes
 /// splits a pipe's bytes into lines for a LineChannel (the line end, \n or \r\n, dropped)
 struct LineSplitter {
     std::string part;
+    size_t seen = 0;   ///< of `part`, the bytes that end no line (a long line comes in many pieces)
     bool cr = false;   ///< a lone \r ends a line too (Python's universal newlines: a progress bar's updates)
     void feed(const char* p, size_t n, LineChannel& out) {
         part.append(p, n);
-        size_t start = 0;
-        for (size_t i = 0; i < part.size(); ++i) {
+        size_t start = 0, i = seen;
+        for (; i < part.size(); ++i) {
             if (part[i] == '\n') {
                 size_t end = i;
                 if (end > start && part[end - 1] == '\r') --end;
@@ -64,12 +64,83 @@ struct LineSplitter {
             }
         }
         part.erase(0, start);
+        seen = i - start;
     }
     void end(LineChannel& out) {
         if (cr && !part.empty() && part.back() == '\r') part.pop_back();
         if (!part.empty()) out.push(part);
         part.clear();
         out.close();
+    }
+};
+
+#ifdef _WIN32
+using PipeEnd = HANDLE;
+constexpr PipeEnd kNoPipe = nullptr;
+#else
+using PipeEnd = int;
+constexpr PipeEnd kNoPipe = -1;
+#endif
+
+/// up to n bytes of a pipe once there are some: how many, 0 at its end
+size_t read_some(PipeEnd from, char* to, size_t n) {
+#ifdef _WIN32
+    DWORD k = 0;
+    return ReadFile(from, to, (DWORD) std::min<size_t>(n, (size_t) 1 << 30), &k, nullptr) ? k : 0;
+#else
+    for (;;) {
+        const ssize_t k = ::read(from, to, n);
+        if (k >= 0) return (size_t) k;
+        if (errno != EINTR) return 0;
+    }
+#endif
+}
+
+/// a program's output as threads read it: its stdout's lines, its stderr's last ones
+struct Output {
+    PipeEnd out = kNoPipe, err = kNoPipe;
+    LineChannel lines;
+    std::thread out_reader, err_reader;
+    std::mutex tail_mu;
+    std::deque<std::string> tail;
+
+    void start(SpawnOptions& o) {
+        if (out != kNoPipe && !o.raw_out) out_reader = std::thread([this, cr = o.cr_lines] { read_out(cr); });
+        else lines.close();
+        if (err != kNoPipe) err_reader = std::thread([this, f = std::move(o.on_err_line)] { read_err(f); });
+    }
+    void join() {
+        if (out_reader.joinable()) out_reader.join();
+        if (err_reader.joinable()) err_reader.join();
+    }
+
+private:
+    void read_out(bool cr_lines) {
+        LineSplitter s;
+        s.cr = cr_lines;
+        char buf[65536];
+        while (const size_t n = read_some(out, buf, sizeof buf)) s.feed(buf, n, lines);
+        s.end(lines);
+    }
+    void read_err(const std::function<void(const std::string&)>& on_line) {
+        LineChannel sink;
+        LineSplitter s;
+        const auto keep = [&] {
+            std::string line;
+            while (sink.pop(line, 0) == 1) {
+                if (on_line) on_line(line);
+                const std::lock_guard<std::mutex> lk(tail_mu);
+                tail.push_back(line);
+                while (tail.size() > kTailLines) tail.pop_front();
+            }
+        };
+        char buf[16384];
+        while (const size_t n = read_some(err, buf, sizeof buf)) {
+            s.feed(buf, n, sink);
+            keep();
+        }
+        s.end(sink);   // the last line, also without a line end
+        keep();
     }
 };
 
@@ -181,46 +252,9 @@ HANDLE inheritable_copy(DWORD which, bool write) {
 
 }   // namespace
 
-struct Process::Impl {
-    HANDLE process = nullptr, job = nullptr, in = nullptr, out = nullptr, err = nullptr;
-    std::shared_ptr<LineChannel> lines = std::make_shared<LineChannel>();
-    std::thread out_reader, err_reader;
-    std::mutex in_mu, tail_mu;
-    std::deque<std::string> tail;
-
-    void read_out() {
-        LineSplitter s;
-        s.cr = cr_lines;
-        char buf[65536];
-        DWORD n = 0;
-        while (ReadFile(out, buf, sizeof buf, &n, nullptr) && n > 0) s.feed(buf, n, *lines);
-        s.end(*lines);
-    }
-    void read_err() {
-        LineChannel sink;
-        LineSplitter s;
-        char buf[16384];
-        DWORD n = 0;
-        while (ReadFile(err, buf, sizeof buf, &n, nullptr) && n > 0) {
-            s.feed(buf, n, sink);
-            keep_err(sink);
-        }
-        s.end(sink);   // the last line, also without a line end
-        keep_err(sink);
-        err_done = true;
-    }
-    void keep_err(LineChannel& sink) {
-        std::string line;
-        while (sink.pop(line, 0) == 1) {
-            if (on_err_line) on_err_line(line);
-            std::lock_guard<std::mutex> lk(tail_mu);
-            tail.push_back(line);
-            while (tail.size() > kTailLines) tail.pop_front();
-        }
-    }
-    std::function<void(const std::string&)> on_err_line;
-    std::atomic<bool> err_done{false};
-    bool cr_lines = false;
+struct Process::Impl : Output {
+    HANDLE process = nullptr, job = nullptr, in = nullptr;
+    std::mutex in_mu;
 };
 
 Process::Process(SpawnOptions o) : impl_(std::make_unique<Impl>()) {
@@ -336,12 +370,7 @@ Process::Process(SpawnOptions o) : impl_(std::make_unique<Impl>()) {
         ResumeThread(pi.hThread);
     }
     CloseHandle(pi.hThread);
-    p.cr_lines = o.cr_lines;
-    if (p.out != nullptr && !o.raw_out) p.out_reader = std::thread([&p] { p.read_out(); });
-    else p.lines->close();
-    p.on_err_line = std::move(o.on_err_line);
-    if (p.err != nullptr) p.err_reader = std::thread([&p] { p.read_err(); });
-    else p.err_done = true;
+    p.start(o);
 }
 
 Process::~Process() {
@@ -350,8 +379,7 @@ Process::~Process() {
     else if (!poll()) kill();
     if (p.in != nullptr) CloseHandle(p.in);
     if (p.process != nullptr) WaitForSingleObject(p.process, 5000);
-    if (p.out_reader.joinable()) p.out_reader.join();
-    if (p.err_reader.joinable()) p.err_reader.join();
+    p.join();
     if (p.out != nullptr) CloseHandle(p.out);
     if (p.err != nullptr) CloseHandle(p.err);
     if (p.job != nullptr) CloseHandle(p.job);   // kill-on-close: whatever it left running ends here
@@ -534,57 +562,12 @@ Anchor& anchor() {
 
 }   // namespace
 
-struct Process::Impl {
+struct Process::Impl : Output {
     pid_t pid = -1;
     bool group = false;
-    int in = -1, out = -1, err = -1;
+    int in = -1;
     std::optional<int> code;
-    std::mutex wait_mu, in_mu, tail_mu;
-    std::shared_ptr<LineChannel> lines = std::make_shared<LineChannel>();
-    std::thread out_reader, err_reader;
-    std::deque<std::string> tail;
-
-    void read_out() {
-        LineSplitter s;
-        s.cr = cr_lines;
-        char buf[65536];
-        for (ssize_t n; (n = ::read(out, buf, sizeof buf)) != 0;) {
-            if (n < 0) {
-                if (errno == EINTR) continue;
-                break;
-            }
-            s.feed(buf, (size_t) n, *lines);
-        }
-        s.end(*lines);
-    }
-    void read_err() {
-        LineChannel sink;
-        LineSplitter s;
-        char buf[16384];
-        for (ssize_t n; (n = ::read(err, buf, sizeof buf)) != 0;) {
-            if (n < 0) {
-                if (errno == EINTR) continue;
-                break;
-            }
-            s.feed(buf, (size_t) n, sink);
-            keep_err(sink);
-        }
-        s.end(sink);   // the last line, also without a line end
-        keep_err(sink);
-        err_done = true;
-    }
-    void keep_err(LineChannel& sink) {
-        std::string line;
-        while (sink.pop(line, 0) == 1) {
-            if (on_err_line) on_err_line(line);
-            std::lock_guard<std::mutex> lk(tail_mu);
-            tail.push_back(line);
-            while (tail.size() > kTailLines) tail.pop_front();
-        }
-    }
-    std::function<void(const std::string&)> on_err_line;
-    std::atomic<bool> err_done{false};
-    bool cr_lines = false;
+    std::mutex wait_mu, in_mu;
 };
 
 Process::Process(SpawnOptions o) : impl_(std::make_unique<Impl>()) {
@@ -648,6 +631,7 @@ Process::Process(SpawnOptions o) : impl_(std::make_unique<Impl>()) {
         const pid_t c = ::fork();
         if (c != 0) return c;
         // the child
+        ::signal(SIGPIPE, SIG_DFL);   // (the server ignores it, and exec keeps that)
         if (o.contain) {
             ::prctl(PR_SET_PDEATHSIG, SIGKILL);
             if (::getppid() != parent) ::_exit(127);   // the server ended before the call
@@ -707,12 +691,7 @@ Process::Process(SpawnOptions o) : impl_(std::make_unique<Impl>()) {
     p.in = in_pipe[1];
     p.out = out_pipe[0];
     p.err = err_pipe[0];
-    p.cr_lines = o.cr_lines;
-    if (p.out >= 0 && !o.raw_out) p.out_reader = std::thread([&p] { p.read_out(); });
-    else p.lines->close();
-    p.on_err_line = std::move(o.on_err_line);
-    if (p.err >= 0) p.err_reader = std::thread([&p] { p.read_err(); });
-    else p.err_done = true;
+    p.start(o);
 }
 
 Process::~Process() {
@@ -722,8 +701,7 @@ Process::~Process() {
     if (!poll()) kill();
     close_stdin();
     wait(5);
-    if (p.out_reader.joinable()) p.out_reader.join();
-    if (p.err_reader.joinable()) p.err_reader.join();
+    p.join();
     if (p.out >= 0) ::close(p.out);
     if (p.err >= 0) ::close(p.err);
 }
@@ -866,31 +844,17 @@ std::string Process::stderr_tail() {
     return out;
 }
 
-int Process::read_line(std::string& line, double timeout_s) { return impl_->lines->pop(line, timeout_s); }
+int Process::read_line(std::string& line, double timeout_s) { return impl_->lines.pop(line, timeout_s); }
 
 size_t Process::read_raw(void* dst, size_t n) {
-    Impl& p = *impl_;
     size_t got = 0;
-    auto* at = static_cast<char*>(dst);
-#ifdef _WIN32
-    while (got < n && p.out != nullptr) {
-        DWORD k = 0;
-        const DWORD want = (DWORD) std::min<size_t>(n - got, (size_t) 1 << 30);
-        if (!ReadFile(p.out, at + got, want, &k, nullptr) || k == 0) break;
+    while (got < n) {
+        const size_t k = read_some(impl_->out, static_cast<char*>(dst) + got, n - got);
+        if (k == 0) break;
         got += k;
     }
-#else
-    while (got < n && p.out >= 0) {
-        const ssize_t k = ::read(p.out, at + got, n - got);
-        if (k < 0 && errno == EINTR) continue;
-        if (k <= 0) break;
-        got += (size_t) k;
-    }
-#endif
     return got;
 }
-
-bool Process::stderr_done() const { return impl_->err_done.load(); }
 
 int64_t run_command(const json& cmd, double timeout_s, std::string& why) {
     SpawnOptions o;
