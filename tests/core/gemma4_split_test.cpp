@@ -183,6 +183,26 @@ int main() {
                   short_card == 1,
               "context: a card without room");
     }
+    // a start's context: one asked for may take the reserve and is refused past the VRAM, the default one keeps off it
+    {
+        lamina::core::ContextRoom room{256, 1, {3, 5}, {10000, 20000}, {1000, 2000}, {500, 0}, {100, 200}};
+        std::string why;
+        const auto start = [&](int64_t asked) { return lamina::core::start_context(asked, 131072, room, why); };
+        check(start(0) == 85 * 256 && why.empty(), "start: the default context above the reserves");
+        check(start(95 * 256 - 10) == 95 * 256 && why.empty(), "start: one asked for, whole chunks, in the reserve");
+        check(start(96 * 256) == 0 && why.find("GPU 3") != std::string::npos &&
+                  why.find("--max-context " + std::to_string(85 * 256) + " fits") != std::string::npos,
+              "start: past the first card's VRAM, the longest named");
+        room.sessions = 4;
+        check(start(96 * 256) == 0 && why.find("in each of 4 sessions") != std::string::npos &&
+                  why.find("fewer slots") != std::string::npos,
+              "start: several sessions, fewer named too");
+        room.free[1] = 100;
+        check(start(256) == 0 && why.find("GPU 5") != std::string::npos &&
+                  why.find("a shorter --max-context") != std::string::npos,
+              "start: a card without room for a chunk");
+        check(start(0) == 0 && why.find("holds no context's cells") != std::string::npos, "start: no default context");
+    }
     // the longest context a split holds (NemoChonk's plan): ten layers of 10, the fifth's cells 1 byte each, on two
     // cards of 60 - the first holds five layers and 10 cells at most, the second the rest; in whole chunks of 4
     {

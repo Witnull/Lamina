@@ -6,10 +6,13 @@
 #pragma once
 
 #include "lamina/core/expert_store.hpp"
+#include "lamina/core/sessions.hpp"
+#include "lamina/platform/units.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <functional>
 #include <string>
 #include <vector>
@@ -82,6 +85,51 @@ inline int64_t context_cells(int64_t most, int64_t chunk_cells, const std::vecto
         }
     }
     return most;
+}
+
+/// What a start's context divides: each card's `free` bytes, its `reserve`, what it `keep`s beside the cells, and
+/// `chunk`, its bytes of `chunk_cells` cells of all the sessions
+struct ContextRoom {
+    int64_t chunk_cells = 1;
+    int sessions = 1;
+    std::vector<int> devs;
+    std::vector<uint64_t> free, reserve, keep, chunk;
+
+    double gib_for_cells(size_t s) const { return (double) (free[s] > keep[s] ? free[s] - keep[s] : 0) / lamina::kGiB; }
+    double gib_of(size_t s, int64_t cells) const {
+        return (double) ((uint64_t) (cells / chunk_cells) * chunk[s]) / lamina::kGiB;
+    }
+};
+
+/// The start's context in whole chunks: `asked` cells, which may take the reserves' VRAM, or without one (0) what every
+/// card holds above its reserve, up to `trained`.  0 with `err` where a card does not hold it.
+inline int64_t start_context(int64_t asked, int64_t trained, const ContextRoom& r, std::string& err) {
+    const int64_t most =
+        std::max<int64_t>(1, ((asked > 0 ? asked : trained) + r.chunk_cells - 1) / r.chunk_cells) * r.chunk_cells;
+    std::vector<uint64_t> above = r.keep;
+    for (size_t s = 0; s < above.size(); ++s) above[s] += r.reserve[s];
+    int none = -1, unused = -1;
+    const int64_t holds = context_cells(most, r.chunk_cells, r.free, above, r.chunk, none);
+    char b[320];
+    if (asked <= 0) {
+        if (none < 0) return holds;
+        const size_t s = (size_t) none;
+        std::snprintf(b, sizeof b,
+                      "the free VRAM of GPU %d (%.2f GiB beside the model, a reserve of %.2f GiB) holds no context's "
+                      "cells (--max-context N sets one)",
+                      r.devs[s], r.gib_for_cells(s), (double) r.reserve[s] / lamina::kGiB);
+        err = b;
+        return 0;
+    }
+    if (context_cells(most, r.chunk_cells, r.free, r.keep, r.chunk, unused) == most) return most;
+    size_t s = 0;   // the first card short of it
+    while (r.gib_for_cells(s) >= r.gib_of(s, most)) ++s;
+    const std::string shorter = none < 0 ? "--max-context " + std::to_string(holds) : "a shorter --max-context";
+    std::snprintf(b, sizeof b, "a context of %lld cells%s takes %.2f GiB of GPU %d, which has %.2f GiB free: %s%s",
+                  (long long) most, sessions_note(r.sessions).c_str(), r.gib_of(s, most), r.devs[s], r.gib_for_cells(s),
+                  shorter.c_str(), r.sessions > 1 ? " or fewer slots (\"parallel\" / --batch) fit" : " fits");
+    err = b;
+    return 0;
 }
 
 /// The most cells, whole chunks of `chunk_cells` up to `most`, at which `fits(cells)` holds, where it holds at fewer

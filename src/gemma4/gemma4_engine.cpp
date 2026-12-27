@@ -233,21 +233,15 @@ ContextBytes context_bytes(const Engine& e) {
     return b;
 }
 
-/// The context's cells every card's free VRAM above its reserve holds beside its rings, up to the trained context;
-/// where a card holds none the run ends, said
-int64_t fitting_context(Engine& e, const ContextBytes& cb, const std::vector<uint64_t>& reserve) {
-    const std::vector<uint64_t> fr = e.free_vram();
-    std::vector<uint64_t> keep;
-    for (size_t s = 0; s < fr.size(); ++s) keep.push_back(reserve[s] + cb.ring[s]);
-    int short_card = -1;
-    const int64_t cells = context_cells(e.m->g.n_ctx, kChunkCells, fr, keep, cb.chunk, short_card);
-    if (short_card < 0) return cells;
-    const size_t s = (size_t) short_card;
-    std::fprintf(stderr,
-                 "lamina: the free VRAM of GPU %d (%.2f GiB above the %.2f GiB reserve) holds no context's cells "
-                 "(--max-context N sets one)\n",
-                 e.m->stage_dev[s], (double) (fr[s] > keep[s] ? fr[s] - keep[s] : 0) / lamina::kGiB,
-                 (double) reserve[s] / lamina::kGiB);
+/// The context's cells beside each card's rings: `asked` (--max-context's), else what the free VRAM above the reserves
+/// holds; one a card does not hold ends the run, said
+int64_t checked_context(Engine& e, int64_t asked, const ContextBytes& cb, const std::vector<uint64_t>& reserve) {
+    std::string err;
+    const int64_t cells = lamina::core::start_context(
+        asked, e.m->g.n_ctx, {kChunkCells, e.n_sessions(), e.m->stage_dev, e.free_vram(), reserve, cb.ring, cb.chunk},
+        err);
+    if (cells > 0) return cells;
+    std::fprintf(stderr, "lamina: %s\n", err.c_str());
     throw lamina::core::Fatal{1};
 }
 
@@ -370,8 +364,7 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, int prefill_max, c
                      float_mats || bf16_experts ? ", the F16 and BF16 weights' on the tensor cores in FP16 and BF16"
                                                 : "");
     // the context: --max-context's, else what each card's free VRAM above its reserve holds, up to the trained context
-    if (max_ctx <= 0) max_ctx = fitting_context(*this, cb, reserve);
-    ctx = std::max<int64_t>(kChunkCells, (max_ctx + kChunkCells - 1) / kChunkCells * kChunkCells);
+    ctx = checked_context(*this, max_ctx, cb, reserve);
     chunks_full = (int) (ctx / kChunkCells);
     // each card's map of a forward's pictures and the decode attention's partials: a window's rows' heads over the
     // most chunks

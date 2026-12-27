@@ -78,22 +78,17 @@ std::vector<uint64_t> cell_cost(const Engine& e) {
     return c;
 }
 
-/// The context's cells every card's free VRAM above its reserve holds, up to the trained context; where a card holds
-/// none the run ends, said
-int64_t fitting_context(Engine& e, const std::vector<uint64_t>& reserve) {
-    const std::vector<uint64_t> fr = e.free_vram();
-    const std::vector<uint64_t> per = cell_cost(e);
-    std::vector<uint64_t> chunk;
-    for (const uint64_t b : per) chunk.push_back(b * (uint64_t) kCellGrain);
-    int short_card = -1;
-    const int64_t cells = lamina::core::context_cells(e.m->g.n_ctx, kCellGrain, fr, reserve, chunk, short_card);
-    if (short_card < 0) return cells;
-    const size_t s = (size_t) short_card;
-    std::fprintf(stderr,
-                 "lamina: the free VRAM of GPU %d (%.2f GiB above the %.2f GiB reserve) holds no context's cells "
-                 "(--max-context N sets one)\n",
-                 e.m->stages.dev[s], (double) (fr[s] > reserve[s] ? fr[s] - reserve[s] : 0) / lamina::kGiB,
-                 (double) reserve[s] / lamina::kGiB);
+/// The context's cells beside what each card keeps: `asked` (--max-context's), else what the free VRAM above the
+/// reserves holds; one a card does not hold ends the run, said
+int64_t checked_context(Engine& e, int64_t asked, const std::vector<uint64_t>& keep,
+                        const std::vector<uint64_t>& reserve) {
+    std::vector<uint64_t> chunk = cell_cost(e);
+    for (uint64_t& b : chunk) b *= (uint64_t) kCellGrain;
+    std::string err;
+    const int64_t cells = lamina::core::start_context(
+        asked, e.m->g.n_ctx, {kCellGrain, e.n_sessions(), e.m->stages.dev, e.free_vram(), reserve, keep, chunk}, err);
+    if (cells > 0) return cells;
+    std::fprintf(stderr, "lamina: %s\n", err.c_str());
     throw lamina::core::Fatal{1};
 }
 
@@ -395,11 +390,13 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, const std::vector<
     }
     // the context: --max-context's, else what each card's free VRAM above its reserve and its rows' buffers holds
     // (the verify windows' inputs, the MTP block's or the prompt lookup's; the drafts' buffers)
-    std::vector<uint64_t> keep = reserve;
+    // (the slack counts with the reserve: --max-context's may take it)
+    std::vector<uint64_t> keep((size_t) S, 0), above = reserve;
     each_card([&](int s) {
         lamina::core::CountBytes c;
         row_buffers(tmax, 0, c, expert_split());
-        keep[(size_t) s] += c.bytes + kCardSlack;
+        keep[(size_t) s] = c.bytes;
+        above[(size_t) s] += kCardSlack;
     });
     const size_t slots = window_slots(g, pass);
     const auto pass_blocks = [&](int s) { return n_sessions() > 1 && overlaps() && s + 1 < S; };
@@ -411,8 +408,7 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, const std::vector<
         else if (li >= slots) keep[(size_t) s] += gdp_window_bytes(g);
     }
     if (expert_split()) start_homes(pass);
-    if (max_ctx <= 0) max_ctx = fitting_context(*this, keep);
-    ctx = std::max<int64_t>(kCellGrain, (std::min(max_ctx, g.n_ctx) + kCellGrain - 1) / kCellGrain * kCellGrain);
+    ctx = checked_context(*this, std::min(max_ctx, g.n_ctx), keep, above);
     score_rows = held_score_rows(pass);
     attn_parts = (int) ((std::min(g.idx_top_k, ctx) + kAttnPer - 1) / kAttnPer);
     each_card([&](int) {
