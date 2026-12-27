@@ -38,12 +38,12 @@ void engram_ids(const Geometry& g, const std::vector<int32_t>& seq, int64_t pos,
     }
 }
 
-size_t EngramReads::module_bytes(const Geometry& g, int rows) {
-    return (size_t) rows * (size_t) g.eng_heads() * (size_t) g.eng_dim;
+size_t EngramReads::module_bytes(const Geometry& g, size_t row_bytes, int rows) {
+    return (size_t) rows * (size_t) g.eng_heads() * row_bytes;
 }
 
-EngramReads::EngramReads(const Geometry& g, lamina::ngram::PleReader& reader, int rows, uint8_t* raw)
-    : g_(g), reader_(reader), rows_(rows), raw_(raw), hi_(g.eng_layers.size()),
+EngramReads::EngramReads(const Geometry& g, lamina::ngram::PleReader& reader, size_t row_bytes, int rows, uint8_t* raw)
+    : g_(g), reader_(reader), row_bytes_(row_bytes), rows_(rows), raw_(raw), hi_(g.eng_layers.size()),
       ids_(g.eng_layers.size() * (size_t) rows * (size_t) g.eng_heads()), free_(g.eng_layers.size(), 1),
       idle_(g.eng_layers.size()), th_([this] { issue_loop(); }) {}
 

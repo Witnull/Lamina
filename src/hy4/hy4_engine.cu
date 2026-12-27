@@ -48,14 +48,25 @@ void Engine::enqueue_segment(int s, int T) {
     if (hring) hy4k::k_ring_store<<<T, hy4k::kThreads, 0, st>>>(xn, hring, pos_d, kHRing, N);
 }
 
+/// T tokens' rows of layer l's Engram module, `raw` as the table stores them, into `out` [T][heads * dim]: normed, and
+/// scaled by the layer's lookup norm and the tokens' `valid`
+static void engram_rows(const Model& m, const Layer& l, const uint8_t* raw, const float* valid, float* out, int T,
+                        cudaStream_t st) {
+    const int heads = (int) m.g.eng_heads(), dim = (int) m.g.eng_dim;
+    if (m.table.type != GgmlType::F8_E4M3) {
+        K::iq_dequant_f32(m.table.type, raw, (int64_t) T * heads * dim, out, st);
+        raw = nullptr;
+    }
+    hy4k::k_engram_rows<<<dim3(heads, T), 128, 0, st>>>(raw, l.e_lnorm, valid, out, heads, dim, kEngramEps);
+}
+
 void Engine::front(Layer& l, int T) {
     const auto& g = m->g;
     const int N = (int) g.n_embd, hc = (int) g.hc;
     if (l.eng >= 0) {
-        const int eh = (int) g.eng_heads(), ed = (int) g.eng_dim;
-        hy4k::k_engram_rows<<<dim3(eh, T), 128, 0, st>>>(eraw + (size_t) l.eng * T * eh * ed, l.e_lnorm, evalid, erows,
-                                                         eh, ed, kEngramEps);
-        quant(erows, T, (int64_t) eh * ed, erq);
+        engram_rows(*m, l, eraw + (size_t) l.eng * EngramReads::module_bytes(g, m->table.row_bytes, T), evalid, erows,
+                    T, st);
+        quant(erows, T, g.eng_heads() * g.eng_dim, erq);
         mmvq(l.e_kv, erq, ekv, T);
         hy4k::k_engram_mix<<<T, hy4k::kThreads, 0, st>>>(X, ekv, l.e_kv_b, l.e_gate, l.e_gamma, l.e_hcs, evalid, hc, N,
                                                          kEngramEps);
@@ -345,7 +356,7 @@ void Engine::dfly_block(int W, bool dump) {
         hy4k::k_dfly_cells_d<<<W, hy4k::kThreads, 0, st>>>(
             snap_cells, snap_n, dfly_prm_d, (int) i, kMaxT, (int) g.idx_top_k,
             dfly_cells + i * d.width * (size_t) dfly_ld, dfly_n + i * d.width, dfly_ld);
-    // the block's rows; row 0 += gate * eh_proj([enorm(row 0) | hnorm(the trunk's state of anchor - 1)])
+    // the block's rows; the first ones += gate * eh_proj([enorm(row 0) | hnorm(the trunk's state of anchor - 1)])
     K::iq_embed_rows(m->embd_type, m->embd, m->embd_row, g.n_vocab, tok_d, W, N, dfly_h, st);
     if (dump) {
         dfly_dump_emb.resize((size_t) W * N);
@@ -356,7 +367,8 @@ void Engine::dfly_block(int W, bool dump) {
     rms_rows(dfly_ring, d.hnorm, dfly_cat + N, nullptr, N, 1);
     quant(dfly_cat, 1, 2 * N, dfly_catq);
     mmvq(d.eh_proj, dfly_catq, dfly_d, 1);
-    hy4k::k_gated_add<<<blocks(N), hy4k::kThreads, 0, st>>>(dfly_h, d.fgate, dfly_d, N);
+    for (size_t r = 0; r < std::min(d.fgates.size(), (size_t) W); ++r)
+        hy4k::k_gated_add<<<blocks(N), hy4k::kThreads, 0, st>>>(dfly_h + r * N, d.fgates[r], dfly_d, N);
     // the layers (pre-norm, one residual stream): h = attention(norm(h)) + h, h = FFN(norm(h)) + h; the sum normed
     const int64_t WN = (int64_t) W * N;
     for (size_t i = 0; i < d.layers.size(); ++i) {
@@ -378,13 +390,41 @@ void Engine::dfly_block(int W, bool dump) {
     rms_rows(dfly_h, d.norm, dfly_out, nullptr, N, W);
 }
 
+void Engine::dfly_correct(const float* state, const int32_t* prev) {
+    const auto& d = m->dfly;
+    const int N = (int) m->g.n_embd, F = d.c_gate.n_out;
+    K::iq_embed_rows(m->embd_type, m->embd, m->embd_row, m->g.n_vocab, prev, 1, N, emb, st);
+    rms_rows(state, d.c_hnorm, dfly_cat, nullptr, N, 1);
+    rms_rows(emb, d.c_enorm, dfly_cat + N, nullptr, N, 1);
+    quant(dfly_cat, 1, 2 * N, dfly_catq);
+    mmvq(d.c_gate, dfly_catq, fg, 1);
+    mmvq(d.c_up, dfly_catq, fu, 1);
+    hy4k::k_swiglu<<<blocks(F), hy4k::kThreads, 0, st>>>(fg, fu, fh, F);
+    quant(fh, 1, F, hq);
+    mmvq(d.c_down, hq, dfly_d, 1);
+}
+
+void Engine::dfly_slots(int n) {
+    const auto& d = m->dfly;
+    const int64_t N = m->g.n_embd, V = m->g.n_vocab;
+    const float* states = dfly_out + (size_t) d.first_row * N;
+    K::bf16_gemv_fp32_mmvf_multi(states, m->head, dfly_lg, N, V, n, st);
+    for (int k = 0; k < n; ++k) {
+        dfly_correct(states + (size_t) k * N, k == 0 ? tok_d : dfly_picks + 2 * (k - 1));
+        K::bf16_gemv_fp32_mmvf_multi(dfly_d, d.c_out, dfly_delta, d.c_down.n_out, V, 1, st);
+        hy4k::k_pick<<<1, hy4k::kPickThreads, 0, st>>>(dfly_lg + (size_t) k * V, dfly_delta, d.c_scale[(size_t) k],
+                                                       (int) V, dfly_picks + 2 * k);
+    }
+}
+
 std::vector<int32_t> Engine::dfly_draft(int32_t bonus, int64_t anchor, int n) {
     const auto& g = m->g;
     const auto& d = m->dfly;
     const int N = (int) g.n_embd;
     std::vector<int32_t> out;
-    n = std::min(n, d.width - 1);
-    const int W = n + 1;   // the block's rows needed (causal: row k + 1 sees rows 0 .. k + 1 alone)
+    n = std::min(n, d.max_drafts());
+    const int W = n + d.first_row;   // the block's rows needed (causal: a row sees those before it alone)
+    const bool slots = d.c_out != nullptr;
     const int64_t src = anchor - 1 - snap_base;
     if (n < 1 || snap_base < 0 || src < 0 || src >= snap_rows || anchor + W > ctx) return out;
     ensure(anchor + W);
@@ -399,34 +439,39 @@ std::vector<int32_t> Engine::dfly_draft(int32_t bonus, int64_t anchor, int n) {
     h_dfly_prm[2] = (int32_t) ((anchor - 1) % kHRing);
     CK(cudaMemcpyAsync(dfly_prm_d, h_dfly_prm, 3 * 4, cudaMemcpyHostToDevice, st));
     const bool dump = dfly_dump_path != nullptr;
-    if (use_graphs && dfly_graph_on && !dump && trace < 3) {   // the block pass's graph for W rows
+    const auto pass = [&] {
+        dfly_block(W, dump);
+        if (slots) dfly_slots(n);
+    };
+    if (use_graphs && dfly_graph_on && !dump && trace < 3) {   // the pass's graph for W rows
         auto it = dfly_graphs.find(W);
-        if (it == dfly_graphs.end())
-            it = dfly_graphs.emplace(W, graph_capture(st, [&] { dfly_block(W, false); })).first;
+        if (it == dfly_graphs.end()) it = dfly_graphs.emplace(W, graph_capture(st, pass)).first;
         CK(cudaGraphLaunch(it->second, st));
     } else {
-        dfly_block(W, dump);
+        pass();
     }
-    // the drafts: row k + 1's state + down(silu(gate) * up([hidden_norm(it) | embed_norm(the last token)]))
     double joint = 1.0;
+    if (slots) {
+        CK(cudaMemcpyAsync(h_dfly_picks, dfly_picks, 2 * (size_t) n * 4, cudaMemcpyDeviceToHost, st));
+        CK(cudaStreamSynchronize(st));
+        if (dump) dfly_dump(anchor, bonus, W, n, src);
+        for (int k = 0; k < n; ++k) {
+            float p = 0.f;
+            std::memcpy(&p, &h_dfly_picks[2 * k + 1], 4);
+            if (!likely(p, joint)) break;
+            out.push_back(h_dfly_picks[2 * k]);
+        }
+        return out;
+    }
     for (int k = 0; k < n; ++k) {
-        const float* hk = dfly_out + (size_t) (k + 1) * N;
+        const float* hk = dfly_out + (size_t) (d.first_row + k) * N;
         if (k > 0) {   // the last draft's embedding (tok_d row 0 held the bonus token for the first)
             h_tok[0] = out.back();
             CK(cudaMemcpyAsync(tok_d, h_tok, 4, cudaMemcpyHostToDevice, st));
         }
-        K::iq_embed_rows(m->embd_type, m->embd, m->embd_row, g.n_vocab, tok_d, 1, N, emb, st);
-        rms_rows(hk, d.hc_hnorm, dfly_cat, nullptr, N, 1);
-        rms_rows(emb, d.hc_enorm, dfly_cat + N, nullptr, N, 1);
-        quant(dfly_cat, 1, 2 * N, dfly_catq);
-        const int F = d.hc_gate.n_out;
-        mmvq(d.hc_gate, dfly_catq, fg, 1);
-        mmvq(d.hc_up, dfly_catq, fu, 1);
-        hy4k::k_swiglu<<<blocks(F), hy4k::kThreads, 0, st>>>(fg, fu, fh, F);
-        quant(fh, 1, F, hq);
-        mmvq(d.hc_down, hq, dfly_d, 1);
+        dfly_correct(hk, tok_d);
         hy4k::k_add<<<blocks(N), hy4k::kThreads, 0, st>>>(dfly_d, hk, N);
-        if (dump && k == 0) dfly_dump(anchor, bonus, W, src);
+        if (dump && k == 0) dfly_dump(anchor, bonus, W, n, src);
         const int32_t tok = pick_draft(dfly_d, joint);
         if (tok < 0) break;
         out.push_back(tok);
@@ -441,17 +486,13 @@ int32_t Engine::pick_draft(const float* state, double& joint) {
         draft_head.pick(state, draft_xq, pick_d, reinterpret_cast<float*>(pick_d + 1), st);
     } else {
         K::bf16_gemv_fp32_mmvf_multi(state, m->head, draft_lg, N, V, 1, st);
-        hy4k::k_pick<<<1, hy4k::kPickThreads, 0, st>>>(draft_lg, (int) V, pick_d);
+        hy4k::k_pick<<<1, hy4k::kPickThreads, 0, st>>>(draft_lg, nullptr, 0.f, (int) V, pick_d);
     }
     CK(cudaMemcpyAsync(h_pick, pick_d, 8, cudaMemcpyDeviceToHost, st));
     CK(cudaStreamSynchronize(st));
-    if (spec_min_p > 0.f) {
-        float p = 0.f;
-        std::memcpy(&p, &h_pick[1], 4);
-        joint *= (double) p;
-        if (joint < spec_min_p) return -1;
-    }
-    return h_pick[0];
+    float p = 0.f;
+    std::memcpy(&p, &h_pick[1], 4);
+    return likely(p, joint) ? h_pick[0] : -1;
 }
 
 void Engine::upload_table(Layer& l, int gi) {
@@ -593,7 +634,7 @@ void Prompt::chunk_layers(int T, int64_t p0) {
     const int nsub = (T + cap - 1) / cap, ssz = (T + nsub - 1) / nsub;
     pass_p0 = p0;
     eng_T = T;
-    const size_t ew = (size_t) g.eng_heads() * (size_t) g.eng_dim;
+    const size_t ew = EngramReads::module_bytes(g, m->table.row_bytes, 1);
     auto view = [&](int r0, int ts) {   // a sub-chunk's views; the head-group tables for its rows (cap at most)
         Xc = X + (size_t) r0 * hc * N;
         postc = post + (size_t) r0 * hc;
@@ -766,9 +807,9 @@ void Prompt::front(Layer& l, int T, int64_t p0) {
     const auto& g = m->g;
     const int N = (int) g.n_embd, hc = (int) g.hc;
     if (l.eng >= 0) {
-        const int ehn = (int) g.eng_heads(), edn = (int) g.eng_dim, w = ehn * edn;
-        hy4k::k_engram_rows<<<dim3(ehn, T), 128, 0, st>>>(erawc + (size_t) (l.eng - e0) * eng_T * w, l.e_lnorm, evalidc,
-                                                          erows, ehn, edn, kEngramEps);
+        const int w = (int) (g.eng_heads() * g.eng_dim);
+        engram_rows(*m, l, erawc + (size_t) (l.eng - e0) * EngramReads::module_bytes(g, m->table.row_bytes, eng_T),
+                    evalidc, erows, T, st);
         for (int r0 = 0; r0 < T; r0 += kSub) {
             const int n = std::min(kSub, T - r0);
             q8(erows + (size_t) r0 * w, n, w, subq);

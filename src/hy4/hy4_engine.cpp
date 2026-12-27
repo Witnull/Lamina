@@ -135,8 +135,8 @@ void Engine::init(Model& model, int64_t max_ctx, int threads) {
                  elastic ? ", mapped as the context grows (the main GPU's expert slots give way)" : "");
     pool = std::make_unique<C::ExpertPool>(threads);
     std::string err;
-    if (!reader.open(m->table_path, m->table_off, m->g.eng_rows, 256, (uint64_t) 1 << 20, err, true,
-                     (uint32_t) m->g.eng_dim)) {
+    if (!reader.open(m->table.path, m->table.offset, m->g.eng_rows, 256, (uint64_t) 1 << 20, err, true,
+                     (uint32_t) m->table.row_bytes)) {
         std::fprintf(stderr, "lamina: the Engram table: %s\n", err.c_str());
         throw Fatal{1};
     }
@@ -201,7 +201,7 @@ void Engine::make_buffers() {
     moe = dalloc<float>(T * (size_t) g.n_latent);
     moeq = dalloc<uint8_t>(T * (size_t) g.n_latent / 32 * q81);
     const size_t n_mod = g.eng_layers.size(), eh = (size_t) g.eng_heads(), ed = (size_t) g.eng_dim;
-    eraw = dalloc<uint8_t>(n_mod * T * eh * ed);
+    eraw = dalloc<uint8_t>(n_mod * EngramReads::module_bytes(g, m->table.row_bytes, kMaxT));
     erows = dalloc<float>(T * eh * ed);
     erq = dalloc<uint8_t>(T * eh * ed / 32 * q81);
     ekv = dalloc<float>(T * (hc + 1) * N);
@@ -239,7 +239,7 @@ void Engine::make_buffers() {
         if (!m->layers[li].dense) moe_layers.push_back((int) li);
     for (const int64_t l : g.eng_layers)   // a segment ends with an MoE layer's front
         eng_seg.push_back((int) (std::lower_bound(moe_layers.begin(), moe_layers.end(), (int) l) - moe_layers.begin()));
-    h_raw = halloc<uint8_t>(n_mod * T * eh * ed);
+    h_raw = halloc<uint8_t>(n_mod * EngramReads::module_bytes(g, m->table.row_bytes, kMaxT));
     h_rows = halloc<uint32_t>(n_mod * T * eh);
     acts = (uint8_t*) heap_new(T * C::kNativeActBytes);
     const size_t n_ent = T * (size_t) g.top_k;
@@ -354,6 +354,13 @@ void Engine::drafter_buffers() {
         dfly_prm_d = dalloc<int32_t>(4);
         h_dfly_prm = halloc<int32_t>(4);
         dfly_ring = dalloc<float>(N);
+        if (m->dfly.c_out != nullptr) {
+            const size_t n = (size_t) m->dfly.max_drafts(), V = (size_t) g.n_vocab;
+            dfly_lg = dalloc<float>(n * V);
+            dfly_delta = dalloc<float>(V);
+            dfly_picks = dalloc<int32_t>(2 * n);
+            h_dfly_picks = halloc<int32_t>(2 * n);
+        }
         for (size_t i = 0; i < nl; ++i) {   // the K/V of its trunk layer; its cells from the block's pass
             Layer& d = m->dfly.layers[i];
             d.kv_q8 = m->layers[(size_t) m->dfly.target[i]].kv_q8;
@@ -363,7 +370,7 @@ void Engine::drafter_buffers() {
         }
         bind_dfly();
     }
-    if (drafts_on) {
+    if (drafts_on && m->dfly.c_out == nullptr) {   // (DFly2.1 needs every row's logits)
         draft_head.make({GgmlType::BF16, (int) N, g.n_vocab, m->head}, st);
         if (draft_head.on()) draft_xq = dalloc<uint8_t>(N / 32 * q81);
         else draft_lg = dalloc<float>((size_t) g.n_vocab);
@@ -835,7 +842,7 @@ void Engine::forward(const int32_t* toks, int T) {
     for (int t = 0; t < T; ++t) seq.push_back(toks[t]);
     // Engram's rows: hashed now, each module's waited for by the segment that mixes them in
     const auto tt = Clock::now();
-    const size_t n_mod = g.eng_layers.size(), eh = (size_t) g.eng_heads(), ed = (size_t) g.eng_dim;
+    const size_t n_mod = g.eng_layers.size(), eh = (size_t) g.eng_heads();
     for (int t = 0; t < T; ++t) {
         std::vector<uint32_t> r(n_mod * eh);
         engram_ids(g, seq, p0 + t, r.data());
@@ -848,7 +855,7 @@ void Engine::forward(const int32_t* toks, int T) {
     const size_t rows = (size_t) T * eh;   // a module's
     eng_tickets.clear();
     for (size_t e = 0; e < n_mod; ++e)
-        eng_tickets.push_back(reader.issue(h_rows + e * rows, rows, h_raw + e * rows * ed));
+        eng_tickets.push_back(reader.issue(h_rows + e * rows, rows, h_raw + e * rows * m->table.row_bytes));
     CK(cudaMemcpyAsync(tok_d, h_tok, (size_t) T * 4, cudaMemcpyHostToDevice, st));
     CK(cudaMemcpyAsync(pos_d, h_pos, (size_t) T * 4, cudaMemcpyHostToDevice, st));
     if (vision) {   // the forward's image cells: their rows staged, the others' slots -1
@@ -903,7 +910,7 @@ void Engine::engram_in(size_t e, int T) {
     const double ms = ms_since(t0);
     table_ms += ms;
     if (trace) tr.by[T].table += ms;
-    const size_t bytes = EngramReads::module_bytes(m->g, T);
+    const size_t bytes = EngramReads::module_bytes(m->g, m->table.row_bytes, T);
     CK(cudaMemcpyAsync(eraw + e * bytes, h_raw + e * bytes, bytes, cudaMemcpyHostToDevice, st));
 }
 
@@ -994,7 +1001,7 @@ void Engine::cpu_part(Layer& l, int T) {
     }
 }
 
-void Engine::dfly_dump(int64_t anchor, int32_t bonus, int W, int64_t src) {
+void Engine::dfly_dump(int64_t anchor, int32_t bonus, int W, int drafts, int64_t src) {
     const auto& g = m->g;
     const auto& d = m->dfly;
     const int N = (int) g.n_embd;
@@ -1050,8 +1057,15 @@ void Engine::dfly_dump(int64_t anchor, int32_t bonus, int W, int64_t src) {
     std::vector<float> rows((size_t) W * N);
     CK(cudaMemcpy(rows.data(), dfly_out, rows.size() * 4, cudaMemcpyDeviceToHost));
     std::fwrite(rows.data(), 4, rows.size(), f);
-    CK(cudaMemcpy(h.data(), dfly_d, (size_t) N * 4, cudaMemcpyDeviceToHost));
-    std::fwrite(h.data(), 4, h.size(), f);
+    if (d.c_out != nullptr) {
+        std::vector<int32_t> picks(2 * (size_t) drafts);
+        CK(cudaMemcpy(picks.data(), dfly_picks, picks.size() * 4, cudaMemcpyDeviceToHost));
+        std::fwrite(&drafts, 4, 1, f);
+        std::fwrite(picks.data(), 4, picks.size(), f);
+    } else {
+        CK(cudaMemcpy(h.data(), dfly_d, (size_t) N * 4, cudaMemcpyDeviceToHost));
+        std::fwrite(h.data(), 4, h.size(), f);
+    }
     std::fclose(f);
     std::fprintf(stderr, "lamina: DFly's pass at %lld written for its reference\n", (long long) anchor);
 }
@@ -1493,7 +1507,7 @@ void Prompt::make_buffers() {
     lalloc(ncells, T);
     lalloc(sel_steps, (size_t) R * lamina::kernels::kStepCount);
     const size_t n_mod = (size_t) (e1 - e0), eh = (size_t) g.eng_heads(), ed = (size_t) g.eng_dim;
-    lalloc(eraw, n_mod * W * eh * ed);
+    lalloc(eraw, n_mod * W * eh * m->table.row_bytes);
     lalloc(erows, T * eh * ed);
     lalloc(evalid, W);
     const size_t sub = std::min<size_t>(T, kSub);
@@ -1522,8 +1536,9 @@ void Prompt::make_buffers() {
     if (!later()) h_tok = halloc<int32_t>(PR);
     h_pos = halloc<int32_t>(PR);
     h_valid = halloc<float>(PR);
-    reads = std::make_unique<EngramReads>(g, E.reader, (int) PR,
-                                          halloc<uint8_t>(std::max<size_t>(n_mod, 1) * PR * eh * ed));
+    const size_t row = m->table.row_bytes;
+    reads = std::make_unique<EngramReads>(g, E.reader, row, (int) PR,
+                                          halloc<uint8_t>(std::max<size_t>(n_mod, 1) * PR * eh * row));
     reads->modules(e0, e1);
     eng_in.resize(g.eng_layers.size());
     for (cudaEvent_t& e : eng_in) CK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
@@ -1685,8 +1700,7 @@ void Prompt::use(const Bufs& b, int rows) {
 std::vector<size_t> Prompt::lent_sizes() const {
     const auto& g = m->g;
     const size_t Rp = (size_t) pass, N = (size_t) g.n_embd, hc = (size_t) g.hc, Ld = (size_t) g.n_latent,
-                 K = (size_t) g.top_k, n_mod = g.eng_layers.size(), eh = (size_t) g.eng_heads(),
-                 ed = (size_t) g.eng_dim;
+                 K = (size_t) g.top_k, n_mod = g.eng_layers.size();
     return {Rp * hc * N * 4,
             Rp * N * 4,
             Rp * N * 4,
@@ -1696,7 +1710,7 @@ std::vector<size_t> Prompt::lent_sizes() const {
             Rp * Ld * 4,
             Rp * Ld * 4,
             Rp * Ld * 4,
-            n_mod * Rp * eh * ed,
+            n_mod * EngramReads::module_bytes(g, m->table.row_bytes, pass),
             MMQ::q8_bytes((int64_t) Rp, (int64_t) Ld),
             MMQ::q8_bytes((int64_t) Rp, (int64_t) Ld),
             Rp * K * 4,
@@ -1820,7 +1834,7 @@ void Prompt::engram_in(int e, int T) {
     const uint8_t* rows = reads->rows(e, err);
     if (rows == nullptr) engram_failed(err);
     ms_table += ms_since(t0);
-    const size_t bytes = EngramReads::module_bytes(m->g, T);
+    const size_t bytes = EngramReads::module_bytes(m->g, m->table.row_bytes, T);
     CK(cudaMemcpyAsync(eraw + (size_t) (e - e0) * bytes, rows, bytes, cudaMemcpyHostToDevice, st));
     const cudaEvent_t in = eng_in[(size_t) e];
     CK(cudaEventRecord(in, st));

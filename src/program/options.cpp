@@ -18,8 +18,8 @@ const std::vector<OptionHelp>& engine_options() {
          "the model's GGUF (lamina: -m; --model on the other paths); its architecture selects the engine, and the "
          "other shards are found by name"},
         {"--ple-gguf", "PATH", S,
-         "Flash-Next: the per-layer embedding table from another GGUF, such as one of unsloth's engram tables "
-         "(default: the model's shard that holds it)"},
+         "Flash-Next and Hy4-flash: the per-layer embedding (Engram) table from another GGUF, such as one of "
+         "unsloth's engram tables (default: the model's shard that holds it)"},
         {"--ple-io", "direct|ram|mmap", S,
          "Flash-Next: read the embedding table directly from disk (default), copy it to RAM, or memory-map it. RAM "
          "uses the table's full size and may slow generation"},
@@ -144,7 +144,7 @@ const std::vector<OptionHelp>& engine_options() {
 
         {"", "", 0, "Drafts"},
         {"--drafter", "FILE", C | S,
-         "a compatible external drafter. Lamina also discovers supported MTP, DSpark and DFly2 files beside the "
+         "a compatible external drafter. Lamina also discovers supported MTP, DSpark and DFly files beside the "
          "model; models with a built-in MTP block use it by default. Earlier names: --mtp, --dspark, --dfly"},
         {"--spec", "T", C | S,
          "Flash-Next: verify windows of up to T tokens, the last one and T-1 drafts (2-8, default 4; 6 with a DFlash2 "
@@ -158,7 +158,7 @@ const std::vector<OptionHelp>& engine_options() {
         {"--mtp-window", "N", S,
          "Flash-Next: the context cells the draft layer attends to (default 32768; 0: every cell)"},
         {"--drafts-per-step", "N", S,
-         "maximum drafts per step: 0-7 for built-in MTP and Inkling 2, or 0-5 for Hy4-flash with DFly2. Default 0 "
+         "maximum drafts per step: 0-7, or 0-5 for Hy4-flash with DFly2 (DFly2.1: 0-7). Default 0 "
          "except Inkling 2 (7), Gemma 4 (3) and Mistral 5 Nano (2)"},
         {"--draft-vocab", "N", S,
          "Qwen3.6, Qwen3.8-27B and Mistral 5 Nano: the draft head scores the first N token ids and the special tokens "

@@ -48,7 +48,7 @@ std::string resolve_draft_layer(json& cfg, const std::string& arch);
 /// ("hy_v4_flash"), for args that name none (--drafter FILE, or an earlier name of it, as above) and ask for drafts
 /// (--drafts-per-step: Inkling 2's 7 by default, Hy4-flash's none). Inkling 2: the smallest dspark-*.gguf in the
 /// model's folder, else in its dspark/ folder (unsloth's layout), else the checkpoint's mtp.safetensors in the model's
-/// folder (Lucebox's layout). Hy4-flash: DFly2, a safetensors shard of model.dfly_layers.* with the checkpoint's
+/// folder (Lucebox's layout). Hy4-flash: DFly, a safetensors shard of model.dfly_layers.* with the checkpoint's
 /// config.json beside it (dfly_target_kv_layers), in the model's folder, else in a folder inside it (the first by
 /// name; hidden ones not looked into), in place of the model file's MTP block. A named file that is not there is
 /// taken out of them. The line for the server's window: the file found, or the warning; empty where none is found or

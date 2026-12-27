@@ -25,15 +25,16 @@ void engram_ids(const Geometry& g, const std::vector<int32_t>& seq, int64_t pos,
 
 class EngramReads {
 public:
-    /// Chunks of up to `rows` tokens.  `raw`: the caller's place for them, module e's at raw + e * module_bytes(g,
-    /// rows)
-    EngramReads(const Geometry& g, lamina::ngram::PleReader& reader, int rows, uint8_t* raw);
+    /// Chunks of up to `rows` tokens, `row_bytes` a row of the reader's table.  `raw`: the caller's place for them,
+    /// module e's at raw + e * module_bytes(g, row_bytes, rows)
+    EngramReads(const Geometry& g, lamina::ngram::PleReader& reader, size_t row_bytes, int rows, uint8_t* raw);
     /// Ends the reads under way first.
     ~EngramReads();
     EngramReads(const EngramReads&) = delete;
     EngramReads& operator=(const EngramReads&) = delete;
 
-    static size_t module_bytes(const Geometry& g, int rows);
+    /// A module's rows of `rows` tokens
+    static size_t module_bytes(const Geometry& g, size_t row_bytes, int rows);
 
     /// The modules [lo, hi) alone from the next chunk on (at first all), module lo's rows at `raw`: a stage of a prompt
     /// reads its layers'.  A chunk named or started before is given up.
@@ -45,8 +46,8 @@ public:
     void start(const std::vector<int32_t>& seq, int T, int64_t p0);
     /// The chunk that comes next, T tokens after the started one.  A chunk other than it may still be started.
     void follow(const int32_t* toks, int T);
-    /// Module e's rows of the started chunk, [T][eng_heads()][eng_dim] bytes, once they are read; null after a read
-    /// error (`err`)
+    /// Module e's rows of the started chunk, [T][eng_heads()] rows as the table stores them, once they are read; null
+    /// after a read error (`err`)
     const uint8_t* rows(int e, std::string& err);
     /// Module e's rows are no longer needed once `idle` (called on another thread, may block) returns: the next chunk's
     /// take their place
@@ -67,10 +68,11 @@ private:
     void drop(std::shared_ptr<Chunk>& c);
     void issue_loop();
     void issue(Chunk& c, std::unique_lock<std::mutex>& lk);
-    uint8_t* place(size_t e) const { return raw_ + (e - lo_) * module_bytes(g_, rows_); }
+    uint8_t* place(size_t e) const { return raw_ + (e - lo_) * module_bytes(g_, row_bytes_, rows_); }
 
     const Geometry& g_;
     lamina::ngram::PleReader& reader_;
+    const size_t row_bytes_;
     const int rows_;
     uint8_t* const raw_;
     size_t lo_ = 0, hi_;          // the modules read

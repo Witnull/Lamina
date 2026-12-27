@@ -57,7 +57,7 @@ enum class DrafterKind {
                   ///< layout; or a qwen4exp model's MTP block alone (llama.cpp's mtp-*.gguf: Qwen4-35B-A3B's)
     DSpark,       ///< Inkling 2's block drafter: a dflash GGUF with the Markov
                   ///< head's table, or the checkpoint's mtp.safetensors
-    DFly2,        ///< Hy4-flash's DFly2: the tencent/Hy4-flash checkpoint's last shard (model.dfly_layers.*)
+    DFly2,        ///< Hy4-flash's DFly2, Hy4.1-flash's DFly2.1: the checkpoint's last shard (model.dfly_layers.*)
     DFlash2,      ///< a DFlash2 block drafter: a dflash GGUF with the selector (selector_hidden.weight), which
                   ///< Qwen4-35B-A3B's path runs (RadixArk's dflash-*.gguf)
     Gemma4Assistant,   ///< Gemma 4's drafter: a gemma4-assistant GGUF (unsloth's mtp-*.gguf beside the model)
@@ -125,7 +125,7 @@ inline const char* drafter_kind_name(DrafterKind k) {
     switch (k) {
         case DrafterKind::DraftLayer: return "Qwen3.8-Flash-Next's (or Qwen4-35B-A3B's) draft layer";
         case DrafterKind::DSpark: return "Inkling 2's block drafter (DSpark)";
-        case DrafterKind::DFly2: return "Hy4-flash's drafter (DFly2)";
+        case DrafterKind::DFly2: return "Hy4-flash's drafter (DFly)";
         case DrafterKind::DFlash2: return "a DFlash2 block drafter";
         case DrafterKind::Gemma4Assistant: return "Gemma 4's drafter (gemma4-assistant)";
         case DrafterKind::NemoChonkMtp: return "Mistral 5 Nano's MTP head";

@@ -19,6 +19,7 @@
 #include "lamina/core/pack_image.hpp"
 #include "lamina/gemma4/geometry.hpp"
 #include "lamina/gemma4/kernel_limits.hpp"
+#include "lamina/hy4/engram_table.hpp"
 #include "lamina/hy4/geometry.hpp"
 #include "lamina/hy4/kernel_limits.hpp"
 #include "lamina/inkling2/geometry.hpp"
@@ -121,6 +122,14 @@ std::string floats_problem(const std::string& name, const TensorInfo& t) {
 /// a type the engine dequantizes
 std::string dequant_problem(const std::string& name, const TensorInfo& t) {
     return floats_readable(t.type) ? std::string() : name + " is " + t.type_name() + ", which has no dequantizer here";
+}
+
+/// Hy4-flash's dense matrices: Q8_0, or a type the load dequantizes and makes Q8_0 (hy4_load.cpp)
+std::string hy4_matrix_problem(const std::string& name, const TensorInfo& t) {
+    if (t.shape[0] % kQ8Values != 0)
+        return name + " has rows of " + std::to_string(t.shape[0]) + " values, not whole blocks of " +
+               std::to_string(kQ8Values);
+    return dequant_problem(name, t);
 }
 
 /// Why a path that rotates no input refuses `m`: its weights stored Hadamard-folded (prism.hadamard: PrismML's files,
@@ -457,23 +466,22 @@ std::string hy4_file_problem(const GgufModel& m, const FileCheckOptions& o) {
     if (std::string e = fold_problem(m); !e.empty()) return e;
     hy4::Geometry g;
     if (std::string e = hy4::read_geometry(m.meta(), g); !e.empty()) return e;
-    if (std::string e = hy4::check_layout(m, g); !e.empty()) return e;
+    if (std::string e = hy4::check_layout(m, g, !o.ple_gguf.empty()); !e.empty()) return e;
     if (std::string e = hy4::kernel_limits(g); !e.empty()) return e;
+    hy4::EngramTable table;
+    if (std::string e = hy4::find_engram_table(m, o.ple_gguf, g, table); !e.empty()) return e;
     // each tensor's type as load() reads it (hy4_load.cpp): the Loader's f32 and mat, and the named ones
     FirstProblem fp(m);
     auto find = [&](const std::string& name) { return fp.find(name); };
-    auto f32 = [&](const std::string& name) { fp.need(name, floats_problem); };   // (GgufLoader::f32 reads them)
-    auto mat = [&](const std::string& name) { fp.need(name, hy4::dense_matrix_problem); };
-    if (const TensorInfo* t = find("per_layer_token_embd.weight"); t && t->type != GgmlType::F8_E4M3)
-        return "per_layer_token_embd.weight is " + std::string(t->type_name()) + ", expected F8_E4M3";
+    auto f32 = [&](const std::string& name) { fp.need(name, dequant_problem); };
+    auto mat = [&](const std::string& name) { fp.need(name, hy4_matrix_problem); };
     if (const TensorInfo* t = find("token_embd.weight"); t && !K::iq_embed_supported((int) t->type, g.n_embd))
         return std::string("token_embd.weight is ") + t->type_name() + " with rows of " + std::to_string(g.n_embd) +
                " values, which iq_embed_rows does not read";
     for (const char* n :
          {"output_norm.weight", "output_hc_fn.weight", "output_hc_base.weight", "output_hc_scale.weight"})
         f32(n);
-    if (const TensorInfo* t = find("output.weight"); t && t->type != GgmlType::BF16)
-        return std::string("output.weight is ") + t->type_name() + ", expected BF16";
+    fp.need("output.weight", dequant_problem);
     if (!fp.ok()) return fp.problem();
     const bool has_mtp = o.mtp && g.n_mtp > 0;
     for (int64_t l = 0; l < g.n_layers + (has_mtp ? 1 : 0) && fp.ok(); ++l) {
@@ -521,19 +529,30 @@ std::string hy4_file_problem(const GgufModel& m, const FileCheckOptions& o) {
                               "ffn_up_shexp.weight", "ffn_down_shexp.weight"})
             mat(p + n);
         if (!fp.ok()) break;
-        // the routed experts (load()'s blobs): gate and up of one type, the CPU and GPU kernels' format, their layout
+        // the routed experts (load()'s blobs): the CPU and GPU kernels' format, a converted matrix's dequantizer
         const TensorInfo *tg = find(p + "ffn_gate_exps.weight"), *tu = find(p + "ffn_up_exps.weight"),
                          *td = find(p + "ffn_down_exps.weight");
         if (!fp.ok()) break;
-        if (tg->type != tu->type) return p + "ffn_gate_exps and ffn_up_exps differ in type";
-        const hy4::ExpertTypes et = hy4::expert_types(tg->type, td->type);
+        const hy4::ExpertTypes et = hy4::expert_types(tg->type, tu->type, td->type);
         C::NativeFmt fmt;
         std::string err;
         if (!C::native_fmt(et.gate_up, et.down, g.n_latent, g.n_ff_exp, fmt, err)) return p + "routed experts: " + err;
-        const size_t gsz = (size_t) (tensor_payload_bytes(*tg) / (uint64_t) g.n_expert);
-        const size_t dsz = (size_t) (tensor_payload_bytes(*td) / (uint64_t) g.n_expert);
-        if (!et.bf16 && (gsz != fmt.up_off || 2 * gsz + dsz != fmt.bytes))
-            return p + "routed experts: unexpected blob layout";
+        if (!expert_rows_type(et.gate_up, et.down, g.n_latent, g.n_ff_exp))
+            return at + ": routed experts of " + ggml_type_name((uint32_t) et.gate_up) + " gate and up and " +
+                   ggml_type_name((uint32_t) et.down) + " down rows, which the GPUs' kernels do not take on this path";
+        const struct {
+            const TensorInfo* t;
+            int held;
+            size_t bytes;   // an expert's in the blob
+        } parts[] = {
+            {tg, et.gate_up, fmt.up_off}, {tu, et.gate_up, fmt.up_off}, {td, et.down, fmt.bytes - fmt.down_off}};
+        for (const auto& m3 : parts) {
+            if ((int) m3.t->type != m3.held) {
+                if (std::string e = dequant_problem(m3.t->name, *m3.t); !e.empty()) return e;
+            } else if (tensor_payload_bytes(*m3.t) != (uint64_t) m3.bytes * (uint64_t) g.n_expert) {
+                return p + "routed experts: unexpected blob layout";
+            }
+        }
     }
     if (!fp.ok()) return fp.problem();
     // pictures: the vocabulary's token for a picture's rows (run_engine)

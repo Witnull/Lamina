@@ -52,7 +52,7 @@ struct Bench {
     Geometry g = geometry();
     lamina::ngram::PleReader reader;
     std::vector<uint8_t> raw;
-    explicit Bench(const std::string& path) : raw(g.eng_layers.size() * EngramReads::module_bytes(g, kChunk)) {
+    explicit Bench(const std::string& path) : raw(g.eng_layers.size() * EngramReads::module_bytes(g, kDim, kChunk)) {
         std::string err;
         // (no rows kept in RAM: every chunk reads the file)
         check(reader.open(path, 0, kRows, 64, 0, err, true, kDim), err.c_str());
@@ -97,7 +97,7 @@ std::vector<int32_t> tokens(int n, uint32_t seed) {
 
 void prompts(const std::string& path) {
     Bench b(path);
-    EngramReads reads(b.g, b.reader, kChunk, b.raw.data());
+    EngramReads reads(b.g, b.reader, kDim, kChunk, b.raw.data());
     const std::vector<int32_t> text = tokens(kChunk * 4 + 9, 1);
     bool ok = true;
     std::vector<int32_t> seq;
@@ -138,8 +138,8 @@ void prompts(const std::string& path) {
 void stages(const std::string& path) {
     Bench b(path);
     const int modules = (int) b.g.eng_layers.size(), split = modules / 2;
-    std::vector<uint8_t> raw((size_t) (modules - split) * EngramReads::module_bytes(b.g, kChunk));
-    EngramReads first(b.g, b.reader, kChunk, b.raw.data()), later(b.g, b.reader, kChunk, raw.data());
+    std::vector<uint8_t> raw((size_t) (modules - split) * EngramReads::module_bytes(b.g, kDim, kChunk));
+    EngramReads first(b.g, b.reader, kDim, kChunk, b.raw.data()), later(b.g, b.reader, kDim, kChunk, raw.data());
     first.modules(0, split);
     later.modules(split, modules);
     const std::vector<int32_t> text = tokens(3 * kChunk, 5);
@@ -166,7 +166,7 @@ void stages(const std::string& path) {
 /// While a module's rows are in use (its idle not returned) the chunk after may not take their place
 void waits_for_idle(const std::string& path) {
     Bench b(path);
-    EngramReads reads(b.g, b.reader, kChunk, b.raw.data());
+    EngramReads reads(b.g, b.reader, kDim, kChunk, b.raw.data());
     const std::vector<int32_t> text = tokens(2 * kChunk, 3);
     std::vector<int32_t> seq(text.begin(), text.begin() + kChunk);
     reads.start(seq, kChunk, (int64_t) seq.size() - kChunk);
@@ -176,7 +176,7 @@ void waits_for_idle(const std::string& path) {
     const uint8_t* rows = reads.rows(0, err);
     check(rows != nullptr, "the first module's rows are read");
     if (rows == nullptr) return;
-    const std::vector<uint8_t> before(rows, rows + EngramReads::module_bytes(b.g, kChunk));
+    const std::vector<uint8_t> before(rows, rows + EngramReads::module_bytes(b.g, kDim, kChunk));
     reads.done(0, [&] {
         while (!release) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     });
@@ -194,8 +194,8 @@ void waits_for_idle(const std::string& path) {
 void closed_reader() {
     const Geometry g = geometry();
     lamina::ngram::PleReader reader;
-    std::vector<uint8_t> raw(g.eng_layers.size() * EngramReads::module_bytes(g, kChunk));
-    EngramReads reads(g, reader, kChunk, raw.data());
+    std::vector<uint8_t> raw(g.eng_layers.size() * EngramReads::module_bytes(g, kDim, kChunk));
+    EngramReads reads(g, reader, kDim, kChunk, raw.data());
     reads.start(tokens(kChunk, 4), kChunk, 0);
     std::string err;
     check(reads.rows(0, err) == nullptr && !err.empty(), "a table that cannot be read is reported");

@@ -662,6 +662,7 @@ struct Args {
     bool serve = false;
     int sessions = 1;   // --batch: the batch slots', each with a session
     double expert_vram = -1;
+    std::string table_file;   // --ple-gguf: the Engram table's GGUF ("": the model's)
     std::string profile, profile_save;
     double save_every = 1.0;
     bool graphs = true;
@@ -698,6 +699,7 @@ int parse_args(int argc, char** argv, Args& o) {
         const std::string a = argv[i];
         auto next = [&] { return lamina::program::flag_value(argc, argv, i); };
         if (a == "--native" || a == "--model") o.model = next();
+        else if (a == "--ple-gguf") o.table_file = next();
         else if (a == "--max-context") o.max_ctx = std::atoll(next());
         else if (o.gen.parse(a, next)) {
         } else if (a == "--cpu-threads" || a == "--pool-workers") o.threads = std::atoi(next());
@@ -729,7 +731,7 @@ int parse_args(int argc, char** argv, Args& o) {
         else if (a == "--kv") o.kv = next();           // the sparse layers' K / V: fp16 or q8_0
         else if (a == "--no-mtp") o.use_mtp = false;   // the MTP block not loaded (no drafts)
         else if (a == "--drafter" || a == "--dfly" || a == "--mtp" || a == "--dspark") {
-            // DFly2's drafts (the checkpoint's last shard) in place of the MTP block; --mtp N, a number, is the earlier
+            // DFly's drafts (the checkpoint's last shard) in place of the MTP block; --mtp N, a number, is the earlier
             // releases' --drafts-per-step, taken with a warning so their configs still start
             const std::string v = next();
             if (!lamina::is_drafter_flag(a, v)) {
@@ -783,8 +785,8 @@ int parse_args(int argc, char** argv, Args& o) {
     if (!o.dfly_path.empty()) {   // DFly's file read now: its config and the shard's header
         if (const std::string e = lamina::drafter_mismatch(
                 o.dfly_flag, o.dfly_path, lamina::DrafterKind::DFly2, "Hy4-flash",
-                "DFly2, the tencent/Hy4-flash checkpoint's last shard with its config.json beside it (the model file's "
-                "MTP block without one)");
+                "DFly2 or DFly2.1, the last shard of the tencent/Hy4-flash or Hy4.1-flash checkpoint with its config.json "
+                "beside it (the model file's MTP block without one)");
             !e.empty()) {
             std::fprintf(stderr, "lamina: %s\n", e.c_str());
             return 2;
@@ -981,8 +983,8 @@ int run_engine(int argc, char** argv, bool check_only) {
         devs.insert(devs.end(), o.tier_devs.begin(), o.tier_devs.end());
         lamina::core::PeerLinks::get().check(devs);
     }
-    if (!load(o.model, m, 8, o.arena_pin, o.use_mtp && o.dfly_path.empty(), o.file_cache, {o.profile_save, o.profile},
-              o.serve, err) ||
+    if (!load(o.model, o.table_file, m, 8, o.arena_pin, o.use_mtp && o.dfly_path.empty(), o.file_cache,
+              {o.profile_save, o.profile}, o.serve, err) ||
         (!o.dfly_path.empty() && !load_dfly(o.dfly_path, m, err))) {
         std::fprintf(stderr, "lamina: %s\n", err.c_str());
         return 1;

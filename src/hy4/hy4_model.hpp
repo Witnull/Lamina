@@ -1,12 +1,13 @@
 // src/hy4/hy4_model.hpp - Hy4-flash's model as the engine path holds it (Model): each layer's weights on the main
 // GPU (Q8_0 matrices, F32 vectors), its routed experts' blobs in host memory and the GPUs' slots of them, its
-// caches; the MTP block and DFly2's layers.  hy4_load.cpp reads it from the files.
+// caches; the MTP block and DFly's layers.  hy4_load.cpp reads it from the files.
 #pragma once
 
 #include "hy4_types.hpp"
 
 #include "lamina/core/gguf_loader.hpp"
 #include "lamina/core/vmm.hpp"
+#include "lamina/hy4/engram_table.hpp"
 #include "lamina/hy4/geometry.hpp"
 #include "lamina/kernels/cpu/native_expert.hpp"
 #include "lamina/kernels/iq_kernels.hpp"
@@ -106,26 +107,33 @@ struct Model {
     Layer mtp;
     Mat eh_proj;
     const float *mtp_enorm = nullptr, *mtp_hnorm = nullptr, *mtp_shnorm = nullptr;
-    // DFly2 (--drafter FILE; the MTP block is then not loaded): layers as the trunk's sparse ones with dense FFNs, each
-    // on the K/V and the index picks of its trunk layer (target); the block's first row fused with the trunk's state,
-    // each draft's state corrected with the last draft's embedding
+    // DFly2 or DFly2.1 (--drafter FILE; the MTP block is then not loaded): layers as the trunk's sparse ones with dense
+    // FFNs, each on the K/V and the index picks of its trunk layer (target); the block's first rows fused with the
+    // trunk's state, each draft corrected by the token before it
     struct DFly {
         bool on = false;
         std::vector<Layer> layers;
         std::vector<int> target;
-        Mat eh_proj, hc_gate, hc_up, hc_down;
-        const float *enorm = nullptr, *hnorm = nullptr, *fgate = nullptr, *hc_hnorm = nullptr, *hc_enorm = nullptr,
-                    *norm = nullptr;
+        Mat eh_proj;
+        const float *enorm = nullptr, *hnorm = nullptr, *norm = nullptr;
+        std::vector<const float*> fgates;   // the fused rows' gates
+        // the correction down(silu(gate) * up([norm(state) | norm(embedding)])): added to a draft's state, or (c_out,
+        // DFly2.1's) its values times the slot's scale through c_out [n_vocab][c_down's rows] added to its logits
+        Mat c_gate, c_up, c_down;
+        const float *c_hnorm = nullptr, *c_enorm = nullptr;
+        const uint16_t* c_out = nullptr;   // BF16
+        std::vector<float> c_scale;        // [max_drafts]
         int32_t mask = -1;
-        int width = 0;   // the block's rows: the bonus token and width - 1 masks
+        int width = 0;       // the block's rows: the bonus token and width - 1 masks
+        int first_row = 1;   // the row that gives the first draft
+        int max_drafts() const { return width - first_row; }
     } dfly;
     const uint8_t* embd = nullptr;
     int embd_type = -1;
     size_t embd_row = 0;
     const float *out_norm = nullptr, *ohc_fn = nullptr, *ohc_base = nullptr, *ohc_scale = nullptr;
     const uint16_t* head = nullptr;   // BF16 [n_vocab][n_embd]
-    std::string table_path;
-    uint64_t table_off = 0;
+    EngramTable table;
     double arena_gib = 0;
     size_t pinned = 0;        // the arena's bytes in pinned memory
     int32_t eos = -1;         // tokenizer.ggml.eos_token_id: the end of an answer
@@ -136,18 +144,18 @@ struct Model {
     int32_t turn_start = -1, turn_middle = -1, turn_end = -1;
 };
 
-/// The model's file at `path` into `m`, the dense tensors on the current GPU and the routed experts in host memory
-/// (read on `threads` threads, through the file cache or past it; pinned up to `pin_gib`, the start profile's
-/// hottest experts pageable where the budget leaves some out: the first of `profiles` that is this model's);
-/// `want_mtp`: the MTP block too.  False, with the reason in `err`.
-bool load(const std::string& path, Model& m, int threads, double pin_gib, bool want_mtp, bool file_cache,
-          const std::vector<std::string>& profiles, bool serving, std::string& err);
+/// The model's file at `path` (its Engram table in `table_file` where one is named) into `m`, the dense tensors on the
+/// current GPU and the routed experts in host memory (read on `threads` threads, through the file cache or past it;
+/// pinned up to `pin_gib`, the start profile's hottest experts pageable where the budget leaves some out: the first of
+/// `profiles` that is this model's); `want_mtp`: the MTP block too.  False, with the reason in `err`.
+bool load(const std::string& path, const std::string& table_file, Model& m, int threads, double pin_gib, bool want_mtp,
+          bool file_cache, const std::vector<std::string>& profiles, bool serving, std::string& err);
 
-/// DFly2 from the checkpoint's model.dfly_layers (the safetensors file at `path`, its config.json beside it): its
+/// DFly from the checkpoint's model.dfly_layers (the safetensors file at `path`, its config.json beside it): its
 /// layers as the trunk's sparse layers (MLA with the gate, the sinks and the post-projection norm; kv_b split per
 /// head into k_b, each head's transposed, and v_b, as llama.cpp's converter splits the trunk's) with dense FFNs, each
-/// reading the K/V and the index picks of its trunk layer; the fusion of the block's first row, the hidden
-/// correction, the final norm.  Matrices made Q8_0 as the MTP block's.
+/// reading the K/V and the index picks of its trunk layer; the fusion of the block's first rows, the correction by the
+/// token before a draft, the final norm.  Matrices made Q8_0 as the MTP block's.
 bool load_dfly(const std::string& path, Model& m, std::string& err);
 
 /// An HY4P profile: the magic, the layers, the experts a layer (int32 each), then each MoE layer's experts' shares

@@ -7,7 +7,7 @@
 //   begin    the slots lend, the weights and the state so far go across (on its thread, beside the first chunk);
 //   a chunk  the main GPU's streams go out through pinned memory a sub-chunk at a time, the stage runs its layers over
 //            them, then its new cells go back to the main GPU's caches;
-//   finish   the window layers' rings, the indexers' tails, DFly2's picks and the last row's streams go back;
+//   finish   the window layers' rings, the indexers' tails, DFly's picks and the last row's streams go back;
 //   end      the chunks return to the slots, the experts they held queued back.
 // So the main GPU's state after a part is what one stage leaves there, and the answer runs as before.
 #pragma once

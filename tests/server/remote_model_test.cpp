@@ -308,6 +308,8 @@ void test_roles(const fs::path& dir) {
     r = role("ple.gguf", {}, {{"per_layer_token_embd.weight", {160, 6}, BF16, 1}});
     CHECK(r.kind == "engram" && r.problem.empty() && r.what == "an Engram table of BF16 rows of 160 values" &&
           r.use.find("--ple-gguf") != std::string::npos);
+    r = role("hy4-engram.gguf", {}, {{"per_layer_token_embd.weight", {96, 6}, IQ4_NL, 1}});
+    CHECK(r.kind == "engram" && r.problem.empty() && r.use == "--ple-gguf, Hy4-flash's Engram table");
     r = role("engram.gguf", split_keys(5, 6, 1), {{"per_layer_token_embd.weight", {256, 4}, IQ4_NL, 1}});
     CHECK(r.kind == "engram" &&
           r.what == "an Engram table of IQ4_NL rows of 256 values, shard 6 of 6 of a split model" &&

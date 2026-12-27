@@ -1,12 +1,12 @@
-// include/lamina/hy4/geometry.hpp - Hy4-flash (GGUF architecture hy_v4_flash): the geometry read from a file's
-// metadata, and its layout table (every tensor by name and GGUF shape) checked against the file's directory.
+// include/lamina/hy4/geometry.hpp - Hy4-flash and Hy4.1-flash (GGUF architecture hy_v4_flash): the geometry read from
+// a file's metadata, and its layout table (every tensor by name and GGUF shape) checked against the file's directory.
 //
-// The model as llama.cpp's PR #32517 computes it (src/models/hy-v4-flash.cpp; docs: done 2026-11-18 Hy4-flash support
-// assessed): a trunk of `n_layers` layers, each with four hyper-connection streams (iHC) around gated MLA attention and
-// an FFN, sandwich norms; the sliding-window layers attend their last `n_swa` cells, the sparse ones at most
-// `idx_top_k` cells an indexer picks by groups of `idx_pool`; layer 0's FFN is dense, the others' latent experts;
-// Engram rows from an n-gram hash join the streams before `eng_layers`; one MTP block after the trunk (a sparse layer
-// without iHC).  Header-only and GPU-free: the engine path, the tools and the tests share it.
+// The model as llama.cpp computes it (src/models/hy-v4-flash.cpp): a trunk of `n_layers` layers, each with four
+// hyper-connection streams (iHC) around gated MLA attention and an FFN, sandwich norms; the sliding-window layers
+// attend their last `n_swa` cells, the sparse ones at most `idx_top_k` cells an indexer picks by groups of `idx_pool`;
+// layer 0's FFN is dense, the others' latent experts; Engram rows from an n-gram hash join the streams before
+// `eng_layers`; one MTP block after the trunk (a sparse layer without iHC).  Header-only and GPU-free: the engine path,
+// the tools and the tests share it.
 #pragma once
 
 #include "lamina/artifact/gguf_reader.hpp"
@@ -22,7 +22,7 @@ namespace lamina::hy4 {
 
 struct Geometry {
     int64_t n_layers = 0;   ///< the trunk (block_count - nextn_predict_layers)
-    int64_t n_mtp = 0;      ///< nextn_predict_layers: the MTP blocks after the trunk
+    int64_t n_mtp = 0;      ///< nextn_predict_layers: the MTP blocks after the trunk (a file without them may omit it)
     int64_t n_embd = 0;     ///< embedding_length (3,072)
     int64_t n_vocab = 0;    ///< the length of tokenizer.ggml.tokens
     float eps = 1e-5f;      ///< attention.layer_norm_rms_epsilon
@@ -100,6 +100,9 @@ struct Geometry {
 /// The vocabulary's token for a picture's cells, by its prefix (GgufFile::find_string)
 inline constexpr char kImagePadToken[] = "<\xEF\xBD\x9Chy_image\xE2\x96\x81pad";
 
+/// The Engram table's tensor
+inline constexpr char kEngramTensor[] = "per_layer_token_embd.weight";
+
 /// Fills `g` from the metadata shard; "" or the first problem.
 inline std::string read_geometry(const GgufFile& f, Geometry& g) {
     if (std::string e = check_architecture_hy4(f); !e.empty()) return e;
@@ -109,7 +112,7 @@ inline std::string read_geometry(const GgufFile& f, Geometry& g) {
     std::string& err = M.err;
     int64_t block_count = 0;
     M.i64("block_count", block_count);
-    M.i64("nextn_predict_layers", g.n_mtp);
+    M.i64("nextn_predict_layers", g.n_mtp, false);
     M.i64("embedding_length", g.n_embd);
     double d = 0;
     M.real("attention.layer_norm_rms_epsilon", d);
@@ -304,13 +307,15 @@ inline std::vector<TensorWant> global_tensors(const Geometry& g) {
             {"output_hc_fn.weight", {g.hc * g.n_embd, g.hc}},
             {"output_hc_base.weight", {g.hc}},
             {"output_hc_scale.weight", {1}},
-            {"per_layer_token_embd.weight", {g.eng_dim, (int64_t) g.eng_rows}}};
+            {kEngramTensor, {g.eng_dim, (int64_t) g.eng_rows}}};
 }
 
 /// Every table entry present with its shape, inside its file, of a type with a known block size, and no tensor the
-/// table does not name; `checked` counts them.
-inline std::string check_layout(const GgufModel& m, const Geometry& g, size_t* checked = nullptr) {
+/// table does not name; `checked` counts them.  `table_apart`: the Engram table may be another file's (--ple-gguf).
+inline std::string check_layout(const GgufModel& m, const Geometry& g, bool table_apart = false,
+                                size_t* checked = nullptr) {
     std::vector<TensorWant> want = global_tensors(g);
+    for (TensorWant& w : want) w.optional = table_apart && w.name == kEngramTensor;
     for (int64_t l = 0; l < g.n_layers + g.n_mtp; ++l)
         for (TensorWant& w : layer_tensors(g, l)) want.push_back({"blk." + std::to_string(l) + "." + w.name, w.shape});
     return check_tensor_table(m, want, "Hy4-flash's layout", true, checked);

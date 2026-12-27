@@ -1,8 +1,8 @@
 // src/hy4/hy4_engine.hpp - the engine path of Hy4-flash (GGUF architecture hy_v4_flash), a driver of its own beside
 // Flash-Next's and Qwen3.6's (no layer is theirs), built from the engine's kernels and src/hy4/hy4_kernels.cuh:
 //
-//   * the model as lamina/hy4/geometry.hpp reads it (llama.cpp's PR #32517 is the reference: done 2026-11-18 Hy4-flash
-//     support assessed); dense weights on the main GPU in their GGUF blocks (Q8_0 through native_mmvq, the BF16 head
+//   * the model as lamina/hy4/geometry.hpp reads it (llama.cpp's hy-v4-flash.cpp is the reference); dense weights on
+//   the main GPU in their GGUF blocks (Q8_0 through native_mmvq, the BF16 head
 //     through the MMVF GEMV, F32 vectors and small matrices as they are); the routed experts in host memory as native
 //     blobs [gate | up | down] for the CPU pool (ggml-cpu's arithmetic, llama.cpp's CPU backend's);
 //   * T <= kMaxT rows at consecutive positions through every layer: the four iHC streams, Engram's rows (the table
@@ -187,8 +187,8 @@ struct Session {
     std::vector<int32_t> seq;              // the tokens in the state, in order
     std::vector<LayerCells> layer_cells;   // Engine::cl's (the selected session's are in the layers)
     int64_t kv_mapped = 0;                 // the sparse layers' cells mapped (Engine::ensure)
-    int64_t snap_base = -1;   // DFly2: the rows of the last pass whose picks CardSession::snap_cells holds, from
-    int snap_rows = 0;        // position snap_base (-1: none)
+    int64_t snap_base = -1;           // DFly: the rows of the last pass whose picks CardSession::snap_cells holds, from
+    int snap_rows = 0;                // position snap_base (-1: none)
     std::vector<float> held_logits;   // a prompt end's, back from its checkpoint (state_in)
     bool logits_held = false;
     std::unique_ptr<lamina::spec::SuffixDrafter> sfx;   // prompt lookup's history, the state's tokens ...
@@ -197,7 +197,7 @@ struct Session {
 /// Its part on the main GPU
 struct CardSession {
     float* hring = nullptr;   // the trunk's normed final hidden rows of the last kHRing positions
-    int32_t *snap_cells = nullptr, *snap_n = nullptr;   // DFly2: the trunk's picks of its target layers
+    int32_t *snap_cells = nullptr, *snap_n = nullptr;   // DFly: the trunk's picks of its target layers
     hy4k::MRope mr;   // the cells' M-RoPE positions (Engine::mrope_set): `tab` mrope_d
     int32_t* mrope_d = nullptr;
     bool mrope_identity = false;                          // each cell's index
@@ -335,7 +335,7 @@ struct Engine : CardSession, Session, lamina::core::Sessions<Engine, Session, Ca
     /// The decode attention's shared memory: its kernels' limit raised
     void attention_smem();
 
-    /// The drafters' buffers: DFly2's block, the trunk's hidden rows' ring, the MTP block's
+    /// The drafters' buffers: DFly's block, the trunk's hidden rows' ring, the MTP block's
     void drafter_buffers();
 
     int64_t pos() const { return (int64_t) seq.size(); }
@@ -352,18 +352,21 @@ struct Engine : CardSession, Session, lamina::core::Sessions<Engine, Session, Ca
     size_t kReserve = (size_t) 1536 << 20;
     lamina::core::VmmPool spare;                     // chunks out of every range for now
     std::vector<std::reference_wrapper<Layer>> cl;   // the layers with caches: the trunk, then the MTP block
-    // ---- the drafters' buffers: the MTP block's and DFly2's
+    // ---- the drafters' buffers: the MTP block's and DFly's
     // the drafters' input's rows (CardSession::hring); the MTP block's buffers
     static constexpr int kHRing = 16;
     float *mtp_cat = nullptr, *mtp_x = nullptr, *mtp_hs = nullptr, *mtp_h = nullptr;
     uint8_t* mtp_catq = nullptr;
     int32_t *mtp_src = nullptr, *h_src = nullptr;
     bool drafts_on = false;   // drafted windows: the MTP block kept up with the trunk, or DFly's inputs kept (m->dfly)
-    // DFly2: its block's cells, rows and buffers
+    // DFly: its block's cells, rows and buffers
     int dfly_ld = 0;   // a block row's cells: the trunk's top-k picks and the block, in whole attention chunks
     int32_t *dfly_cells = nullptr, *dfly_n = nullptr;
     float *dfly_h = nullptr, *dfly_res = nullptr, *dfly_out = nullptr, *dfly_cat = nullptr, *dfly_d = nullptr;
     uint8_t* dfly_catq = nullptr;
+    // DFly2.1: its drafts' logits, a correction's part of them, each draft's token and its probability's bits
+    float *dfly_lg = nullptr, *dfly_delta = nullptr;
+    int32_t *dfly_picks = nullptr, *h_dfly_picks = nullptr;
     /// The DFly snapshot slot of trunk layer il, or -1
     int dfly_slot(int il) const;
     float spec_min_p = 0.f;                           // a window's drafts while their joint probability
@@ -584,12 +587,12 @@ struct Engine : CardSession, Session, lamina::core::Sessions<Engine, Session, Ca
     // the shared head's norm.  Its attention runs over every row (their K/V, pooled keys and tail); the FFN over the
     // last row alone (`drafting`: its output state into mtp_h row 0, for pick_draft).
     void mtp_forward(const int32_t* toks, const int32_t* src, int T, int64_t p0, bool drafting);
-    /// DFly2's greedy drafts after `bonus`, the token at `anchor` (the state's end): one pass of its layers over
-    /// the block [bonus, masks] at anchor .., row 0 fused with the trunk's state of anchor - 1, each layer's cells the
-    /// trunk layer's picks of that row and the block's own (its K/V written into the trunk layer's cells past the
-    /// state); then draft k from row k + 1's state corrected with the embedding of draft k - 1 (the bonus token's for
-    /// the first), through the trunk's head.  None when the last pass did not end at anchor - 1 (a restored state),
-    /// fewer than n past --spec-min-p.
+    /// DFly's greedy drafts after `bonus`, the token at `anchor` (the state's end): one pass of its layers over
+    /// the block [bonus, masks] at anchor .., its first rows fused with the trunk's state of anchor - 1, each layer's
+    /// cells the trunk layer's picks of that row and the block's own (its K/V written into the trunk layer's cells past
+    /// the state); then draft k from the state of row first_row + k through the trunk's head, corrected by the token
+    /// before it (draft k - 1, the bonus token for the first).  None when the last pass did not end at anchor - 1 (a
+    /// restored state), fewer than n past --spec-min-p.
     // the block pass's window values on the device ([0] the source row, [1] the anchor, [2] the ring's row), the
     // trunk's state row copied out of the ring; the pass's graphs by block size (LAMINA_HY4_DFLY_GRAPH=0: none)
     int32_t *dfly_prm_d = nullptr, *h_dfly_prm = nullptr;
@@ -599,17 +602,28 @@ struct Engine : CardSession, Session, lamina::core::Sessions<Engine, Session, Ca
         return v == nullptr || std::atoi(v) != 0;
     }();
     /// The block's W rows through DFly's layers into dfly_out: the cells, the embeddings fused with the trunk's state
-    /// (row 0), the layers, the final norm; the window's values from dfly_prm_d.  `dump`: the embeddings to the host
-    /// (not under capture)
+    /// (the first rows), the layers, the final norm; the window's values from dfly_prm_d.  `dump`: the embeddings to
+    /// the host (not under capture)
     void dfly_block(int W, bool dump);
+    /// The correction of a draft's `state` by the token `prev` (on the device) before it, into dfly_d
+    void dfly_correct(const float* state, const int32_t* prev);
+    /// DFly2.1's n drafts from dfly_out into dfly_picks, each corrected by the one before it on the device
+    void dfly_slots(int n);
+    /// Whether a window goes on after a draft of probability p: the drafts' joint one (`joint` so far) under
+    /// --spec-min-p ends it
+    bool likely(double p, double& joint) const {
+        joint *= p;
+        return spec_min_p <= 0.f || joint >= spec_min_p;
+    }
 
     std::vector<int32_t> dfly_draft(int32_t bonus, int64_t anchor, int n);
     // LAMINA_HY4_DFLY_DUMP=FILE: DFly's first pass written for a check against a reference from the BF16 weights: the
     // sizes, the trunk's state, the block's embeddings, each layer's picks and its trunk layer's K/V rows
-    // up to the block's end (the block's own written by the pass), the block's final states, the first draft's state
+    // up to the block's end (the block's own written by the pass), the block's final states, then the first draft's
+    // corrected state (DFly2) or the drafts and their probabilities (DFly2.1)
     const char* dfly_dump_path = std::getenv("LAMINA_HY4_DFLY_DUMP");
     std::vector<float> dfly_dump_emb;
-    void dfly_dump(int64_t anchor, int32_t bonus, int W, int64_t src);
+    void dfly_dump(int64_t anchor, int32_t bonus, int W, int drafts, int64_t src);
 
     /// The state source of position p's MTP row: the ring's slot of p - 1, zeros at 0
     static int32_t ring_src(int64_t p) { return p == 0 ? hy4k::kNoState : (int32_t) ((p - 1) % kHRing); }
@@ -617,12 +631,12 @@ struct Engine : CardSession, Session, lamina::core::Sessions<Engine, Session, Ca
     /// positions p0 .. (their states in the ring): its attention
     void mtp_catch_up(const int32_t* toks, int64_t n, int64_t p0);
     /// One drafted window after x, the token at pos() (`rows`: the tokens the MTP block has not caught up with, x
-    /// last): up to n drafts (the MTP block's or DFly's), the window [x, drafts] through the trunk, row k's target
-    /// token from `pick` (its logits; the history of the tokens kept so far) while it matches draft k; the state then
-    /// ends after the kept drafts.
-    /// `rows` becomes the window's kept tokens (x and the drafts kept), `next` the token after them (the first row's
-    /// pick that is no draft, or the last row's; -1 where that row's logits hold a non-finite one), and `kept` the
-    /// drafts kept, each passed to `keep` with its row first (false: stop there, the state up to it; next -2).
+    /// last): up to n drafts (the MTP block's or DFly's), the window [x, drafts] through the trunk,
+    /// row k's target token from `pick` (its logits; the history of the tokens kept so far) while it matches draft k;
+    /// the state then ends after the kept drafts. `rows` becomes the window's kept tokens (x and the drafts kept),
+    /// `next` the token after them (the first row's pick that is no draft, or the last row's; -1 where that row's
+    /// logits hold a non-finite one), and `kept` the drafts kept, each passed to `keep` with its row first (false: stop
+    /// there, the state up to it; next -2).
     struct Window {
         std::vector<int32_t> drafts;
         int kept = 0;
@@ -923,7 +937,7 @@ struct Prompt {
         else p = dalloc<T>(n);
     }
     // a second stage's: its layers' weights (weights_from: the main GPU's; weights_at: where the layers' pointers are),
-    // DFly2's picks of its layers (as
+    // DFly's picks of its layers (as
     // Engine::snap_cells) and the positions of pictures' cells
     uint8_t* weights = nullptr;
     const uint8_t *weights_from = nullptr, *weights_at = nullptr;

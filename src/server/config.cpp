@@ -277,9 +277,9 @@ std::filesystem::path find_dspark(const std::filesystem::path& model_dir) {
     return {};
 }
 
-/// Hy4-flash's DFly2 in `dir` as the tencent/Hy4-flash checkpoint has it: a safetensors shard of model.dfly_layers.*
-/// (the checkpoint's last, model-00148-of-00148.safetensors) with the checkpoint's config.json beside it, which names
-/// DFly's layers (dfly_target_kv_layers); of several shards the first by name; empty where none is
+/// Hy4-flash's DFly in `dir` as its checkpoint has it (DFly2; Hy4.1-flash's DFly2.1): a safetensors shard of
+/// model.dfly_layers.* (the checkpoint's last) with the checkpoint's config.json beside it, which names DFly's layers
+/// (dfly_target_kv_layers); of several shards the first by name; empty where none is
 std::filesystem::path dfly_in(const std::filesystem::path& dir) {
     namespace fs = std::filesystem;
     std::error_code ec;
@@ -295,7 +295,7 @@ std::filesystem::path dfly_in(const std::filesystem::path& dir) {
     return shards.empty() ? fs::path() : shards.front();
 }
 
-/// Hy4-flash's DFly2 beside the model, else in a folder inside the model's (the first by name that holds one; the
+/// Hy4-flash's DFly beside the model, else in a folder inside the model's (the first by name that holds one; the
 /// hidden ones not looked into); empty where none is
 std::filesystem::path find_dfly(const std::filesystem::path& model_dir) {
     namespace fs = std::filesystem;

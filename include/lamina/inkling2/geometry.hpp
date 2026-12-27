@@ -2,7 +2,7 @@
 // Lab's Inkling 2 Mini): the geometry read from a file's metadata, and its layout table (every tensor by name and GGUF
 // shape) checked against the file's directory.
 //
-// The model as llama.cpp computes it (src/models/inkling2.cpp; docs: done 2026-11-21 Inkling 2 Mini support assessed):
+// The model as llama.cpp computes it (src/models/inkling2.cpp):
 // `n_layers` layers in blocks of `res_block`, of which [loop_start, loop_end) run `n_pass` times a token, each pass a
 // layer APPLICATION with K/V and convolution state of its own (a "visit": 48 for Inkling 2 Mini's 24 layers).  A window
 // layer attends its last `n_swa` cells, a full one every cell; positions enter as a bias by distance (`n_rel` values a

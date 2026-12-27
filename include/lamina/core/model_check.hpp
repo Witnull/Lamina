@@ -31,7 +31,8 @@ class PackImage;
 
 /// The engine's options that change which files it takes
 struct FileCheckOptions {
-    std::string ple_gguf;        ///< --ple-gguf FILE (Qwen3.8-Flash-Next): the PLE table read from it, not the model's
+    std::string ple_gguf;        ///< --ple-gguf FILE (Qwen3.8-Flash-Next, Hy4-flash): the Engram table read from it,
+                                 ///< not the model's
     bool hc_q8 = true;           ///< --hc-q8 (the default) / --no-hc-q8 (Qwen3.8-Flash-Next)
     bool expert_exact = false;   ///< --expert-math exact (Qwen3.8-Flash-Next)
     bool mtp = true;             ///< the MTP block loaded: not --no-mtp, no drafter file named (Hy4-flash, and

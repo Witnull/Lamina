@@ -77,7 +77,7 @@ engine's own kernels, so a GPU it runs on is one the engine runs on (an RTX 30 o
 says which ([below](#a-model-file)); no program beside the server is needed for pictures.
 
 The encoder reads the projectors of the engine's models: the type `qwen3vl_merger` (Qwen3.8-Flash-Next,
-Qwen3.6-35B-A3B, Qwen3.8-27B) and Hy4-flash's `hy_v4_flash` (`mmproj-Hy4-flash-bf16.gguf`). The server refuses a
+Qwen3.6-35B-A3B, Qwen3.8-27B) and `hy_v4_flash` (Hy4-flash's `mmproj-Hy4-flash-bf16.gguf`, Hy4.1-flash's `mmproj-Hy4.1-flash-BF16.gguf`). The server refuses a
 projector of another type by its name.
 
 ## A model file
@@ -93,7 +93,7 @@ The server builds a config for the file and says in its window what it took:
 - **The preset**, one of `examples/*.json`, built into the server and picked by the file's header: ISTA-DASLab's
   Qwen3.8-Flash-Next files take `iq3_s`, the family's other files (unsloth's quants, Agention's Gyro files) `ud-q4_k_xl`,
   Qwen4-35B-A3B's `qwen4-35b-a3b-ud-q4_k_xl`, Qwen3.6-35B-A3B's `qwen36-ud-q4_k_xl`, Qwen3.8-27B's
-  `qwen38-27b-ud-q6_k_m`, Hy4-flash's `hy4-flash-q4_k_m`, Inkling 2 Mini's `inkling2-mini-ud-iq4_xs`, Gemma 4's
+  `qwen38-27b-ud-q6_k_m`, Hy4-flash's and Hy4.1-flash's `hy4-flash-q4_k_m`, Inkling 2 Mini's `inkling2-mini-ud-iq4_xs`, Gemma 4's
   `gemma4-qat`, Mistral 5 Nano's `nemochonk-mxfp4`. Its engine options, sampling and port (8081 to 8089) are the config's; the model's name in the API is the file's, without the
   shard number.
 - **The GPUs** ([below](#the-gpus)): the model on the card of the RTX 30 series or newer with the most VRAM that
@@ -217,7 +217,7 @@ lamina check -m https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/blob/main/Ink
 
 - **A Hugging Face URL**: a repository's, a folder's in it (`.../tree/REVISION/FOLDER`) or a file's (`.../blob/...`,
   `.../resolve/...`); its files are listed at the revision's commit, which the report names. A file's URL takes its
-  split model's other shards, and the files the server would find beside it: projectors, drafters, Hy4-flash's DFly2.
+  split model's other shards, and the files the server would find beside it: projectors, drafters, Hy4-flash's DFly2 or DFly2.1.
 - **Any other URL** is a GGUF file itself (its split model's other shards beside it by name), read from a server that
   answers ranges, or one that does not (the reply is cut where the header ends).
 - **One model**: the report a downloaded file gets, with `<download>` for the folder the download keeps its files in,
@@ -226,8 +226,8 @@ lamina check -m https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/blob/main/Ink
   start on this PC once downloaded. A file is a model; a drafter (one of Lamina's, or another engine's: EAGLE-3,
   DFlash, DFly, a model's MTP head); an image projector; a LoRA adapter (`--lora`, on Qwen3.6-35B-A3B and
   Qwen3.8-27B, checked against a model of its architecture in the table); a control vector (`--control-vector`,
-  the models of its width); an Engram table (a model's per-layer token embeddings alone: Qwen3.8-Flash-Next's PLE table,
-  `--ple-gguf`); an importance matrix, a split model's later shard, or a GGUF of no architecture. `--verbose` says
+  the models of its width); an Engram table (a model's per-layer token embeddings alone: Qwen3.8-Flash-Next's PLE table or
+  Hy4-flash's, `--ple-gguf`); an importance matrix, a split model's later shard, or a GGUF of no architecture. `--verbose` says
   under each row what the file is and why Lamina does not read it or how it does (a projector: which model it is made
   for, whether it lies beside one). A split model's shard kept under another name (one table for several quants) is
   found by its split keys and read as the shard. A URL of no model exits with 0 when Lamina reads one of its files,
@@ -483,6 +483,22 @@ path yet: the GPU tiers. With the config's `parallel` (batch slots) each session
 holds a conversation with checkpoints of its own, a request runs in the session that holds its conversation, and
 the conversations the sessions do not hold are parked in RAM (`--prompt-cache 0`: each slot keeps its conversation
 and continues it only when the request extends it).
+
+## Hy4-flash and Hy4.1-flash
+
+Both models have one architecture and take the same options. Files that work: AngelSlim's Q and IQ quants of either, and
+Xylolabs' of Hy4.1-flash. Quants with NVFP4 experts (SPARK) are refused.
+
+- **The Engram table** (the last shard, 36 to 63 GB) is read from the drive while the model runs, so keep it on an NVMe
+  drive. The other shard is read only at the start and can lie on a slower one, with a link beside the table. The table
+  can also come from another file, `--ple-gguf FILE`: another quant's table shard, or a table published alone. Take it
+  from the same model: a Hy4-flash table fits Hy4.1-flash's shape but holds other values.
+- **The drafter** is Tencent's, a download of its own beside the model or in a folder inside the model's: the
+  checkpoint's last shard with its `config.json`. Hy4-flash's (DFly2) is `model-00148-of-00148.safetensors` of
+  `tencent/Hy4-flash`, Hy4.1-flash's (DFly2.1) `model-00132-of-00132.safetensors` of `tencent/Hy4.1-flash`. Without it
+  the file's MTP block drafts. Xylolabs' files have no MTP block and then draft by prompt lookup alone.
+- **Other formats of the dense matrices** are converted at the start: to Q8_0, the output head to BF16. A layer whose
+  experts' gate and up differ in type is held in Q8_0 and takes more memory than in the file.
 
 ## Inkling 2 Mini
 

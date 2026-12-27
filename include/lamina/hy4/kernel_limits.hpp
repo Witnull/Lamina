@@ -44,25 +44,14 @@ inline std::string kernel_limits(const Geometry& g) {
     return {};
 }
 
-/// Why the path does not read `t` (named `name`) as a dense matrix: it takes Q8_0, and BF16 or F32 of whole 32-value
-/// rows, which it makes Q8_0 as it reads them; empty when it does.  The file check and the load (hy4_load.cpp) hold a
-/// matrix to it.
-inline std::string dense_matrix_problem(const std::string& name, const TensorInfo& t) {
-    if (t.type == GgmlType::Q8_0 ||
-        ((t.type == GgmlType::BF16 || t.type == GgmlType::F32) && t.shape[0] % kQ8Values == 0))
-        return {};
-    return name + " is " + t.type_name() + "; this path reads its dense matrices as Q8_0 (or BF16 / F32 made Q8_0)";
-}
-
-/// The routed experts' formats as the path holds them: a BF16 file's made Q8_0 as they are read (`bf16`), another's
-/// as the file has them.
+/// The routed experts' formats as the path holds them: the file's, but Q8_0 for BF16 matrices and for a gate and an up
+/// of two types (the kernels read both in one), which are converted as they are read.
 struct ExpertTypes {
-    bool bf16;
     int gate_up, down;
 };
-inline ExpertTypes expert_types(uint32_t gate_up, uint32_t down) {
-    const bool bf16 = gate_up == GgmlType::BF16 && down == GgmlType::BF16;
-    return {bf16, bf16 ? (int) GgmlType::Q8_0 : (int) gate_up, bf16 ? (int) GgmlType::Q8_0 : (int) down};
+inline ExpertTypes expert_types(uint32_t gate, uint32_t up, uint32_t down) {
+    const auto held = [](uint32_t t) { return t == GgmlType::BF16 ? (int) GgmlType::Q8_0 : (int) t; };
+    return {gate == up ? held(gate) : (int) GgmlType::Q8_0, held(down)};
 }
 
 }   // namespace lamina::hy4

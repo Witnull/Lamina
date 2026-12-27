@@ -1,4 +1,4 @@
-// src/hy4/hy4_dfly_file.cpp - DFly2's settings: the config.json beside its safetensors shard
+// src/hy4/hy4_dfly_file.cpp - DFly's settings: the config.json beside its safetensors shard
 #include "hy4_dfly_file.hpp"
 
 #include <nlohmann/json.hpp>
@@ -9,6 +9,27 @@
 
 namespace lamina::hy4 {
 
+namespace {
+using nlohmann::json;
+
+/// The first of `j`'s settings this path does not run, "" where it runs them all
+std::string unsupported(const json& j, const DFlyConfig& c) {
+    const json index = j.value("dfly_target_index_layer", json());
+    if ((index.is_number() && c.kv_layers != std::vector<int>(c.kv_layers.size(), index.get<int>())) ||
+        (index.is_array() && c.kv_layers != index.get<std::vector<int>>()))
+        return "DFly's index layers differ from its K/V layers";
+    if (const json window = j.value("dfly_context_local_window", json()); !window.is_null() && window.get<int>() != 0)
+        return "DFly's local window (dfly_context_local_window)";
+    if (j.value("dfly_mlp_type", "dense") != std::string("dense")) return "DFly layers with experts (dfly_mlp_type)";
+    if (!j.value("dfly_attn_causal", true)) return "a DFly block that attends its later rows (dfly_attn_causal)";
+    if (j.value("dfly_enable_ihc", false)) return "DFly layers with hyper-connections (dfly_enable_ihc)";
+    if (j.value("dfly_has_own_lm_head", false)) return "a head of DFly's (dfly_has_own_lm_head)";
+    if (c.logit_correction == j.value("dfly_enable_hidden_correction", !c.logit_correction))
+        return "DFly without one correction, of the logits or of the state";
+    return {};
+}
+}   // namespace
+
 bool read_dfly_config(const std::string& dir, DFlyConfig& c, std::string& err) {
     const std::filesystem::path p = std::filesystem::path(dir) / "config.json";
     std::ifstream in(p);
@@ -16,27 +37,25 @@ bool read_dfly_config(const std::string& dir, DFlyConfig& c, std::string& err) {
         err = p.string() + " is missing: the checkpoint's config.json goes beside its DFly shard";
         return false;
     }
-    const nlohmann::json j = nlohmann::json::parse(in, nullptr, false);
+    const json j = json::parse(in, nullptr, false);
     if (j.is_discarded() || !j.is_object() || !j.contains("dfly_target_kv_layers")) {
         err = p.string() + ": no dfly_target_kv_layers (not Hy4-flash's config with DFly)";
         return false;
     }
     try {
         c.kv_layers = j.at("dfly_target_kv_layers").get<std::vector<int>>();
-        std::vector<int> index = c.kv_layers;
-        if (const auto& v = j.value("dfly_target_index_layer", nlohmann::json()); v.is_number())
-            index.assign(c.kv_layers.size(), v.get<int>());
-        else if (v.is_array()) index = v.get<std::vector<int>>();
         c.mask = j.at("dfly_mask_token_id").get<int32_t>();
-        c.width = j.at("speculative_config").at("num_speculative_tokens").get<int>() + 1;
+        c.max_drafts = j.contains("dfly_block_size")
+                           ? j.at("dfly_block_size").get<int>() - 1
+                           : j.at("speculative_config").at("num_speculative_tokens").get<int>();
+        c.first_row = j.value("dfly_sample_from_anchor", false) ? 0 : 1;
         c.top_k = j.at("dfly_target_index_topk").get<int>();
-        const nlohmann::json window = j.value("dfly_context_local_window", nlohmann::json());
-        if (index != c.kv_layers) {
-            err = p.string() + ": DFly's index layers differ from its K/V layers, which this path does not run";
-            return false;
-        }
-        if (!window.is_null() && window.get<int>() != 0) {
-            err = p.string() + ": DFly's local window (dfly_context_local_window) is not run on this path";
+        c.logit_correction = j.value("dfly_enable_logit_correction", false);
+        const std::string fusion = j.value("dfly_mtp_fusion", "slot0");
+        c.fused_rows = fusion == "fuse012" ? 3 : 1;
+        std::string no = fusion != "slot0" && fusion != "fuse012" ? "DFly's fusion " + fusion : unsupported(j, c);
+        if (!no.empty()) {
+            err = p.string() + ": this path does not run " + no;
             return false;
         }
         if (j.value("dfly_num_hidden_layers", 0) != (int) c.kv_layers.size()) {

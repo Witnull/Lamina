@@ -5,7 +5,7 @@
 // Layouts (T rows, one a token): the streams X [T][hc][N]; a row's MLA query [H][576] (512 absorbed + 64 roped); a
 // cached cell one latent row of 576 halves ([RMSNorm(latent) 512 | roped k_pe 64]), or with --kv q8_0 (the sparse
 // layers' cells) the same 576 values in q8_0 (kKvQ8Row); q8_1 blocks are llama.cpp's (half2 d / sum, 32 int8).
-// Arithmetic follows llama.cpp's PR #32517 graph (src/models/hy-v4-flash.cpp): f32 activations, q8_1-quantized inputs
+// Arithmetic follows llama.cpp's graph (src/models/hy-v4-flash.cpp): f32 activations, q8_1-quantized inputs
 // to the Q8_0 matrices, the rope of rope.cu's rope_norm.
 #pragma once
 
@@ -702,13 +702,15 @@ __global__ void k_route(const float* logits, const float* bias, int n_expert, in
 }
 
 constexpr int kPickThreads = 1024;   // k_pick's one block
-__global__ void __launch_bounds__(kPickThreads) k_pick(const float* __restrict__ lg, int n, int32_t* __restrict__ out) {
+/// The best of n logits lg[i] (with `add`: + scale * add[i]) into out[0], its softmax probability's bits into out[1]
+__global__ void __launch_bounds__(kPickThreads) k_pick(const float* __restrict__ lg, const float* __restrict__ add,
+                                                       float scale, int n, int32_t* __restrict__ out) {
     __shared__ float sm_m[32], sm_s[32];
     __shared__ int sm_i[32];
     float m = -INFINITY, sum = 0.f;
     int idx = 0x7fffffff;
     for (int i = threadIdx.x; i < n; i += blockDim.x) {
-        const float v = lg[i];
+        const float v = add != nullptr ? lg[i] + scale * add[i] : lg[i];
         if (v > m) {
             sum = sum * expf(m - v) + 1.f;
             m = v;
@@ -766,23 +768,24 @@ __device__ __forceinline__ float e4m3(uint8_t x) {
     return (x & 0x80) ? -v : v;
 }
 
-/// Engram's rows of row t: raw [t][heads][dim] FP8 bytes -> out[t][heads * dim]: each row RMS-normed (eps) and scaled
-/// by its head's lookup_norm [heads][dim] and the row's validity (valid[t]: 0 or 1).  A block per (head, t).
+/// Engram's rows of row t: raw [t][heads][dim] FP8 bytes (null: `out` holds the values already) -> out[t][heads * dim]:
+/// each row RMS-normed (eps) and scaled by its head's lookup_norm [heads][dim] and the row's validity (valid[t]: 0 or
+/// 1).  A block per (head, t).
 __global__ void k_engram_rows(const uint8_t* raw, const float* lnorm, const float* valid, float* out, int heads,
                               int dim, float eps) {
     __shared__ float sh[32];
     __shared__ float v[sizes::kEngramDimMax];
     const int h = blockIdx.x, t = blockIdx.y;
-    const uint8_t* r = raw + ((size_t) t * heads + h) * dim;
+    const size_t row = ((size_t) t * heads + h) * dim;
     float s = 0.f;
     for (int i = threadIdx.x; i < dim; i += blockDim.x) {
-        v[i] = e4m3(r[i]);
+        v[i] = raw != nullptr ? e4m3(raw[row + i]) : out[row + i];
         s += v[i] * v[i];
     }
     s = block_sum(s, sh);
     const float inv = rsqrtf(s / (float) dim + eps);
     for (int i = threadIdx.x; i < dim; i += blockDim.x)
-        out[((size_t) t * heads + h) * dim + i] = v[i] * inv * lnorm[(size_t) h * dim + i] * valid[t];
+        out[row + i] = v[i] * inv * lnorm[(size_t) h * dim + i] * valid[t];
 }
 
 /// Engram's mix of row t into its streams (a block each, 256 threads): kv[t] [hc + 1][n] (+ bias [hc + 1][n]) holds the
@@ -930,7 +933,7 @@ __global__ void k_gather_states(const float* ring, const float* own, const int32
     for (int i = threadIdx.x; i < n; i += blockDim.x) hs[(size_t) t * n + i] = from ? from[i] : 0.f;
 }
 
-// ------------------------------------------------------------------------------------------------ DFly2
+// ------------------------------------------------------------------------------------------------ DFly
 /// A DFly layer's cells for block row r (blockIdx.x): the trunk layer's n picks of the row before the block (every one
 /// before it), then the block's positions anchor .. anchor + r
 __global__ void k_dfly_cells(const int32_t* picks, const int32_t* n_picks, int anchor, int32_t* cells, int32_t* n_out,

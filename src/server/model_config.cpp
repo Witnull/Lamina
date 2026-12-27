@@ -17,6 +17,7 @@
 #include "lamina/embedded.hpp"
 #include "lamina/gemma4/geometry.hpp"
 #include "lamina/gemma4/split.hpp"
+#include "lamina/hy4/engram_table.hpp"
 #include "lamina/inkling2/geometry.hpp"
 #include "lamina/kernels/cpu/expert_layout.hpp"
 #include "lamina/nemochonk/split.hpp"
@@ -132,8 +133,11 @@ GgufRole gguf_role(const std::string& path) {
                 (no != nullptr && count != nullptr && count->u > 1
                      ? ", shard " + std::to_string(no->u + 1) + " of " + std::to_string(count->u) + " of a split model"
                      : "");
-            r.problem = core::ple_table_problem(path);
-            if (r.problem.empty()) r.use = "--ple-gguf, Qwen3.8-Flash-Next's PLE table";
+            const bool hy4 = !t.shape.empty() && t.shape[0] == (uint64_t) hy4::kReleasedRowValues &&
+                             hy4::engram_type_readable(t.type, hy4::kReleasedRowValues);
+            if (!hy4) r.problem = core::ple_table_problem(path);
+            if (r.problem.empty())
+                r.use = hy4 ? "--ple-gguf, Hy4-flash's Engram table" : "--ple-gguf, Qwen3.8-Flash-Next's PLE table";
         } else if (type == "imatrix" || g.get("imatrix.chunk_count") != nullptr) {
             r.kind = "imatrix";
             r.what = "an importance matrix (quantizers read it)";
@@ -1542,7 +1546,7 @@ void ModelReport::g4_drafts(const json& probe, const SplitPlan& p) {
 }
 
 void ModelReport::hy4_drafts() {
-    // its drafts as the start takes them: DFly2 named or found beside the model, else its MTP block
+    // its drafts as the start takes them: DFly named or found beside the model, else its MTP block, where it has one
     json probe = c;
     const std::string line = resolve_drafter(probe, m.arch);
     const std::vector<std::string> pa = engine_args(probe);
@@ -1552,13 +1556,14 @@ void ModelReport::hy4_drafts() {
     if (!line.empty()) say("  " + std::string(after_prefix(line, kLogPrefix).value_or(line)));
     if (per_step.empty() || per_step == "0") say("  drafts: none (--drafts-per-step N: up to N a window)");
     else if (!dfly.empty())
-        say("  drafts: DFly2 (" + dfly + "), up to " + per_step +
-            " a window, in place of the file's MTP block (its 3.6 GiB of RAM not loaded; ~0.8 GiB of the first GPU)");
-    else if (ea.has("--no-mtp")) say("  drafts: none (--no-mtp, and no DFly2 beside the model)");
+        say("  drafts: DFly (" + dfly + "), up to " + per_step + " a window, ~0.8 GiB of the first GPU" +
+            (m.mtp_layers > 0 ? "; the file's MTP block is not loaded (3.6 GiB of RAM)" : ""));
+    else if (m.mtp_layers <= 0) say("  drafts: none (no MTP block in the file, no DFly beside it)");
+    else if (ea.has("--no-mtp")) say("  drafts: none (--no-mtp, and no DFly beside the model)");
     else
         say("  drafts: the file's MTP block, up to " + per_step +
-            " a window (no DFly2 beside the model: its shard and config.json there, or in a folder inside the model's, "
-            "draft in its place)");
+            " a window (DFly's shard and config.json beside the model, or in a folder inside the model's, draft in its "
+            "place)");
 }
 
 void ModelReport::mtp_drafts() {
@@ -1639,7 +1644,7 @@ ModelCheck check_model(const json& c, const std::vector<GpuInfo>& gpus) {
         (m.quantized_by.empty() ? "" : ", quantized by " + m.quantized_by) + ": " +
         (m.split_count > m.shards.size()
              ? std::to_string(m.shards.size()) + " of " + std::to_string(m.split_count) +
-                   " shards (the PLE table's from --ple-gguf), "
+                   " shards (the Engram table's from --ple-gguf), "
              : std::to_string(m.shards.size()) + (m.shards.size() == 1 ? " file, " : " shards, ")) +
         gb((double) m.bytes));
     if (m.unsupported.empty()) {

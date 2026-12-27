@@ -1,11 +1,10 @@
-// src/hy4/hy4_load.cpp - Hy4-flash's model read from its files (hy4_model.hpp): the dense tensors on the GPU as Q8_0
-// (made so from BF16 and F32 here), the routed experts as native blobs in host memory read in large pieces on several
-// threads and pinned within a budget, the start profile's order; DFly2's layers from the checkpoint's safetensors
+// src/hy4/hy4_load.cpp - Hy4-flash's model read from its files (hy4_model.hpp): the dense matrices on the GPU as Q8_0
+// (made so from other types here), the routed experts as native blobs in host memory read in large pieces on several
+// threads and pinned within a budget, the start profile's order; DFly's layers from the checkpoint's safetensors
 // file.
 #include "hy4_dfly_file.hpp"
 #include "hy4_model.hpp"
 
-#include "lamina/artifact/dequant.hpp"
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/artifact/gguf_reader.hpp"
 #include "lamina/core/cuda_host.hpp"
@@ -16,7 +15,9 @@
 #include "lamina/core/run_owned.hpp"
 #include "lamina/core/safetensors.hpp"
 #include "lamina/embedded.hpp"
+#include "lamina/hy4/engram_table.hpp"
 #include "lamina/hy4/kernel_limits.hpp"
+#include "lamina/kernels/bf16_bits.hpp"
 #include "lamina/platform/memory.hpp"
 #include "lamina/platform/slice_read.hpp"
 #include "lamina/platform/units.hpp"
@@ -38,6 +39,7 @@
 #include <filesystem>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace lamina::hy4 {
@@ -96,30 +98,43 @@ namespace {
 
 using lamina::core::q8_0_mat;
 
+/// `f` on the device in BF16
+const uint16_t* bf16_copy(lamina::core::WeightArena& arena, const std::vector<float>& f) {
+    std::vector<uint16_t> h(f.size());
+    std::transform(f.begin(), f.end(), h.begin(), lamina::kernels::bf16_from_f32);
+    return reinterpret_cast<const uint16_t*>(arena.copy(h.data(), h.size() * sizeof(uint16_t), kWeightPad));
+}
+
 struct Loader : lamina::core::GgufLoader {   // (the shared loader; this path's matrices made Q8_0)
     using GgufLoader::GgufLoader;
     /// the matrices' bytes still to send to their places (upload_parallel's, before the read-ahead goes)
     std::vector<lamina::core::Upload> jobs;
-    /// a matrix [n_in, n_out...] as Q8_0 rows on the device: Q8_0 as it is, BF16 or F32 quantized here (ggml's Q8_0;
-    /// the MTP block's matrices are BF16)
-    Mat mat(const std::string& name) {
+    /// a tensor's values as floats, of any type hy4_file_problem takes (llama.cpp's quantizer quantizes some of the
+    /// tensors this path reads as floats)
+    std::vector<float> values(const std::string& name) const {
         const lamina::TensorInfo* t = nullptr;
         const uint8_t* src = host(name, &t);
-        Mat m = lamina::core::mat_shape(*t);
-        m.type = GgmlType::Q8_0;   // (the file's, or its floats quantized below)
-        const uint64_t rows = t->rows();
-        if (t->type == GgmlType::Q8_0) {
-            m.d = device_room(name, jobs);
-            return m;
-        }
-        if (const std::string e = lamina::hy4::dense_matrix_problem(name, *t); !e.empty()) {
-            std::fprintf(stderr, "lamina: %s\n", e.c_str());
+        std::vector<float> f((size_t) t->elements());
+        if (!lamina::core::read_floats(t->type, src, f.size(), f.data())) {
+            std::fprintf(stderr, "lamina: %s is %s, which has no dequantizer here\n", name.c_str(), t->type_name());
             throw Fatal{1};
         }
-        const size_t n = (size_t) rows * (size_t) m.n_in;
-        std::vector<float> f(n);
-        lamina::widen_floats(t->type, src, n, f.data());   // (F32 or BF16: dense_matrix_problem's)
-        return q8_0_mat(arena, f.data(), (int64_t) rows, m.n_in);
+        return f;
+    }
+    const float* f32(const std::string& name) const { return arena.floats(values(name)); }
+    /// a matrix [n_in, n_out...] as Q8_0 rows on the device: Q8_0 as it is, another type quantized here (ggml's Q8_0;
+    /// the MTP block's matrices are BF16)
+    Mat mat(const std::string& name) {
+        const lamina::TensorInfo* t = find(name);
+        if (t->type != GgmlType::Q8_0) return q8_0_mat(arena, values(name).data(), (int64_t) t->rows(), t->shape[0]);
+        Mat m = lamina::core::mat_shape(*t);
+        m.d = device_room(name, jobs);
+        return m;
+    }
+    /// the head's matrix in BF16
+    const uint16_t* head(const std::string& name) {
+        if (find(name)->type == GgmlType::BF16) return reinterpret_cast<const uint16_t*>(device_room(name, jobs));
+        return bf16_copy(arena, values(name));
     }
 };
 
@@ -145,22 +160,22 @@ std::vector<std::vector<int32_t>> profile_order(const std::vector<std::string>& 
 
 }   // namespace
 
-bool load(const std::string& path, Model& m, int threads, double pin_gib, bool want_mtp, bool file_cache,
-          const std::vector<std::string>& profiles, bool serving, std::string& err) {
+bool load(const std::string& path, const std::string& table_file, Model& m, int threads, double pin_gib, bool want_mtp,
+          bool file_cache, const std::vector<std::string>& profiles, bool serving, std::string& err) {
     const auto t0 = Clock::now();
-    const lamina::GgufModel gm = lamina::GgufModel::open(path);
+    const lamina::GgufModel gm(lamina::gguf_split_paths(path, !table_file.empty()));
     {   // what the file must hold for this path, before anything is read (lamina check says the same of it)
         lamina::core::FileCheckOptions fo;
         fo.mtp = want_mtp;
+        fo.ple_gguf = table_file;
         if (std::string e = lamina::core::hy4_file_problem(gm, fo); !e.empty()) {
             err = e;
             return false;
         }
     }
-    if (std::string e = lamina::hy4::read_geometry(gm.meta(), m.g); !e.empty()) {
-        err = e;
-        return false;
-    }
+    err = lamina::hy4::read_geometry(gm.meta(), m.g);
+    if (err.empty()) err = lamina::hy4::find_engram_table(gm, table_file, m.g, m.table);
+    if (!err.empty()) return false;
     m.eos = gm.meta().eos_id();
     m.image_pad = (int32_t) gm.meta().find_string("tokenizer.ggml.tokens", lamina::hy4::kImagePadToken);
     m.video_pad = (int32_t) gm.meta().find_string("tokenizer.ggml.tokens", "<\xEF\xBD\x9Chy_video\xE2\x96\x81pad");
@@ -174,20 +189,13 @@ bool load(const std::string& path, Model& m, int threads, double pin_gib, bool w
         const bool keep_mtp = want_mtp && g.n_mtp > 0;
         if (!L.read_ahead(
                 [&](const std::string& n) {
-                    return n.find("_exps.") == std::string::npos && n != "per_layer_token_embd.weight" &&
+                    return n.find("_exps.") == std::string::npos && n != kEngramTensor &&
                            (keep_mtp || n.rfind(mtp, 0) != 0);
                 },
                 threads, !file_cache, err))
             return false;
     }
-    // (the types below as hy4_file_problem took them: the table F8_E4M3, the embedding one iq_embed_rows reads, the
-    // head BF16; every layer sliding-window or indexed)
-    {
-        size_t s = 0;
-        const lamina::TensorInfo* t = gm.find("per_layer_token_embd.weight", &s);
-        m.table_path = gm.shard(s).path();
-        m.table_off = gm.shard(s).data_start() + t->offset;
-    }
+    // (the types below as hy4_file_problem took them; every layer sliding-window or indexed)
     const lamina::TensorInfo* te = nullptr;
     m.embd = L.device_room("token_embd.weight", L.jobs, &te);
     m.embd_type = (int) te->type;
@@ -196,7 +204,7 @@ bool load(const std::string& path, Model& m, int threads, double pin_gib, bool w
     m.ohc_fn = L.f32("output_hc_fn.weight");
     m.ohc_base = L.f32("output_hc_base.weight");
     m.ohc_scale = L.f32("output_hc_scale.weight");
-    m.head = reinterpret_cast<const uint16_t*>(L.device_room("output.weight", L.jobs));
+    m.head = L.head("output.weight");
     m.layers.resize((size_t) g.n_layers);
     m.has_mtp = want_mtp && g.n_mtp > 0;
     for (int64_t l = 0; l < g.n_layers + (m.has_mtp ? 1 : 0); ++l) {
@@ -279,50 +287,57 @@ bool load(const std::string& path, Model& m, int threads, double pin_gib, bool w
     // the routed experts: native blobs [gate rows | up rows | down rows] in host memory, read from the file in large
     // pieces by `threads` threads (a copy out of the mapping faults its pages in a few at a time; through the OS file
     // cache, which reads ahead, or past it), each layer's block allocated on a thread of its own as the reads come to
-    // it; BF16 experts made Q8_0 from the mapping after
+    // it; the matrices held in another type than the file's (expert_types) made Q8_0 from the mapping after
+    struct Part {   // one of a layer's three matrices: every expert's `rows` rows of `cols` values
+        uint32_t type = 0;
+        const uint8_t* host = nullptr;
+        size_t bytes = 0;   // an expert's
+        std::string path;   // its shard and its place there
+        uint64_t at = 0;
+        size_t to = 0;   // its place in a blob
+        int64_t rows = 0, cols = 0;
+        bool converted = false;
+    };
     struct Src {
         Layer* y = nullptr;
-        const uint8_t *g = nullptr, *u = nullptr, *d = nullptr;
-        size_t gsz = 0, dsz = 0;
-        bool bf16 = false;        // BF16 experts (the MTP block's): each matrix quantized to Q8_0 into the blob
-        std::string gp, up, dp;   // the shards that hold the three tensors, and their places in them
-        uint64_t go = 0, uo = 0, dof = 0;
+        Part part[3];   // gate, up, down
     };
     std::vector<Src> src;
     size_t total = 0;
     std::vector<Layer*> moe;
     for (Layer& y : m.layers) moe.push_back(&y);
     if (m.has_mtp) moe.push_back(&m.mtp);
-    auto file_at = [&](const std::string& name, std::string& path) {
+    auto part_of = [&](const std::string& name, int64_t rows, int64_t cols) {
         size_t s = 0;
         const lamina::TensorInfo* t = L.find(name, &s);
-        path = gm.shard(s).path();
-        return gm.shard(s).data_start() + t->offset;
+        Part p;
+        p.type = t->type;
+        p.host = L.host(name);
+        p.bytes = (size_t) (lamina::tensor_payload_bytes(*t) / (uint64_t) g.n_expert);
+        p.path = gm.shard(s).path();
+        p.at = gm.shard(s).data_start() + t->offset;
+        p.rows = rows;
+        p.cols = cols;
+        return p;
     };
     for (Layer* yp : moe) {
         Layer& y = *yp;
         if (y.dense) continue;
         const std::string p = "blk." + std::to_string(y.il) + ".";
-        const lamina::TensorInfo *tg = nullptr, *tu = nullptr, *td = nullptr;
-        Src s;
-        s.y = &y;
-        s.g = L.host(p + "ffn_gate_exps.weight", &tg);
-        s.u = L.host(p + "ffn_up_exps.weight", &tu);
-        s.d = L.host(p + "ffn_down_exps.weight", &td);
-        s.go = file_at(p + "ffn_gate_exps.weight", s.gp);
-        s.uo = file_at(p + "ffn_up_exps.weight", s.up);
-        s.dof = file_at(p + "ffn_down_exps.weight", s.dp);
-        // the experts' formats: a BF16 file's quantized here, to Q8_0 (gate and up of one type: hy4_file_problem)
-        const lamina::hy4::ExpertTypes et = lamina::hy4::expert_types(tg->type, td->type);
-        s.bf16 = et.bf16;
+        Src s{&y,
+              {part_of(p + "ffn_gate_exps.weight", g.n_ff_exp, g.n_latent),
+               part_of(p + "ffn_up_exps.weight", g.n_ff_exp, g.n_latent),
+               part_of(p + "ffn_down_exps.weight", g.n_latent, g.n_ff_exp)}};
+        const lamina::hy4::ExpertTypes et = lamina::hy4::expert_types(s.part[0].type, s.part[1].type, s.part[2].type);
         const int gt = et.gate_up, dt = et.down;
         if (!C::native_fmt(gt, dt, g.n_latent, g.n_ff_exp, y.fmt, err)) {
             err = p + "routed experts: " + err;
             return false;
         }
         y.fmt.swiglu_limit = g.swiglu_limit[(size_t) y.il];
-        s.gsz = lamina::tensor_payload_bytes(*tg) / (size_t) g.n_expert;
-        s.dsz = lamina::tensor_payload_bytes(*td) / (size_t) g.n_expert;
+        s.part[1].to = y.fmt.up_off;
+        s.part[2].to = y.fmt.down_off;
+        for (int k = 0; k < 3; ++k) s.part[k].converted = (int) s.part[k].type != (k < 2 ? gt : dt);
         y.stride = lamina::core::expert_stride(gt, dt, y.fmt.bytes, 64);   // (MMQ reads expert e at e * stride)
         total += y.stride * (size_t) g.n_expert;
         src.push_back(s);
@@ -447,13 +462,12 @@ bool load(const std::string& path, Model& m, int threads, double pin_gib, bool w
     uint64_t read_bytes = 0;
     for (size_t i = 0; i < src.size(); ++i) {
         const Src& s = src[i];
-        if (s.bf16) continue;
-        const uint64_t st = s.y->stride;
-        uint8_t* const* pl = s.y->blob.data();   // filled by the allocation before base(i) returns
-        runs.push_back({s.gp, s.go, s.gsz, 0, st, g.n_expert, (int) i, pl});
-        runs.push_back({s.up, s.uo, s.gsz, s.gsz, st, g.n_expert, (int) i, pl});
-        runs.push_back({s.dp, s.dof, s.dsz, 2 * s.gsz, st, g.n_expert, (int) i, pl});
-        read_bytes += (uint64_t) (2 * s.gsz + s.dsz) * (uint64_t) g.n_expert;
+        for (const Part& p : s.part) {
+            if (p.converted) continue;
+            // (the blobs' places: filled by the allocation before base(i) returns)
+            runs.push_back({p.path, p.at, p.bytes, p.to, s.y->stride, g.n_expert, (int) i, s.y->blob.data()});
+            read_bytes += (uint64_t) p.bytes * (uint64_t) g.n_expert;
+        }
     }
     double read_s = 0;
     const bool read_ok = lamina::platform::read_slices(
@@ -467,20 +481,18 @@ bool load(const std::string& path, Model& m, int threads, double pin_gib, bool w
             err = "out of host memory for the routed experts";
             return false;
         }
-    // BF16 experts (the MTP block's): each matrix through float into Q8_0 rows, gate, up (n_ff rows of n_latent), down
+    // the converted matrices, through float into Q8_0 rows
     std::atomic<size_t> next{0};
-    std::vector<size_t> bf;
-    for (size_t i = 0; i < src.size(); ++i)
-        if (src[i].bf16) bf.push_back(i);
-    const size_t jobs = bf.size() * (size_t) g.n_expert;
+    std::vector<std::pair<const Layer*, const Part*>> conv;
+    for (const Src& s : src)
+        for (const Part& p : s.part)
+            if (p.converted) conv.emplace_back(s.y, &p);
+    const size_t jobs = conv.size() * (size_t) g.n_expert;
     auto convert = [&] {
         for (size_t j; (j = next.fetch_add(1)) < jobs;) {
-            const Src& s = src[bf[j / (size_t) g.n_expert]];
+            const auto& [y, p] = conv[j / (size_t) g.n_expert];
             const size_t e = j % (size_t) g.n_expert;
-            uint8_t* dst = s.y->blob[e];
-            lamina::core::q8_0_rows(GgmlType::BF16, s.g + e * s.gsz, g.n_ff_exp, g.n_latent, dst);
-            lamina::core::q8_0_rows(GgmlType::BF16, s.u + e * s.gsz, g.n_ff_exp, g.n_latent, dst + s.y->fmt.up_off);
-            lamina::core::q8_0_rows(GgmlType::BF16, s.d + e * s.dsz, g.n_latent, g.n_ff_exp, dst + s.y->fmt.down_off);
+            lamina::core::q8_0_rows(p->type, p->host + e * p->bytes, p->rows, p->cols, y->blob[e] + p->to);
         }
     };
     if (jobs > 0) lamina::platform::run_workers((size_t) std::max(1, threads), convert);
@@ -496,7 +508,7 @@ bool load(const std::string& path, Model& m, int threads, double pin_gib, bool w
     return true;
 }
 
-// ------------------------------------------------------------------------------------------------ DFly2
+// ------------------------------------------------------------------------------------------------ DFly
 bool load_dfly(const std::string& path, Model& m, std::string& err) {
     const auto t0 = Clock::now();
     const auto& g = m.g;
@@ -505,16 +517,17 @@ bool load_dfly(const std::string& path, Model& m, std::string& err) {
     if (!lamina::hy4::read_dfly_config(std::filesystem::path(path).parent_path().string(), c, err) ||
         !st.open(path, err))
         return false;
-    if (c.top_k != g.idx_top_k || c.width < 2 || c.width > kMaxT || c.mask < 0 || c.mask >= g.n_vocab) {
+    if (c.top_k != g.idx_top_k || c.max_drafts < 1 || c.max_drafts >= kMaxT || c.mask < 0 || c.mask >= g.n_vocab) {
         err = "DFly: its top-k " + std::to_string(c.top_k) + " (the trunk's " + std::to_string(g.idx_top_k) +
-              "), its block of " + std::to_string(c.width) + " rows or its mask token " + std::to_string(c.mask) +
+              "), its " + std::to_string(c.max_drafts) + " drafts or its mask token " + std::to_string(c.mask) +
               " does not fit this model";
         return false;
     }
     Model::DFly& d = m.dfly;
     d.target = c.kv_layers;
     d.mask = c.mask;
-    d.width = c.width;
+    d.width = c.width();
+    d.first_row = c.first_row;
     const std::string P = "model.dfly_layers.";
     std::vector<float> v;
     std::vector<int64_t> sh;
@@ -581,12 +594,25 @@ bool load_dfly(const std::string& path, Model& m, std::string& err) {
         d.eh_proj = mat("mtp_fusion.eh_proj.weight");
         d.enorm = vec("mtp_fusion.enorm.weight");
         d.hnorm = vec("mtp_fusion.hnorm.weight");
-        d.fgate = vec("mtp_fusion.gate");
-        d.hc_gate = mat("hidden_correction.gate_proj.weight");
-        d.hc_up = mat("hidden_correction.up_proj.weight");
-        d.hc_down = mat("hidden_correction.down_proj.weight");
-        d.hc_hnorm = vec("hidden_correction.hidden_norm.weight");
-        d.hc_enorm = vec("hidden_correction.embed_norm.weight");
+        for (int r = 0; r < c.fused_rows; ++r)
+            d.fgates.push_back(vec("mtp_fusion.gate" + (r ? std::to_string(r) : "")));
+        const std::string corr = c.logit_correction ? "logit_correction." : "hidden_correction.";
+        d.c_gate = mat(corr + "gate_proj.weight");
+        d.c_up = mat(corr + "up_proj.weight");
+        d.c_down = mat(corr + "down_proj.weight");
+        d.c_hnorm = vec(corr + "hidden_norm.weight");
+        d.c_enorm = vec(corr + "embed_norm.weight");
+        if (c.logit_correction) {
+            read(corr + "out_proj.weight", 2);
+            const bool fits = sh[0] == g.n_vocab && sh[1] == d.c_down.n_out;
+            d.c_out = bf16_copy(m.weights, v);
+            read(corr + "slot_scale", 1);
+            if (!fits || (int64_t) v.size() < c.max_drafts) {
+                err = "DFly: its logit correction does not fit this model's vocabulary and its drafts";
+                return false;
+            }
+            d.c_scale = v;
+        }
         d.norm = vec("final_norm.weight");
     } catch (const std::exception& e) {
         err = e.what();
@@ -595,10 +621,9 @@ bool load_dfly(const std::string& path, Model& m, std::string& err) {
     CK(cudaDeviceSynchronize());
     d.on = true;
     std::fprintf(stderr,
-                 "lamina: DFly2: %zu layers on the trunk's layers %d .. %d, its FFN %d, a block of %d rows, in "
-                 "%.1f s\n",
-                 d.layers.size(), d.target.front(), d.target.back(), d.layers[0].f_gate.n_out, d.width,
-                 ms_since(t0) / 1000.0);
+                 "lamina: %s: %zu layers on the trunk's layers %d .. %d, its FFN %d, up to %d drafts, in %.1f s\n",
+                 c.logit_correction ? "DFly2.1" : "DFly2", d.layers.size(), d.target.front(), d.target.back(),
+                 d.layers[0].f_gate.n_out, d.max_drafts(), ms_since(t0) / 1000.0);
     return true;
 }
 

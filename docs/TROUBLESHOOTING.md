@@ -97,7 +97,7 @@ runs, and Linux may end the engine. Close other programs, or use a smaller quant
 **"...: not a model Lamina runs: its architecture is ...", or "...: a drafter, not a model: ..." (a LoRA adapter, a
 control vector, an Engram table ...).** `-m` names a GGUF that is no model of these families: an image projector
 (`mmproj-*.gguf`), a drafter (the draft layer, DSpark, another engine's MTP head or drafter), a file a model is run
-with (a LoRA adapter: `--lora`; a control vector: `--control-vector`; Qwen3.8-Flash-Next's PLE table: `--ple-gguf`),
+with (a LoRA adapter: `--lora`; a control vector: `--control-vector`; Qwen3.8-Flash-Next's PLE table or Hy4-flash's Engram table: `--ple-gguf`),
 another model. Name the model's file, a split one's first shard or any other; the message says whether Lamina reads
 the file beside a model, and how.
 
@@ -151,7 +151,7 @@ what it adds about the config, and start the server again ([SETUP.md](SETUP.md#a
 projector) or the draft layer of another format: download the layer again with the script.
 
 **"--drafter FILE is ... another model's: ...'s drafter is ...".** The file is a drafter, but another model's (Inkling
-2's DSpark, Hy4-flash's DFly2, Qwen3.8-Flash-Next's draft layer): the line names the model's own. Every model takes its
+2's DSpark, Hy4-flash's DFly2 or DFly2.1, Qwen3.8-Flash-Next's draft layer): the line names the model's own. Every model takes its
 drafter as `--drafter`, a config's `"drafter"`; `--mtp`, `--dspark` and `--dfly` are its earlier names.
 
 **"--drafter FILE is a drafter this engine does not run (...)".** The file is a drafter of a kind no model here
