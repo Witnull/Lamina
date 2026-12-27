@@ -21,14 +21,13 @@ namespace lamina {
 namespace {
 
 namespace proto = program::proto;
-using Clock = std::chrono::steady_clock;
 
 // a loan's answer: with batch slots it comes after the prompt a request is reading (as long as a read can take),
 // without them between two requests; an UNLEND's, after every loan asked for
 constexpr double kLendWaitBatchS = 1800.0, kLendWaitS = 120.0, kUnlendWaitS = 300.0;
 
-// the engine's words for a verifier that cannot go on (its ERR line): it may even print DONE, but must not take another
-// request
+/// the engine's words for a verifier that cannot go on (its ERR line): it may even print DONE, but must not take
+/// another request
 bool verify_lost(const std::string& line) {
     if (!proto::has_fields(line, proto::kErr)) return false;
     const std::string_view m = proto::fields_of(line, proto::kErr);
@@ -64,14 +63,28 @@ std::string bias_list(const json& lb) {
     return list;
 }
 
+/// a GEN line's ids
+std::string join_ids(const std::vector<int32_t>& ids) {
+    std::string out;
+    for (size_t k = 0; k < ids.size(); ++k) {
+        if (k) out += ',';
+        out += std::to_string(ids[k]);
+    }
+    return out;
+}
+
+/// a T line's token
+int32_t token_of(const std::string& line) { return (int32_t) std::atoi(proto::fields_of(line, proto::kToken).data()); }
+
 }   // namespace
 
 // ---------------------------------------------------------------------------------------------- LaminaEngine
 double LaminaEngine::ready_timeout_s = 900.0;
 
 LaminaEngine::LaminaEngine(std::vector<std::string> args, std::string log, bool lazy, EngineRunner runner)
-    : args_(std::move(args)), log_(std::move(log)),
+    : run_(std::make_shared<Run>()), args_(std::move(args)), log_(std::move(log)),
       runner_(runner ? std::move(runner) : EngineRunner(lamina::program::run)) {
+    run_->ended = true;
     const EngineArgs ea(args_);
     model_path = ea.value("--native").value_or(model_path);
     if (const auto n = ea.value("--max-context")) max_context_ = std::atoll(n->c_str());
@@ -100,33 +113,23 @@ LaminaEngine::~LaminaEngine() {
 }
 
 void LaminaEngine::start() {
-    std::lock_guard<std::mutex> lk(start_mu_);
+    const std::lock_guard<std::mutex> lk(start_mu_);
+    // nothing of its predecessor's: a loan, the context, what it held, its cache's state (this one prints its own)
     unloaded_ = false;
-    loan_unanswered_ = false;   // (a loan was its predecessor's)
-    max_context_ = 0;           // before this start is visible: never its predecessor's
+    loan_unanswered_ = false;
+    max_context_ = 0;
+    held.reset();
+    drained.clear();
     {
-        const std::lock_guard<std::mutex> g(cache_mu_);
-        cache_ = json::object();   // nor its cache's state: this one prints its own before READY
+        const std::lock_guard<std::mutex> g(notes_mu_);
+        cache_ = json::object();
     }
-    in_ = std::make_shared<LineChannel>();
-    out_ = std::make_shared<LineChannel>();
-    auto partial = std::make_shared<std::string>();
-    std::shared_ptr<LineChannel> in = in_, out = out_;
-    lamina::program::ServeIo io;
-    io.read_line = [in](std::string& line) { return in->pop(line, -1) == 1; };
-    io.write = [out, partial](std::string_view text) {
-        partial->append(text);
-        size_t at;
-        while ((at = partial->find('\n')) != std::string::npos) {
-            std::string line = partial->substr(0, at);
-            if (!line.empty() && line.back() == '\r') line.pop_back();
-            out->push(std::move(line));
-            partial->erase(0, at + 1);
-        }
-    };
-    io.in_process = true;
-    io.end_input = [in] { in->close(); };
-    lamina::program::set_serve_io(std::move(io));
+    const auto run = std::make_shared<Run>();
+    {
+        const std::lock_guard<std::mutex> g(run_mu_);
+        run_ = run;
+    }
+    const std::string see_log = log_.empty() ? "" : " (see " + log_ + ")";
     if (!log_.empty()) {
         // a crash report has the time: when an engine started
         std::ofstream f(log_, std::ios::app);
@@ -137,44 +140,90 @@ void LaminaEngine::start() {
         for (const auto& a : args_) cmd += " " + a;
         f << "[lamina] " << when << " engine started: lamina-engine --serve" << cmd << "\n";
     }
+    thread_ = engine_thread(run);
+    json info = json::object();   // this start's INFO facts
+    const int64_t context = read_start(*run, info, ready_timeout_s);
+    if (context <= 0) {
+        // (an engine thread cannot be ended from here: it keeps its GPU until it returns)
+        if (!run->out.closed())
+            throw EngineDied("the engine did not report READY within " + std::to_string((int) ready_timeout_s) + " s" +
+                             see_log);
+        thread_.join();
+        throw EngineDied("the engine exited before it was ready (exit code " + std::to_string(run->rc) + ")" + see_log +
+                         "\n" + death_note());
+    }
+    if (info.contains("engine"))
+        info["version"] = info["engine"].is_string() ? info["engine"] : json(py_dumps(info["engine"]));
+    const json& n_slots = jget(info, proto::kInfoSlots);
+    const int slots = n_slots.is_number_integer() ? n_slots.get<int>() : 0;
+    set_info(std::move(info));
+    const EngineArgs ea(args_);
+    for (const char* f : {"--batch", "--slots"})
+        if (const auto n = ea.value(f); n && std::atoi(n->c_str()) != slots)
+            log_line("parallel requests: " + *n + " asked, the engine runs " +
+                     (slots ? std::to_string(slots) : std::string("one at a time")) + " (its log says why)");
+    max_context_ = known_ctx_ = context;
+    {   // the slots and their count together, before a request or /metrics can see either
+        const std::lock_guard<std::mutex> g(slot_mu_);
+        for (int b = 0; b < slots; ++b) run->slots.emplace_back();
+        batch_ = slots;
+    }
+    if (slots) pump_ = std::thread([this, run] { pump(*run); });
+    run->ready = true;       // alive from here
+    slot_cv_.notify_all();   // the slot line's front claims one
+}
+
+std::thread LaminaEngine::engine_thread(const std::shared_ptr<Run>& run) {
+    lamina::program::ServeIo io;
+    io.read_line = [run](std::string& line) { return run->in.pop(line, -1) == 1; };
+    io.write = [run, partial = std::make_shared<std::string>()](std::string_view text) {
+        partial->append(text);
+        size_t at;
+        while ((at = partial->find('\n')) != std::string::npos) {
+            std::string line = partial->substr(0, at);
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            run->out.push(std::move(line));
+            partial->erase(0, at + 1);
+        }
+    };
+    io.in_process = true;
+    io.end_input = [run] {   // (the serve loop's end: it frees its memory next, which takes a while)
+        run->ended = true;
+        run->in.close();
+    };
+    lamina::program::set_serve_io(std::move(io));
     std::vector<std::string> argv{"lamina-engine", "--serve"};
     argv.insert(argv.end(), args_.begin(), args_.end());
-    rc_ = -1;
-    ended_ = true;   // not alive until READY
-    finished_ = false;
-    thread_ = std::thread([this, argv, out] {
+    return std::thread([this, run, own = std::move(argv)]() mutable {
         std::vector<char*> ptrs;
-        std::vector<std::string> own(argv);
         for (auto& a : own) ptrs.push_back(a.data());
         ptrs.push_back(nullptr);
         try {   // an error the engine throws ends it, not the server
-            rc_ = runner_((int) own.size(), ptrs.data());
+            run->rc = runner_((int) own.size(), ptrs.data());
         } catch (const std::exception& e) {
             std::fprintf(stderr, LAMINA_ENGINE_LOG "the engine failed: %s\n", e.what());
-            rc_ = 1;
+            run->rc = 1;
         } catch (...) {
             std::fprintf(stderr, LAMINA_ENGINE_LOG "the engine failed\n");
-            rc_ = 1;
+            run->rc = 1;
         }
-        if (lamina::core::cuda_faulted()) rc_ = lamina::core::kCudaFault;
-        ended_ = true;
-        out->close();
-        finished_ = true;
+        if (lamina::core::cuda_faulted()) run->rc = lamina::core::kCudaFault;
+        run->ended = true;
+        run->out.close();
+        run->finished = true;
     });
-    const auto t0 = Clock::now();
-    std::string line;
-    bool timed_out = false;
-    json info = json::object();      // this start's INFO facts
+}
+
+int64_t LaminaEngine::read_start(Run& run, json& info, double limit_s) {
     json adapters = json::array();   // its LoRA adapters (ADAPTER lines), INFO's "adapters"
-    while (true) {
-        double left = ready_timeout_s > 0 ? ready_timeout_s - since(t0) : -1;
-        if (ready_timeout_s > 0 && left <= 0) {
-            timed_out = true;
-            break;
-        }
-        const int got = out_->pop(line, left < 0 ? -1.0 : std::min(left, kPopSliceS));
+    const double end = mono() + limit_s;
+    std::string line;
+    for (;;) {
+        const double left = limit_s > 0 ? end - mono() : kPopSliceS;
+        if (left <= 0) return 0;
+        const int got = run.out.pop(line, std::min(left, kPopSliceS));
         if (got == 0) continue;
-        if (got < 0) break;
+        if (got < 0) return 0;
         if (proto::has_fields(line, proto::kInfo)) {
             for (size_t i = 1; const auto& kv : split_ws(line)) {
                 if (i++ == 1) continue;
@@ -191,122 +240,95 @@ void LaminaEngine::start() {
                                                               // tight)
             log_warn(std::string(proto::fields_of(line, proto::kWarn)));
         } else if (proto::is_line(line, proto::kReady)) {
-            const std::vector<std::string> f = split_ws(line);
-            max_context_ = f.size() > 1 ? std::atoll(f[1].c_str()) : 0;
-            can_stop = std::find(f.begin() + std::min<size_t>(2, f.size()), f.end(), "stop") != f.end();
-            for (size_t k = 2; k < f.size(); ++k) {   // eos=ID,ID,... turn=ID: the batch slots' (the qwen35 path's)
-                if (const auto ids = after_prefix(f[k], "eos="))
-                    for (const std::string& id : split(*ids, ","))
-                        if (digits(id)) end_ids_.insert((int32_t) std::atoll(id.c_str()));
-                if (const auto turn = after_prefix(f[k], "turn="); turn && digits(*turn))
-                    turn_id_ = std::atoi(std::string(*turn).c_str());
-            }
             break;
         }
     }
-    if (max_context_ <= 0) {
-        if (timed_out) {
-            // an engine thread cannot be ended from here: it keeps its GPU until it returns
-            throw EngineDied("the engine did not report READY within " + std::to_string((int) ready_timeout_s) + " s" +
-                             (log_.empty() ? "" : " (see " + log_ + ")"));
-        }
-        if (thread_.joinable()) thread_.join();
-        throw EngineDied("the engine exited before it was ready (exit code " + std::to_string(rc_.load()) + ")" +
-                         (log_.empty() ? "" : " (see " + log_ + ")") + "\n" + death_note());
-    }
-    known_ctx_ = max_context_;
     if (!adapters.empty()) info["adapters"] = std::move(adapters);
-    if (info.contains("engine"))
-        info["version"] = info["engine"].is_string() ? info["engine"] : json(py_dumps(info["engine"]));
-    const json& n_slots = jget(info, proto::kInfoSlots);
-    const int slots = n_slots.is_number_integer() ? n_slots.get<int>() : 0;
-    set_info(std::move(info));
-    const EngineArgs ea(args_);
-    for (const char* f : {"--batch", "--slots"})
-        if (const auto n = ea.value(f); n && std::atoi(n->c_str()) != slots)
-            log_line("parallel requests: " + *n + " asked, the engine runs " +
-                     (slots ? std::to_string(slots) : std::string("one at a time")) + " (its log says why)");
-    start_batch(slots);   // the slots and their count, before a request or /metrics can see either
-    ended_ = false;       // alive from here
-    if (batch_) start_pump();
+    const std::vector<std::string> f = split_ws(line);
+    for (size_t k = 2; k < f.size(); ++k) {   // stop; eos=ID,ID,... turn=ID
+        run.can_stop |= f[k] == "stop";
+        if (const auto ids = after_prefix(f[k], "eos="))
+            for (const std::string& id : split(*ids, ","))
+                if (digits(id)) run.end_ids.insert((int32_t) std::atoll(id.c_str()));
+        if (const auto turn = after_prefix(f[k], "turn="); turn && digits(*turn))
+            run.turn_id = std::atoi(std::string(*turn).c_str());
+    }
+    return f.size() > 1 ? std::atoll(f[1].c_str()) : 0;
 }
 
-bool LaminaEngine::alive() { return !ended_.load() && thread_.joinable() && !unloaded_; }
+bool LaminaEngine::alive() {
+    const std::shared_ptr<Run> r = run();
+    return r->ready && !r->ended;
+}
 
 void LaminaEngine::close() {
     // STOP first: a request still running ends at its next step instead of being waited for; then QUIT, and the
     // engine frees its memory itself (unpinning tens of GB takes a while). An engine thread cannot be ended from
     // outside: one that does not return is left running, and EngineStuck says the server must be restarted.
-    std::lock_guard<std::mutex> lk(start_mu_);
+    const std::lock_guard<std::mutex> lk(start_mu_);
     if (!thread_.joinable()) return;
-    if (in_ != nullptr) {
-        if (!ended_.load()) {
-            in_->push("STOP");
-            in_->push("QUIT");
-        }
-        in_->close();
+    const std::shared_ptr<Run> r = run();
+    r->ready = false;
+    if (!r->ended) {
+        push(*r, proto::kStop);
+        push(*r, proto::kQuit);
     }
-    for (const auto until = Clock::now() + std::chrono::seconds(kQuitWaitS); !finished_.load() && Clock::now() < until;)
+    r->in.close();
+    for (const double until = mono() + kQuitWaitS; !r->finished && mono() < until;)
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    if (!finished_.load())
+    if (!r->finished)
         throw EngineStuck("the engine did not stop within " + std::to_string(kQuitWaitS) +
                           " s of QUIT: it still holds "
                           "its GPU and RAM; restart the server");
-    if (thread_.joinable()) thread_.join();
-    ended_ = true;
+    thread_.join();
     if (pump_.joinable()) pump_.join();   // its output closed with the engine thread
-    for (const auto until = Clock::now() + std::chrono::duration<double>(kBackgroundWaitS);
-         bg_.load() > 0 && Clock::now() < until;)
+    for (const double until = mono() + kBackgroundWaitS; bg_ > 0 && mono() < until;)
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
 }
 
 void LaminaEngine::unload() {
-    close();
     unloaded_ = true;
+    close();
 }
 
 void LaminaEngine::load() {
     // a CUDA fault lost a GPU's context for this process: an engine started in it again would fail at its first call
     if (lamina::core::cuda_faulted()) throw EngineGivenUp(fault_note());
-    if (!alive()) {
-        close();
-        starting_ = true;
-        try {
-            start();
-        } catch (...) {
-            starting_ = false;
-            throw;
-        }
-        starting_ = false;
-    }
+    if (alive()) return;
+    struct Starting {   // from before the last one's end is waited for: the requests that wait for the engine stay
+        std::atomic<bool>& on;
+        explicit Starting(std::atomic<bool>& f) : on(f) { on = true; }
+        ~Starting() { on = false; }
+    } const starting(starting_);
+    close();
+    start();
 }
 
-std::string LaminaEngine::ask(const std::string& line, std::string_view answer, double timeout_s) {
+std::string LaminaEngine::ask(Run& run, std::string_view verb, const std::string& fields, std::string_view answer,
+                              double timeout_s) {
     // with batch slots the pump has the engine's lines, and a loan's answers come beside the requests' own
-    const std::shared_ptr<LineChannel> from = batch_ ? loan_lines_ : out_;
-    if (from == nullptr) return "";
-    from->clear();   // nothing of an earlier request is left to read
-    send(line);
-    const bool lend = proto::has_fields(line, proto::kLend);
-    const auto t0 = Clock::now();
-    for (;;) {
-        const double left = timeout_s - std::chrono::duration<double>(Clock::now() - t0).count();
-        if (left <= 0) return "";
+    LineChannel& from = run.slots.empty() ? run.out : run.loan;
+    from.clear();   // nothing of an earlier request is left to read
+    send(run, verb, fields);
+    for (const double end = mono() + timeout_s; mono() < end;) {
         std::string l;
-        const int got = from->pop(l, std::min(left, kPopSliceS));
-        if (got < 0 || (got == 0 && ended_.load())) return "";
+        const int got = from.pop(l, std::clamp(end - mono(), 0.0, kPopSliceS));
+        if (got < 0 || (got == 0 && run.ended)) return "";
         if (got == 0) continue;
         if (proto::is_line(l, answer)) return l;
         // an ERR answers too - but a LEND's refusal is not the answer to an UNLEND sent after it
-        if (proto::is_line(l, proto::kErr) && (lend || !starts_with(proto::fields_of(l, proto::kErr), proto::kNoLoan)))
+        if (proto::is_line(l, proto::kErr) &&
+            (verb == proto::kLend || !starts_with(proto::fields_of(l, proto::kErr), proto::kNoLoan)))
             return l;
     }
+    return "";
 }
 
 void* LaminaEngine::lend(int device, uint64_t bytes, std::string& why) {
     // the loan is memory of the engine's process.  Without batch slots it is handed over between two requests (the
     // caller holds the service's turn); with them the engine picks the moment: at once beside the requests that
     // decode, after the prompt one of them is reading, and a request sent meanwhile waits in the engine for UNLEND
+    const std::shared_ptr<Run> r = run();
     if (!alive()) {
         why = "the engine is not running";
         return nullptr;
@@ -315,16 +337,16 @@ void* LaminaEngine::lend(int device, uint64_t bytes, std::string& why) {
     try {
         // an earlier LEND that got no answer in time: its answer, and the UNLEND's sent after it, are read first, so
         // that this loan's answer is its own
-        if (loan_unanswered_ && !unlend_now()) {
+        if (loan_unanswered_ && !unlend_now(*r)) {
             why = "the engine has not answered an earlier loan";
             return nullptr;
         }
         // (with batch slots the answer comes after the prompt a request is reading: as long as a read can take)
-        l = ask("LEND " + std::to_string(device) + " " + std::to_string(bytes), proto::kLent,
-                batch_ ? kLendWaitBatchS : kLendWaitS);
+        l = ask(*r, proto::kLend, std::to_string(device) + " " + std::to_string(bytes), proto::kLent,
+                r->slots.empty() ? kLendWaitS : kLendWaitBatchS);
         if (l.empty()) {   // a loan made after all comes straight back
             loan_unanswered_ = true;
-            (void) unlend_now();
+            (void) unlend_now(*r);
         }
     } catch (const EngineDied& e) {
         why = e.what();
@@ -344,6 +366,7 @@ void* LaminaEngine::lend(int device, uint64_t bytes, std::string& why) {
         why = "the engine lent " + f[2] + " bytes";
         return nullptr;
     }
+    r->lent = true;
     // what it is: the engine's words after the counts, else its expert cache's slots
     why.clear();
     for (size_t i = 5; i < f.size(); ++i) why += (i > 5 ? " " : "") + f[i];
@@ -353,11 +376,11 @@ void* LaminaEngine::lend(int device, uint64_t bytes, std::string& why) {
     return (void*) (uintptr_t) at;
 }
 
-bool LaminaEngine::unlend_now() {
+bool LaminaEngine::unlend_now(Run& run) {
     // UNLEND's answer is the last line of every loan asked for so far: once it is read none is out or to come
-    if (in_ == nullptr || ended_.load()) return false;
-    if (ask("UNLEND", proto::kUnlent, kUnlendWaitS).empty()) {
-        loan_unanswered_ = !ended_.load();   // (an engine that ended has no loan)
+    if (run.ended) return false;
+    if (ask(run, proto::kUnlend, "", proto::kUnlent, kUnlendWaitS).empty()) {
+        loan_unanswered_ = !run.ended;   // (an engine that ended has no loan)
         return false;
     }
     loan_unanswered_ = false;
@@ -365,15 +388,22 @@ bool LaminaEngine::unlend_now() {
 }
 
 void LaminaEngine::unlend() {
+    const std::shared_ptr<Run> r = run();
     try {
-        (void) unlend_now();
+        (void) unlend_now(*r);
     } catch (const EngineDied&) {   // (its memory went with it)
     }
+    r->heard = mono();   // (a request that waited for it is read from here)
+    r->lent = false;
 }
 
-void LaminaEngine::send(const std::string& line) {
-    if (in_ == nullptr || ended_.load()) throw_stopped();
-    in_->push(line);
+void LaminaEngine::push(Run& run, std::string_view verb, const std::string& fields) {
+    run.in.push(std::string(verb) + (fields.empty() ? "" : " ") + fields);
+}
+
+void LaminaEngine::send(Run& run, std::string_view verb, const std::string& fields) {
+    if (run.ended) throw_stopped(run);
+    push(run, verb, fields);
 }
 
 std::string LaminaEngine::fault_note() {
@@ -381,16 +411,45 @@ std::string LaminaEngine::fault_note() {
            ") lost the GPU's context for this process: the engine was given up (restart the server)";
 }
 
-void LaminaEngine::throw_stopped() const {
+void LaminaEngine::throw_stopped(const Run& run) {
     if (lamina::core::cuda_faulted()) throw EngineGivenUp(fault_note());
-    throw EngineDied("the engine stopped unexpectedly (exit code " + std::to_string(rc_.load()) + ")");
+    const std::lock_guard<std::mutex> g(notes_mu_);
+    if (!run.end_note.empty()) throw EngineDied(run.end_note);
+    throw EngineDied("the engine stopped unexpectedly (exit code " + std::to_string(run.rc) + ")");
+}
+
+std::optional<std::string> LaminaEngine::lost_note(const std::string& line) {
+    if (proto::has_fields(line, proto::kFault)) return fault_note();
+    if (verify_lost(line))
+        return "Unrecoverable native verification failure: " + std::string(proto::fields_of(line, proto::kErr));
+    return std::nullopt;
+}
+
+void LaminaEngine::give_up(Run& run, const std::string& note) {
+    {
+        const std::lock_guard<std::mutex> g(notes_mu_);
+        run.end_note = note;
+    }
+    run.ended = true;
+}
+
+void LaminaEngine::check_lost(Run& run, const std::string& line) {
+    const std::optional<std::string> note = lost_note(line);
+    if (!note) return;
+    give_up(run, *note);
+    if (proto::has_fields(line, proto::kFault)) throw EngineGivenUp(*note);
+    throw EngineDied(*note);
 }
 
 std::string LaminaEngine::given_up() { return lamina::core::cuda_faulted() ? fault_note() : std::string(); }
 
 std::string LaminaEngine::death_note() {
     if (lamina::core::cuda_faulted()) return fault_note();
-    if (!silent_note_.empty()) return silent_note_;
+    const std::shared_ptr<Run> r = run();
+    {
+        const std::lock_guard<std::mutex> g(notes_mu_);
+        if (!r->end_note.empty()) return r->end_note;
+    }
     std::string wide;
     if (!log_.empty()) {
         std::ifstream f(log_, std::ios::binary);
@@ -407,25 +466,50 @@ std::string LaminaEngine::death_note() {
         const std::string_view s = strip(*it);
         if (starts_with(s, LAMINA_VISION_LOG)) continue;   // the image encoder's, in the server's process
         if (std::regex_search(s.begin(), s.end(), message) || proto::is_line(s, proto::kErr))
-            return "The engine ended (code " + std::to_string(rc_.load()) + "). Its last log line: " + std::string(s) +
+            return "The engine ended (code " + std::to_string(r->rc) + "). Its last log line: " + std::string(s) +
                    " - if that does not explain it, please report it at github.com/eddoursul/Lamina/issues with the log.";
     }
     return "The usual cause is running out of RAM: Linux then ends the biggest program (check: sudo dmesg | grep -i -E "
            "'killed process|out of memory'); Windows slows down instead. Close other programs or use a smaller model.";
 }
 
-EngineSilent LaminaEngine::silent(const std::string& what) {
-    // an engine thread cannot be ended from here: it is left running, the server reports it and takes no request
-    silent_note_ = what + "; the engine was given up (restart the server: an engine that lost step cannot be ended "
-                          "from inside the process)";
-    ended_ = true;
-    return EngineSilent(silent_note_);
+EngineSilent LaminaEngine::silent(Run& run, const std::string& what) {
+    // an engine thread cannot be ended from here: it is left running, and the next start waits for its end (close())
+    const std::string note = what + "; the engine was given up";
+    give_up(run, note);
+    return EngineSilent(note);
 }
 
-bool LaminaEngine::note_line(const std::string& line) {
+double LaminaEngine::patience(const Run& run) {
+    const double allow = run.allow;
+    return allow > 0 && !run.lent ? allow - (mono() - run.heard) : HUGE_VAL;
+}
+
+int LaminaEngine::next_line(Run& run, LineChannel& from, std::string& line, double wait) {
+    const double left = patience(run);
+    if (left <= 0)
+        throw silent(run, "the engine said nothing for " + std::to_string((int) (mono() - run.heard)) +
+                              " s during the request");
+    return from.pop(line, std::min(wait, left));
+}
+
+void LaminaEngine::begin_lines(Run& run, size_t n) {
+    update_progress([](Progress& p) { p = Progress{}; });
+    pending_scores_ = pending_tiers_ = nullptr;
+    // until the first line, the prompt's first chunk at the slowest prompt reading on top of engine_silence_s; a PP
+    // line sets it to its own chunk's time, the answer's first line to engine_silence_s
+    const double silence = silence_s;
+    run.allow = silence > 0 ? silence + (double) std::min<int64_t>((int64_t) n, kPpChunkMax) / kPpFloorTokS : 0;
+    run.heard = mono();
+}
+
+void LaminaEngine::note_line(const std::string& line) {
+    if (proto::has_fields(line, proto::kCache)) return cache_line(line);
     const std::vector<std::string> f = split_ws(line);
-    if (f.empty()) return false;
-    if (f[0] == proto::kLogprobs) {
+    if (f.empty()) return;
+    if (f[0] == proto::kResume && f.size() > 1 && digits(f[1])) {
+        update_progress([&](Progress& p) { p.reused = std::atoll(f[1].c_str()); });
+    } else if (f[0] == proto::kLogprobs) {
         json scores = json::object();
         for (size_t i = 1; i < f.size(); ++i) {
             const size_t c = f[i].find(':');
@@ -433,9 +517,7 @@ bool LaminaEngine::note_line(const std::string& line) {
             scores[f[i].substr(0, c)] = std::atof(f[i].c_str() + c + 1);
         }
         pending_scores_ = scores;
-        return true;
-    }
-    if (f[0] == proto::kTiers) {
+    } else if (f[0] == proto::kTiers) {
         json tiers = json::object();
         for (size_t i = 1; i < f.size(); ++i) {
             const size_t eq = f[i].find('=');
@@ -444,24 +526,25 @@ bool LaminaEngine::note_line(const std::string& line) {
             if (digits(v, true)) tiers[f[i].substr(0, eq)] = std::atoll(v.c_str());   // a malformed field is left out
         }
         pending_tiers_ = tiers;
-        return true;
     }
-    return false;
 }
 
-bool LaminaEngine::progress_line(const std::string& line, int64_t* read, double* mean) {
+void LaminaEngine::progress_line(Run& run, const std::string& line) {
     const std::vector<std::string> f = split_ws(line);
-    if (f.size() < 3 || !digits(f[1]) || !digits(f[2])) return false;
-    const std::pair<int64_t, int64_t> pp(std::atoll(f[1].c_str()), std::atoll(f[2].c_str()));
-    const double ms = f.size() >= 4 ? std::atof(f[3].c_str()) : 0.0, m = f.size() >= 5 ? std::atof(f[4].c_str()) : -1;
+    if (f.size() < 3 || !digits(f[1]) || !digits(f[2])) return;
+    const int64_t read = std::atoll(f[1].c_str()), of = std::atoll(f[2].c_str());
+    const double ms = f.size() >= 4 ? std::atof(f[3].c_str()) : 0.0,
+                 mean = f.size() >= 5 ? std::atof(f[4].c_str()) : -1;
+    int64_t chunk = 0;
     update_progress([&](Progress& p) {
-        p.read = pp;
+        const int64_t before = p.read ? p.read->first : p.reused;
+        p.read = {p.reused + read, p.reused + of};
         p.ms = ms;
-        p.tok_s_mean = m;
+        p.tok_s_mean = mean;
+        chunk = p.read->first - before;
     });
-    if (read) *read = pp.first;
-    if (mean) *mean = m;
-    return true;
+    if (const double silence = silence_s; silence > 0 && mean > 0 && chunk > 0)
+        run.allow = std::max(silence, kPpSlack * (double) chunk / mean);
 }
 
 void LaminaEngine::cache_line(const std::string& line) {
@@ -473,13 +556,13 @@ void LaminaEngine::cache_line(const std::string& line) {
         if (!digits(val, true)) continue;   // a malformed field is left out
         out[kv.substr(0, eq)] = std::atoll(val.c_str());
     }
-    const std::lock_guard<std::mutex> g(cache_mu_);
+    const std::lock_guard<std::mutex> g(notes_mu_);
     cache_ = std::move(out);
 }
 
 json LaminaEngine::cache_view() {
     if (!alive()) return nullptr;   // an engine that is not running holds no cache
-    const std::lock_guard<std::mutex> g(cache_mu_);
+    const std::lock_guard<std::mutex> g(notes_mu_);
     if (cache_.empty()) return nullptr;   // no CACHE line: the cache is off
     json v = cache_;
     // the conversations in the engine's sessions (`held`: an engine with batch slots says how many; else one session)
@@ -585,177 +668,101 @@ std::string LaminaEngine::sampling_keys(const json& s) {
 void LaminaEngine::generate(const std::vector<int32_t>& ids, int64_t max_new, const json& sampling, Cancel& cancel,
                             const std::string& embeddings, const std::function<bool(int32_t)>& on_token,
                             const std::function<bool()>& on_beat) {
-    if (!alive()) throw EngineDied();
-    held.reset();
-    drained.clear();
-    if (batch_) {
-        generate_batched(ids, max_new, sampling, cancel, embeddings, on_token, on_beat);
+    const std::shared_ptr<Run> run = this->run();
+    if (!run->ready || run->ended) throw EngineDied();
+    // an image request takes the same sampling keys as text
+    const bool geni = !embeddings.empty(), slots = !run->slots.empty();
+    const std::string head = std::to_string(max_new) + sampling_keys(sampling) + (geni ? " " + embeddings : "");
+    if (std::getenv("LAMINA_DEBUG") != nullptr)   // its sampling, without the ids
+        log_line("to the engine: " + std::string(geni ? proto::kGenI : proto::kGen) + " " + head);
+    const std::string fields = head + " " + join_ids(ids);
+    if (slots) {
+        generate_batched(ids, max_new, fields, geni, cancel, on_token, on_beat);
         return;
     }
+    held.reset();
+    drained.clear();
     std::vector<int32_t> sent;   // every token of this request, the drained ones too
-    update_progress([](Progress& p) { p = Progress{}; });
-    pending_scores_ = pending_tiers_ = nullptr;
-    // an image request takes the same sampling keys as text
-    std::string head = embeddings.empty()
-                           ? "GEN " + std::to_string(max_new) + sampling_keys(sampling)
-                           : "GENI " + std::to_string(max_new) + sampling_keys(sampling) + " " + embeddings;
-    if (std::getenv("LAMINA_DEBUG") != nullptr) log_line("to the engine: " + head);   // its sampling, without the ids
-    std::string line = head + " ";
-    for (size_t k = 0; k < ids.size(); ++k) {
-        if (k) line += ',';
-        line += std::to_string(ids[k]);
-    }
-    out_->clear();   // nothing of an earlier request is left to read
-    send(line);
-    bool done = false, stopped = false;
-    // how long the engine may stay silent: until the first line, the request's first prompt chunk at the slowest
-    // prompt reading on top of silence_s; a PP line sets it to its own chunk's time
-    const double silence = silence_s;
-    double allow =
-        silence > 0 ? silence + (double) std::min<int64_t>((int64_t) ids.size(), kPpChunkMax) / kPpFloorTokS : 0;
-    auto heard = Clock::now(), beat = heard;
-    int64_t read_to = 0;
-    auto stop_engine = [&] {
-        if (stopped || done) return;
-        stopped = true;
-        if (can_stop) {
-            try {
-                send("STOP");
-            } catch (const EngineDied&) {}
-        }
+    const auto keep_held = [&] {
+        if (geni) return;
+        held = Held{ids.size(), ids};
+        held->ids.insert(held->ids.end(), sent.begin(), sent.end());
     };
-    auto drain = [&] {
-        // the consumer stopped early: read the rest of this request to its DONE (never an untimed wait)
-        heard = Clock::now();
-        while (true) {
-            const double left = allow > 0 ? allow - since(heard) : -1;
-            if (allow > 0 && left <= 0)
-                throw silent("the engine did not finish the request after it was stopped (STOP) within " +
-                             std::to_string((int) allow) + " s");
+    // the consumer stopped early: STOP, and the rest of the request read to its DONE (never an untimed wait)
+    const auto end_early = [&] {
+        if (run->can_stop) push(*run, proto::kStop);
+        run->heard = mono();
+        for (;;) {
+            const double left = patience(*run);
+            if (left <= 0)
+                throw silent(*run, "the engine did not finish the request after it was stopped (STOP) within " +
+                                       std::to_string((int) run->allow) + " s");
             std::string l;
-            const int got = out_->pop(l, left < 0 ? -1.0 : left);
+            const int got = run->out.pop(l, std::min(left, kPopSliceS));
             if (got == 0) continue;
-            if (got < 0 || proto::is_line(l, proto::kErr)) break;
-            note_line(l);
-            if (proto::has_fields(l, proto::kCache)) cache_line(l);   // the card keeps the state a stopped request left
+            if (got < 0) return;
+            check_lost(*run, l);
+            if (proto::is_line(l, proto::kErr)) return;
             if (proto::has_fields(l, proto::kToken)) {
-                sent.push_back((int32_t) std::atoi(l.c_str() + 2));
+                sent.push_back(token_of(l));
                 drained.push_back(sent.back());
-            }
-            if (proto::is_line(l, proto::kDone)) {
+            } else if (proto::is_line(l, proto::kDone)) {
                 parse_done(l);
-                if (embeddings.empty() && last.finish != proto::kFinishNonfinite) {
-                    Held h{ids.size(), ids};
-                    h.ids.insert(h.ids.end(), sent.begin(), sent.end());
-                    held = std::move(h);
-                }
-                break;
+                if (last.finish != proto::kFinishNonfinite) keep_held();
+                return;
+            } else {
+                note_line(l);   // (the cache's card keeps the state a stopped request left)
             }
-            if (!can_stop) heard = Clock::now();   // an engine that runs on to max_new: each line must come in time
+            if (!run->can_stop) run->heard = mono();   // it runs on to max_new: each line must come in time
         }
-        done = true;
     };
     // a callback that throws leaves the engine on this request: it is stopped and read to its DONE first, or the next
     // request would read this one's tokens as its own
-    auto calling = [&](const auto& f) {
+    const auto calling = [&](const auto& f) {
         try {
             return f();
         } catch (...) {
-            stop_engine();
-            drain();   // a silent engine's error replaces the callback's
+            end_early();   // a silent engine's error replaces the callback's
             throw;
         }
     };
-    while (true) {
-        double wait = kBeatS;
-        if (allow > 0) {
-            wait = std::min(wait, allow - since(heard));
-            if (wait <= 0) {
-                done = true;   // no STOP and no drain: nothing is listening
-                throw silent("the engine said nothing for " + std::to_string((int) since(heard)) +
-                             " s during the request");
-            }
-        }
+    begin_lines(*run, ids.size());
+    run->out.clear();   // nothing of an earlier request is left to read
+    send(*run, geni ? proto::kGenI : proto::kGen, fields);
+    for (double beat = mono();;) {
         std::string l;
-        const int got = out_->pop(l, std::min(wait, kPollS));
+        const int got = next_line(*run, run->out, l, kPollS);
+        if (got < 0) throw_stopped(*run);
+        bool goes_on = !cancel.is_set();
         if (got == 0) {
-            if (cancel.is_set()) {
-                stop_engine();
-                drain();
+            if (goes_on && mono() - beat >= kBeatS) {
+                beat = mono();
+                goes_on = calling(on_beat);
+            }
+        } else {
+            check_lost(*run, l);
+            run->heard = beat = mono();   // any line is output: T, PP, INFO ...
+            if (proto::has_fields(l, proto::kToken)) {
+                run->allow = silence_s.load();
+                sent.push_back(token_of(l));
+                goes_on = goes_on && calling([&] { return on_token(sent.back()); });
+            } else if (proto::has_fields(l, proto::kPrompt)) {
+                progress_line(*run, l);
+                goes_on = goes_on && calling(on_beat);
+            } else if (proto::is_line(l, proto::kDone)) {
+                parse_done(l);
+                if (last.finish == proto::kFinishNonfinite) throw EngineNonFinite();
+                keep_held();
                 return;
+            } else if (proto::is_line(l, proto::kErr)) {
+                throw EngineError(std::string(strip(proto::fields_of(l, proto::kErr))));
+            } else {
+                note_line(l);
             }
-            if (since(beat) >= kBeatS) {
-                beat = Clock::now();
-                if (!calling(on_beat)) {
-                    stop_engine();
-                    drain();
-                    return;
-                }
-            }
-            continue;
         }
-        if (got < 0) {
-            done = true;
-            ended_ = true;
-            throw_stopped();
-        }
-        if (proto::has_fields(l, proto::kFault)) {   // a CUDA fault: the engine is gone for this process
-            silent_note_ = fault_note();
-            ended_ = true;
-            done = true;
-            throw EngineGivenUp(silent_note_);
-        }
-        if (verify_lost(l)) {
-            silent_note_ =
-                "Unrecoverable native verification failure: " + std::string(proto::fields_of(l, proto::kErr));
-            ended_ = true;
-            done = true;
-            throw EngineDied(silent_note_);
-        }
-        heard = beat = Clock::now();   // any line is output: T, PP, INFO ...
-        if (proto::has_fields(l, proto::kToken)) {
-            allow = silence;
-            sent.push_back((int32_t) std::atoi(l.c_str() + proto::kToken.size() + 1));
-            if (cancel.is_set() || !calling([&] { return on_token(sent.back()); })) {
-                stop_engine();
-                drain();
-                return;
-            }
-        } else if (proto::has_fields(l, proto::kPrompt)) {
-            int64_t read = 0;
-            double mean = -1;
-            if (progress_line(l, &read, &mean)) {
-                const double rate = mean > 0 ? mean : 0.0;
-                const int64_t chunk = read - read_to;
-                read_to = read;
-                if (silence > 0 && rate > 0 && chunk > 0) allow = std::max(silence, kPpSlack * (double) chunk / rate);
-            }
-            if (cancel.is_set() || !calling(on_beat)) {
-                stop_engine();
-                drain();
-                return;
-            }
-        } else if (proto::has_fields(l, proto::kResume)) {   // the reused tokens: PP counts from there
-            const std::vector<std::string> f = split_ws(l);
-            if (f.size() > 1 && digits(f[1]))
-                update_progress([&](Progress& p) { p.reused = std::atoll(f[1].c_str()); });
-        } else if (proto::has_fields(l, proto::kCache)) {   // the prompt cache's state: the Monitor's Conversation
-                                                            // cache card
-            cache_line(l);
-        } else if (note_line(l)) {
-        } else if (proto::is_line(l, proto::kDone)) {
-            parse_done(l);
-            done = true;
-            if (last.finish == proto::kFinishNonfinite) throw EngineNonFinite();
-            if (embeddings.empty()) {
-                Held h{ids.size(), ids};
-                h.ids.insert(h.ids.end(), sent.begin(), sent.end());
-                held = std::move(h);
-            }
+        if (!goes_on) {
+            end_early();
             return;
-        } else if (proto::is_line(l, proto::kErr)) {
-            done = true;
-            throw EngineError(std::string(strip(proto::fields_of(l, proto::kErr))));
         }
     }
 }

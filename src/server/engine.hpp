@@ -164,9 +164,10 @@ public:
     }
     virtual void unlend() {}
     virtual int64_t max_context() const { return max_context_; }
-    virtual int64_t known_ctx() const { return known_ctx_; }
+    virtual int64_t known_ctx() const { return known_ctx_; }   ///< the last one an engine reported
     virtual bool starting() const { return starting_.load(); }
-    /// the requests that run at once (the engine's batch slots; 0: one at a time, behind the service's turn)
+    /// the requests that run at once (the engine's batch slots, while it starts again its last run's; 0: one at a
+    /// time, behind the service's turn)
     virtual int batch() const { return batch_; }
     /// the engine's own words on why it ended
     virtual std::string death_note() { return ""; }
@@ -192,10 +193,10 @@ public:
     std::atomic<uint64_t> dones{0};
     std::optional<Held> held;       ///< after a text request that ended with DONE
     std::vector<int32_t> drained;   ///< the tokens the engine sent after a STOP (it holds them)
-    /// the running request's prompt progress, from its PP and RESUME lines: its thread writes it while HTTP threads
-    /// read it (/metrics, the keep-alives' prompt_progress), so a copy under a lock
+    /// the prompt being read, from its RESUME and PP lines: its request's thread writes it while HTTP threads read it
+    /// (/metrics, the keep-alives' prompt_progress), so a copy under a lock
     struct Progress {
-        std::optional<std::pair<int64_t, int64_t>> read;   ///< (read, total) prompt tokens
+        std::optional<std::pair<int64_t, int64_t>> read;   ///< (read, total) prompt tokens, the reused ones in both
         double ms = 0;                                     ///< the prompt's time so far
         double tok_s_mean = -1;                            ///< the engine's mean prompt rate (-1: none)
         int64_t reused = 0;                                ///< the prompt tokens it continues from
@@ -221,14 +222,12 @@ public:
     /// the Settings view's engine_silence_s, for the requests from now on
     virtual void set_silence_s(double s) { silence_s = s; }
     std::string model_path;
-    bool can_stop = true;
 
 protected:
-    int64_t max_context_ = 0, known_ctx_ = 0;
-    std::set<int32_t> end_ids_;   // READY's eos=: the tokens an answer ends with (the batch slots read them)
-    int32_t turn_id_ = -1;        // READY's turn=: a turn's first token, where the engine's turn checkpoint sits
+    // (a start writes them while HTTP threads read)
+    std::atomic<int64_t> max_context_{0}, known_ctx_{0};
     std::atomic<bool> starting_{false};
-    int batch_ = 0;
+    std::atomic<int> batch_{0};
 
 private:
     mutable std::mutex progress_mu_;
@@ -278,12 +277,57 @@ public:
     json cache_view() override;
 
 protected:
+    /// what has a batch slot: nothing, a request, the end of one that left it (its BDONE is read in the background), or
+    /// the engine, which refused it
+    enum class SlotUse { kFree, kRequest, kEnding, kParked };
+    /// the request in a slot, for slots_view()
+    struct SlotLive {
+        size_t prompt_tokens = 0, generated = 0;
+        double started = 0;
+        std::optional<double> first_token;   ///< none: its prompt is read
+    };
+    /// a batch slot; all but its lines under slot_mu_
+    struct Slot {
+        LineChannel lines;   ///< its BT and BDONE
+        SlotUse use = SlotUse::kFree;
+        std::vector<int32_t> held;   ///< the tokens its session holds
+        double used = 0;             ///< when its last request ended
+        std::optional<SlotLive> live;
+    };
+    /// One run of the engine, from its thread's start: its lines, how it ended, its batch slots. A request keeps the
+    /// run it was sent to, so one that outlives it (a client that holds its stream up) meets that run's end and never
+    /// the next one's lines.
+    struct Run {
+        LineChannel in, out;                 ///< to the engine, from it
+        std::atomic<bool> ready{false};      ///< READY came, and nothing has asked it to end since
+        std::atomic<bool> ended{false};      ///< it takes no more lines: its input has ended, or it was given up
+        std::atomic<bool> finished{false};   ///< its thread has returned
+        std::atomic<int> rc{-1};
+        // how long it may stay silent (engine_silence_s): since `heard`, the last line's time or what set it anew, for
+        // `allow` seconds (0: no limit), not while it waits for a loan to come back
+        std::atomic<double> heard{0}, allow{0};
+        std::atomic<bool> lent{false};
+        std::string end_note;   ///< why it was given up ("": it was not); under notes_mu_
+        // READY's words, set before `ready`
+        bool can_stop = false;
+        std::set<int32_t> end_ids;   ///< eos=: the tokens an answer ends with (the batch slots read them)
+        int32_t turn_id = -1;        ///< turn=: a turn's first token, where the engine's turn checkpoint sits
+        // the batch slots, set before `ready` (none: one request at a time), and the lines the pump sorts out: a
+        // slot's to it, the answers to LEND and UNLEND (LENT, UNLENT, ERR no loan) to `loan`, the rest to `ctl`
+        std::deque<Slot> slots;
+        LineChannel ctl, loan;
+    };
+    std::shared_ptr<Run> run() const {   ///< the current one, or the last (none yet: one that has ended)
+        const std::lock_guard<std::mutex> lk(run_mu_);
+        return run_;
+    }
+
     // ---- --batch: a request's waits for the control lines and a slot, in their lines' order (engine_batch.cpp; the
     // tests drive them without an engine's requests)
-    /// a batch slot claimed: its number, and the engine run it is of (a restart's slots are new ones)
+    /// a batch slot claimed: its number, and the engine run it is of
     struct SlotClaim {
         int slot;
-        int run;
+        std::shared_ptr<Run> run;
     };
     /// the control lines (one prompt read or admission at a time) into `ctl`, with heartbeats; false: the client left
     /// (or `beat` said so). `re_admission`: a request that had them before (admit_tier ranks it behind the first asks).
@@ -295,94 +339,99 @@ protected:
     /// none: the client left; QueueWaitExpired at the request's queue deadline
     std::optional<SlotClaim> wait_for_slot(Cancel& cancel, Hold& ctl, const std::vector<int32_t>& prompt, bool re_entry,
                                            const std::function<bool()>& beat);
-    void free_slot(int b);
+    /// slot `b` given back (or on to `use`), its request over; `holds`: what it holds now (none: what it held)
+    void free_slot(Run& run, int b, std::optional<std::vector<int32_t>> holds = std::nullopt,
+                   SlotUse use = SlotUse::kFree);
     DoneFigures& figures();   ///< where parse_done writes: `last`, or this thread's with batch slots
     void apply_bdone(const std::vector<std::string>& f);
     double queue_beat_s_ = kBeatS;   ///< a waiting request's heartbeat
 
 private:
     void start();
-    void send(const std::string& line);
-    /// a loan's `line` (LEND, UNLEND) to the engine and its answer, the first line that starts with `answer` or is
-    /// its ERR ("": none within `timeout_s`, or the engine ended); with batch slots from the pump's loan_lines_
-    std::string ask(const std::string& line, std::string_view answer, double timeout_s);
+    /// the engine's thread over `run`'s lines
+    std::thread engine_thread(const std::shared_ptr<Run>& run);
+    /// the start's lines up to READY into `run` and `info`: the context, or 0 where the engine ended or `limit_s`
+    /// (0: none) passed first
+    int64_t read_start(Run& run, json& info, double limit_s);
+    static void push(Run& run, std::string_view verb, const std::string& fields = {});   ///< a line to the engine
+    void send(Run& run, std::string_view verb, const std::string& fields = {});          ///< one that must reach it
+    /// a loan's `verb` (LEND, UNLEND) to the engine and its answer, the first line that starts with `answer` or is
+    /// its ERR ("": none within `timeout_s`, or the engine ended)
+    std::string ask(Run& run, std::string_view verb, const std::string& fields, std::string_view answer,
+                    double timeout_s);
     /// UNLEND and its answer: false when none came (the next lend() asks again before it borrows)
-    bool unlend_now();
+    bool unlend_now(Run& run);
     /// the words for a CUDA fault the engine reported (FAULT): the engine given up, the server to be restarted
     static std::string fault_note();
+    /// a line after which the engine takes no request: the words for it (none: another line)
+    static std::optional<std::string> lost_note(const std::string& line);
+    /// `run` takes no more requests, for `note`
+    void give_up(Run& run, const std::string& note);
     /// an engine that ended under a request: EngineGivenUp with the fault's words, else EngineDied with its exit code
-    [[noreturn]] void throw_stopped() const;
-    bool note_line(const std::string& line);
-    /// a PP line (the prompt read so far: its tokens read and of all, the read's milliseconds, its mean rate) into the
-    /// progress, with the tokens read and the mean rate (-1: not given); false for a malformed one
-    bool progress_line(const std::string& line, int64_t* read = nullptr, double* mean = nullptr);
+    [[noreturn]] void throw_stopped(const Run& run);
+    /// throws where `line` says the engine is lost: EngineGivenUp for a CUDA fault, else EngineDied
+    void check_lost(Run& run, const std::string& line);
+    /// `from`'s next line within `wait` seconds, as LineChannel::pop; EngineSilent once the engine has said nothing
+    /// for longer than it may
+    int next_line(Run& run, LineChannel& from, std::string& line, double wait);
+    /// the seconds the engine may still stay silent
+    static double patience(const Run& run);
+    /// a request's lines begin: `n` prompt tokens, nothing of them read yet
+    void begin_lines(Run& run, size_t n);
+    /// a line beside the answer's: the prompt's RESUME, the prompt cache's CACHE, the notes LP and TIERS (others: left)
+    void note_line(const std::string& line);
+    /// a PP line (the prompt tokens read after the reused ones and all of those, the read's milliseconds, its mean
+    /// rate) into the progress and the engine's time for its next chunk
+    void progress_line(Run& run, const std::string& line);
     /// a CACHE line: the prompt cache's state at READY and after each request (the Conversation cache card)
     void cache_line(const std::string& line);
     void parse_done(const std::string& line);
-    EngineSilent silent(const std::string& what);
+    EngineSilent silent(Run& run, const std::string& what);   ///< `run` given up, for `what`
     void count_done();
 
     // ---- --batch (engine_batch.cpp): several requests at once in the engine's batch slots
     class BatchRequest;   ///< one request through the slots: its state and steps
-    void generate_batched(const std::vector<int32_t>& ids, int64_t max_new, const json& sampling, Cancel& cancel,
-                          const std::string& embeddings, const std::function<bool(int32_t)>& on_token,
+    /// `fields`: the request's line after its verb and slot; `pictures`: a BGENI
+    void generate_batched(const std::vector<int32_t>& ids, int64_t max_new, const std::string& fields, bool pictures,
+                          Cancel& cancel, const std::function<bool(int32_t)>& on_token,
                           const std::function<bool()>& on_beat);
-    /// after READY: the batch slots' state and their count (0: none), together; then, the engine alive, the line pump
-    void start_batch(int n);
-    void start_pump();
-    void pump();
+    void pump(Run& run);   ///< the engine's lines sorted out, until they end
     /// LAMINA_ADMIT_SHORT_FIRST's order of the two lines (none: the arrival order alone)
     static FifoGate::Tier admit_tier();
-    bool control(Cancel& cancel, const std::function<void(int32_t)>& on_token, const std::function<void()>& on_quiet,
+    static std::optional<int> pick_slot(const Run& run, const std::vector<int32_t>& prompt);
+    void say_stalled(const Run& run) const;
+    /// the control lines of the request on them (its prompt read, its admission) up to its BADM: whether its slot goes
+    /// on
+    bool control(Run& run, Cancel& cancel, const std::function<void(int32_t)>& on_token,
                  const std::function<void()>& beat);
-    static constexpr double kDrainWaitS = 300.0;     ///< drain_admission's wait for its line
-    static constexpr double kBdoneAfterEosS = 2.0;   ///< a slot's BDONE right behind its stop token
-    bool drain_admission(int born, double timeout_s = kDrainWaitS);
-    std::string bdone_after_eos(int slot, double wait_s = kBdoneAfterEosS);
-    void release_slot_when_done(int slot, std::optional<std::vector<int32_t>> stream);
-    void park_slot(int slot);
-    std::vector<int> reap_orphan_slots();
-    std::optional<int> pick_slot(const std::vector<int32_t>& prompt);
-    std::string done_finish() const;
+    /// one of them: at the BADM whether the slot goes on, else none
+    std::optional<bool> control_line(Run& run, const std::string& line, const std::function<void(int32_t)>& on_token);
+    /// the admission of a consumer that left stopped, its lines read to the BADM: whether its slot goes on
+    bool stop_admission(Run& run);
+    /// a slot whose consumer left: stopped, and given back at its BDONE, read in the background
+    void end_slot(const std::shared_ptr<Run>& run, int slot, std::optional<std::vector<int32_t>> stream);
+    void park_slot(const std::shared_ptr<Run>& run, int slot);
 
-    int gen_ = 0;
-    std::vector<int> slot_order_;
-    std::vector<std::shared_ptr<LineChannel>> slot_q_;
-    std::shared_ptr<std::vector<bool>> slot_busy_;
-    std::set<int> slot_claims_;
-    std::shared_ptr<std::set<int>> slot_releasing_;
-    std::map<int, double> orphan_seen_;
-    std::shared_ptr<std::vector<std::vector<int32_t>>> slot_held_;
-    std::vector<double> slot_used_;
-    std::vector<json> slot_live_;   ///< /metrics: the request in each slot (null: none)
-    // the lock of the slots' state above and of the admission's two lines, which are the server's, kept across
-    // restarts (waiters keep their places)
+    mutable std::mutex run_mu_;   ///< run_ alone
+    std::shared_ptr<Run> run_;
+    // the lock of the slots' state and of the admission's two lines, which are the server's, kept across restarts
+    // (waiters keep their places)
     std::mutex slot_mu_;
     std::condition_variable slot_cv_;
     FifoGate ctl_{slot_mu_, slot_cv_, admit_tier()};     ///< the control lines: one prompt read or admission at a time
     FifoGate slots_{slot_mu_, slot_cv_, admit_tier()};   ///< the requests waiting for a free slot
-    std::shared_ptr<LineChannel> ctl_lines_;
-    std::shared_ptr<LineChannel> loan_lines_;    ///< the engine's answers to LEND / UNLEND (LENT, UNLENT, ERR no loan)
-    std::atomic<bool> loan_unanswered_{false};   ///< a LEND or UNLEND got no answer in time: it may still come
-    std::thread pump_;
+    std::atomic<bool> loan_unanswered_{false};           ///< a LEND or UNLEND got no answer in time: it may still come
     std::atomic<int> bg_{0};   ///< the slots' background waits still running (close() waits for them)
-    bool ctl_erred_ = false;
-    std::string last_done_;
 
     std::vector<std::string> args_;
     std::string log_;
     EngineRunner runner_;
-    std::thread thread_;
-    std::shared_ptr<LineChannel> in_, out_;   // to the engine, from it
-    std::atomic<bool> ended_{true};
-    std::atomic<bool> finished_{true};   ///< the engine thread has returned
-    std::atomic<int> rc_{-1};
-    bool unloaded_ = true;
+    std::mutex start_mu_;         ///< a start or a close, one at a time: the threads
+    std::thread thread_, pump_;   ///< the engine's, and its lines' (batch slots)
+    std::atomic<bool> unloaded_{true};
     json pending_scores_ = nullptr, pending_tiers_ = nullptr;   ///< the request's LP / TIERS notes until its DONE
-    std::string silent_note_;
-    std::mutex cache_mu_;
+    std::mutex notes_mu_;                                       ///< cache_, a run's end_note
     json cache_ = json::object();   ///< the last CACHE line (the Monitor's Conversation cache card)
-    std::mutex start_mu_;
 };
 
 /// replays scripted completions as token ids, one per step, then the end-of-turn token (the tests' engine); with

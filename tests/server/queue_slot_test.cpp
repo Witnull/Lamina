@@ -46,7 +46,7 @@ public:
     bool lines(Cancel& cancel, Hold& ctl) {
         return take_control(cancel, 10, ctl, false, [] { return true; });
     }
-    void give_back(int b) { free_slot(b); }
+    void give_back(int b) { free_slot(*run(), b); }
 
     /// one waiter's stay in the slot line: the slot it claimed, when, and the CPU its thread spent
     bool get_slot(int& slot, double& cpu, double& at, size_t plen = 10, bool re_entry = false) {

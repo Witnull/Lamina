@@ -40,6 +40,7 @@ inline constexpr std::string_view kLent = "LENT";         // LENT <address> <byt
 inline constexpr std::string_view kUnlent = "UNLENT";     // the loan is back
 inline constexpr std::string_view kErr = "ERR";           // ERR <text>: refused, or failed
 inline constexpr std::string_view kNoLoan = "no loan: ";   // an ERR's text when a LEND is refused
+inline constexpr std::string_view kNoSlot = "BGEN: ";      // ... when a BGEN's slot is not free
 // an ERR's text for a line that is no request the engine knows
 inline constexpr std::string_view kExpectedGen =
     "expected: GEN <max_new> [key=value ...] <id,id,...> or GENI <max_new> [key=value ...] <file> <id,id,...>";

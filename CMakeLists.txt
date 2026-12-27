@@ -1510,6 +1510,10 @@ if(TARGET cpp-httplib AND TARGET ggml-base)
     add_executable(engine_peer_test tests/server/engine_peer_test.cpp)
     target_link_libraries(engine_peer_test PRIVATE lamina_server_core)
     add_test(NAME engine_peer_test COMMAND engine_peer_test)
+    # an engine that ends, falls silent or is unloaded under its requests, and the requests after it (CPU only)
+    add_executable(engine_end_test tests/server/engine_end_test.cpp)
+    target_link_libraries(engine_end_test PRIVATE lamina_server_core)
+    add_test(NAME engine_end_test COMMAND engine_end_test)
     # GET /metrics' Prometheus text from the server's record: the batch slots by state (CPU only)
     add_executable(prometheus_test tests/server/prometheus_test.cpp)
     target_link_libraries(prometheus_test PRIVATE lamina_server_core)
@@ -1556,7 +1560,7 @@ if(LAMINA_BUILD_TESTS)
              platform_cgroup_test platform_spill_test platform_workers_test safetensors_test pretokenize_parity tokenizer_test
              sha256_base64_test
              ple_reader_selftest model_config_test params_test fifo_gate_test queue_restart_test queue_slot_test bench_test remote_model_test media_path_test media_cache_test mcp_result_test ffmpeg_version_test ffmpeg_files_test pictures_test media_formats_test projector_test http_fresh_test
-             engine_peer_test prometheus_test
+             engine_peer_test engine_end_test prometheus_test
              cpu_floor_test q8_0_rows_test f16_bits_test peer_pick_test prefill_budget_test rope_scaling_test
              launch_spans_test ngram_rows_test vram_budget_test)
     if(TEST ${_t})

@@ -485,7 +485,8 @@ std::optional<GenHead> gen_head(const std::string& line) {
 }
 
 void print_no_slot(int slots) {
-    serve_print("ERR BGEN: no such free slot (--batch %d) or a bad max_new\n", slots < 2 ? 0 : slots);
+    serve_print("%.*s %.*sno such free slot (--batch %d) or a bad max_new\n", (int) proto::kErr.size(),
+                proto::kErr.data(), (int) proto::kNoSlot.size(), proto::kNoSlot.data(), slots < 2 ? 0 : slots);
 }
 
 int serve_lines(ServeInput& in, const ServeLines& h) {

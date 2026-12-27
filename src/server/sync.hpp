@@ -103,7 +103,7 @@ public:
     }
     bool closed() {
         std::lock_guard<std::mutex> lk(mu_);
-        return closed_ && q_.empty();
+        return closed_;
     }
     void clear() {
         std::lock_guard<std::mutex> lk(mu_);
