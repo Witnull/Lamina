@@ -183,7 +183,7 @@ std::string read_records(const std::string& path, int64_t n_embd, std::vector<fl
         int32_t hdr[5];
         const size_t got = std::fread(hdr, sizeof(int32_t), 5, f);
         if (got == 0) break;
-        if (got != 5 || hdr[0] != 0x31455653 || hdr[1] < 1 || hdr[2] < 1 || hdr[3] < 1 ||
+        if (got != 5 || hdr[0] != proto::kRowsRecord || hdr[1] < 1 || hdr[2] < 1 || hdr[3] < 1 ||
             (int64_t) hdr[2] * hdr[3] != hdr[1] || hdr[4] != (int32_t) n_embd) {
             ve = "bad embeddings file (expected the image encoder's records of width " +
                  std::to_string((long long) n_embd) + ")";
@@ -209,8 +209,9 @@ std::string read_vision_records(const std::string& path, int64_t n_embd, std::ve
     {
         std::FILE* f = std::fopen(path.c_str(), "rb");
         if (!f) return "cannot open " + path;
-        char head[5] = {};
-        if (std::fread(head, 1, sizeof head, f) == sizeof head && std::memcmp(head, "SVL1\n", sizeof head) == 0) {
+        char head[proto::kRowsList.size()] = {};
+        if (std::fread(head, 1, sizeof head, f) == sizeof head &&
+            std::string_view(head, sizeof head) == proto::kRowsList) {
             std::string text;   // a list: its files' records in its order (a file in it is records, no list)
             char buf[4096];
             for (size_t got; (got = std::fread(buf, 1, sizeof buf, f)) > 0;) text.append(buf, got);

@@ -37,6 +37,7 @@
 #include "lamina/vision/image.hpp"
 
 #include <cstdint>
+#include <cstdio>
 #include <memory>
 #include <string>
 #include <vector>
@@ -92,8 +93,9 @@ public:
     virtual bool encode_frames(const Rgb& first, const Rgb* second, Rows& out, std::string& err) = 0;
 };
 
-/// The rows as the record the engine reads a picture from (program/serve_io.hpp): int32 {0x31455653 'SVE1', n, nx,
-/// ny, n_embd}, then the n x n_embd floats.  False when the file cannot be written whole.
+/// The rows as the record the engine reads a picture from (program/serve_protocol.hpp, kRowsRecord), at `f`'s end or
+/// as the whole file `path`.  False when it cannot be written whole.
+bool write_rows(std::FILE* f, const Rows& rows);
 bool write_rows(const std::string& path, const Rows& rows);
 
 /// What a GPU's encoder for `params` takes of its device: the weights in the file's types and the buffers for the

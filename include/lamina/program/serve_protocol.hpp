@@ -6,6 +6,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <string_view>
 
 namespace lamina::program::proto {
@@ -20,6 +21,11 @@ inline constexpr std::string_view kBStop = "BSTOP";     // BSTOP <slot>
 inline constexpr std::string_view kLend = "LEND";       // LEND <device> <bytes>: VRAM for the image encoder
 inline constexpr std::string_view kUnlend = "UNLEND";   // the loan given back
 inline constexpr std::string_view kQuit = "QUIT";       // the engine ends
+
+// ---- GENI's rows file: the image encoder's records, or a list of files of them (read_vision_records)
+/// a record's first word ('SVE1'), of five int32: it, n, nx, ny, n_embd; then n x n_embd floats
+inline constexpr int32_t kRowsRecord = 0x31455653;
+inline constexpr std::string_view kRowsList = "SVL1\n";   // a list's first line; then a path a line
 
 // ---- the replies, from the engine
 inline constexpr std::string_view kReady = "READY";       // READY <context> stop [eos=<id>,... turn=<id>]: loaded

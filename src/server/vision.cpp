@@ -13,6 +13,7 @@
 #include "lamina/platform/memory.hpp"   // total_ram, parse_size, size_text: the media settings, encoder or not
 #include "lamina/platform/whole_file.hpp"
 #include "lamina/program/gpu_cards.hpp"
+#include "lamina/program/serve_protocol.hpp"
 #include "lamina/vision/image.hpp"
 #if LAMINA_VISION
 #include "lamina/core/gpu_select.hpp"
@@ -105,7 +106,7 @@ std::string media_list_path(const std::string& vision_dir) {
 }
 
 void write_media_list(const std::string& path, const std::vector<std::string>& parts) {
-    std::string text = "SVL1\n";
+    std::string text(program::proto::kRowsList);
     for (const std::string& p : parts) text += p + "\n";
     std::ofstream f(u8_path(path), std::ios::binary | std::ios::trunc);
     if (f) f.write(text.data(), (std::streamsize) text.size());
@@ -1183,10 +1184,7 @@ EncodedMedium Vision::encode_video(VideoJob& job, const std::vector<std::string>
         vision::Rows rows;
         if (!encoder->encode_frames(a, job.per_group == 2 ? &b : nullptr, rows, err))
             throw std::invalid_argument("the video could not be read: " + err);
-        const int32_t header[5] = {0x31455653, rows.n, rows.nx, rows.ny, rows.n_embd};
-        const size_t floats = (size_t) rows.n * (size_t) rows.n_embd;
-        if (std::fwrite(header, sizeof header, 1, f) != 1 ||
-            std::fwrite(rows.data.data(), sizeof(float), floats, f) != floats)
+        if (!vision::write_rows(f, rows))
             throw std::invalid_argument("the video's embeddings could not be written to " + u8_str(out));
         enc.rows.push_back(rows.n);
         enc.keys.push_back(sha256_hex(job.key + "/" + std::to_string(g)).substr(0, 16));
