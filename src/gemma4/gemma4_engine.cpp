@@ -42,20 +42,6 @@ bool mmq_takes(const Model& m) {
     return true;
 }
 
-/// A matrix of the model's or the drafter's is F16 or BF16
-bool has_float_matrix(const Model& m) {
-    auto any = [](const Layer& L) {
-        for (const Mat* w : L.mats())
-            if (w->d != nullptr && float_matrix(*w)) return true;
-        return false;
-    };
-    if (float_matrix(m.embd) || float_matrix(m.ple_model) || float_matrix(m.drafter.pre) ||
-        float_matrix(m.drafter.post) || float_matrix(m.drafter.head))
-        return true;
-    return std::any_of(m.layers.begin(), m.layers.end(), any) ||
-           std::any_of(m.drafter.layers.begin(), m.drafter.layers.end(), any);
-}
-
 constexpr uint64_t kCardSlack = 256ull << 20;   // a card's VRAM past what card_bytes counts (MMQ's pool, the scratch
                                                 // of a fixed size, the allocations' rounding)
 
@@ -127,12 +113,12 @@ template <class Take> Engine::RowSizes Engine::row_buffers(int T, Take& take) {
     take(sv, t * w.kv_swa);
     // the tensor cores' split sums: the F16 and BF16 matrices' products, the router's
     size_t& gs = rs.gemm_scratch;
-    gs = float_mats ? K::gemm_scratch_bytes((int64_t) T, (int64_t) std::max({w.q, w.ff, N})) : 0;
+    gs = m->float_mats ? K::gemm_scratch_bytes((int64_t) T, (int64_t) std::max({w.q, w.ff, N})) : 0;
     if (use_mmq && g.moe()) gs = std::max(gs, K::gemm_scratch_bytes((int64_t) T, (int) g.n_expert));
-    if (bf16_experts)   // (an expert's rows: T at most)
+    if (m->bf16_experts)   // (an expert's rows: T at most)
         gs = std::max(gs, K::gemm_scratch_bytes((int64_t) T, std::max<int64_t>(2 * g.n_ff_exp, g.n_embd)));
     if (gs > 0) take(pr.gscr.p, gs);
-    if (float_mats) take(pr.x16, t * w.in);
+    if (m->float_mats) take(pr.x16, t * w.in);
     if (!use_mmq) return rs;
     take(pr.mq_x, std::max(MMQ::q8_bytes(T, (int64_t) w.in), g.moe() ? MMQ::q8_bytes((int64_t) ne, (int64_t) N) : 0));
     if (!g.moe()) return rs;
@@ -140,19 +126,17 @@ template <class Take> Engine::RowSizes Engine::row_buffers(int T, Take& take) {
     rs.ident_rows = MMQ::ids_table_rows((int64_t) ne);
     take(ident, (size_t) rs.ident_rows);
     take(rinv, ne);
-    if (bf16_experts) take(ex16, ne * std::max(N, FE));
+    if (m->bf16_experts) take(ex16, ne * std::max(N, FE));
     take(mq_gu, ne * 2 * FE);
     take(mq_h, ne * FE);
     take(mq_hq, MMQ::q8_bytes((int64_t) ne, (int64_t) FE));
     return rs;
 }
 
-uint64_t Engine::card_bytes(const Model& m, int rows, int64_t ctx, bool float_mats, bool bf16_experts) {
+uint64_t Engine::card_bytes(const Model& m, int rows, int64_t ctx) {
     Engine probe;
     probe.m = &m;
     probe.use_mmq = rows > kMaxT && MMQ::built();
-    probe.float_mats = float_mats;
-    probe.bf16_experts = bf16_experts;
     CountBytes c;
     probe.row_buffers(rows, c);
     return c.bytes + partial_bytes(m, ctx, swa_chunks(ring_cells(m.g))) + kCardSlack;
@@ -181,7 +165,7 @@ void card_buffers(Engine& e, const Widths& w) {
             CK(lamina::core::dmalloc(&e.pr.xil2, K::native_q8_1_il_bytes((int) w.in, kMaxT)));
             e.n_groups = dzero<int32_t>(1);
             CK(lamina::core::dmalloc(
-                &e.escr, K::native_expert_scratch_bytes((int64_t) (kMaxT * Kp), g.n_ff_exp, e.bf16_experts)));
+                &e.escr, K::native_expert_scratch_bytes((int64_t) (kMaxT * Kp), g.n_ff_exp, e.m->bf16_experts)));
         }
         if (e.use_mmq) e.pr.mctx = std::make_unique<MMQ::Context>();
         if (e.use_mmq && g.moe()) {
@@ -205,7 +189,7 @@ void ram_experts(Engine& e) {
     std::vector<cudaStream_t> streams;
     e.each_card([&](int) { streams.push_back(e.st); });
     lamina::core::RamOptions o = e.ram_opt;
-    o.stream = o.stream && !e.bf16_experts;   // (as the plan)
+    o.stream = o.stream && !e.m->bf16_experts;   // (as the plan)
     e.ram.start(o, m.stage_dev, streams, (int) m.g.n_embd, (int) m.g.top_k, kMaxT);
 }
 
@@ -313,9 +297,6 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, int prefill_max, c
     chunks_swa = swa_chunks(ring);
     use_mmq = tmax > kMaxT;
     each_card([&](int) { use_mmq = use_mmq && mmq_takes(*m); });   // (MMQ's tiles are each card's)
-    float_mats = has_float_matrix(*m);
-    bf16_experts = std::any_of(m->layers.begin(), m->layers.end(),
-                               [](const Layer& L) { return L.router && L.gl.gu_type == lamina::GgmlType::BF16; });
     const Widths w = widths(*m);
     card_buffers(*this, w);
     ram_experts(*this);
@@ -359,10 +340,10 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, int prefill_max, c
         }
     }
     if (tmax > kMaxT)
-        std::fprintf(stderr, "lamina: prompt chunks of %d rows, their products on %s%s\n", tmax,
-                     use_mmq ? "MMQ (int8)" : "the MMVQ (a format or width MMQ does not take)",
-                     float_mats || bf16_experts ? ", the F16 and BF16 weights' on the tensor cores in FP16 and BF16"
-                                                : "");
+        std::fprintf(
+            stderr, "lamina: prompt chunks of %d rows, their products on %s%s\n", tmax,
+            use_mmq ? "MMQ (int8)" : "the MMVQ (a format or width MMQ does not take)",
+            m->float_mats || m->bf16_experts ? ", the F16 and BF16 weights' on the tensor cores in FP16 and BF16" : "");
     // the context: --max-context's, else what each card's free VRAM above its reserve holds, up to the trained context
     ctx = checked_context(*this, max_ctx, cb, reserve);
     chunks_full = (int) (ctx / kChunkCells);

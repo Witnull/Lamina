@@ -176,11 +176,9 @@ struct Engine : Card,
     int64_t ring = 0;   // a window layer's ring (ring_cells)
     int tmax = kMaxT;   // rows a forward takes: a prompt chunk's (--prefill), at least a window's
     bool use_graphs = true;
-    bool use_mmq = false;        // a prompt chunk's products on MMQ (every matrix's format and width takes it, on every
-                                 // card), else the MMVQ's pieces
-    bool float_mats = false;     // a matrix is F16 or BF16 (float_matrix): a prompt chunk's input rounded into pr.x16
-    bool bf16_experts = false;   // a layer's experts are BF16 (float activations: their scratch, experts_gemm)
-    int drafts = 0;              // drafts a window (0: none)
+    bool use_mmq = false;   // a prompt chunk's products on MMQ (every matrix's format and width takes it, on every
+                            // card), else the MMVQ's pieces
+    int drafts = 0;         // drafts a window (0: none)
     lamina::core::RamOptions ram_opt;      // (set before init)
     lamina::core::RamExperts ram;          // the layers' experts in RAM (Layer::ex)
     int chunks_full = 0, chunks_swa = 0;   // a full layer's chunks over the context, a window layer's
@@ -220,9 +218,9 @@ struct Engine : Card,
     void init(Model& model, int64_t max_ctx, int prefill, int prefill_max, const std::vector<uint64_t>& reserve,
               int sessions);
     /// The VRAM a card's part of the engine takes beside its weights and cells, from the model's geometry: its rows'
-    /// buffers at a prompt chunk of `rows` (MMQ's, `float_mats`: the F16 and BF16 matrices' input), the decode
+    /// buffers at a prompt chunk of `rows` (MMQ's, the F16 and BF16 matrices' input), the decode
     /// attention's partials over `ctx` cells and kCardSlack (gemma4_load.cpp's plan)
-    static uint64_t card_bytes(const Model& m, int rows, int64_t ctx, bool float_mats, bool bf16_experts);
+    static uint64_t card_bytes(const Model& m, int rows, int64_t ctx);
     /// The sizes row_buffers settles beside the buffers: the split sums' scratch bytes, MMQ's row map's rows
     struct RowSizes {
         size_t gemm_scratch = 0;

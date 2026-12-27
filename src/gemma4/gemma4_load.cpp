@@ -113,6 +113,20 @@ bool ple_table(Loader& L, Model& m) {
     return true;
 }
 
+/// The formats of `f` whose prompt chunks take buffers of their own, into m: an F16 or BF16 matrix of the layers' or
+/// of the per-layer inputs' projection (the router is read as floats, the head and the drafter take a window's rows
+/// alone), BF16 experts
+void float_formats(const lamina::GgufModel& f, Model& m) {
+    for (size_t si = 0; si < f.size(); ++si)
+        for (const lamina::TensorInfo& t : f.shard(si).tensors()) {
+            const bool bf16 = t.type == lamina::GgmlType::BF16, exps = t.name.find("_exps") != std::string::npos;
+            m.bf16_experts = m.bf16_experts || (bf16 && exps);
+            if ((!bf16 && t.type != lamina::GgmlType::F16) || t.shape.size() != 2 || exps) continue;
+            if (t.name.find("ffn_gate_inp") != std::string::npos) continue;
+            m.float_mats = m.float_mats || lamina::block_layer(t.name) >= 0 || t.name == "per_layer_model_proj.weight";
+        }
+}
+
 /// The plan's bytes (RamSplit): each layer's weights, routed experts and where.sessions' cells (a full layer's a cell,
 /// a window layer's its ring), the last GPU's (the embedding and what a split's takes for the first card, the final
 /// norm, the logits, the drafter), each GPU's free VRAM less its reserve, the engine's buffers there at a context
@@ -128,15 +142,9 @@ RamSplit split_bytes(const lamina::GgufModel& gm, const Model& m, const Placemen
     b.n_expert = std::max<int64_t>(1, g.n_expert);
     b.last = draft_bytes + (uint64_t) kMaxT * g.n_vocab * sizeof(float);   // (the logits too)
     std::vector<lamina::core::ExpertTensors> experts(nl);
-    bool floats = false, bf16_experts = false;   // (as init finds them: the router is read as floats)
     for (size_t si = 0; si < gm.size(); ++si)
         for (const lamina::TensorInfo& t : gm.shard(si).tensors()) {
             const uint64_t n = lamina::tensor_payload_bytes(t);
-            const bool f16 = t.type == lamina::GgmlType::F16 || t.type == lamina::GgmlType::BF16,
-                       exps = t.name.find("_exps") != std::string::npos,
-                       router = t.name.find("ffn_gate_inp") != std::string::npos;
-            floats = floats || (f16 && t.shape.size() == 2 && !exps && !router);
-            bf16_experts = bf16_experts || (t.type == lamina::GgmlType::BF16 && exps);
             if (const int64_t l = lamina::block_layer(t.name); l >= 0 && l < (int64_t) nl) {
                 b.weights[(size_t) l] += n;
                 if (t.name.ends_with("_exps.weight")) experts[(size_t) l].add(t);
@@ -152,10 +160,8 @@ RamSplit split_bytes(const lamina::GgufModel& gm, const Model& m, const Placemen
     const int rows = std::max(kMaxT, chunk);
     if (devs.size() > 1) b.last += split_embed_bytes(g, rows);
     b.speed = where.speed;
-    b.stream = where.ram_stream && !bf16_experts;   // (experts_gemm reads the host's bounds)
-    b.buffers = [&m, rows, floats, bf16_experts](int64_t cells) {
-        return Engine::card_bytes(m, rows, cells, floats, bf16_experts);
-    };
+    b.stream = where.ram_stream && !m.bf16_experts;   // (experts_gemm reads the host's bounds)
+    b.buffers = [&m, rows](int64_t cells) { return Engine::card_bytes(m, rows, cells); };
     for (size_t i = 0; i < devs.size(); ++i) {
         CK(cudaSetDevice(devs[i]));
         size_t fr = 0, tot = 0;
@@ -234,6 +240,7 @@ bool load(const std::string& path, Model& m, const Placement& where, uint64_t dr
     const lamina::GgufModel& gm = *m.file;
     if (err = lamina::core::gemma4_file_problem(gm); !err.empty()) return false;
     if (err = read_geometry(gm.meta(), m.g); !err.empty()) return false;
+    float_formats(gm, m);
     if (!plan_stages(gm, m, where.within(m.g.n_ctx), draft_bytes, err)) return false;
     const Geometry& g = m.g;
     const int S = (int) m.stage_dev.size();
