@@ -531,17 +531,19 @@ bool load_dfly(const std::string& path, Model& m, std::string& err) {
     const std::string P = "model.dfly_layers.";
     std::vector<float> v;
     std::vector<int64_t> sh;
-    auto read = [&](const std::string& name, size_t dims) {
-        if (!st.read(P + name, v, sh) || sh.size() != dims)
-            throw std::runtime_error("DFly: " + name + " is missing, or not BF16 / F32 of " + std::to_string(dims) +
-                                     " dimensions");
+    // each tensor checked against the trunk's sizes: the forwards' buffers have those
+    const int64_t N = g.n_embd, hidden = std::max(g.n_ff, g.n_ff_exp), any = lamina::hy4::kFileWidth;
+    auto read = [&](const std::string& name, const std::vector<int64_t>& shape, int64_t most) {
+        if (!st.read(P + name, v, sh)) throw std::runtime_error("DFly: " + name + " is missing, or not BF16 or F32");
+        if (const std::string no = lamina::hy4::dfly_shape_problem(name, sh, shape, most); !no.empty())
+            throw std::runtime_error(no);
     };
-    auto vec = [&](const std::string& name) -> const float* {
-        read(name, 1);
+    auto vec = [&](const std::string& name, int64_t n) -> const float* {
+        read(name, {n}, 0);
         return m.weights.floats(v);
     };
-    auto mat = [&](const std::string& name) -> Mat {
-        read(name, 2);
+    auto mat = [&](const std::string& name, int64_t out, int64_t in, int64_t most = 0) -> Mat {
+        read(name, {out, in}, most);
         return q8_0_mat(m.weights, v.data(), sh[0], sh[1]);
     };
     try {
@@ -558,28 +560,23 @@ bool load_dfly(const std::string& path, Model& m, std::string& err) {
             y.il = t;   // the trunk layer it reads
             y.H = tl.H;
             y.theta = tl.theta;
-            y.attn_norm = vec(p + "input_layernorm.weight");
-            y.ffn_norm = vec(p + "post_attention_layernorm.weight");
-            y.q_a = mat(p + "self_attn.q_a_proj.weight");
-            y.q_a_norm = vec(p + "self_attn.q_a_layernorm.weight");
-            y.q_b = mat(p + "self_attn.q_b_proj.weight");
-            y.kv_a = mat(p + "self_attn.kv_a_proj_with_mqa.weight");
-            y.kv_a_norm = vec(p + "self_attn.kv_a_layernorm.weight");
-            y.wo = mat(p + "self_attn.o_proj.weight");
-            y.gate = mat(p + "self_attn.linear_gate.weight");
-            y.sinks = vec(p + "self_attn.learnable_sink_param");
-            y.post_attn = vec(p + "self_attn.post_proj_norm.weight");
-            y.f_gate = mat(p + "mlp.gate_proj.weight");
-            y.f_up = mat(p + "mlp.up_proj.weight");
-            y.f_down = mat(p + "mlp.down_proj.weight");
-            // kv_b [H (nope + v), latent] -> k_b [H][latent][nope] (each head's block transposed), v_b [H][v][latent]
-            read(p + "self_attn.kv_b_proj.weight", 2);
             const int64_t H = y.H, nope = g.nope(), vh = g.v_head, lat = hy4k::kLatent;
-            if (sh[0] != H * (nope + vh) || sh[1] != lat) {
-                err = "DFly: layer " + std::to_string(i) + "'s kv_b_proj is not [" + std::to_string(H * (nope + vh)) +
-                      ", " + std::to_string(lat) + "]";
-                return false;
-            }
+            y.attn_norm = vec(p + "input_layernorm.weight", N);
+            y.ffn_norm = vec(p + "post_attention_layernorm.weight", N);
+            y.q_a = mat(p + "self_attn.q_a_proj.weight", g.q_lora, N);
+            y.q_a_norm = vec(p + "self_attn.q_a_layernorm.weight", g.q_lora);
+            y.q_b = mat(p + "self_attn.q_b_proj.weight", H * g.k_head, g.q_lora);
+            y.kv_a = mat(p + "self_attn.kv_a_proj_with_mqa.weight", g.kv_row(), N);
+            y.kv_a_norm = vec(p + "self_attn.kv_a_layernorm.weight", lat);
+            y.wo = mat(p + "self_attn.o_proj.weight", N, H * vh);
+            y.gate = mat(p + "self_attn.linear_gate.weight", H * vh, N);
+            y.sinks = vec(p + "self_attn.learnable_sink_param", H);
+            y.post_attn = vec(p + "self_attn.post_proj_norm.weight", N);
+            y.f_gate = mat(p + "mlp.gate_proj.weight", any, N, hidden);
+            y.f_up = mat(p + "mlp.up_proj.weight", y.f_gate.n_out, N);
+            y.f_down = mat(p + "mlp.down_proj.weight", N, y.f_gate.n_out);
+            // kv_b [H (nope + v), latent] -> k_b [H][latent][nope] (each head's block transposed), v_b [H][v][latent]
+            read(p + "self_attn.kv_b_proj.weight", {H * (nope + vh), lat}, 0);
             std::vector<float> kb((size_t) (H * lat * nope)), vb((size_t) (H * vh * lat));
             for (int64_t h = 0; h < H; ++h) {
                 const float* blk = v.data() + (size_t) (h * (nope + vh) * lat);
@@ -591,29 +588,28 @@ bool load_dfly(const std::string& path, Model& m, std::string& err) {
             y.k_b = q8_0_mat(m.weights, kb.data(), H * lat, nope);
             y.v_b = q8_0_mat(m.weights, vb.data(), H * vh, lat);
         }
-        d.eh_proj = mat("mtp_fusion.eh_proj.weight");
-        d.enorm = vec("mtp_fusion.enorm.weight");
-        d.hnorm = vec("mtp_fusion.hnorm.weight");
+        d.eh_proj = mat("mtp_fusion.eh_proj.weight", N, 2 * N);
+        d.enorm = vec("mtp_fusion.enorm.weight", N);
+        d.hnorm = vec("mtp_fusion.hnorm.weight", N);
         for (int r = 0; r < c.fused_rows; ++r)
-            d.fgates.push_back(vec("mtp_fusion.gate" + (r ? std::to_string(r) : "")));
+            d.fgates.push_back(vec("mtp_fusion.gate" + (r ? std::to_string(r) : ""), N));
         const std::string corr = c.logit_correction ? "logit_correction." : "hidden_correction.";
-        d.c_gate = mat(corr + "gate_proj.weight");
-        d.c_up = mat(corr + "up_proj.weight");
-        d.c_down = mat(corr + "down_proj.weight");
-        d.c_hnorm = vec(corr + "hidden_norm.weight");
-        d.c_enorm = vec(corr + "embed_norm.weight");
+        d.c_gate = mat(corr + "gate_proj.weight", any, 2 * N, hidden);
+        d.c_up = mat(corr + "up_proj.weight", d.c_gate.n_out, 2 * N);
+        // (the state's own width, or the logits' correction's before out_proj)
+        d.c_down = mat(corr + "down_proj.weight", c.logit_correction ? any : N, d.c_gate.n_out, N);
+        d.c_hnorm = vec(corr + "hidden_norm.weight", N);
+        d.c_enorm = vec(corr + "embed_norm.weight", N);
         if (c.logit_correction) {
-            read(corr + "out_proj.weight", 2);
-            const bool fits = sh[0] == g.n_vocab && sh[1] == d.c_down.n_out;
+            read(corr + "out_proj.weight", {g.n_vocab, d.c_down.n_out}, 0);
             d.c_out = bf16_copy(m.weights, v);
-            read(corr + "slot_scale", 1);
-            if (!fits || (int64_t) v.size() < c.max_drafts) {
-                err = "DFly: its logit correction does not fit this model's vocabulary and its drafts";
+            if (!st.read(P + corr + "slot_scale", v, sh) || (int64_t) v.size() < c.max_drafts) {
+                err = "DFly: its correction has fewer than " + std::to_string(c.max_drafts) + " drafts' scales";
                 return false;
             }
             d.c_scale = v;
         }
-        d.norm = vec("final_norm.weight");
+        d.norm = vec("final_norm.weight", N);
     } catch (const std::exception& e) {
         err = e.what();
         return false;

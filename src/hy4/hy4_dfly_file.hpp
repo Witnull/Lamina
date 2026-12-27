@@ -26,4 +26,10 @@ struct DFlyConfig {
 /// The config.json in `dir`; false (and `err`) without its DFly keys or with settings this path does not run
 bool read_dfly_config(const std::string& dir, DFlyConfig& c, std::string& err);
 
+/// A wanted dimension the file chooses: an FFN's or a correction's width, whole blocks of 32 values up to `most`
+inline constexpr int64_t kFileWidth = -1;
+/// What is wrong with tensor `name`'s shape beside the one this model's sizes make it, "" when nothing is
+std::string dfly_shape_problem(const std::string& name, const std::vector<int64_t>& shape,
+                               const std::vector<int64_t>& wanted, int64_t most);
+
 }   // namespace lamina::hy4

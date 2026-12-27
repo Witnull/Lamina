@@ -1,7 +1,7 @@
 // tests/core/hy4_dfly_file_test.cpp - DFly's settings from the config.json beside its shard (hy4/hy4_dfly_file.hpp),
 // CPU only: Hy4-flash's (DFly2: the block's second row gives the first draft, the state corrected) and Hy4.1-flash's
 // (DFly2.1: the first row does, three rows fused, the logits corrected) read as their checkpoints have them, and what
-// the path does not run refused, naming it.
+// the path does not run refused, naming it; a tensor of another model's sizes refused too.
 #include "hy4/hy4_dfly_file.hpp"
 
 #include <nlohmann/json.hpp>
@@ -12,6 +12,7 @@
 #include <fstream>
 #include <string>
 #include <system_error>
+#include <vector>
 
 namespace fs = std::filesystem;
 using lamina::hy4::DFlyConfig;
@@ -108,6 +109,19 @@ int main() {
         check(e.find(k.names) != std::string::npos,
               std::string(k.key) + " " + k.value.dump() + ": refused (" + e + ")");
     }
+    const auto problem = [](const std::vector<int64_t>& shape, const std::vector<int64_t>& wanted) {
+        return lamina::hy4::dfly_shape_problem("t", shape, wanted, 9216);
+    };
+    using lamina::hy4::kFileWidth;
+    check(problem({3072}, {3072}).empty() && problem({8192, 3072}, {8192, 3072}).empty(), "the trunk's sizes: taken");
+    check(problem({3072, 8192}, {8192, 3072}).find("[3072, 8192]") != std::string::npos,
+          "another shape: refused, named");
+    check(!problem({3072}, {3072, 1}).empty() && !problem({}, {3072}).empty(), "other dimensions: refused");
+    check(problem({9216, 3072}, {kFileWidth, 3072}).empty() && problem({128, 3072}, {kFileWidth, 3072}).empty(),
+          "an FFN's width is the file's");
+    check(!problem({9248, 3072}, {kFileWidth, 3072}).empty() && !problem({100, 3072}, {kFileWidth, 3072}).empty() &&
+              !problem({0, 3072}, {kFileWidth, 3072}).empty(),
+          "a width the buffers do not hold, or not in whole blocks: refused");
     std::error_code ec;
     fs::remove_all(dir, ec);
     std::printf(g_fail ? "FAILED: %d\n" : "all ok\n", g_fail);

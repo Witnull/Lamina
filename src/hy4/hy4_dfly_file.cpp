@@ -69,4 +69,21 @@ bool read_dfly_config(const std::string& dir, DFlyConfig& c, std::string& err) {
     return true;
 }
 
+std::string dfly_shape_problem(const std::string& name, const std::vector<int64_t>& shape,
+                               const std::vector<int64_t>& wanted, int64_t most) {
+    constexpr int64_t kBlock = 32;   // (a hidden row is quantized in blocks)
+    bool fits = shape.size() == wanted.size();
+    std::string is, needs;
+    for (const int64_t d : shape) is += (is.empty() ? "" : ", ") + std::to_string(d);
+    for (size_t i = 0; i < wanted.size(); ++i) {
+        const bool chosen = wanted[i] == kFileWidth;
+        needs +=
+            (i ? ", " : "") + (chosen ? "a multiple of " + std::to_string(kBlock) + " up to " + std::to_string(most)
+                                      : std::to_string(wanted[i]));
+        if (!fits) continue;
+        fits = chosen ? shape[i] > 0 && shape[i] <= most && shape[i] % kBlock == 0 : shape[i] == wanted[i];
+    }
+    return fits ? "" : "DFly: " + name + " is [" + is + "], and this model takes [" + needs + "]";
+}
+
 }   // namespace lamina::hy4
