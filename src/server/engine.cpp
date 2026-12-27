@@ -402,11 +402,6 @@ std::string LaminaEngine::death_note() {
         }
     }
     const std::vector<std::string> lines = split(wide, "\n");
-    for (auto it = lines.rbegin(); it != lines.rend(); ++it)
-        if (it->find("issue #29") != std::string::npos)
-            return "The engine stopped itself because it had stopped making progress - a hang it caught. Its log "
-                   "line: " +
-                   std::string(strip(*it)) + " - please report it at github.com/eddoursul/Lamina/issues.";
     static const std::regex message(R"(^lamina( [a-z0-9_-]+)?:)");   // not the usage's "lamina-engine --native ..."
     for (auto it = lines.rbegin(); it != lines.rend(); ++it) {
         const std::string_view s = strip(*it);
