@@ -54,10 +54,10 @@ public:
             if (t.dev == dev) return true;
         return false;
     }
-    /// `host` into every GPU's table, landed when it returns: a pageable copy may return before its DMA lands, and
-    /// the rope kernels read the table from non-blocking streams.
-    bool upload(const std::vector<int32_t>& host) const {
-        const size_t bytes = host.size() * sizeof(int32_t);
+    /// `host`'s first `cells` cells into every GPU's table, landed when it returns: a pageable copy may return before
+    /// its DMA lands, and the rope kernels read the table from non-blocking streams.
+    bool upload(const std::vector<int32_t>& host, int64_t cells) const {
+        const size_t bytes = std::min(host.size(), (size_t) cells * 3) * sizeof(int32_t);
         bool ok = true;
         for (const Table& t : tables_) {
             if (!ok) break;

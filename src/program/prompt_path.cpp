@@ -262,7 +262,7 @@ bool PromptPath::setup(const Options& o, const Resolved& rv, const Inputs& in, s
                lamina::prefill::Prefill::bytes_needed(g, xlay, ss, rv.prefill_chunk, off), "main GPU's",
                "its vram-only"))
         return false;
-    if (!o.no_prefill_borrow && !pins2.empty() &&
+    if (rv.prefill_borrow && !pins2.empty() &&
         !check(pbuf.lend2, cache2, (int64_t) pins2.size(),
                lamina::prefill::ExpertRunner::bytes_needed(xlay, rv.prefill_chunk, g.n_expert, true, true),
                "second GPU's", "its vram-only"))

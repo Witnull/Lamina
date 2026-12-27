@@ -30,9 +30,12 @@ public:
     bool decoding() const {
         return std::any_of(at_.begin(), at_.end(), [](const auto& r) { return r != nullptr; });
     }
-    /// Whether every answer that decodes in a slot is `such`
-    template <class Such> bool all(Such such) const {
-        return std::all_of(at_.begin(), at_.end(), [&](const auto& r) { return r == nullptr || such(*r); });
+    /// The answers that decode and are `such`, in the slots' order
+    template <class Such> std::vector<Request*> those(Such such) const {
+        std::vector<Request*> out;
+        for (const auto& r : at_)
+            if (r != nullptr && such(*r)) out.push_back(r.get());
+        return out;
     }
     /// The sessions the slots decode in (bit s: session s)
     uint64_t sessions() const {
@@ -95,9 +98,10 @@ public:
     template <class Propose> std::vector<Request*> next_pass(int rows, int answers, Propose propose) {
         return next_pass(rows, answers, propose, [](const Request&) { return true; });
     }
-    /// BSTOP: the slot's answer ends at its next window
+    /// BSTOP: the slot's answer ends at its next window (kEverySlot: each one's)
     void stop(int slot) {
-        if (slot >= 0 && slot < count() && at_[(size_t) slot]) at_[(size_t) slot]->stop = true;
+        for (int b = 0; b < count(); ++b)
+            if ((b == slot || slot == kEverySlot) && at_[(size_t) b]) at_[(size_t) b]->stop = true;
     }
 
 private:

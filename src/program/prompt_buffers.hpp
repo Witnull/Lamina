@@ -29,9 +29,13 @@ namespace lamina::program {
 cudaError_t res_put(int32_t* dst, const std::vector<int32_t>& res);
 
 /// Expert-cache slots lent to the batched prompt path for its buffers: the cache's last slots, as many as hold the
-/// buffers, while at least 128 stay.  `lend` takes their experts out of the residency table (the prompt path
+/// buffers, while at least kLeastKept stay.  `lend` takes their experts out of the residency table (the prompt path
 /// streams them instead), `give_back` (give_back_loans) copies them in again from the arena once the prompt is done.
 struct SlotLoan {
+    static constexpr int64_t kLeastKept = 128;
+    /// `bytes` in whole 256-byte pieces, the alignment of the buffers carved from a loan
+    static constexpr uint64_t rounded(uint64_t bytes) { return (bytes + 255) & ~255ull; }
+
     lamina::core::ExpertCache* cache = nullptr;
     std::vector<int32_t>* res = nullptr;
     int32_t* d_res = nullptr;   // the table's device copy, or null
@@ -50,7 +54,8 @@ struct SlotLoan {
     void* base() const;
     uint64_t bytes() const;
     int64_t slots() const;
-    void lend();
+    /// The slots' experts out of the residency table: false (`err` says why), its device copy could not be written
+    bool lend(std::string& err);
     /// After the borrower's last use: give_back_loans of this one.
     bool give_back(lamina::core::ExpertSource& src, int64_t n_expert, std::string& err);
 };

@@ -27,6 +27,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace lamina::program {
@@ -55,24 +56,20 @@ ServeLoop::Request::Request(ServeLoop& s, int in_slot)
 
 int ServeLoop::run() {
     if (const int rc = start(); rc != 0) return rc;
-    std::string line;
+    const auto line_done = [](int rc) {
+        if (rc != 0) throw Failed{};
+    };
+    ServeLines lines{.request = [&](const std::string& line, bool) { line_done(request(line)); },
+                     .lend = [this](const std::string& line) { lend(line); },
+                     .unlend = [&] { line_done(unlend()); },
+                     .idle = [this] { return idle_work(); }};
+    if (slots.on()) {
+        lines.turn = [this] { return slot_turn(); };
+        lines.stop = [this](int slot) { slots.stop(slot); };
+    }
     try {
-        for (;;) {
-            const bool decoding = slot_turn();
-            if (!(decoding ? in->poll(line) : next_line(line))) {
-                if (decoding) continue;
-                break;
-            }
-            if (line == proto::kQuit) {
-                if (!slots.decoding()) break;
-                in->quit();   // (the slots' answers go on to their ends)
-            } else if (const int slot = stopped_slot(line); slot >= 0) {
-                slots.stop(slot);
-            } else if (!loan_line(line)) {
-                if (const int rc = request(line); rc != 0) return rc;
-            }
-        }
-    } catch (const SlotFailed&) {
+        serve_lines(*in, lines);
+    } catch (const Failed&) {
         return 1;
     }
     if (profile_dirty) save_profile("exit");   // QUIT, Ctrl+C, or the server closed stdin
@@ -288,7 +285,7 @@ int ServeLoop::start() {
     print_cache();
     // --ple-io ram: READY only once the table is in RAM.  While it loads, its 28.8 GB of reads compete with the
     // requests and the rows still come from the SSD: a first chat right after READY decoded at ~21 tok/s instead
-    // of ~95 and a 32K prompt read 13% slower.  LAMINA_PLE_RAM_NOWAIT=1: before.
+    // of ~95 and a 32K prompt read 13% slower.  LAMINA_PLE_RAM_NOWAIT=1: READY without the wait.
     if (ple_table.is_open() && ple_table.mode() == lamina::kernels::PleIo::Ram && !ple_table.ram_ready() &&
         !std::getenv("LAMINA_PLE_RAM_NOWAIT")) {
         const auto w0 = std::chrono::steady_clock::now();
@@ -305,9 +302,8 @@ int ServeLoop::start() {
     }
     serve_print("READY %lld stop%s\n", (long long) rv.max_context, words.c_str());   // "stop": it honours STOP
     for (int k = slots.on() ? slots.count() : 0; k >= 0; --k) {
-        lookups.push_back(
-            std::make_unique<lamina::spec::SuffixDrafter>(o.spec_lookup, lamina::spec::SuffixDrafter::kMaxMatch,
-                                                          o.spec_lookup > 0 ? (size_t) rv.max_context + 16 : 16));
+        lookups.push_back(std::make_unique<lamina::spec::SuffixDrafter>(
+            lamina::spec::SuffixDrafter::for_context(o.spec_lookup, o.spec_lookup > 0 ? rv.max_context : 0)));
         bias_rows.push_back(std::make_unique<lamina::program::BiasRow>());
     }
     return 0;
@@ -354,47 +350,51 @@ void ServeLoop::replan() {
     replace_t0 = Clock::now();
 }
 
-void ServeLoop::finish_refill() {
-    std::string e;
-    auto step = [&](lamina::core::AdaptiveTier& t) { return !t.refill_left() || t.refill_step(e); };
-    auto left = [&] {
-        return tier.refill_left() ||
-               std::any_of(tiers.begin(), tiers.end(), [](const TierSlot& ts) { return ts.adapt.refill_left(); });
+bool ServeLoop::refill_step() {
+    bool left = false;
+    const auto step = [&](lamina::core::AdaptiveTier& t) {
+        if (!t.refill_left()) return;
+        left = true;
+        if (t.refill_step(err)) return;
+        report("the lent slots' refill between requests: " + err);
+        throw Failed{};
     };
-    while (e.empty() && left() && !in->ready()) {
-        bool ok = step(tier);
-        for (TierSlot& ts : tiers) ok = ok && step(ts.adapt);
-        if (!ok) std::fprintf(stderr, "lamina serve: the lent slots' refill between requests: %s\n", e.c_str());
-    }
+    step(tier);
+    for (TierSlot& ts : tiers) step(ts.adapt);
+    return left;
 }
 
-bool ServeLoop::next_line(std::string& out) {
-    finish_refill();
-    if (replan_due) {
-        replace_left = 0;   // (a plan is for the residency it was made at)
-        if (!in->ready()) replan();
-        replan_due = false;
+bool ServeLoop::idle_work() {
+    if (refill_step()) return true;
+    if (std::exchange(replan_due, false)) {
+        replan();
+        return true;
     }
-    while (replace_left > 0 && !in->ready()) {
-        replace_left = arena_src.replace_some(16);
+    if (replace_left > 0) {
+        constexpr size_t kSwaps = 16;   // a step's
+        replace_left = arena_src.replace_some(kSwaps);
         if (replace_left == 0)
             std::fprintf(stderr, "lamina serve: --arena-place: %zu swaps between requests in %.0f ms\n",
-                         replace_planned, std::chrono::duration<double, std::milli>(Clock::now() - replace_t0).count());
+                         replace_planned, lamina::core::ms_since(replace_t0));
+        return true;
     }
+    // the parked conversations the next park would evict, written to the disk tier ahead
+    if (pcache->write_ahead()) return true;
+    // the learned profile, once its interval has passed since the last save
+    if (prompt_heat.empty() || o.expert_profile_save_min <= 0 || !profile_dirty) return false;
+    const auto due = profile_saved_at + std::chrono::duration_cast<Clock::duration>(
+                                            std::chrono::duration<double>(o.expert_profile_save_min * 60.0));
+    if (Clock::now() >= due) save_profile("between requests");
+    else in->wait_until(due);
+    return true;
+}
+
+void ServeLoop::drop_replan() {
     if (replace_left > 0)
         std::fprintf(stderr, "lamina serve: --arena-place: %zu of %zu swaps made before the request\n",
                      replace_planned - replace_left, replace_planned);
-    // the parked conversations the next park would evict, written to the disk tier ahead
-    while (!in->ready() && pcache->write_ahead()) {}
-    // the learned profile, while no request waits, once its interval has passed since the last save
-    const bool periodic = !prompt_heat.empty() && o.expert_profile_save_min > 0;
-    const auto every =
-        std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(o.expert_profile_save_min * 60.0));
-    while (periodic && profile_dirty && !in->ready()) {
-        if (Clock::now() >= profile_saved_at + every) save_profile("between requests");
-        else in->wait_until(profile_saved_at + every);
-    }
-    return in->next(out);
+    replace_left = 0;
+    replan_due = false;
 }
 
 void ServeLoop::pp_line(int64_t done) {
@@ -500,69 +500,66 @@ bool ServeLoop::vram_check(std::string& e, bool settle, bool may_take) {
     return true;
 }
 
-bool ServeLoop::loan_line(const std::string& line) {
-    if (proto::has_fields(line, proto::kLend)) {
-        long long dev = -1;
-        unsigned long long bytes = 0;
-        std::string why = lamina::program::lend_refusal(line, io.in_process, enc_loan.cache != nullptr, dev, bytes);
-        if (!why.empty()) {
-        } else if (srcp == nullptr) {
-            why = "the experts have no arena to come back from";
-        } else {
-            SlotLoan l;
-            if (dev == rv.main_gpu && d_res != nullptr && !host_res.empty()) {
-                l.cache = &xcache;
-                l.res = &host_res;
-                l.d_res = d_res;
-                l.keep = (int64_t) pin1.size();
-            }
-            for (int t = 0; t < n_tiers && l.cache == nullptr; ++t)
-                if (tiers[(size_t) t].gpu.device() == dev && !tiers[(size_t) t].res.empty()) {
-                    l.cache = &tiers[(size_t) t].gpu.cache();
-                    l.res = &tiers[(size_t) t].res;
-                    l.keep = (int64_t) work_pins[(size_t) t].size();
-                }
-            l.device = (int) dev;
-            l.main_device = rv.main_gpu;
-            if (l.cache == nullptr) {
-                why = "the engine has no expert cache on GPU " + std::to_string(dev);
-            } else {
-                land_moves();
-                if (!l.plan((bytes + 255) & ~255ull)) {
-                    why = "GPU " + std::to_string(dev) + "'s expert cache cannot spare " + std::to_string(bytes >> 20) +
-                          " MiB";
-                } else if (kvg.reaches(l)) {
-                    // (the slots below the prompt path's worst loan are the elastic K/V's to take)
-                    why = "the main GPU's cache lends " +
-                          std::to_string(((uint64_t) xcache.bytes() - l.offset(kvg.top)) >> 20) +
-                          " MiB above the slots the K/V may take, less than the " + std::to_string(bytes >> 20) +
-                          " asked for";
-                } else {
-                    l.lend();
-                    enc_loan = l;
-                    drive.lent = true;
-                }
-            }
+void ServeLoop::lend(const std::string& line) {
+    drop_replan();
+    long long dev = -1;
+    unsigned long long bytes = 0;
+    std::string why = lamina::program::lend_refusal(line, io.in_process, enc_loan.cache != nullptr, dev, bytes);
+    if (why.empty()) why = lend_slots((int) dev, bytes);
+    if (why.empty())
+        lamina::program::print_lent(enc_loan.base(), (unsigned long long) enc_loan.bytes(),
+                                    (long long) enc_loan.slots(), (long long) enc_loan.lent.size());
+    else lamina::program::print_no_loan(why);
+}
+
+std::string ServeLoop::lend_slots(int dev, uint64_t bytes) {
+    if (srcp == nullptr) return "the experts have no arena to come back from";
+    SlotLoan l;
+    if (dev == rv.main_gpu && d_res != nullptr && !host_res.empty()) {
+        l.cache = &xcache;
+        l.res = &host_res;
+        l.d_res = d_res;
+        l.keep = (int64_t) pin1.size();
+    }
+    for (int t = 0; t < n_tiers && l.cache == nullptr; ++t)
+        if (tiers[(size_t) t].gpu.device() == dev && !tiers[(size_t) t].res.empty()) {
+            l.cache = &tiers[(size_t) t].gpu.cache();
+            l.res = &tiers[(size_t) t].res;
+            l.keep = (int64_t) work_pins[(size_t) t].size();
         }
-        if (why.empty())
-            lamina::program::print_lent(enc_loan.base(), (unsigned long long) enc_loan.bytes(),
-                                        (long long) enc_loan.slots(), (long long) enc_loan.lent.size());
-        else lamina::program::print_no_loan(why);
-        return true;
+    l.device = dev;
+    l.main_device = rv.main_gpu;
+    if (l.cache == nullptr) return "the engine has no expert cache on GPU " + std::to_string(dev);
+    land_moves();
+    if (!l.plan(SlotLoan::rounded(bytes)))
+        return "GPU " + std::to_string(dev) + "'s expert cache cannot spare " + std::to_string(bytes >> 20) + " MiB";
+    if (kvg.reaches(l))   // (the slots below the prompt path's worst loan are the elastic K/V's to take)
+        return "the main GPU's cache lends " + std::to_string(((uint64_t) xcache.bytes() - l.offset(kvg.top)) >> 20) +
+               " MiB above the slots the K/V may take, less than the " + std::to_string(bytes >> 20) + " asked for";
+    std::string why;
+    if (!l.lend(why)) {
+        report(why);
+        throw Failed{};
     }
-    if (line == proto::kUnlend) {
-        std::string why;
-        if (enc_unlend(why)) serve_print("UNLENT\n");
-        else serve_print("ERR refilling a lent slot failed: %s\n", why.c_str());
-        return true;
-    }
-    return false;
+    enc_loan = l;
+    drive.lent = true;
+    return {};
+}
+
+int ServeLoop::unlend() {
+    std::string why;
+    return enc_unlend(why) ? 0 : failed("refilling a lent slot failed: " + why);
 }
 
 void ServeLoop::report(const std::string& e) {
     std::fprintf(stderr, "lamina serve: %s\n", e.c_str());
     hand_on_cuda_fault();   // (a fault's FAULT first: lamina's read of the request ends at an ERR)
     serve_print("ERR %s\n", e.c_str());
+}
+
+int ServeLoop::failed(const std::string& e) {
+    report(e);
+    return 1;
 }
 
 double ServeLoop::stream_s() const {
@@ -584,20 +581,30 @@ void ServeLoop::select(int s) {
 
 bool ServeLoop::put_positions(int s) {
     const std::vector<int32_t>& own = positions[(size_t) s];
-    const int want = own.empty() ? -1 : s;
-    if (want == placed_positions) return true;
+    const bool text = own.empty();
+    const int want = text ? kIdentity : s;
+    // a picture's session: the cells its K/V holds, more once it has grown (make_window); the identity: over what the
+    // pictures' sessions have written
+    const int64_t all = (int64_t) mrope_host.size() / 3, cells = text     ? written_cells
+                                                                 : kvg.on ? std::min(kvg.cells, all)
+                                                                          : all;
+    if (want == placed_positions && (text || cells <= placed_cells)) return true;
+    placed_positions = kUnknown;   // (a failed upload leaves a part of it)
+    written_cells = std::max(written_cells, cells);
     cudaDeviceSynchronize();
-    if (!mrope.upload(own.empty() ? mrope_host : own)) return false;
+    if (!mrope.upload(text ? mrope_host : own, cells)) {
+        err = "the image position upload failed";
+        return false;
+    }
     placed_positions = want;
+    placed_cells = cells;
+    if (text) written_cells = 0;
     return true;
 }
 
 bool ServeLoop::take_up(Request& rq) {
     select(rq.session);
-    if (!put_positions(rq.session)) {
-        err = "the image position upload failed";
-        return false;
-    }
+    if (!put_positions(rq.session)) return false;
     if (placed == &rq) return true;
     placed = &rq;
     ver.set_sampling(rq.sp);
@@ -610,22 +617,15 @@ int ServeLoop::request(const std::string& line) {
     if (enc_loan.cache != nullptr) {   // a request while a loan is out: the slots come back first
         // (the encoder may still work in them: the batch slots' windows meanwhile)
         const bool came = slots.on() && await_unlend(*in, [this] { return slot_turn(); });
-        std::string why;
         if (!came)
             std::fprintf(stderr, "lamina serve: a request came while the image encoder's loan was out: taken back\n");
-        if (!enc_unlend(why)) {
-            serve_print("ERR refilling a lent slot failed: %s\n", why.c_str());
-            return 1;
-        }
+        if (const int rc = unlend(); rc != 0) return rc;
         if (came) print_unlent();
     }
+    drop_replan();
     in->start_request();   // a STOP that arrived between requests is stale; one after the line is this request's
     err.clear();           // a stopped request's "cancelled" is stale
-    const std::optional<GenHead> head = gen_head(line);
-    if (!head || (head->batch && !slots.on())) {
-        serve_print("ERR %.*s\n", (int) proto::kExpectedGen.size(), proto::kExpectedGen.data());
-        return 0;
-    }
+    const std::optional<GenHead> head = gen_head(line);   // (serve_lines': a GEN, or a BGEN where there are slots)
     if (head->batch && !slots.free(head->slot)) {
         print_no_slot(slots.count());
         return 0;
@@ -636,16 +636,10 @@ int ServeLoop::request(const std::string& line) {
     bool runs = parse(*head, rq);
     if (!runs) return 0;
     // Windows' VRAM budget (settled: the card idle since the last request)
-    if (!vram_check(err, !slots.decoding())) {
-        serve_print("ERR %s\n", err.c_str());
-        return 1;
-    }
+    if (!vram_check(err, !slots.decoding())) return failed(err);
     if (const int rc = resume(rq, runs); rc != 0 || !runs) return rc;
     if (!ddump.dir.empty()) {
-        if (!ddump.open(err)) {
-            report(err);
-            return 1;
-        }
+        if (!ddump.open(err)) return failed(err);
         const int64_t HCN = g.hc * g.n_embd;
         prefill.on_final = [this, &rq, HCN](const float* R, int64_t T, int64_t p0, void* s) {
             cudaStreamSynchronize((cudaStream_t) s);
@@ -663,6 +657,8 @@ int ServeLoop::request(const std::string& line) {
     prev_prompt.assign(rq.ids.begin(), rq.ids.end());
     prev_imgs = rq.imgs;
     rq.batched_end = rq.plan.batched_end;
+    rq.read_to = rq.reuse;
+    share.start();
     prefill.embd_rows = rq.row_ptr.empty() ? nullptr : rq.row_ptr.data();
     if (const int rc = prompt_part(rq); rc != 0) return rc;
     prefill.embd_rows = nullptr;
@@ -760,7 +756,7 @@ int ServeLoop::resume(Request& rq, bool& runs) {
         return 1;
     }
     positions[(size_t) rq.session] = std::move(rq.positions);
-    if (placed_positions == rq.session) placed_positions = -2;   // (its last request's)
+    if (placed_positions == rq.session) placed_positions = kUnknown;   // (its last request's)
     if (!take_up(rq)) {
         positions[(size_t) rq.session].clear();
         serve_print("ERR %s\n", err.c_str());
@@ -772,318 +768,308 @@ int ServeLoop::resume(Request& rq, bool& runs) {
 }
 
 int ServeLoop::prompt_part(Request& rq) {
-    if (rq.batched_end > rq.reuse) {
-        tr("prompt tiers", rq.batched_end - rq.reuse);
-        land_moves();
-        tr("prompt tiers landed");
-        // --prompt-split: a prompt of more than one chunk, when the stages' caches can lend the split's bytes.
-        // The checkpoints every --prompt-cache-every cells fall at the chunks' ends.
-        // --prompt-split-from: a part of one chunk in two, where it is long enough for the stages to pay.
-        // Beside decoding slots in pieces of a chunk, the slots' windows between them: no stages, whose copies run on
-        // past a chunk's end.
-        const int64_t part = rq.batched_end - rq.reuse;
-        const bool beside = slots.decoding();
-        if (!pp.take_for(part, rq.batched_end, err, beside ? share.rows((int) rv.prefill_chunk) : 0)) {
-            report(err);
-            return 1;
+    if (rq.batched_end <= rq.reuse) return 0;
+    tr("prompt tiers", rq.batched_end - rq.reuse);
+    land_moves();
+    tr("prompt tiers landed");
+    // --prompt-split: a prompt of more than one chunk, when the stages' caches can lend the split's bytes.
+    // The checkpoints every --prompt-cache-every cells fall at the chunks' ends.
+    // --prompt-split-from: a part of one chunk in two, where it is long enough for the stages to pay.
+    // Beside decoding slots in pieces of a chunk, the slots' windows between them: no stages, whose copies run on
+    // past a chunk's end.
+    const int64_t part = rq.batched_end - rq.reuse;
+    const bool beside = slots.decoding();
+    if (!pp.take_for(part, rq.batched_end, err, beside ? share.rows((int) rv.prefill_chunk) : 0)) return failed(err);
+    const bool halves = pp.halves, split_on = pp.split_on();
+    const int64_t chunk = pp.chunk;
+    if (pp.split_try && !split_on) tr("prompt split: the stages' caches cannot lend its bytes");
+    // (a part in two halves keeps its one checkpoint, at its end)
+    const int64_t step = halves && split_on ? part
+                         : beside           ? chunk
+                                            : std::max<int64_t>(1, o.cache.every / rv.prefill_chunk) * chunk;
+    reading = drive.lent = true;
+    pp_chunk = chunk;
+    tr("prompt slots lent", chunk);
+    lead_clocks(rq, part);
+    // a return on an error below lets the second stage end first: its worker writes checkpoints into
+    // pcache's buffers, which go before psplit (finish after a finish does nothing)
+    struct SplitEnd {
+        lamina::prefill::PromptSplit* s = nullptr;
+        ~SplitEnd() {
+            std::string e;
+            if (s != nullptr) s->finish(e);
         }
-        const bool halves = pp.halves, split_on = pp.split_on();
-        const int64_t chunk = pp.chunk;
-        if (pp.split_try && !split_on) tr("prompt split: the stages' caches cannot lend its bytes");
-        // (a part in two halves keeps its one checkpoint, at its end)
-        const int64_t step = halves && split_on ? part
-                             : beside           ? chunk
-                                                : std::max<int64_t>(1, o.cache.every / rv.prefill_chunk) * chunk;
-        reading = drive.lent = true;
-        share.start();
-        pp_chunk = chunk;
-        tr("prompt slots lent", chunk);
-        // (a later tier that computes its experts in the prompt, or runs a stage of it, works from its first
-        // chunk on; a part in two halves is held from its start, as in one chunk)
-        const bool tier_in_prompt = pbuf.helping || (split_on && pbuf.mid);
-        hold_from = tier_in_prompt || halves ? rq.reuse : rq.batched_end - chunk;
-        lead_on.store(false);
-        if (tier_in_prompt) {
-            clocks.sleep(rv.tier_gpus[1], false);   // (a tier that sleeps wakes for a prompt it computes in)
-        } else if (o.clocks_lead >= 0) {
-            hold_from = INT64_MAX;
-            lead_split = split_on;
-            lead_from = rq.reuse;
-            lead_total = part;
-            lead_t0 = Clock::time_point{};
-            lead_on.store(true);
-        }
-        // a return on an error below lets the second stage end first: its worker writes checkpoints into
-        // pcache's buffers, which go before psplit (finish after a finish does nothing)
-        struct SplitEnd {
-            lamina::prefill::PromptSplit* s = nullptr;
-            ~SplitEnd() {
-                std::string e;
-                if (s != nullptr) s->finish(e);
-            }
-        } split_end;
-        if (split_on) {
-            if (!psplit.begin(pbuf.split_regions, chunk, rq.reuse, rq.batched_end, rq.track, err)) {
-                report(err);
-                return 1;
-            }
-            split_end.s = &psplit;
-            pcache->split_from = psplit.at();
-            pcache->split_save = [this](int64_t pos, void* host) { psplit.checkpoint(pos, host); };
-        }
-        prefill.clear_routed();
-        // --prefill-profile: this part's sections (the stats count from the start)
-        prefill.profile = o.prefill_profile;
-        if (pbuf.split != nullptr) psplit.set_profile(o.prefill_profile);
-        const lamina::prefill::PrefillStats prof0 = prefill.stats();
-        std::vector<lamina::prefill::PrefillStats> prof0_st;
-        for (int st = 0; o.prefill_profile && split_on && st < psplit.stages(); ++st)
-            prof0_st.push_back(psplit.stats(st));
-        if (pbuf.lend && kvg.reaches(pbuf.loan) && kvg.lo < kvg.top) {
-            report("the prompt path's loan reached the slots the elastic K/V took (a bug: --no-kv-grow)");
-            return 1;
-        }
-        tr("prompt start", rq.reuse, rq.batched_end);
-        pp_from = rq.reuse;
-        pp_total = rq.n - 1 - rq.reuse;
-        pp_t0 = rq.r0;
-        int64_t saved = rq.reuse;   // the last checkpoint
-        for (int64_t a0 = rq.reuse; a0 < rq.batched_end;) {
-            const Clock::time_point piece_from = Clock::now();
-            // Windows' VRAM budget between runs, gives alone while the slots are lent (those given up are below the
-            // loan; a prompt in stages, whose stages borrow the tiers' slots, is checked at its start alone)
-            if (a0 > rq.reuse && !split_on && !vram_check(err, false, false)) {
-                report(err);
-                return 1;
-            }
-            int64_t b0 = rq.track ? std::min(rq.batched_end, a0 + step) : rq.batched_end;
-            // the run fills the checkpoint at its end as it goes (Prefill::set_checkpoint), and the `wanted`
-            // ones inside it (Prefill::set_marks; a split prompt's stages theirs), each into a pinned buffer of
-            // its own: the run ends at one that gets none, or at the first if the marks' device buffers are
-            // not there (its checkpoint then the run's end); the `optional` one is left out there instead
-            // (a piece beside the slots that ends short of the next place for one: none)
-            const bool ends_step = !beside || b0 == rq.batched_end || b0 - saved >= o.cache.every;
-            void* const ck = rq.track && ends_step ? pcache->prepare() : nullptr;
-            std::vector<std::pair<int64_t, void*>> marks;
-            bool cut = false;
-            for (auto c = rq.plan.wanted.begin(); c != rq.plan.wanted.end();) {
-                if (*c <= a0 || *c >= b0) {
-                    ++c;
-                    continue;
-                }
-                void* const h = pcache->prepare_more();
-                if (h == nullptr && *c == rq.plan.optional) {
-                    c = rq.plan.wanted.erase(c);
-                    continue;
-                }
-                if (h == nullptr) {
-                    b0 = *c;
-                    cut = true;
-                    break;
-                }
-                marks.emplace_back(*c, h);
-                ++c;
-            }
-            if ((split_on && !psplit.set_marks(marks)) || !prefill.set_marks(marks)) {
-                rq.plan.wanted.erase(std::remove(rq.plan.wanted.begin(), rq.plan.wanted.end(), rq.plan.optional),
-                                     rq.plan.wanted.end());
-                for (const auto& mk : marks)   // (set_marks fails with marks alone; they ascend)
-                    if (mk.first != rq.plan.optional) {
-                        b0 = mk.first;
-                        cut = true;
-                        break;
-                    }
-                marks.clear();   // (their buffers go back at the next prepare())
-                prefill.set_marks({});
-                if (split_on) psplit.set_marks({});
-            }
-            // a short piece after such a cut goes through verify windows, as a short last chunk
-            if (cut && b0 >= rq.plan.media_end && rq.batched_end - b0 <= rv.feed_max) rq.batched_end = b0;
-            prefill.set_checkpoint(b0, ck);
-            tr("prompt run begins", a0, b0);   // (its checkpoints' buffers ready)
-            pp_at = a0;
-            pp_chunks = 0;
-            lead_seg = b0 - a0;
-            if (!prefill.run(rq.ids.data() + a0, b0 - a0, a0, err)) {
-                prefill.checkpoint_wait();   // (its copies land before the buffers go back)
-                // an error while a STOP is set is still an error: the states may have gone past the chunks
-                if (!prefill.stopped()) {
-                    report(err);
-                    return 1;
-                }
-                // STOP: the session holds the chunks read before it
-                if (rq.track && prefill.processed() > 0) pcache->set(a0, rq.ids.data() + a0, prefill.processed());
-                break;
-            }
-            tr("prompt run", a0, b0);
-            const bool filled = prefill.checkpoint_wait();
-            if (rq.track) {
-                int64_t at = a0;
-                for (const auto& [pos, host] : marks) {
-                    pcache->set(at, rq.ids.data() + at, pos - at);
-                    if (filled) pcache->checkpoint(pos, host);
-                    tr("prompt checkpoint inside the run", pos);
-                    at = pos;
-                }
-                pcache->set(at, rq.ids.data() + at, b0 - at);
-                if (ends_step || cut) {
-                    pcache->checkpoint(b0, filled ? ck : nullptr);
-                    saved = b0;
-                    tr("prompt checkpoint", b0);
-                }
-            }
-            if (split_on) psplit.ran(b0);
-            a0 = b0;
-            if (beside && a0 < rq.batched_end) {
-                share.beside(lamina::core::ms_since(piece_from), [this] { return slot_turn(); });
-                if (!take_up(rq)) {
-                    report(err);
-                    return 1;
-                }
-            }
-        }
-        if (split_on) {   // the second stage's last chunk, and its layers' state back in the session
-            pcache->split_from = 0;
-            pcache->split_save = nullptr;
-            if (!psplit.finish(err)) {
-                report(err);
-                return 1;
-            }
-            tr("prompt split done");
-        }
-        // the tiers' moves (deterministic modes: refilled before the windows, as they were)
-        if (!pp.give_back(err)) {
-            report("refilling a lent slot failed: " + err);
-            return 1;
-        }
-        reading = drive.lent = false;
-        add_prompt_usage(drive.d.usage, prefill.routed(), g.n_expert);
-        add_prompt_usage(prompt_heat, prefill.routed(), g.n_expert);   // (empty: no learned profile)
-        tr("prompt done (slots refilled)");
-        // the DFlash2 drafter's context: the part's positions its first block reaches (a stopped part's are left)
-        if (use_dflash && !prefill.stopped() && !dflash.inject_prompt(rq.batched_end, err)) {
-            report(err);
-            return 1;
-        }
-        if (o.prefill_profile) {
-            std::fprintf(stderr,
-                         "lamina serve: a batched part of %lld tokens at %lld, %.1f ms; its PLE rows "
-                         "waited for %.1f ms\n",
-                         (long long) (rq.batched_end - rq.reuse), (long long) rq.reuse,
-                         prefill.stats().ms_total - prof0.ms_total, prefill.stats().ms_ple - prof0.ms_ple);
-            print_sections("", prefill.stats(), &prof0);
-            for (size_t st = 0; st < prof0_st.size(); ++st)
-                print_sections(st == 0 ? " (the second stage)" : " (the third stage)", psplit.stats((int) st),
-                               &prof0_st[st]);
-            std::fflush(stderr);
-        }
-        if (trace) {   // the runners' totals since the start (a request's: the difference from the line before)
-            const lamina::prefill::PrefillStats& ps = prefill.stats();
-            std::fprintf(stderr,
-                         "lamina trace: prompt experts so far: %lld chunks in %.0f ms; main GPU streamed %lld, "
-                         "resident %lld, %.1f ms queuing",
-                         (long long) ps.chunks, ps.ms_total, (long long) ps.experts_streamed,
-                         (long long) ps.experts_resident, ps.ms_experts_host);
-            if (pbuf.offload != nullptr)
-                std::fprintf(stderr,
-                             "; second GPU streamed %lld (%lld ahead), resident %lld, %.1f ms queuing, %.1f "
-                             "ms GPU",
-                             (long long) offload.experts_streamed, (long long) offload.experts_prefetched,
-                             (long long) offload.experts_resident, offload.ms_host, offload.ms_gpu);
-            if (pbuf.help)
-                std::fprintf(stderr, "; %s GPU resident %lld, %.1f ms queuing, %.1f ms GPU", kTierName[1],
-                             (long long) pbuf.helper.experts_resident, pbuf.helper.ms_host, pbuf.helper.ms_gpu);
-            for (int st = 0; pbuf.split != nullptr && st < psplit.stages(); ++st) {
-                const lamina::prefill::PrefillStats& p2 = psplit.stats(st);
-                std::fprintf(stderr,
-                             "; stage %d %lld chunks in %.0f ms, streamed %lld (%lld ahead), resident %lld, "
-                             "%.1f ms queuing",
-                             st + 2, (long long) p2.chunks, p2.ms_total, (long long) p2.experts_streamed,
-                             (long long) p2.experts_prefetched, (long long) p2.experts_resident, p2.ms_experts_host);
-                if (pbuf.mid && st == 0)
-                    std::fprintf(stderr,
-                                 ", its share on the second GPU streamed %lld (%lld ahead), resident %lld, "
-                                 "%.1f ms queuing, %.1f ms GPU",
-                                 (long long) pbuf.offload_mid.experts_streamed,
-                                 (long long) pbuf.offload_mid.experts_prefetched,
-                                 (long long) pbuf.offload_mid.experts_resident, pbuf.offload_mid.ms_host,
-                                 pbuf.offload_mid.ms_gpu);
-            }
-            std::fprintf(stderr, "\n");
-            std::fflush(stderr);
-        }
+    } split_end;
+    if (split_on) {
+        if (!psplit.begin(pbuf.split_regions, chunk, rq.reuse, rq.batched_end, rq.track, err)) return failed(err);
+        split_end.s = &psplit;
+        pcache->split_from = psplit.at();
+        pcache->split_save = [this](int64_t pos, void* host) { psplit.checkpoint(pos, host); };
     }
+    prefill.clear_routed();
+    // --prefill-profile: this part's sections (the stats count from the start)
+    prefill.profile = o.prefill_profile;
+    if (pbuf.split != nullptr) psplit.set_profile(o.prefill_profile);
+    const PartStats before = o.prefill_profile ? part_stats() : PartStats{};
+    if (pbuf.lend && kvg.reaches(pbuf.loan) && kvg.lo < kvg.top)
+        return failed("the prompt path's loan reached the slots the elastic K/V took (a bug: --no-kv-grow)");
+    tr("prompt start", rq.reuse, rq.batched_end);
+    pp_from = rq.reuse;
+    pp_total = rq.n - 1 - rq.reuse;
+    pp_t0 = rq.r0;
+    if (!read_runs(rq, step, beside)) return failed(err);
+    if (split_on) {   // the second stage's last chunk, and its layers' state back in the session
+        pcache->split_from = 0;
+        pcache->split_save = nullptr;
+        if (!psplit.finish(err)) return failed(err);
+        tr("prompt split done");
+    }
+    // the tiers' moves (deterministic modes: refilled before the windows)
+    if (!pp.give_back(err)) return failed("refilling a lent slot failed: " + err);
+    reading = drive.lent = false;
+    add_prompt_usage(drive.d.usage, prefill.routed(), g.n_expert);
+    add_prompt_usage(prompt_heat, prefill.routed(), g.n_expert);   // (empty: no learned profile)
+    tr("prompt done (slots refilled)");
+    // the DFlash2 drafter's context: the part's positions its first block reaches (a stopped part's are left)
+    if (use_dflash && !prefill.stopped() && !dflash.inject_prompt(rq.batched_end, err)) return failed(err);
+    if (o.prefill_profile) print_part(rq, before);
+    if (trace) trace_experts();
     return 0;
 }
 
-int ServeLoop::feed_prompt(Request& rq) {
+void ServeLoop::lead_clocks(const Request& rq, int64_t part) {
+    const bool split_on = pp.split_on();
+    // (a later tier that computes its experts in the prompt, or runs a stage of it, works from its first
+    // chunk on; a part in two halves is held from its start, as in one chunk)
+    const bool tier_in_prompt = pbuf.helping || (split_on && pbuf.mid);
+    hold_from = tier_in_prompt || pp.halves ? rq.reuse : rq.batched_end - pp.chunk;
+    lead_on.store(false);
+    if (tier_in_prompt) {
+        clocks.sleep(rv.tier_gpus[1], false);   // (a tier that sleeps wakes for a prompt it computes in)
+    } else if (o.clocks_lead >= 0) {
+        hold_from = INT64_MAX;
+        lead_split = split_on;
+        lead_from = rq.reuse;
+        lead_total = part;
+        lead_t0 = Clock::time_point{};
+        lead_on.store(true);
+    }
+}
+
+bool ServeLoop::read_runs(Request& rq, int64_t step, bool beside) {
+    const bool split_on = pp.split_on();
+    int64_t saved = rq.reuse;   // the last checkpoint
+    while (rq.read_to < rq.batched_end) {
+        const Clock::time_point piece_from = Clock::now();
+        const int64_t from = rq.read_to;
+        // Windows' VRAM budget between runs, gives alone while the slots are lent (those given up are below the
+        // loan; a prompt in stages, whose stages borrow the tiers' slots, is checked at its start alone)
+        if (from > rq.reuse && !split_on && !vram_check(err, false, false)) return false;
+        const int64_t end = rq.track ? std::min(rq.batched_end, from + step) : rq.batched_end;
+        // (a piece beside the slots that ends short of the next place for a checkpoint: none)
+        const bool ends_step = !beside || end == rq.batched_end || end - saved >= o.cache.every;
+        const Run run = plan_run(rq, from, end, ends_step);
+        prefill.set_checkpoint(run.end, run.at_end);
+        tr("prompt run begins", from, run.end);   // (its checkpoints' buffers ready)
+        pp_at = from;
+        pp_chunks = 0;
+        lead_seg = run.end - from;
+        if (!prefill.run(rq.ids.data() + from, run.end - from, from, err)) {
+            prefill.checkpoint_wait();   // (its copies land before the buffers go back)
+            // an error while a STOP is set is still an error: the states may have gone past the chunks
+            if (!prefill.stopped()) return false;
+            // STOP: the session holds the chunks read before it
+            rq.read_to += prefill.processed();
+            if (rq.track && rq.read_to > from) pcache->set(from, rq.ids.data() + from, rq.read_to - from);
+            return true;
+        }
+        tr("prompt run", from, run.end);
+        const bool filled = prefill.checkpoint_wait();
+        if (rq.track) {
+            int64_t at = from;
+            for (const auto& [pos, host] : run.marks) {
+                pcache->set(at, rq.ids.data() + at, pos - at);
+                if (filled) pcache->checkpoint(pos, host);
+                tr("prompt checkpoint inside the run", pos);
+                at = pos;
+            }
+            pcache->set(at, rq.ids.data() + at, run.end - at);
+            if (ends_step || run.cut) {
+                pcache->checkpoint(run.end, filled ? run.at_end : nullptr);
+                saved = run.end;
+                tr("prompt checkpoint", run.end);
+            }
+        }
+        if (split_on) psplit.ran(run.end);
+        rq.read_to = run.end;
+        if (beside && rq.read_to < rq.batched_end && !share_with_slots(rq, piece_from)) return false;
+    }
+    return true;
+}
+
+ServeLoop::Run ServeLoop::plan_run(Request& rq, int64_t from, int64_t end, bool ends_step) {
+    Run run{end};
+    if (rq.track && ends_step) run.at_end = pcache->prepare();
+    std::vector<int64_t>& wanted = rq.plan.wanted;
+    for (auto c = wanted.begin(); c != wanted.end() && !run.cut;) {
+        void* host = nullptr;
+        if (*c <= from || *c >= run.end) {
+            ++c;
+        } else if ((host = pcache->prepare_more()) != nullptr) {
+            run.marks.emplace_back(*c++, host);
+        } else if (*c == rq.plan.optional) {
+            c = wanted.erase(c);
+        } else {
+            run.end = *c;
+            run.cut = true;
+        }
+    }
+    const bool split_on = pp.split_on();
+    if ((split_on && !psplit.set_marks(run.marks)) || !prefill.set_marks(run.marks)) {
+        std::erase(wanted, rq.plan.optional);
+        for (const auto& mark : run.marks)   // (set_marks fails with marks alone; they ascend)
+            if (mark.first != rq.plan.optional) {
+                run.end = mark.first;
+                run.cut = true;
+                break;
+            }
+        run.marks.clear();   // (their buffers go back at the next prepare())
+        prefill.set_marks({});
+        if (split_on) psplit.set_marks({});
+    }
+    // a short piece after such a cut goes through verify windows, as a short last chunk
+    if (run.cut && run.end >= rq.plan.media_end && rq.batched_end - run.end <= rv.feed_max) rq.batched_end = run.end;
+    return run;
+}
+
+bool ServeLoop::share_with_slots(Request& rq, Clock::time_point piece_from) {
+    share.beside(lamina::core::ms_since(piece_from), [this] { return slot_turn(); });
+    return take_up(rq);
+}
+
+ServeLoop::PartStats ServeLoop::part_stats() const {
+    PartStats at{prefill.stats(), {}};
+    for (int st = 0; pp.split_on() && st < psplit.stages(); ++st) at.stages.push_back(psplit.stats(st));
+    return at;
+}
+
+void ServeLoop::print_part(const Request& rq, const PartStats& before) const {
+    const lamina::prefill::PrefillStats& now = prefill.stats();
+    std::fprintf(stderr,
+                 "lamina serve: a batched part of %lld tokens at %lld, %.1f ms; its PLE rows "
+                 "waited for %.1f ms\n",
+                 (long long) (rq.batched_end - rq.reuse), (long long) rq.reuse, now.ms_total - before.main.ms_total,
+                 now.ms_ple - before.main.ms_ple);
+    print_sections("", now, &before.main);
+    for (size_t st = 0; st < before.stages.size(); ++st)
+        print_sections(st == 0 ? " (the second stage)" : " (the third stage)", psplit.stats((int) st),
+                       &before.stages[st]);
+    std::fflush(stderr);
+}
+
+void ServeLoop::trace_experts() const {
+    const lamina::prefill::PrefillStats& ps = prefill.stats();
+    std::fprintf(stderr,
+                 "lamina trace: prompt experts so far: %lld chunks in %.0f ms; main GPU streamed %lld, "
+                 "resident %lld, %.1f ms queuing",
+                 (long long) ps.chunks, ps.ms_total, (long long) ps.experts_streamed, (long long) ps.experts_resident,
+                 ps.ms_experts_host);
+    if (pbuf.offload != nullptr)
+        std::fprintf(stderr,
+                     "; second GPU streamed %lld (%lld ahead), resident %lld, %.1f ms queuing, %.1f "
+                     "ms GPU",
+                     (long long) offload.experts_streamed, (long long) offload.experts_prefetched,
+                     (long long) offload.experts_resident, offload.ms_host, offload.ms_gpu);
+    if (pbuf.help)
+        std::fprintf(stderr, "; %s GPU resident %lld, %.1f ms queuing, %.1f ms GPU", kTierName[1],
+                     (long long) pbuf.helper.experts_resident, pbuf.helper.ms_host, pbuf.helper.ms_gpu);
+    for (int st = 0; pbuf.split != nullptr && st < psplit.stages(); ++st) {
+        const lamina::prefill::PrefillStats& p2 = psplit.stats(st);
+        std::fprintf(stderr,
+                     "; stage %d %lld chunks in %.0f ms, streamed %lld (%lld ahead), resident %lld, "
+                     "%.1f ms queuing",
+                     st + 2, (long long) p2.chunks, p2.ms_total, (long long) p2.experts_streamed,
+                     (long long) p2.experts_prefetched, (long long) p2.experts_resident, p2.ms_experts_host);
+        if (pbuf.mid && st == 0)
+            std::fprintf(stderr,
+                         ", its share on the second GPU streamed %lld (%lld ahead), resident %lld, "
+                         "%.1f ms queuing, %.1f ms GPU",
+                         (long long) pbuf.offload_mid.experts_streamed, (long long) pbuf.offload_mid.experts_prefetched,
+                         (long long) pbuf.offload_mid.experts_resident, pbuf.offload_mid.ms_host,
+                         pbuf.offload_mid.ms_gpu);
+    }
+    std::fprintf(stderr, "\n");
+    std::fflush(stderr);
+}
+
+bool ServeLoop::feed(Request& rq, int64_t to) {
     DecodeRound& dr = rq.dr;
-    // prompt tokens through verify windows as wide as the verifier's: each window is committed whole, and the
-    // draft layer catches up on the same cells (its front alone: no draft, the prompt's own tokens come next)
-    auto feed = [&](int64_t from, int64_t to) -> bool {
-        for (int64_t j = from; j < to;) {
-            const int T = (int) std::min<int64_t>(W, to - j);
-            for (int i = 0; i < T; ++i) dr.window[(size_t) i] = (int32_t) rq.ids[(size_t) (j + i)];
-            if (dr.run_window(T, j, true, err) != DecodeRound::Fail::None) {
+    while (rq.read_to < to && rq.poison_at < 0 && !in->stop.load()) {
+        const Clock::time_point piece_from = Clock::now();
+        const int64_t at = rq.read_to;
+        const int T = (int) std::min<int64_t>(W, to - at);
+        const auto token = [&](int64_t i) { return (int32_t) rq.ids[(size_t) (at + i)]; };
+        for (int i = 0; i < T; ++i) dr.window[(size_t) i] = token(i);
+        {
+            struct NoHeadSampling {   // every token is committed and the picks are discarded
+                lamina::core::Verifier& v;
+                explicit NoHeadSampling(lamina::core::Verifier& x) : v(x) { v.set_head_sampling(false); }
+                ~NoHeadSampling() { v.set_head_sampling(true); }
+            } no_head_sampling(ver);
+            if (dr.run_window(T, at, true, err) != DecodeRound::Fail::None) {
                 if (drive.d.failed && drive.d.fail) err = drive.d.fail;
                 return false;
             }
-            if (const int r = ver.nonfinite(T); r >= 0) {
-                rq.poison_at = j + r;
-                return true;
-            }
-            if (!ver.commit(T, err, false)) return false;   // beside the draft
-            for (int i = 0; i < T; ++i) dr.outv[(size_t) i] = (int32_t) rq.ids[(size_t) (j + i + 1)];
-            if ((drafter != nullptr && !drafter->catch_up(dr.outv.data(), j, T, err)) || !ver.wait_commit(err))
-                return false;
-            if (rq.track) pcache->set(j, rq.ids.data() + j, T);
-            j += T;
         }
-        return true;
-    };
+        if (const int r = ver.nonfinite(T); r >= 0) {
+            rq.poison_at = at + r;
+            return true;
+        }
+        if (!ver.commit(T, err, false)) return false;   // beside the draft
+        for (int i = 0; i < T; ++i) dr.outv[(size_t) i] = token(i + 1);
+        if ((drafter != nullptr && !drafter->catch_up(dr.outv.data(), at, T, err)) || !ver.wait_commit(err))
+            return false;
+        if (rq.track) pcache->set(at, rq.ids.data() + at, T);
+        rq.read_to = at + T;
+        if (slots.decoding() && !share_with_slots(rq, piece_from)) return false;
+    }
+    return true;
+}
+
+bool ServeLoop::feed_marked(Request& rq, int64_t to) {
+    for (const int64_t c : rq.plan.wanted) {
+        if (!rq.track || c <= rq.read_to || c >= to) continue;
+        if (!feed(rq, c)) return false;
+        if (rq.read_to == c) pcache->checkpoint(c);
+    }
+    return feed(rq, to);
+}
+
+int ServeLoop::feed_prompt(Request& rq) {
     rq.merge_from = rq.n - 1;
     clocks.hold();
     if (!in->stop.load()) {
-        struct NoHeadSampling {   // every token is committed and the picks are discarded
-            lamina::core::Verifier& v;
-            explicit NoHeadSampling(lamina::core::Verifier& x) : v(x) { v.set_head_sampling(false); }
-            ~NoHeadSampling() { v.set_head_sampling(true); }
-        } no_head_sampling(ver);
         if (pp_total == 0) {
             pp_from = rq.reuse;
             pp_total = rq.n - 1 - rq.reuse;
             pp_t0 = rq.r0;
         }
-        auto feed_to = [&](int64_t from, int64_t to) -> bool {   // with the `wanted` checkpoints on the way
-            for (int64_t c : rq.plan.wanted)
-                if (rq.track && c > from && c < to) {
-                    if (!feed(from, c)) return false;
-                    if (rq.poison_at >= 0) return true;
-                    pcache->checkpoint(c);
-                    from = c;
-                }
-            return feed(from, to);
-        };
         // the turn's checkpoint, and the last feed window as the first decode window where it has room
         const MergePoint mp = merge_point(rq.n, rq.plan.q, rq.batched_end, rq.plan.wanted, rq.track, W,
                                           rq.max_new > 0 && rq.score.empty() && !ddump.on());
-        const int64_t split = mp.split;
         rq.merge_from = mp.merge_from;
-        if (!feed_to(rq.batched_end, split)) {
-            report(err);
-            return 1;
-        }
-        if (split > rq.batched_end) pp_line(split);
-        if (rq.track && split == rq.plan.q && rq.poison_at < 0) pcache->checkpoint(rq.plan.q);
-        if (rq.poison_at < 0 && !feed_to(split, rq.merge_from)) {
-            report(err);
-            return 1;
-        }
-        if (rq.merge_from > split) pp_line(rq.merge_from);
-        if (rq.track && rq.poison_at < 0) pcache->checkpoint(rq.merge_from);
+        const auto feed_to = [&](int64_t to, bool mark) {
+            const int64_t from = rq.read_to;
+            if (!feed_marked(rq, to)) return false;
+            if (rq.read_to > from) pp_line(rq.read_to);
+            if (rq.track && mark && rq.read_to == to) pcache->checkpoint(to);
+            return true;
+        };
+        if (!feed_to(mp.split, mp.split == rq.plan.q) || !feed_to(mp.merge_from, true)) return failed(err);
     }
+    if (rq.read_to == rq.merge_from) rq.read_to = rq.n;   // (the first decode window's prompt tokens)
     pp_total = 0;
-    rq.prompt_ms = std::chrono::duration<double, std::milli>(Clock::now() - rq.r0).count();
+    rq.prompt_ms = lamina::core::ms_since(rq.r0);
     return 0;
 }
 
@@ -1094,7 +1080,9 @@ void ServeLoop::begin(Request& rq) {
     rq.finish = rq.poison_at >= 0 ? proto::kFinishNonfinite : proto::kFinishLength;
     rq.d0 = Clock::now();
     if (rq.hist_n > 0)
-        for (int64_t i = 0; i < rq.merge_from; ++i) rq.consumed.push_back((int32_t) rq.ids[(size_t) i]);
+        for (int64_t i = 0; i < rq.merge_from; ++i)   // (the text alone, as every path's: penalty_history)
+            if (rq.row_ptr.empty() || rq.row_ptr[(size_t) i] == nullptr)
+                rq.consumed.push_back((int32_t) rq.ids[(size_t) i]);
     if (o.spec_lookup > 0) {
         ids32.resize((size_t) rq.n);
         for (int64_t i = 0; i < rq.n; ++i) ids32[(size_t) i] = (int32_t) rq.ids[(size_t) i];
@@ -1163,9 +1151,15 @@ void ServeLoop::begin(Request& rq) {
 bool ServeLoop::make_window(Request& rq, int T, int first, std::string& e) {
     // the elastic K/V: the window's cells and the drafter's beyond them
     const int64_t p = rq.dr.p;
-    if (kvg.on && p + T + 64 > kvg.cells && !kvg.ensure(p + T + 64)) {
-        e = "the K/V cannot grow: no VRAM is left";
-        return false;
+    if (kvg.on && p + T + 64 > kvg.cells) {
+        if (!kvg.ensure(p + T + 64)) {
+            e = "the K/V cannot grow: no VRAM is left";
+            return false;
+        }
+        if (!put_positions(rq.session)) {
+            e = err;
+            return false;
+        }
     }
     if (rq.hist_n > 0)   // row t counts what plain decode would have: the state's tokens, then window[0..t]
         lamina::kernels::penalty_rows(rq.consumed.data(), (int64_t) rq.consumed.size(), rq.dr.window.data(), T,
@@ -1234,11 +1228,6 @@ int ServeLoop::settled(Request& rq, DecodeRound::Step s) {
     return 0;
 }
 
-bool ServeLoop::shares_passes() const {
-    return ver.shares() && !ddump.on() &&
-           slots.all([this](const Request& rq) { return positions[(size_t) rq.session].empty(); });
-}
-
 int ServeLoop::shared_turn(std::vector<Request*>& pass) {
     std::stable_sort(pass.begin(), pass.end(), [](const Request* a, const Request* b) { return a->rows > b->rows; });
     std::vector<lamina::core::WindowShare> of;
@@ -1265,7 +1254,8 @@ int ServeLoop::shared_turn(std::vector<Request*>& pass) {
     if (!ok) return settled(*pass.front(), pass.front()->dr.close(DecodeRound::Step::Failed, err));
     const Entries after(drive);
     // the drafts a chain can bring into the next pass (TurnSlots::next_pass)
-    const int busy = std::min(slots.busy(), W), drafts = std::min(o.spec, (W + busy - 1) / busy) - 1;
+    const int busy = std::min(slots.count([this](const Request& rq) { return is_text(rq); }), W),
+              drafts = std::min(o.spec, (W + busy - 1) / busy) - 1;
     placed = nullptr;   // (the drafter's sampling: each answer's in turn)
     std::vector<DecodeRound::Step> steps;
     for (size_t i = 0; i < pass.size(); ++i) {
@@ -1342,18 +1332,17 @@ void ServeLoop::print_done(Request& rq) {
     print_tiers(rq);
     pcache->shed();
     print_cache();
-    // (the whole prompt is read: a stop is looked at in the decode)
     lamina::program::print_done({(long long) rq.dr.produced, (size_t) rq.n, rq.prompt_ms, rq.decode_ms, rq.finish,
                                  (long long) rq.draft_accepted, (long long) rq.draft_offered, (size_t) rq.reuse,
-                                 (long long) rq.hits, (long long) rq.lookups, (long long) (rq.n - rq.reuse),
+                                 (long long) rq.hits, (long long) rq.lookups, (long long) (rq.read_to - rq.reuse),
                                  (long long) rq.pcie});
 }
 
 void ServeLoop::rest(Request& rq, const std::string& where) {
     placed = nullptr;
     if (!slots.decoding()) clocks.release_after(o.clocks_hold);
-    lamina::program::print_request_line((size_t) rq.n, (size_t) rq.reuse, rq.prompt_ms, (long long) rq.dr.produced,
-                                        rq.decode_ms, rq.finish, where);
+    lamina::program::print_request_line((size_t) rq.read_to, (size_t) rq.reuse, rq.prompt_ms,
+                                        (long long) rq.dr.produced, rq.decode_ms, rq.finish, where);
     pcache->touch(rq.session);
     if (pcache->enabled()) pcache->log_summary();
     check_stack_limit(rv.main_gpu);
@@ -1387,20 +1376,30 @@ void ServeLoop::slot_ended(int slot) {
 
 bool ServeLoop::slot_turn() {
     in->take_slot_stops([this](int slot) { slots.stop(slot); });
-    const bool sharing = shares_passes();
-    const std::vector<Request*> next =
-        slots.next_pass(W, sharing ? slots.count() : 1, [&](Request& rq, int most, int chain) {
-            kvg.select(rq.session);
-            rq.rows = sharing && !rq.stop && has_room(rq) ? rq.dr.propose(most, chain) : 0;
-            return rq.rows;
-        });
-    kvg.select(bank.selected());
+    const auto text = [this](const Request& rq) { return is_text(rq); };
+    std::vector<Request*> next;
+    if (ver.shares() && !ddump.on() && slots.count(text) > 1) {
+        next = slots.next_pass(
+            W, slots.count(),
+            [&](Request& rq, int most, int chain) {
+                kvg.select(rq.session);
+                rq.rows = !rq.stop && has_room(rq) ? rq.dr.propose(most, chain) : 0;
+                return rq.rows;
+            },
+            text);
+        kvg.select(bank.selected());
+        // (an answer about pictures has positions of its own: a window alone, after the pass)
+        for (Request* const r : slots.those([&](const Request& rq) { return !text(rq); })) next.push_back(r);
+    } else if (Request* const r = slots.next()) {
+        next.push_back(r);
+    }
     std::vector<Request*> together;
     std::copy_if(next.begin(), next.end(), std::back_inserter(together), [](const Request* r) { return r->rows > 0; });
     const bool shared = together.size() > 1;
-    if (shared && shared_turn(together) != 0) throw SlotFailed{};
+    if (shared && shared_turn(together) != 0) throw Failed{};
     for (Request* const r : next) {
-        if ((!shared || r->rows == 0) && turn(*r) != 0) throw SlotFailed{};
+        const bool passed = shared && std::exchange(r->rows, 0) > 0;
+        if (!passed && turn(*r) != 0) throw Failed{};
         if (r->going) continue;
         print_slot_done(r->slot, r->dr.produced, r->finish, r->decode_ms, r->draft_accepted, r->draft_offered);
         slot_ended(r->slot);

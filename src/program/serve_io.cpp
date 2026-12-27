@@ -11,6 +11,8 @@
 #include <filesystem>
 #include <iostream>
 #include <mutex>
+#include <string>
+#include <utility>
 #include <vector>
 
 namespace lamina::program {
@@ -72,7 +74,8 @@ ServeInput::ServeInput(bool console_quit) : q_(std::make_shared<Queue>()), stop(
             std::lock_guard<std::mutex> lk(q->mu);
             ++q->stops;
             q->stop.store(true);
-            q->lines.push_front({"QUIT", q->stops});
+            q->stop_slots = true;
+            q->lines.push_front({std::string(proto::kQuit), q->stops});
             q->cv.notify_one();
         });
 }
@@ -458,6 +461,7 @@ void ServeInput::take_slot_stops(const std::function<void(int slot)>& stop_slot)
             if (slot >= 0) slots.push_back(slot);
             return slot >= 0;
         });
+        if (std::exchange(q_->stop_slots, false)) slots.push_back(kEverySlot);
     });
     for (const int slot : slots) stop_slot(slot);
 }

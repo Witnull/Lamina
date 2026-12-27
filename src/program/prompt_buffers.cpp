@@ -24,12 +24,12 @@ uint64_t SlotLoan::offset(int64_t slot) const {
 bool SlotLoan::plan(uint64_t need) {
     int64_t k = 0;
     while (k < cache->slots() && (uint64_t) cache->bytes() - offset(cache->slots() - k) < need) ++k;
-    first = k + 128 <= cache->slots() && cache->slots() - k >= keep ? (int32_t) (cache->slots() - k) : -1;
+    first = k + kLeastKept <= cache->slots() && cache->slots() - k >= keep ? (int32_t) (cache->slots() - k) : -1;
     return first >= 0;
 }
 
 bool SlotLoan::plan_prefetch(uint64_t need, uint64_t fixed) {
-    const int64_t retained = std::max<int64_t>(128, keep);
+    const int64_t retained = std::max(kLeastKept, keep);
     const uint64_t room = retained <= cache->slots() ? (uint64_t) cache->bytes() - offset(retained) : 0;
     uint64_t bytes = 0;
     if (!lamina::prefill::fit_prefetch(fixed, need, room, bytes)) {
@@ -45,15 +45,22 @@ uint64_t SlotLoan::bytes() const { return first >= 0 ? (uint64_t) cache->bytes()
 
 int64_t SlotLoan::slots() const { return first >= 0 ? cache->slots() - first : 0; }
 
-void SlotLoan::lend() {
-    if (first < 0) return;
+/// A table whose upload failed would send a kernel to a slot that holds other bytes
+static bool put_table(int32_t* d_res, const std::vector<int32_t>& res, std::string& err) {
+    const cudaError_t e = d_res != nullptr ? res_put(d_res, res) : cudaSuccess;
+    if (e != cudaSuccess) err = std::string("the expert residency table: ") + cudaGetErrorString(e);
+    return e == cudaSuccess;
+}
+
+bool SlotLoan::lend(std::string& err) {
+    if (first < 0) return true;
     std::vector<int32_t>& r = *res;
     for (size_t i = 0; i < r.size(); ++i)
         if (r[i] >= first) {
             lent.emplace_back((int32_t) i, r[i]);
             r[i] = lamina::core::kNotResident;
         }
-    if (d_res != nullptr) res_put(d_res, r);
+    return put_table(d_res, r, err);
 }
 
 bool SlotLoan::give_back(lamina::core::ExpertSource& src, int64_t n_expert, std::string& err) {
@@ -104,7 +111,7 @@ bool give_back_loans(const std::vector<SlotLoan*>& loans, lamina::core::ExpertSo
         const lamina::core::OnDevice on(l.main_device);
         if (ok)
             for (const auto& [i, slot] : l.lent) (*l.res)[(size_t) i] = slot;
-        if (ok && l.d_res != nullptr) res_put(l.d_res, *l.res);
+        ok = ok && put_table(l.d_res, *l.res, err);
         l.lent.clear();
     }
     return ok;
@@ -150,7 +157,7 @@ std::vector<std::array<int32_t, 3>> refill_plan(const SlotLoan& loan, const std:
 }
 
 uint64_t PromptBuffers::helper_bytes(int64_t chunk) const {
-    return (lamina::prefill::ExpertRunner::bytes_needed(*lay, chunk, g->n_expert, true, false) + 255) & ~255ull;
+    return SlotLoan::rounded(lamina::prefill::ExpertRunner::bytes_needed(*lay, chunk, g->n_expert, true, false));
 }
 
 bool PromptBuffers::init(int64_t max_chunk, bool borrow, std::string& err) {
@@ -184,7 +191,7 @@ void PromptBuffers::use_helper(bool on) {
 }
 
 bool PromptBuffers::take(int64_t chunk, std::string& err, const std::vector<uint64_t>& split_need) {
-    auto up = [](uint64_t n) { return (n + 255) & ~255ull; };
+    constexpr auto up = SlotLoan::rounded;
     // sized before either loan, from the residency both GPUs' prefetch areas are sized for
     const uint64_t need = lend ? prefill->bytes_for(chunk) : 0;
     const uint64_t need2 = lend2 ? offload->bytes_for(chunk, loan.res ? loan.res->data() : nullptr) : 0;
@@ -196,7 +203,7 @@ bool PromptBuffers::take(int64_t chunk, std::string& err, const std::vector<uint
             err = "prompt buffers no longer fit in the main GPU's lendable cache";
             return false;
         }
-        loan.lend();
+        if (!loan.lend(err)) return false;
     }
     // no loan (none, or not this prompt's bytes): the runner's own buffers, carved for this chunk as a loan is,
     // so neither the last loan's slots, refilled since, nor another chunk size stays bound
@@ -218,13 +225,13 @@ bool PromptBuffers::take(int64_t chunk, std::string& err, const std::vector<uint
             err = "prompt buffers no longer fit in the offload GPU's lendable cache";
             return false;
         }
-        loan2.lend();
+        if (!loan2.lend(err)) return false;
     }
     if (!(with_split && mid)) {
         if (h3 > 0) loan3.plan(h3);
         else loan3.first = -1;
     }
-    loan3.lend();
+    if (!loan3.lend(err)) return false;
     if (!offload->bind(loan2.base(), with_split ? r2 : loan2.bytes(), chunk, err)) return false;
     uint8_t* const base2 = (uint8_t*) loan2.base();
     uint8_t* const base3 = (uint8_t*) loan3.base();

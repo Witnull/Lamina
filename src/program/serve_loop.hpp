@@ -105,6 +105,7 @@ private:
         std::vector<float> dprob;   // the drafts' probabilities (the draft dump's)
         PromptPlan plan;            // the prompt's parts (prompt_plan.hpp)
         int64_t batched_end = 0;    // the batched part's end (a run cut short moves it)
+        int64_t read_to = 0;        // the prompt's cells read: all of them, unless a STOP ended the read
         /// A window whose logits held a NaN or an infinity: nothing of it is used, the request
         /// ends with the finish "nonfinite", and the next one starts from an empty sequence.
         int64_t poison_at = -1;
@@ -117,26 +118,63 @@ private:
         // of its windows' routed entries: those a GPU's VRAM held, all of them, those read over PCIe
         int64_t hits = 0, lookups = 0, pcie = 0;
     };
-    /// A failed window of a slot, said (report): the loop ends with it, from wherever the slots took their turn
-    struct SlotFailed {};
+    /// A failed request, window of a slot or loan, said (report): the loop ends with it, from wherever it came
+    struct Failed {};
 
     int start();   ///< up to READY: the prompt path, the elastic K/V, the verifier, the prompt cache, the input, the
                    ///< warm-up, the windows' graphs, INFO
-    bool loan_line(const std::string& line);   ///< LEND / UNLEND, the image encoder's loan: true when the line is one
-    int request(const std::string& line);      ///< a GEN / GENI line, then its steps: 0, or the run's exit code
+    void lend(const std::string& line);   ///< LEND: the image encoder's loan (enc_loan), or its refusal
+    /// The last slots of GPU `dev`'s cache that hold `bytes` into enc_loan: "", or why not
+    std::string lend_slots(int dev, uint64_t bytes);
+    int unlend();                           ///< the loan's slots refilled: 0, or the run's exit code
+    int request(const std::string& line);   ///< a GEN / GENI line, then its steps: 0, or the run's exit code
     /// What follows a request line's `head` into `rq`, its pictures' cells: false, the ERR sent, where it does not run
     bool parse(const GenHead& head, Request& rq);
     /// The session the request runs in, from the prompt cache's choice, with the cells, positions and sampling it
     /// needs: 0 with `rq.reuse` set, else the run's exit code; `runs` false: refused (the ERR sent)
     int resume(Request& rq, bool& runs);
     int prompt_part(Request& rq);   ///< the prompt's batched part, the checkpoints on the way
+    /// --second-gpu-clocks for a batched part of `part` tokens: when its clocks are asked for (hold_from, lead_*)
+    void lead_clocks(const Request& rq, int64_t part);
+    /// The batched part from `read_to` on in runs of `step` tokens, the decoding slots' windows between them
+    /// (`beside`): false, a failure (err); a STOP ends it early
+    bool read_runs(Request& rq, int64_t step, bool beside);
+    /// A run of it: its end, the pinned buffers of the checkpoints it fills there (null: none) and inside it
+    struct Run {
+        int64_t end = 0;
+        void* at_end = nullptr;
+        std::vector<std::pair<int64_t, void*>> marks{};
+        bool cut = false;   // it ends short, at a checkpoint without a buffer
+    };
+    /// The run from `from` to `end` at most.  It fills the checkpoint at its end as it goes (Prefill::set_checkpoint;
+    /// none unless `ends_step`), and the `wanted` ones inside it (Prefill::set_marks; a split prompt's stages theirs),
+    /// each into a pinned buffer of its own: the run ends at one that gets none, or at the first if the marks' device
+    /// buffers are not there (its checkpoint then the run's end); the `optional` one is left out there instead.
+    Run plan_run(Request& rq, int64_t from, int64_t end, bool ends_step);
+    /// The windows the decoding slots are owed after a piece of `rq`'s prompt begun at `piece_from`, then `rq` in place
+    /// again: false, it could not be (err)
+    bool share_with_slots(Request& rq, Clock::time_point piece_from);
+    /// The prompt path's counts, the main GPU's and the split's stages'
+    struct PartStats {
+        lamina::prefill::PrefillStats main;
+        std::vector<lamina::prefill::PrefillStats> stages;
+    };
+    PartStats part_stats() const;
+    void print_part(const Request& rq, const PartStats& before) const;   ///< --prefill-profile: the part's sections
+    void trace_experts() const;     ///< LAMINA_TRACE: the runners' experts since the start
     int feed_prompt(Request& rq);   ///< the rest of the prompt through verify windows, the turn's checkpoints
-    void begin(Request& rq);        ///< the decode's start
-    int turn(Request& rq);          ///< its next verify window, in its session: 0, or the run's exit code
+    /// The prompt from `read_to` to `to` through verify windows as wide as the verifier's: each window is committed
+    /// whole, and the draft layer catches up on the same cells (its front alone: no draft, the prompt's tokens come
+    /// next), the decoding slots' windows between them.  A STOP or a window's non-finite logits end it early; false: a
+    /// failure (err).
+    bool feed(Request& rq, int64_t to);
+    bool feed_marked(Request& rq, int64_t to);   ///< feed with the `wanted` checkpoints on the way
+    void begin(Request& rq);                     ///< the decode's start
+    int turn(Request& rq);                       ///< its next verify window, in its session: 0, or the run's exit code
     /// The windows of `pass`'s answers, made (Request::rows), in one pass: 0, or the run's exit code
     int shared_turn(std::vector<Request*>& pass);
-    /// Whether the slots' answers can share passes: each one's cells at the same positions, no rows to dump
-    bool shares_passes() const;
+    /// Whether an answer's cells lie at the identity's positions, as every other such one's: they can share passes
+    bool is_text(const Request& rq) const { return positions[(size_t) rq.session].empty(); }
     /// The selected session's cells for `rq`'s next window and its drafts: false, no room is left for them
     bool has_room(Request& rq);
     /// What a window of `T` rows reads, the first at row `first` of its pass, before it runs: the K/V's room, the
@@ -151,7 +189,7 @@ private:
     void admit(std::unique_ptr<Request> r);   ///< a BGEN's prompt is read and its first window through: into its slot
     void slot_ended(int slot);                ///< the slot is free, its session's conversation the cache's
     /// A window of the slot whose turn it is, in a shared pass those after it too: false, none decodes.  Throws
-    /// SlotFailed.
+    /// Failed.
     bool slot_turn();
     /// The seconds a prompt's chunk takes to bring the experts its GPUs lack from RAM, over the link of the GPU that
     /// computes them
@@ -163,14 +201,17 @@ private:
     /// `rq`'s session, positions and sampling, where another request's are in place
     bool take_up(Request& rq);
     void report(const std::string& e);   ///< a failed request: said, then ERR (the engine exits after it)
+    int failed(const std::string& e);    ///< report, and the run's exit code
     /// --expert-profile-save: the counted routing blended with the profile the engine started from
     /// (blend_learned_profile), written through <P>.tmp
     void save_profile(const char* why);
     void print_cache();   ///< the CACHE line (the server's Conversation cache card): at READY, then before each DONE
-    /// The lent slots' refill the last answer did not finish, a batch at a time while no request waits.
-    void finish_refill();
-    void replan();   ///< --arena-place: the swaps for the residency the tiers left, planned once its refill is in
-    bool next_line(std::string& out);   ///< the next request's line, the arena's swaps and the profile's save first
+    /// A step of the work while no line waits: the lent slots' refill the last answer did not finish, the arena's
+    /// swaps, the disk tier's writes ahead, the profile's save.  False: none is left.
+    bool idle_work();
+    bool refill_step();   ///< a batch of each tier's: false, none was left
+    void replan();        ///< --arena-place: the swaps for the residency the tiers left, planned once its refill is in
+    void drop_replan();   ///< the swaps left given up: a plan is for the residency it was made at
     void pp_line(int64_t done);
     void tr(const char* what, long long a = -1, long long b = -1);
     /// Every tier's queued moves given up or, their residents gone, sent, landed and admitted: no copy may still land
@@ -296,14 +337,16 @@ private:
     /// (a video's group: of <|video_pad|> tokens), whose M-RoPE positions are mtmd's: t = p, h = p + y, w = p + x,
     /// and the text after the image continues at p + max(nx, ny) (the pads: the model's ChatTokens).  `positions`: each
     /// session's, of its last request (empty: the identity, a text request's); `placed_positions`: the session whose
-    /// the GPUs' tables hold (-1: the identity).
+    /// first `placed_cells` the GPUs' tables hold; `written_cells`: those that may not hold the identity.
+    static constexpr int kIdentity = -1, kUnknown = -2;
     std::vector<std::vector<int32_t>> positions{(size_t) eng.bank.count()};
-    int placed_positions = -1;
+    int placed_positions = kIdentity;
+    int64_t placed_cells = 0, written_cells = 0;
     /// The server's image encoder, which runs in this process, holds no VRAM of its own between pictures where the
     /// server has it borrow (its "vision" section's "lend"): for a new picture it asks for a GPU's last cache
-    /// slots, as a prompt's buffers take them, loads its weights there, encodes and gives them back, all between
-    /// two requests.  LEND <device> <bytes> -> LENT <address> <bytes> <slots> <experts out> or ERR; UNLEND ->
-    /// UNLENT, the slots' experts copied in again from the arena.
+    /// slots, as a prompt's buffers take them, loads its weights there, encodes and gives them back between two
+    /// requests, or between the batch slots' windows.  LEND <device> <bytes> -> LENT <address> <bytes> <slots> <experts
+    /// out> or ERR; UNLEND -> UNLENT, the slots' experts copied in again from the arena.
     SlotLoan enc_loan;
 };
 
