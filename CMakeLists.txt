@@ -357,7 +357,7 @@ if(LAMINA_ENABLE_CUDA)
   target_include_directories(lamina_serve_io PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   # Ctrl+C as a QUIT (platform/console_quit.cpp), the weights lent to the image encoder (core/weight_loan.cpp)
   target_link_libraries(lamina_serve_io PRIVATE lamina_core lamina_engine)
-  add_library(lamina_program STATIC src/program/generate.cpp src/program/flash_engine.cpp src/program/family_switch.cpp src/program/drive.cpp
+  add_library(lamina_program STATIC src/program/generate.cpp src/program/flash_args.cpp src/program/flash_engine.cpp src/program/family_switch.cpp src/program/drive.cpp
               src/program/prompt_buffers.cpp src/program/draft_dump.cpp src/program/prompt_path.cpp
               src/program/kv_grow.cpp src/program/decode_round.cpp src/program/serve_loop.cpp
               src/program/generate_mode.cpp)
@@ -509,6 +509,10 @@ if(LAMINA_ENABLE_CUDA)
   add_executable(read_share_test tests/core/read_share_test.cpp)
   target_include_directories(read_share_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   # an engine's sessions over its cards: each one's part kept whichever is selected (CPU only)
+  # Flash-Next's command line into its options (no CUDA call)
+  add_executable(flash_args_test tests/core/flash_args_test.cpp)
+  target_include_directories(flash_args_test PRIVATE src/program)
+  target_link_libraries(flash_args_test PRIVATE lamina_program)
   add_executable(sessions_test tests/core/sessions_test.cpp)
   target_include_directories(sessions_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 
@@ -591,6 +595,7 @@ if(LAMINA_ENABLE_CUDA)
     add_test(NAME model_family_test COMMAND model_family_test)
     add_test(NAME pack_embed_test COMMAND pack_embed_test)
     add_test(NAME pack_hadamard_test COMMAND pack_hadamard_test)
+    add_test(NAME flash_args_test COMMAND flash_args_test)
     add_test(NAME arena_read_test COMMAND arena_read_test)
     add_test(NAME kv_elastic_clear_test COMMAND kv_elastic_clear_test)
     set_tests_properties(kv_elastic_clear_test PROPERTIES SKIP_RETURN_CODE 77)
