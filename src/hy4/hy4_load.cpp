@@ -159,45 +159,8 @@ std::vector<std::vector<int32_t>> profile_order(const std::vector<std::string>& 
     return {};
 }
 
-}   // namespace
-
-bool load(const std::string& path, const std::string& table_file, Model& m, int threads, double pin_gib, bool want_mtp,
-          bool file_cache, const std::vector<std::string>& profiles, bool serving, std::string& err) {
-    const auto t0 = Clock::now();
-    const lamina::GgufModel gm(lamina::gguf_split_paths(path, !table_file.empty()));
-    {   // what the file must hold for this path, before anything is read (lamina check says the same of it)
-        lamina::core::FileCheckOptions fo;
-        fo.mtp = want_mtp;
-        fo.ple_gguf = table_file;
-        if (std::string e = lamina::core::hy4_file_problem(gm, fo); !e.empty()) {
-            err = e;
-            return false;
-        }
-    }
-    err = lamina::hy4::read_geometry(gm.meta(), m.g);
-    if (err.empty()) err = lamina::hy4::find_engram_table(gm, table_file, m.g, m.table);
-    if (!err.empty()) return false;
-    m.eos = gm.meta().eos_id();
-    const auto token = [&](const char* text) { return (int32_t) gm.meta().find_string("tokenizer.ggml.tokens", text); };
-    m.image_pad = token(lamina::hy4::kImagePadToken);
-    m.video_pad = token(lamina::hy4::kVideoPadToken);
-    m.turn_start = token("<\xEF\xBD\x9Chy_start");
-    m.turn_middle = token("<\xEF\xBD\x9Chy_middle");
-    m.turn_end = token("<\xEF\xBD\x9Chy_end");
-    const auto& g = m.g;
-    Loader L(gm, m.weights);
-    {   // the dense tensors: all but the routed experts, the Engram table and the MTP block when it is not loaded
-        const std::string mtp = block_prefix(g.n_layers);
-        const bool keep_mtp = want_mtp && g.n_mtp > 0;
-        if (!L.read_ahead(
-                [&](const std::string& n) {
-                    return n.find("_exps.") == std::string::npos && n != kEngramTensor &&
-                           (keep_mtp || n.rfind(mtp, 0) != 0);
-                },
-                threads, !file_cache, err))
-            return false;
-    }
-    // (the types below as hy4_file_problem took them; every layer sliding-window or indexed)
+/// The trunk's tensors outside its layers.  Types as hy4_file_problem took them
+void read_ends(Loader& L, Model& m) {
     const lamina::TensorInfo* te = nullptr;
     m.embd = L.device_room("token_embd.weight", L.jobs, &te);
     m.embd_type = (int) te->type;
@@ -207,129 +170,190 @@ bool load(const std::string& path, const std::string& table_file, Model& m, int 
     m.ohc_base = L.f32("output_hc_base.weight");
     m.ohc_scale = L.f32("output_hc_scale.weight");
     m.head = L.head("output.weight");
-    m.layers.resize((size_t) g.n_layers);
-    m.has_mtp = want_mtp && g.n_mtp > 0;
-    for (int64_t l = 0; l < g.n_layers + (m.has_mtp ? 1 : 0); ++l) {
-        const bool mtp = l >= g.n_layers;   // the MTP block: one stream, no Engram, its own head norms
-        Layer& y = mtp ? m.mtp : m.layers[(size_t) l];
-        const std::string p = block_prefix(l);
-        y.il = (int) l;
-        y.weights0 = m.weights.next();
-        y.swa = g.swa[(size_t) l];
-        y.has_idx = g.has_indexer(l);
-        y.mtp = mtp;
-        y.dense = !mtp && l < g.n_dense;
-        y.eng = mtp ? -1 : g.engram_index(l);
-        y.H = (int) g.n_head[(size_t) l];
-        y.theta = powf((float) g.base(l), -2.0f / (float) g.n_rot);
-        y.attn_norm = L.f32(p + "attn_norm.weight");
-        y.sinks = L.f32(p + "attn_sinks.weight");
-        y.q_a = L.mat(p + "attn_q_a.weight");
-        y.q_a_norm = L.f32(p + "attn_q_a_norm.weight");
-        y.q_b = L.mat(p + "attn_q_b.weight");
-        y.kv_a = L.mat(p + "attn_kv_a_mqa.weight");
-        y.kv_a_norm = L.f32(p + "attn_kv_a_norm.weight");
-        y.k_b = L.mat(p + "attn_k_b.weight");
-        y.v_b = L.mat(p + "attn_v_b.weight");
-        y.wo = L.mat(p + "attn_output.weight");
-        y.gate = L.mat(p + "attn_gate.weight");
-        y.post_attn = L.f32(p + "post_attention_norm.weight");
-        y.ffn_norm = L.f32(p + "ffn_norm.weight");
-        y.post_ffw = L.f32(p + "post_ffw_norm.weight");
-        if (mtp) {
-            m.eh_proj = L.mat(p + "nextn.eh_proj.weight");
-            m.mtp_enorm = L.f32(p + "nextn.enorm.weight");
-            m.mtp_hnorm = L.f32(p + "nextn.hnorm.weight");
-            m.mtp_shnorm = L.f32(p + "nextn.shared_head_norm.weight");
-        } else {
-            y.hca_fn = L.f32(p + "hc_attn_fn.weight");
-            y.hca_base = L.f32(p + "hc_attn_base.weight");
-            y.hca_scale = L.f32(p + "hc_attn_scale.weight");
-            y.hcf_fn = L.f32(p + "hc_ffn_fn.weight");
-            y.hcf_base = L.f32(p + "hc_ffn_base.weight");
-            y.hcf_scale = L.f32(p + "hc_ffn_scale.weight");
-        }
-        if (y.has_idx) {
-            y.iq_b = L.mat(p + "indexer.attn_q_b.weight");
-            y.ik = L.mat(p + "indexer.attn_k.weight");
-            y.ik_norm = L.f32(p + "indexer.k_norm.weight");
-            y.icv = L.mat(p + "indexer_compressor_value.weight");
-            y.icg = L.mat(p + "indexer_compressor_gate.weight");
-            y.ape = L.f32(p + "indexer_compressor_ape.weight");
-            y.ipool_norm = L.f32(p + "indexer_compressor_norm.weight");
-            y.iproj = L.f32(p + "indexer.proj.weight");
-        }
-        if (y.eng >= 0) {
-            y.e_kv = L.mat(p + "engram_kv.weight");
-            y.e_kv_b = L.f32(p + "engram_kv_b.weight");
-            y.e_gate = L.f32(p + "engram_gate.weight");
-            y.e_lnorm = L.f32(p + "engram_lookup_norm.weight");
-            y.e_gamma = L.f32(p + "engram_pre_gamma.weight");
-            y.e_hcs = L.f32(p + "engram_hc_scale.weight");
-        }
-        if (y.dense) {
-            y.f_gate = L.mat(p + "ffn_gate.weight");
-            y.f_up = L.mat(p + "ffn_up.weight");
-            y.f_down = L.mat(p + "ffn_down.weight");
-        } else {
-            y.router = L.f32(p + "ffn_gate_inp.weight");
-            y.bias = L.f32(p + "exp_probs_b.bias");
-            y.r_down = L.mat(p + "ffn_routed_down.weight");
-            y.r_up = L.mat(p + "ffn_routed_up.weight");
-            y.s_gate = L.mat(p + "ffn_gate_shexp.weight");
-            y.s_up = L.mat(p + "ffn_up_shexp.weight");
-            y.s_down = L.mat(p + "ffn_down_shexp.weight");
-        }
-        y.weights1 = m.weights.next();
+}
+
+/// Layer l's dense tensors; past the last layer the MTP block's: one stream, no Engram, its own head norms.  Every
+/// layer is sliding-window or indexed
+void read_layer(Loader& L, Model& m, int64_t l) {
+    const auto& g = m.g;
+    const bool mtp = l >= g.n_layers;
+    Layer& y = mtp ? m.mtp : m.layers[(size_t) l];
+    const std::string p = block_prefix(l);
+    y.il = (int) l;
+    y.weights0 = m.weights.next();
+    y.swa = g.swa[(size_t) l];
+    y.has_idx = g.has_indexer(l);
+    y.mtp = mtp;
+    y.dense = !mtp && l < g.n_dense;
+    y.eng = mtp ? -1 : g.engram_index(l);
+    y.H = (int) g.n_head[(size_t) l];
+    y.theta = powf((float) g.base(l), -2.0f / (float) g.n_rot);
+    y.attn_norm = L.f32(p + "attn_norm.weight");
+    y.sinks = L.f32(p + "attn_sinks.weight");
+    y.q_a = L.mat(p + "attn_q_a.weight");
+    y.q_a_norm = L.f32(p + "attn_q_a_norm.weight");
+    y.q_b = L.mat(p + "attn_q_b.weight");
+    y.kv_a = L.mat(p + "attn_kv_a_mqa.weight");
+    y.kv_a_norm = L.f32(p + "attn_kv_a_norm.weight");
+    y.k_b = L.mat(p + "attn_k_b.weight");
+    y.v_b = L.mat(p + "attn_v_b.weight");
+    y.wo = L.mat(p + "attn_output.weight");
+    y.gate = L.mat(p + "attn_gate.weight");
+    y.post_attn = L.f32(p + "post_attention_norm.weight");
+    y.ffn_norm = L.f32(p + "ffn_norm.weight");
+    y.post_ffw = L.f32(p + "post_ffw_norm.weight");
+    if (mtp) {
+        m.eh_proj = L.mat(p + "nextn.eh_proj.weight");
+        m.mtp_enorm = L.f32(p + "nextn.enorm.weight");
+        m.mtp_hnorm = L.f32(p + "nextn.hnorm.weight");
+        m.mtp_shnorm = L.f32(p + "nextn.shared_head_norm.weight");
+    } else {
+        y.hca_fn = L.f32(p + "hc_attn_fn.weight");
+        y.hca_base = L.f32(p + "hc_attn_base.weight");
+        y.hca_scale = L.f32(p + "hc_attn_scale.weight");
+        y.hcf_fn = L.f32(p + "hc_ffn_fn.weight");
+        y.hcf_base = L.f32(p + "hc_ffn_base.weight");
+        y.hcf_scale = L.f32(p + "hc_ffn_scale.weight");
     }
+    if (y.has_idx) {
+        y.iq_b = L.mat(p + "indexer.attn_q_b.weight");
+        y.ik = L.mat(p + "indexer.attn_k.weight");
+        y.ik_norm = L.f32(p + "indexer.k_norm.weight");
+        y.icv = L.mat(p + "indexer_compressor_value.weight");
+        y.icg = L.mat(p + "indexer_compressor_gate.weight");
+        y.ape = L.f32(p + "indexer_compressor_ape.weight");
+        y.ipool_norm = L.f32(p + "indexer_compressor_norm.weight");
+        y.iproj = L.f32(p + "indexer.proj.weight");
+    }
+    if (y.eng >= 0) {
+        y.e_kv = L.mat(p + "engram_kv.weight");
+        y.e_kv_b = L.f32(p + "engram_kv_b.weight");
+        y.e_gate = L.f32(p + "engram_gate.weight");
+        y.e_lnorm = L.f32(p + "engram_lookup_norm.weight");
+        y.e_gamma = L.f32(p + "engram_pre_gamma.weight");
+        y.e_hcs = L.f32(p + "engram_hc_scale.weight");
+    }
+    if (y.dense) {
+        y.f_gate = L.mat(p + "ffn_gate.weight");
+        y.f_up = L.mat(p + "ffn_up.weight");
+        y.f_down = L.mat(p + "ffn_down.weight");
+    } else {
+        y.router = L.f32(p + "ffn_gate_inp.weight");
+        y.bias = L.f32(p + "exp_probs_b.bias");
+        y.r_down = L.mat(p + "ffn_routed_down.weight");
+        y.r_up = L.mat(p + "ffn_routed_up.weight");
+        y.s_gate = L.mat(p + "ffn_gate_shexp.weight");
+        y.s_up = L.mat(p + "ffn_up_shexp.weight");
+        y.s_down = L.mat(p + "ffn_down_shexp.weight");
+    }
+    y.weights1 = m.weights.next();
+}
+
+/// The dense weights on the GPU: all but the routed experts, the Engram table and the MTP block when it is not loaded
+bool load_dense(const lamina::GgufModel& gm, Model& m, bool want_mtp, bool file_cache, int threads, std::string& err) {
+    const auto& g = m.g;
+    Loader L(gm, m.weights);
+    m.has_mtp = want_mtp && g.n_mtp > 0;
+    const std::string mtp = block_prefix(g.n_layers);
+    const auto dense = [&](const std::string& n) {
+        return n.find("_exps.") == std::string::npos && n != kEngramTensor && (m.has_mtp || n.rfind(mtp, 0) != 0);
+    };
+    if (!L.read_ahead(dense, threads, !file_cache, err)) return false;
+    read_ends(L, m);
+    m.layers.resize((size_t) g.n_layers);
+    for (int64_t l = 0; l < g.n_layers + (m.has_mtp ? 1 : 0); ++l) read_layer(L, m, l);
     if (!lamina::core::upload_parallel(L.jobs, "Hy4-flash's dense weights", err)) return false;
     CK(cudaDeviceSynchronize());
     L.drop_ahead();
-    const double dense_s = ms_since(t0) / 1000.0;
-    // the routed experts: native blobs [gate rows | up rows | down rows] in host memory, read from the file in large
-    // pieces by `threads` threads (a copy out of the mapping faults its pages in a few at a time; through the OS file
-    // cache, which reads ahead, or past it), each layer's block allocated on a thread of its own as the reads come to
-    // it; the matrices held in another type than the file's (expert_types) made Q8_0 from the mapping after
-    struct Part {   // one of a layer's three matrices: every expert's `rows` rows of `cols` values
+    return true;
+}
+
+/// The routed experts into host memory as native blobs [gate rows | up rows | down rows], read from the file in large
+/// pieces by several threads (a copy out of the mapping faults its pages in a few at a time; through the OS file
+/// cache, which reads ahead, or past it), each layer's blocks allocated on a thread of their own as the reads come to
+/// them; the matrices held in another type than the file's (expert_types) made Q8_0 from the mapping after.
+///
+/// Pinned while the budget allows: the GPUs copy from it at their links' full rate, the host not waiting.  With a start
+/// profile each layer keeps its `hot` most used experts (the GPUs' at the start, rarely streamed to a GPU) in a
+/// pageable block, as many in every layer as the budget leaves out, and the rest pinned, so what a prompt streams is
+/// pinned in every layer; without one, whole layers pinned until the next would pass the budget
+class ExpertLoad {
+public:
+    ExpertLoad(const lamina::GgufModel& gm, Model& m, double pin_gib) : gm(gm), m(m), budget(pin_gib * kGiB) {}
+
+    /// The layers' matrices and formats; false: the message
+    bool list(std::string& err);
+    /// The RAM they take, weighed before any is taken; false: too much
+    bool fits_ram(bool serving, std::string& err) const;
+    /// ... and their blocks, filled
+    bool read(const std::vector<std::string>& profiles, int threads, bool file_cache, std::string& err);
+
+    int64_t hot = 0;           ///< a layer's most used experts kept pageable
+    uint64_t read_bytes = 0;   ///< read from the file
+    double read_s = 0, alloc_s = 0;
+
+private:
+    struct Part {   ///< one of a layer's three matrices: every expert's `rows` rows of `cols` values
         uint32_t type = 0;
         const uint8_t* host = nullptr;
-        size_t bytes = 0;   // an expert's
-        std::string path;   // its shard and its place there
+        size_t bytes = 0;   ///< an expert's
+        std::string path;   ///< its shard and its place there
         uint64_t at = 0;
-        size_t to = 0;   // its place in a blob
+        size_t to = 0;   ///< its place in a blob
         int64_t rows = 0, cols = 0;
         bool converted = false;
     };
-    struct Src {
+    struct Block {   ///< a layer's experts
         Layer* y = nullptr;
-        Part part[3];   // gate, up, down
+        Part part[3];              ///< gate, up, down
+        uint8_t* base = nullptr;   ///< expert 0's blob, once the block is made (null: out of memory)
     };
-    std::vector<Src> src;
+
+    Part part_of(const lamina::core::GgufLoader& L, const std::string& name, int64_t rows, int64_t cols) const;
+    void choose_hot(const std::vector<std::string>& profiles);
+    void make_blocks(int dev);
+    bool make_block(size_t i, unsigned flags);
+    uint8_t* pin(size_t bytes, unsigned flags);
+    void convert(int threads);
+
+    const lamina::GgufModel& gm;
+    Model& m;
+    const double budget;   ///< pinned bytes at most
     size_t total = 0;
-    std::vector<Layer*> moe;
-    for (Layer& y : m.layers) moe.push_back(&y);
-    if (m.has_mtp) moe.push_back(&m.mtp);
-    auto part_of = [&](const std::string& name, int64_t rows, int64_t cols) {
-        size_t s = 0;
-        const lamina::TensorInfo* t = L.find(name, &s);
-        Part p;
-        p.type = t->type;
-        p.host = L.host(name);
-        p.bytes = (size_t) (lamina::tensor_payload_bytes(*t) / (uint64_t) g.n_expert);
-        p.path = gm.shard(s).path();
-        p.at = gm.shard(s).data_start() + t->offset;
-        p.rows = rows;
-        p.cols = cols;
-        return p;
-    };
-    for (Layer* yp : moe) {
+    std::vector<Block> src;
+    std::vector<std::vector<int32_t>> order;   ///< the start profile's (profile_order)
+    lamina::platform::MadeGate made;           ///< the blocks made so far, which the read waits for
+};
+
+ExpertLoad::Part ExpertLoad::part_of(const lamina::core::GgufLoader& L, const std::string& name, int64_t rows,
+                                     int64_t cols) const {
+    size_t s = 0;
+    const lamina::TensorInfo* t = L.find(name, &s);
+    Part p;
+    p.type = t->type;
+    p.host = L.host(name);
+    p.bytes = (size_t) (lamina::tensor_payload_bytes(*t) / (uint64_t) m.g.n_expert);
+    p.path = gm.shard(s).path();
+    p.at = gm.shard(s).data_start() + t->offset;
+    p.rows = rows;
+    p.cols = cols;
+    return p;
+}
+
+bool ExpertLoad::list(std::string& err) {
+    const auto& g = m.g;
+    const lamina::core::GgufLoader L(gm, m.weights);
+    std::vector<Layer*> layers;
+    for (Layer& y : m.layers) layers.push_back(&y);
+    if (m.has_mtp) layers.push_back(&m.mtp);
+    for (Layer* const yp : layers) {
         Layer& y = *yp;
         if (y.dense) continue;
         const std::string p = block_prefix(y.il);
-        Src s{&y,
-              {part_of(p + "ffn_gate_exps.weight", g.n_ff_exp, g.n_latent),
-               part_of(p + "ffn_up_exps.weight", g.n_ff_exp, g.n_latent),
-               part_of(p + "ffn_down_exps.weight", g.n_latent, g.n_ff_exp)}};
+        Block s{&y,
+                {part_of(L, p + "ffn_gate_exps.weight", g.n_ff_exp, g.n_latent),
+                 part_of(L, p + "ffn_up_exps.weight", g.n_ff_exp, g.n_latent),
+                 part_of(L, p + "ffn_down_exps.weight", g.n_latent, g.n_ff_exp)}};
         const lamina::hy4::ExpertTypes et = lamina::hy4::expert_types(s.part[0].type, s.part[1].type, s.part[2].type);
         const int gt = et.gate_up, dt = et.down;
         if (!C::native_fmt(gt, dt, g.n_latent, g.n_ff_exp, y.fmt, err)) {
@@ -341,171 +365,194 @@ bool load(const std::string& path, const std::string& table_file, Model& m, int 
         s.part[2].to = y.fmt.down_off;
         for (int k = 0; k < 3; ++k) s.part[k].converted = (int) s.part[k].type != (k < 2 ? gt : dt);
         y.stride = lamina::core::expert_stride(gt, dt, y.fmt.bytes, 64);   // (MMQ reads expert e at e * stride)
+        y.blob.assign((size_t) g.n_expert, nullptr);
+        y.blob_pinned.assign((size_t) g.n_expert, 0);
         total += y.stride * (size_t) g.n_expert;
         src.push_back(s);
     }
     m.arena_gib = (double) total / kGiB;
-    {   // the RAM: every routed expert in host memory, weighed before any is taken
-        const lamina::platform::RamFit ram = lamina::platform::ram_fit(total);
-        const std::string what = "the routed experts (in RAM, every one)";
-        if (ram.total > 0)
-            std::fprintf(stderr, "lamina: RAM: %s take %.1f GiB, %.1f of this PC's %.1f GiB available\n", what.c_str(),
-                         (double) total / kGiB, (double) ram.available / kGiB, (double) ram.total / kGiB);
-        if (ram.too_much()) {
-            err = ram.say(what, "a smaller quant of the model takes less");
-            return false;
+    return true;
+}
+
+bool ExpertLoad::fits_ram(bool serving, std::string& err) const {
+    const lamina::platform::RamFit ram = lamina::platform::ram_fit(total);
+    const std::string what = "the routed experts (in RAM, every one)";
+    if (ram.total > 0)
+        std::fprintf(stderr, "lamina: RAM: %s take %.1f GiB, %.1f of this PC's %.1f GiB available\n", what.c_str(),
+                     (double) total / kGiB, (double) ram.available / kGiB, (double) ram.total / kGiB);
+    if (ram.too_much()) {
+        err = ram.say(what, "a smaller quant of the model takes less");
+        return false;
+    }
+    if (ram.tight())
+        lamina::program::serve_warn(serving,
+                                    ram.say(what, "close other programs, or use a smaller quant of the model"));
+    return true;
+}
+
+void ExpertLoad::choose_hot(const std::vector<std::string>& profiles) {
+    const auto& g = m.g;
+    order = profile_order(profiles, g.n_layers, g.n_dense, g.n_expert);
+    size_t trunk = 0, per_expert = 0, n_moe = 0;
+    for (const Block& s : src)
+        if (!s.y->mtp) {
+            trunk += s.y->stride * (size_t) g.n_expert;
+            per_expert += s.y->stride;
+            ++n_moe;
         }
-        if (ram.tight())
-            lamina::program::serve_warn(serving,
-                                        ram.say(what, "close other programs, or use a smaller quant of the model"));
+    if (!order.empty() && order.size() == n_moe && (double) trunk > budget && per_expert > 0 &&
+        std::getenv("LAMINA_HY4_ARENA_LAYERS") == nullptr)
+        hot = std::min<int64_t>(g.n_expert, (int64_t) (((double) trunk - budget) / (double) per_expert) + 1);
+}
+
+/// Pinned memory within the budget, else null
+uint8_t* ExpertLoad::pin(size_t bytes, unsigned flags) {
+    void* h = nullptr;
+    if (bytes == 0 || (double) (m.pinned + bytes) > budget || !soft(hmalloc(&h, bytes, flags))) return nullptr;
+    m.pinned += bytes;
+    return (uint8_t*) h;
+}
+
+/// Block i's memory and its experts' places in it: the hot ones (the profile's first `hot` of this layer; none for the
+/// MTP block) and the cold ones; false: out of memory
+bool ExpertLoad::make_block(size_t i, unsigned flags) {
+    Layer& y = *src[i].y;
+    const size_t n = (size_t) m.g.n_expert, st = y.stride, li = (size_t) (y.il - m.g.n_dense);
+    std::vector<char> is_hot(n, 0);
+    const size_t n_hot = !y.mtp && li < order.size() ? (size_t) hot : 0, n_cold = n - n_hot;
+    for (size_t k = 0; k < n_hot; ++k) is_hot[(size_t) order[li][k]] = 1;
+    uint8_t* cold = pin(n_cold * st, flags);
+    const bool cold_pinned = cold != nullptr;
+    // a hot block pinned only while the later layers' cold blocks still fit the budget
+    size_t later_cold = 0;
+    for (size_t j = i + 1; j < src.size(); ++j)
+        later_cold += src[j].y->stride * (n - (size_t) (src[j].y->mtp ? 0 : hot));
+    uint8_t* warm =
+        n_hot > 0 && (double) (m.pinned + n_hot * st + later_cold) <= budget ? pin(n_hot * st, flags) : nullptr;
+    const bool hot_pinned = warm != nullptr;
+    if (!cold) cold = (uint8_t*) heap_new(std::max<size_t>(n_cold * st, 64));
+    if (n_hot > 0 && !warm) warm = (uint8_t*) heap_new(n_hot * st);
+    if (cold == nullptr || (n_hot > 0 && warm == nullptr)) return false;
+    size_t ic = 0, ih = 0;
+    for (size_t e = 0; e < n; ++e) {
+        y.blob[e] = is_hot[e] ? warm + (ih++) * st : cold + (ic++) * st;
+        y.blob_pinned[e] = (char) (is_hot[e] ? hot_pinned : cold_pinned);
     }
-    // each layer's blocks, in order, on a thread of its own.  Pinned while the limit allows: the GPUs copy from it at
-    // their links' full rate, the host not waiting.  With a start profile each layer keeps its `hot` most used experts
-    // (the GPUs' at the start, rarely streamed to a GPU) in a pageable block, as many in every layer as the pin budget
-    // leaves out, and the rest pinned, so what a prompt streams is pinned in every layer; without one, whole layers
-    // pinned until the next would pass the budget
-    const std::vector<std::vector<int32_t>> order = profile_order(profiles, g.n_layers, g.n_dense, g.n_expert);
-    int64_t hot = 0;
-    {
-        size_t trunk = 0, per_expert = 0;
-        int n_moe = 0;
-        for (const Src& s : src)
-            if (!s.y->mtp) {
-                trunk += s.y->stride * (size_t) g.n_expert;
-                per_expert += s.y->stride;
-                ++n_moe;
-            }
-        const double budget = pin_gib * kGiB;
-        if (!order.empty() && (int) order.size() == n_moe && (double) trunk > budget && per_expert > 0 &&
-            std::getenv("LAMINA_HY4_ARENA_LAYERS") == nullptr)
-            hot = std::min<int64_t>(g.n_expert, (int64_t) (((double) trunk - budget) / (double) per_expert) + 1);
+    src[i].base = y.blob[0];
+    return true;
+}
+
+/// Every layer's block, in order
+void ExpertLoad::make_blocks(int dev) {
+    const auto t0 = Clock::now();
+    // (mapped on a GPU that shares the system's memory: its kernels read the experts there, Engine::place_slots)
+    const unsigned flags = cudaHostAllocPortable | (lamina::core::gpu_shares_memory(dev) ? cudaHostAllocMapped : 0u);
+    for (size_t i = 0; i < src.size(); ++i) {
+        const bool ok = make_block(i, flags);
+        made.made(i + 1);
+        if (!ok) break;
     }
-    std::vector<uint8_t*> bases(src.size(), nullptr);
-    std::vector<char> pinned_at(src.size(), 0);
-    for (Src& s : src) {
-        s.y->blob.assign((size_t) g.n_expert, nullptr);
-        s.y->blob_pinned.assign((size_t) g.n_expert, 0);
-    }
-    lamina::platform::MadeGate blocks;   // the blocks made so far, which the read's base(i) waits for
-    double alloc_s = 0;
+    alloc_s = ms_since(t0) / 1000.0;
+    made.stop();
+}
+
+/// The matrices of another type, through float into Q8_0 rows
+void ExpertLoad::convert(int threads) {
+    const size_t n = (size_t) m.g.n_expert;
+    std::vector<std::pair<const Layer*, const Part*>> parts;
+    for (const Block& s : src)
+        for (const Part& p : s.part)
+            if (p.converted) parts.emplace_back(s.y, &p);
+    const size_t jobs = parts.size() * n;
+    if (jobs == 0) return;
+    std::atomic<size_t> next{0};
+    lamina::platform::run_workers((size_t) std::max(1, threads), [&] {
+        for (size_t j; (j = next.fetch_add(1)) < jobs;) {
+            const auto& [y, p] = parts[j / n];
+            const size_t e = j % n;
+            lamina::core::q8_0_rows(p->type, p->host + e * p->bytes, p->rows, p->cols, y->blob[e] + p->to);
+        }
+    });
+}
+
+bool ExpertLoad::read(const std::vector<std::string>& profiles, int threads, bool file_cache, std::string& err) {
+    choose_hot(profiles);
     int dev = 0;
     CK(cudaGetDevice(&dev));
-    const bool serial = std::getenv("LAMINA_HY4_LOAD_SERIAL") != nullptr;
-    auto make_blocks = [&] {
-        const auto ta = Clock::now();
-        if (!serial) (void) cudaSetDevice(dev);   // no context made on another GPU for this thread
-        size_t pinned = 0;
-        // (mapped on a GPU that shares the system's memory: its kernels read the experts there, Engine::place_slots)
-        const unsigned pin_flags =
-            cudaHostAllocPortable | (lamina::core::gpu_shares_memory(dev) ? cudaHostAllocMapped : 0u);
-        auto pin = [&](size_t bytes) -> uint8_t* {   // pinned within the budget, else null
-            void* h = nullptr;
-            if (bytes == 0 || (double) (pinned + bytes) > pin_gib * kGiB) return nullptr;
-            if (!soft(hmalloc(&h, bytes, pin_flags))) return nullptr;
-            pinned += bytes;
-            return (uint8_t*) h;
-        };
-        for (size_t i = 0; i < src.size(); ++i) {
-            Layer& y = *src[i].y;
-            const size_t st = y.stride;
-            // the hot experts (the profile's first `hot` of this layer; none for the MTP block) and the cold ones
-            std::vector<char> is_hot((size_t) g.n_expert, 0);
-            const size_t li = (size_t) (y.il - g.n_dense);
-            if (hot > 0 && !y.mtp && li < order.size())
-                for (int64_t k = 0; k < hot; ++k) is_hot[(size_t) order[li][(size_t) k]] = 1;
-            size_t n_hot = 0;
-            for (const char c : is_hot) n_hot += c ? 1 : 0;
-            const size_t n_cold = (size_t) g.n_expert - n_hot;
-            uint8_t* cold = pin(n_cold * st);
-            const bool cold_pinned = cold != nullptr;
-            // a hot block pinned only while the later layers' cold blocks still fit the budget
-            size_t later_cold = 0;
-            for (size_t j = i + 1; j < src.size(); ++j)
-                later_cold += src[j].y->stride * (size_t) (g.n_expert - (src[j].y->mtp ? 0 : hot));
-            uint8_t* hotb =
-                n_hot && (double) (pinned + n_hot * st + later_cold) <= pin_gib * kGiB ? pin(n_hot * st) : nullptr;
-            const bool hot_pinned = hotb != nullptr;
-            if (!cold) cold = (uint8_t*) heap_new(std::max<size_t>(n_cold * st, 64));
-            if (n_hot && !hotb) hotb = (uint8_t*) heap_new(n_hot * st);
-            bool ok = cold != nullptr && (n_hot == 0 || hotb != nullptr);
-            if (ok) {
-                size_t ic = 0, ih = 0;
-                for (int64_t e = 0; e < g.n_expert; ++e) {
-                    const bool h = is_hot[(size_t) e] != 0;
-                    y.blob[(size_t) e] = h ? hotb + (ih++) * st : cold + (ic++) * st;
-                    y.blob_pinned[(size_t) e] = h ? (char) hot_pinned : (char) cold_pinned;
-                }
-            }
-            bases[i] = ok ? y.blob[0] : nullptr;
-            pinned_at[i] = cold_pinned && (n_hot == 0 || hot_pinned);
-            if (ok && i + 1 == src.size()) m.pinned = pinned;
-            blocks.made(i + 1);
-            if (!ok) break;
-        }
-        alloc_s = ms_since(ta) / 1000.0;
-        blocks.stop();
-    };
     lamina::platform::JoiningThread alloc;
-    if (serial) {
-        make_blocks();
+    if (std::getenv("LAMINA_HY4_LOAD_SERIAL") != nullptr) {
+        make_blocks(dev);
     } else {
         alloc.start([&] {
             try {
-                make_blocks();
+                (void) cudaSetDevice(dev);   // no context made on another GPU for this thread
+                make_blocks(dev);
             } catch (...) {
-                blocks.stop();   // the read's waits for a block end; join() throws it
+                made.stop();   // the read's waits for a block end; join() throws it
                 throw;
             }
         });
     }
-    auto base = [&](int i) -> uint8_t* { return blocks.wait((size_t) i) ? bases[(size_t) i] : nullptr; };
+    const auto base = [&](int i) -> uint8_t* { return made.wait((size_t) i) ? src[(size_t) i].base : nullptr; };
     std::vector<lamina::platform::SliceRun> runs;
-    uint64_t read_bytes = 0;
     for (size_t i = 0; i < src.size(); ++i) {
-        const Src& s = src[i];
+        const Block& s = src[i];
         for (const Part& p : s.part) {
             if (p.converted) continue;
             // (the blobs' places: filled by the allocation before base(i) returns)
-            runs.push_back({p.path, p.at, p.bytes, p.to, s.y->stride, g.n_expert, (int) i, s.y->blob.data()});
-            read_bytes += (uint64_t) p.bytes * (uint64_t) g.n_expert;
+            runs.push_back({p.path, p.at, p.bytes, p.to, s.y->stride, m.g.n_expert, (int) i, s.y->blob.data()});
+            read_bytes += (uint64_t) p.bytes * (uint64_t) m.g.n_expert;
         }
     }
-    double read_s = 0;
-    const bool read_ok = lamina::platform::read_slices(
+    const bool ok = lamina::platform::read_slices(
         runs, std::max(1, threads), !file_cache,
         file_cache ? lamina::platform::kCachedPiece : lamina::platform::kUncachedPiece, base, err, &read_s);
     for (size_t i = 0; i < src.size(); ++i) base((int) i);   // every block made (or the allocation's end)
     alloc.join();
-    if (!read_ok) return false;
-    for (size_t i = 0; i < src.size(); ++i)
-        if (bases[i] == nullptr) {
+    if (!ok) return false;
+    for (const Block& s : src)
+        if (s.base == nullptr) {
             err = "out of host memory for the routed experts";
             return false;
         }
-    // the converted matrices, through float into Q8_0 rows
-    std::atomic<size_t> next{0};
-    std::vector<std::pair<const Layer*, const Part*>> conv;
-    for (const Src& s : src)
-        for (const Part& p : s.part)
-            if (p.converted) conv.emplace_back(s.y, &p);
-    const size_t jobs = conv.size() * (size_t) g.n_expert;
-    auto convert = [&] {
-        for (size_t j; (j = next.fetch_add(1)) < jobs;) {
-            const auto& [y, p] = conv[j / (size_t) g.n_expert];
-            const size_t e = j % (size_t) g.n_expert;
-            lamina::core::q8_0_rows(p->type, p->host + e * p->bytes, p->rows, p->cols, y->blob[e] + p->to);
-        }
-    };
-    if (jobs > 0) lamina::platform::run_workers((size_t) std::max(1, threads), convert);
+    convert(threads);
+    return true;
+}
+
+}   // namespace
+
+bool load(const std::string& path, const std::string& table_file, Model& m, int threads, double pin_gib, bool want_mtp,
+          bool file_cache, const std::vector<std::string>& profiles, bool serving, std::string& err) {
+    const auto t0 = Clock::now();
+    const lamina::GgufModel gm(lamina::gguf_split_paths(path, !table_file.empty()));
+    // what the file must hold for this path, before anything is read (lamina check says the same of it)
+    lamina::core::FileCheckOptions fo;
+    fo.mtp = want_mtp;
+    fo.ple_gguf = table_file;
+    err = lamina::core::hy4_file_problem(gm, fo);
+    if (err.empty()) err = lamina::hy4::read_geometry(gm.meta(), m.g);
+    if (err.empty()) err = lamina::hy4::find_engram_table(gm, table_file, m.g, m.table);
+    if (!err.empty()) return false;
+    m.eos = gm.meta().eos_id();
+    const auto token = [&](const char* text) { return (int32_t) gm.meta().find_string("tokenizer.ggml.tokens", text); };
+    m.image_pad = token(lamina::hy4::kImagePadToken);
+    m.video_pad = token(lamina::hy4::kVideoPadToken);
+    m.turn_start = token("<\xEF\xBD\x9Chy_start");
+    m.turn_middle = token("<\xEF\xBD\x9Chy_middle");
+    m.turn_end = token("<\xEF\xBD\x9Chy_end");
+    if (!load_dense(gm, m, want_mtp, file_cache, threads, err)) return false;
+    const double dense_s = ms_since(t0) / 1000.0;
+    ExpertLoad x(gm, m, pin_gib);
+    if (!x.list(err) || !x.fits_ram(serving, err) || !x.read(profiles, threads, file_cache, err)) return false;
     std::fprintf(stderr,
                  "lamina: Hy4-flash: %lld layers%s, dense weights on the GPU in %.1f s, the routed experts "
                  "(%.1f GiB, %.1f of it pinned%s) in host memory in %.1f s (read %s the file cache at %.1f GiB/s; "
                  "the blocks made in %.1f s beside)\n",
-                 (long long) g.n_layers, m.has_mtp ? " and the MTP block" : "", dense_s, m.arena_gib,
+                 (long long) m.g.n_layers, m.has_mtp ? " and the MTP block" : "", dense_s, m.arena_gib,
                  (double) m.pinned / kGiB,
-                 hot > 0 ? (", each layer's " + std::to_string(hot) + " most used experts pageable").c_str() : "",
+                 x.hot > 0 ? (", each layer's " + std::to_string(x.hot) + " most used experts pageable").c_str() : "",
                  ms_since(t0) / 1000.0 - dense_s, file_cache ? "through" : "past",
-                 read_s > 0 ? (double) read_bytes / read_s / kGiB : 0.0, alloc_s);
+                 x.read_s > 0 ? (double) x.read_bytes / x.read_s / kGiB : 0.0, x.alloc_s);
     return true;
 }
 
