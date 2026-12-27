@@ -954,7 +954,6 @@ private:
         }
         patch_ = mat_f32(patch_kernel(E, in), E, in);
         pos_host_ = proj_.floats(kPositionTable);
-        n_side_ = (int) proj_.find(kPositionTable)->ne[1];
     }
 
     /// gemma4v's weights (run_gemma4v's): the patch kernel and the position tables, the blocks, the standardization
@@ -1626,7 +1625,6 @@ private:
     void run_gemma4v(const std::vector<float>& pixels, int tw, int th, Rows& out) {
         const int E = proj_.n_embd, D = proj_.d_head(), P = proj_.patch_size;
         const int pw = tw / P, ph = th / P, N = pw * ph;
-        gemma4_check_grid(pw, ph);
         patch_rows(pixels, tw, th, true);
         mul_rows(patch_, h_, N, x_);
         gemma4_add_positions(pw, N);
@@ -1686,7 +1684,6 @@ private:
             k_norm<<<(unsigned) N, kNormThreads, 0, st_>>>(x, patch_norm_[i][0], patch_norm_[i][1], x, width,
                                                            kGemma4PatchNormEps, false);
         };
-        gemma4_check_grid(pw, N / pw);
         patch_rows(pixels, tw, th, false);
         patch_norm(0, h_, in);
         mul_rows(patch_, h_, N, x_);
@@ -1697,11 +1694,6 @@ private:
         patch_norm(2, x_, E);
         k_norm<<<(unsigned) N, kNormThreads, 0, st_>>>(x_, nullptr, nullptr, x_, E, proj_.eps, true);
         project_gemma4(x_, h_, N, out);
-    }
-
-    /// a Gemma 4 picture's grid of pw x ph patches within its position tables
-    void gemma4_check_grid(int pw, int ph) const {
-        if (pw > n_side_ || ph > n_side_) throw std::runtime_error("the picture's grid passes the position tables");
     }
 
     /// The patches as rows of their pixels (channel, row, column) in h_, in the grid's order, the buffers made for a
@@ -1733,7 +1725,7 @@ private:
         const int E = proj_.n_embd;
         for (int table = 0; table < 2; ++table) {
             for (int p = 0; p < N; ++p) {
-                const float* r = &pos_host_[((size_t) table * n_side_ + (table == 0 ? p % pw : p / pw)) * E];
+                const float* r = &pos_host_[((size_t) table * proj_.n_side + (table == 0 ? p % pw : p / pw)) * E];
                 std::copy(r, r + E, &host_[(size_t) p * E]);
             }
             to_device(h_, host_.data(), (size_t) N * E * 4);
@@ -1867,7 +1859,8 @@ private:
     bool gated_ = false;             // a gated FFN (gemma4v's, Pixtral's): its gate's product into g32_
     std::vector<Layer> layers_;
     std::vector<float> pos_host_;
-    int n_side_ = 0, n_ff_ = 0, n_mid_ = 0;
+    int n_side_ = 0;   // the position table's cells a side (Qwen's, Hy4's, Inkling 2's)
+    int n_ff_ = 0, n_mid_ = 0;
     // the buffers
     int64_t n_max_ = 0, chunk_ = 0, ref_b_ = 0;
     float* x_ = nullptr;                 // [n_max][E] the residual stream

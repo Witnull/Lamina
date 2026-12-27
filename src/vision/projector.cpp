@@ -212,6 +212,7 @@ void Projector::open(const EncoderParams& p) {
     file_ = ggml_fopen(path_.c_str(), "rb");
     if (file_ == nullptr) throw std::runtime_error("the file cannot be opened");
     read_clips();
+    if (gemma4()) read_position_tables();
     check_tower();
 }
 
@@ -236,12 +237,16 @@ void Projector::read_clips() {
         }
 }
 
+void Projector::read_position_tables() {
+    // the column's table, then the row's, each n_side rows of the tower's width
+    const TensorInfo* pos = find("v.position_embd.weight");
+    if (pos == nullptr || pos->type != GGML_TYPE_F32 || pos->ne[0] != n_embd || pos->ne[1] < 1 ||
+        pos->ne[1] > std::numeric_limits<int>::max() || pos->ne[2] != 2)
+        throw std::runtime_error("its position tables are not two F32 tables of the tower's width");
+    n_side = (int) pos->ne[1];
+}
+
 void Projector::check_tower() const {
-    if (gemma4()) {   // the column's position table, then the row's, each n_side rows of the tower's width
-        const TensorInfo* pos = find("v.position_embd.weight");
-        if (pos == nullptr || pos->type != GGML_TYPE_F32 || pos->ne[0] != n_embd || pos->ne[1] < 1 || pos->ne[2] != 2)
-            throw std::runtime_error("its position tables are not two F32 tables of the tower's width");
-    }
     if (kind == ProjectorKind::gemma4v) {   // (the standardization both or neither: E2B's and E4B's have none)
         if (find("mm.input_projection.weight") == nullptr)
             throw std::runtime_error("the projector has no tensor mm.input_projection.weight");
@@ -409,6 +414,8 @@ std::vector<float> projector_planes(const Rgb& picture, const ProjectorParams& p
     target_size(picture.w, picture.h, p.size, tw, th);
     if (tw <= 0 || th <= 0 || tw % p.size.align != 0 || th % p.size.align != 0)
         throw std::runtime_error("the picture's size cannot be brought to the projector's grid");
+    if (p.gemma4() && std::max(tw, th) / p.patch_size > p.n_side)
+        throw std::runtime_error("the picture's grid passes the position tables");
     return planes(fit(picture, tw, th, p.filter, p.letterbox, p.pad), p.mean, p.std);
 }
 

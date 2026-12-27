@@ -45,6 +45,8 @@ struct ProjectorParams {
     /// Pixtral's processor: a picture sized to this many pixels on its longest side at most (longest_edge_size),
     /// resized by OpenCV's cubic filter (planes_cubic)
     int longest_edge = 0;
+    /// Gemma 4's: its position tables' rows, the patches a side of a picture at most (projector_planes)
+    int n_side = 0;
 
     bool gemma4() const { return kind == ProjectorKind::gemma4v || kind == ProjectorKind::gemma4uv; }
     bool pixtral() const { return kind == ProjectorKind::pixtral; }
@@ -60,7 +62,8 @@ struct ProjectorParams {
 };
 
 /// A picture's planes as projector `p` takes them (its size rule, filter and padding: image.hpp) and their size tw x
-/// th; std::runtime_error where the picture's size cannot be brought to its grid
+/// th; std::runtime_error where the picture's size cannot be brought to its grid, or the grid passes its position
+/// tables (Gemma 4's)
 std::vector<float> projector_planes(const Rgb& picture, const ProjectorParams& p, int& tw, int& th);
 
 /// A video's first frame of a group as projector `p` takes it (Encoder::encode_frames): its planes (planes()), as it
@@ -113,6 +116,8 @@ public:
 private:
     /// the clipped linears' limits (gemma4v's), refused in another type's tower
     void read_clips();
+    /// Gemma 4's position tables: their shape checked, their rows (n_side)
+    void read_position_tables();
     /// the tensors the type's tower has and has not, as mtmd's builder reads them
     void check_tower() const;
 

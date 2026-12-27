@@ -6,10 +6,12 @@
 // tower), and Gemma 4's picture sizing (the merge and patch by the file's scale_factor, the type's or the caller's
 // token limits, the rounding, filter and rotary base); Pixtral's header (its SiLU, its longest edge and OpenCV filter,
 // its merger's tensors, a gate the type has) and its pictures' sizes (longest_edge_size: mtmd's longest-edge
-// preprocessor's, by hand).  The projectors are small GGUF files written here.
+// preprocessor's, by hand); and a Gemma 4 picture's grid past the position tables, refused where its planes are made,
+// before either encoder's graph.  The projectors are small GGUF files written here.
 // (CPU only.)
 #include "check.hpp"
 
+#include "lamina/vision/encoder.hpp"
 #include "lamina/vision/image.hpp"
 #include "lamina/vision/projector.hpp"
 
@@ -169,6 +171,37 @@ File gemma4uv(uint32_t heads) {
     set_u32(f, "clip.vision.block_count", 0);
     f.tensors = {matrix("mm.input_projection.weight"), positions()};
     return f;
+}
+
+/// a gemma4uv projector whole, as the CPU's encoder runs it: patches of 16 pixels, position tables of `side` rows
+File gemma4uv_whole(int64_t side) {
+    constexpr int64_t kPixels = 3 * 16 * 16;
+    const auto row = [](const std::string& name, int64_t n) {
+        return Tensor{name, {n}, std::vector<float>((size_t) n, 0.5f)};
+    };
+    File f = gemma4uv(0);
+    set_u32(f, "clip.vision.projector.scale_factor", 1);
+    f.tensors = {{"v.patch_embd.weight", {kPixels, kWidth}, std::vector<float>((size_t) (kPixels * kWidth), 0.01f)},
+                 row("v.patch_embd.bias", kWidth),
+                 row("v.patch_norm.1.weight", kPixels),
+                 row("v.patch_norm.1.bias", kPixels),
+                 row("v.patch_norm.2.weight", kWidth),
+                 row("v.patch_norm.2.bias", kWidth),
+                 row("v.patch_norm.3.weight", kWidth),
+                 row("v.patch_norm.3.bias", kWidth),
+                 positions(side),
+                 {"mm.input_projection.weight", {kWidth, 16}, std::vector<float>((size_t) (kWidth * 16), 0.5f)}};
+    return f;
+}
+
+/// a w x h picture, its pixels a ramp
+lamina::vision::Rgb ramp(int w, int h) {
+    lamina::vision::Rgb p;
+    p.w = w;
+    p.h = h;
+    p.px.resize((size_t) w * (size_t) h * 3);
+    for (size_t i = 0; i < p.px.size(); ++i) p.px[i] = (uint8_t) (i % 251);
+    return p;
 }
 
 /// a Pixtral tower of one block: SiLU (clip.use_silu), a longest edge of 1,540 pixels by OpenCV's cubic filter, a
@@ -347,6 +380,20 @@ int main() {
         CHECK(uv2.n_merge == 1 && uv2.patch_size == 32 && uv2.size.align == 32);
         for (const Projector* p : {&v2, &uv2})
             CHECK(p->size.min_pixels == 70 * 32 * 32 && p->size.max_pixels == 280 * 32 * 32);
+    }
+
+    {   // a picture whose grid passes Gemma 4's position tables: refused with a reason, a table's row read past its end
+        // otherwise (ggml ends the process there); one within them encoded
+        gemma4uv_whole(64).write(dir / "grid.gguf");
+        lamina::vision::EncoderParams e;
+        e.mmproj = (dir / "grid.gguf").string();
+        e.threads = 1;
+        std::string err;
+        const std::unique_ptr<lamina::vision::Encoder> encoder = lamina::vision::open_encoder(e, err);
+        CHECK(encoder != nullptr && err.empty());
+        lamina::vision::Rows rows;
+        CHECK(encoder != nullptr && encoder->encode(ramp(160, 160), rows, err) && rows.n >= 70 && rows.n <= 280);
+        CHECK(encoder != nullptr && !encoder->encode(ramp(4000, 20), rows, err) && says(err, "position tables"));
     }
 
     {   // Pixtral's header: SiLU, its longest edge, a merge of 2x2 (28-pixel tokens), its tokens a side the edge's
