@@ -4,6 +4,7 @@
 // shares.
 #include "inkling2_model.hpp"
 
+#include "lamina/artifact/block_name.hpp"
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/artifact/gguf_reader.hpp"
 #include "lamina/core/cuda_host.hpp"
@@ -189,7 +190,6 @@ private:
     std::unique_ptr<uint8_t[]> paged;
     uint8_t* stage = nullptr;
 
-    static std::string blk(int64_t l) { return "blk." + std::to_string(l) + "."; }
     static bool dense_name(const std::string& n) {
         return n.find("_exps.weight") == std::string::npos && n != "token_embd.weight";
     }
@@ -244,7 +244,7 @@ private:
     /// walks from one expert's matrix to the next in the format's blocks: a blob apart is whole blocks of both formats.
     void layout_experts(int64_t l) {
         Layer& y = m.layers[(size_t) l];
-        const std::string p = blk(l);
+        const std::string p = block_prefix(l);
         const int gu = (int) gm.find(p + "ffn_gate_up_exps.weight")->type,
                   d = (int) gm.find(p + "ffn_down_exps.weight")->type;
         // (a format the expert kernels read at this geometry, n_expert blobs of the layout's rows:
@@ -294,7 +294,7 @@ private:
         uint64_t n = 0;
         for (size_t s = 0; s < gm.size(); ++s)
             for (const lamina::TensorInfo& t : gm.shard(s).tensors())
-                if (t.name.rfind("blk.", 0) == 0 && dense_name(t.name) && in(std::atoll(t.name.c_str() + 4)))
+                if (const int64_t l = block_layer(t.name); l >= 0 && dense_name(t.name) && in(l))
                     n += lamina::tensor_payload_bytes(t) + kWeightPad;
         for (int64_t l = 0; l < g.n_layers; ++l)
             if (in(l)) n += (uint64_t) g.n_expert * m.layers[(size_t) l].stride + kWeightPad;
@@ -547,7 +547,7 @@ private:
     }
     /// Layer l's dense weights as y's, on the current card
     void dense_layer(Layer& y, int64_t l) {
-        const std::string p = blk(l);
+        const std::string p = block_prefix(l);
         y.il = (int) l;
         y.full = g.full(l);
         y.looped = g.looped(l);
@@ -632,7 +632,7 @@ private:
     }
     /// Layer l's blobs in the stage, and the scales of its experts' matrices where the layout has them (gu, d)
     bool stage_layer(const Layer& y, int64_t l, std::vector<float>& gu, std::vector<float>& d) {
-        const std::string p = blk(l);
+        const std::string p = block_prefix(l);
         const int64_t E = g.n_expert;
         const auto run = [&](const char* name, size_t bytes, size_t at) {
             size_t s = 0;
@@ -867,7 +867,7 @@ bool load_spark(const std::string& path, const Model& m, Spark& s, std::string& 
         if (!st.open(path, err)) return false;
         const SparkFile F{nullptr, &st};
         const lamina::inkling2::MtpSettings& c = lamina::inkling2::mtp_settings();
-        while (F.has("blk." + std::to_string(s.n_layer) + ".attn_q.weight")) ++s.n_layer;
+        while (F.has(block_name(s.n_layer, "attn_q.weight"))) ++s.n_layer;
         const std::vector<int64_t> q = F.shape("blk.0.attn_q.weight"), k = F.shape("blk.0.attn_k.weight"),
                                    qn = F.shape("blk.0.attn_q_norm.weight"), gt = F.shape("blk.0.ffn_gate.weight"),
                                    w1 = F.shape("markov_w1.weight");
@@ -952,7 +952,7 @@ bool load_spark(const std::string& path, const Model& m, Spark& s, std::string& 
     if (folded) {   // each row of the mix (a layer's, then the head's) softmaxed, a tensor each
         for (int r = 0; r <= s.n_layer; ++r) {
             const std::vector<float> w =
-                L.floats(r < s.n_layer ? "blk." + std::to_string(r) + ".ctx_mix.weight" : "markov_ctx_mix.weight");
+                L.floats(r < s.n_layer ? block_name(r, "ctx_mix.weight") : "markov_ctx_mix.weight");
             if (w.size() != nt) return no("a mix of the target's states of another shape");
             std::copy(w.begin(), w.end(), s.fuse.begin() + (ptrdiff_t) ((size_t) r * nt));
         }
@@ -1014,7 +1014,7 @@ bool load_spark(const std::string& path, const Model& m, Spark& s, std::string& 
     s.layers.resize((size_t) s.n_layer);
     for (int i = 0; i < s.n_layer; ++i) {
         SparkLayer& y = s.layers[(size_t) i];
-        const std::string b = "blk." + std::to_string(i) + ".";
+        const std::string b = block_prefix(i);
         y.window = pat[(size_t) i] != 0;
         y.wq = L.mat(b + "attn_q.weight");
         y.wk = L.mat(b + "attn_k.weight");

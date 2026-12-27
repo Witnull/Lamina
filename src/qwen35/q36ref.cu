@@ -603,7 +603,7 @@ void init_state(const Model& m, State& s) {
     }
 }
 
-std::string L(int64_t l, const char* s) { return "blk." + std::to_string(l) + "." + s; }
+std::string L(int64_t l, const char* s) { return lamina::block_name(l, s); }
 
 void embed(const Model& m, State& s, int tok) {
     const Tensor& e = m.W("token_embd.weight");

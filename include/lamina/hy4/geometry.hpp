@@ -9,6 +9,7 @@
 // the tools and the tests share it.
 #pragma once
 
+#include "lamina/artifact/block_name.hpp"
 #include "lamina/artifact/gguf_reader.hpp"
 
 #include <algorithm>
@@ -317,7 +318,7 @@ inline std::string check_layout(const GgufModel& m, const Geometry& g, bool tabl
     std::vector<TensorWant> want = global_tensors(g);
     for (TensorWant& w : want) w.optional = table_apart && w.name == kEngramTensor;
     for (int64_t l = 0; l < g.n_layers + g.n_mtp; ++l)
-        for (TensorWant& w : layer_tensors(g, l)) want.push_back({"blk." + std::to_string(l) + "." + w.name, w.shape});
+        for (TensorWant& w : layer_tensors(g, l)) want.push_back({block_name(l, w.name), w.shape});
     return check_tensor_table(m, want, "Hy4-flash's layout", true, checked);
 }
 

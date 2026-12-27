@@ -222,7 +222,7 @@ inline int64_t image_pad_token(const lamina::GgufFile& meta) {
 inline std::string ctrl_name(const Geometry& g, int64_t l, int c, const char* part) {
     static const char* const ours[] = {"attn", "k", "v", "mlp"};   // unsloth's
     static const char* const theirs[] = {"q", "k", "v", "ffn"};    // mainline's
-    const std::string b = "blk." + std::to_string(l) + ".loop_";
+    const std::string b = block_name(l, "loop_");
     return g.mainline ? b + theirs[c] + "_ctrl_" + part + ".weight" : b + ours[c] + "_" + part + ".weight";
 }
 
@@ -230,7 +230,7 @@ inline std::string ctrl_name(const Geometry& g, int64_t l, int c, const char* pa
 /// unsloth: `loop_res_query` holds a layer's (attn, mlp) pair and `loop_kv_res_query` its (k, v) pair, layer after
 /// layer; mainline: the layer's own `loop_msg_query`, q, k, v, ffn.
 inline std::pair<std::string, int64_t> msg_query_at(const Geometry& g, int64_t l, int c) {
-    if (g.mainline) return {"blk." + std::to_string(l) + ".loop_msg_query.weight", c};
+    if (g.mainline) return {block_name(l, "loop_msg_query.weight"), c};
     const int64_t k = 2 * (l - g.loop_start);
     switch (c) {
         case kCtrlQ: return {"loop_res_query.weight", k};
@@ -244,7 +244,7 @@ inline std::pair<std::string, int64_t> msg_query_at(const Geometry& g, int64_t l
 inline std::vector<TensorWant> layer_tensors(const Geometry& g, int64_t l) {
     const int64_t N = g.n_embd, Q = g.q_width(), KV = g.kv_width(), F = g.n_ff, E = g.n_expert, C = g.n_conv;
     const bool full = g.full(l);
-    const std::string b = "blk." + std::to_string(l) + ".";
+    const std::string b = block_prefix(l);
     std::vector<TensorWant> t;
     auto add = [&](const std::string& s, std::vector<int64_t> shape, bool opt = false) {
         t.push_back({s, std::move(shape), opt});

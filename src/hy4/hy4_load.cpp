@@ -5,6 +5,7 @@
 #include "hy4_dfly_file.hpp"
 #include "hy4_model.hpp"
 
+#include "lamina/artifact/block_name.hpp"
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/artifact/gguf_reader.hpp"
 #include "lamina/core/cuda_host.hpp"
@@ -186,7 +187,7 @@ bool load(const std::string& path, const std::string& table_file, Model& m, int 
     const auto& g = m.g;
     Loader L(gm, m.weights);
     {   // the dense tensors: all but the routed experts, the Engram table and the MTP block when it is not loaded
-        const std::string mtp = "blk." + std::to_string(g.n_layers) + ".";
+        const std::string mtp = block_prefix(g.n_layers);
         const bool keep_mtp = want_mtp && g.n_mtp > 0;
         if (!L.read_ahead(
                 [&](const std::string& n) {
@@ -211,7 +212,7 @@ bool load(const std::string& path, const std::string& table_file, Model& m, int 
     for (int64_t l = 0; l < g.n_layers + (m.has_mtp ? 1 : 0); ++l) {
         const bool mtp = l >= g.n_layers;   // the MTP block: one stream, no Engram, its own head norms
         Layer& y = mtp ? m.mtp : m.layers[(size_t) l];
-        const std::string p = "blk." + std::to_string(l) + ".";
+        const std::string p = block_prefix(l);
         y.il = (int) l;
         y.weights0 = m.weights.next();
         y.swa = g.swa[(size_t) l];
@@ -324,7 +325,7 @@ bool load(const std::string& path, const std::string& table_file, Model& m, int 
     for (Layer* yp : moe) {
         Layer& y = *yp;
         if (y.dense) continue;
-        const std::string p = "blk." + std::to_string(y.il) + ".";
+        const std::string p = block_prefix(y.il);
         Src s{&y,
               {part_of(p + "ffn_gate_exps.weight", g.n_ff_exp, g.n_latent),
                part_of(p + "ffn_up_exps.weight", g.n_ff_exp, g.n_latent),
