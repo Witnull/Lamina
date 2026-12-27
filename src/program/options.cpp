@@ -323,15 +323,18 @@ const std::vector<OptionHelp>& engine_options() {
          "Flash-Next, Qwen3.6 and Qwen3.8-27B: emit this continuation (token ids) and keep the drafts that match "
          "it, so that settings and builds compare on one text"},
         {"--force", "IDS", 0,
-         "Qwen3.6, Qwen3.8-27B, Hy4-flash and Inkling 2: run along these tokens instead of the model's picks"},
+         "Qwen3.6, Qwen3.8-27B, Hy4-flash, Inkling 2, Gemma 4 and Mistral 5 Nano: run along these tokens instead of the "
+         "model's picks"},
         {"--emb", "FILE", 0,
-         "Qwen3.6, Qwen3.8-27B, Hy4-flash and Inkling 2: the prompt's pictures, a file of the image encoder's rows"},
-        {"--dump-full-logits", "F", 0, "Qwen3.6, Qwen3.8-27B, Hy4-flash and Inkling 2: every row's logits to F"},
+         "Qwen3.6, Qwen3.8-27B, Hy4-flash, Inkling 2, Gemma 4 and Mistral 5 Nano: the prompt's pictures, a file of the "
+         "image encoder's rows"},
+        {"--dump-full-logits", "F", 0,
+         "Qwen3.6, Qwen3.8-27B, Hy4-flash, Inkling 2, Gemma 4 and Mistral 5 Nano: every row's logits to F"},
         {"--bench-pp", "N", 0, "Qwen3.6 and Qwen3.8-27B: a prompt of N tokens read and timed"},
         {"--bench-tg", "N", 0, "Qwen3.6 and Qwen3.8-27B: N tokens generated and timed"},
         {"--no-graph", "", 0,
-         "Qwen3.6, Qwen3.8-27B (--no-token-graph too), Hy4-flash and Inkling 2: every kernel launched each step "
-         "instead of its captured graph (slower)"},
+         "Qwen3.6, Qwen3.8-27B (--no-token-graph too), Hy4-flash, Inkling 2, Gemma 4 and Mistral 5 Nano: every kernel "
+         "launched each step instead of its captured graph (slower)"},
         {"--expert-slots", "N", 0, "Qwen3.6 with experts in RAM: N experts a layer in VRAM"},
         {"--main-cells", "N", 0,
          "Inkling 2: the first card keeps N cells at most, so that cells reach the others early"},
