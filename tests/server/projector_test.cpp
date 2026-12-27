@@ -422,6 +422,22 @@ int main() {
         CHECK(refusal(gem, dir / "gemma4v-gate.gguf").empty());
     }
 
+    {   // a thin picture's size, its short side raised to one align: the long one cut to the pixel limit (Qwen's at
+        // 1,024 tokens, Gemma 4's at 280); one within the limit, and one that is not thin, as smart_resize has them
+        const auto size = [](int w, int h, int align, int max_tokens) {
+            lamina::vision::SizeRule rule;
+            rule.align = align;
+            rule.max_pixels = max_tokens * align * align;
+            int tw = 0, th = 0;
+            lamina::vision::target_size(w, h, rule, tw, th);
+            return std::make_pair(tw, th);
+        };
+        CHECK(size(40000, 10, 32, 1024) == std::make_pair(1024 * 32, 32));
+        CHECK(size(10, 40000, 32, 1024) == std::make_pair(32, 1024 * 32));
+        CHECK(size(16000, 4, 48, 280) == std::make_pair(280 * 48, 48));
+        CHECK(size(3000, 10, 32, 1024) == std::make_pair(3008, 32));
+        CHECK(size(4000, 3000, 32, 1024) == std::make_pair(1152, 864));
+    }
     {   // Pixtral's sizes: within the edge each side ceiled to 28; past it scaled first (half to even); a thin
         // picture's short side raised to a token; a caller's token limit cutting the long side
         lamina::vision::SizeRule rule;

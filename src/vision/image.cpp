@@ -318,6 +318,14 @@ namespace {
 int ceil_to(float x, int f) { return static_cast<int>(std::ceil(x / static_cast<float>(f))) * f; }
 int floor_to(float x, int f) { return static_cast<int>(std::floor(x / static_cast<float>(f))) * f; }
 
+/// a size past max_pixels (a thin picture's, its short side raised to `align`): its long side cut to the limit
+void cut_long_side(const SizeRule& rule, int& w_bar, int& h_bar) {
+    if (rule.max_pixels <= 0 || (int64_t) w_bar * h_bar <= rule.max_pixels) return;
+    int& long_side = w_bar > h_bar ? w_bar : h_bar;
+    const int short_side = std::min(w_bar, h_bar);
+    long_side = std::max(rule.align, rule.max_pixels / short_side / rule.align * rule.align);
+}
+
 /// smart_resize's pixel limits on the size w_bar x h_bar of a width x height picture: down to max_pixels (the sides
 /// floored) or up to min_pixels (the sides ceiled)
 void limit_pixels(int width, int height, const SizeRule& rule, int& w_bar, int& h_bar) {
@@ -325,6 +333,7 @@ void limit_pixels(int width, int height, const SizeRule& rule, int& w_bar, int& 
         const auto beta = std::sqrt(static_cast<float>(height) * width / rule.max_pixels);
         h_bar = std::max(rule.align, floor_to(height / beta, rule.align));
         w_bar = std::max(rule.align, floor_to(width / beta, rule.align));
+        cut_long_side(rule, w_bar, h_bar);
     } else if (rule.min_pixels > 0 && h_bar * w_bar < rule.min_pixels) {
         const auto beta = std::sqrt(static_cast<float>(rule.min_pixels) / (static_cast<float>(height) * width));
         h_bar = ceil_to(height * beta, rule.align);
@@ -361,11 +370,7 @@ void longest_edge_size(int width, int height, int longest, const SizeRule& rule,
     int w_bar = ceil_to(width * scale, rule.align);
     int h_bar = ceil_to(height * scale, rule.align);
     limit_pixels(width, height, rule, w_bar, h_bar);
-    if (rule.max_pixels > 0 && (int64_t) w_bar * h_bar > rule.max_pixels) {   // (a thin picture's raised short edge)
-        int& long_edge = w_bar > h_bar ? w_bar : h_bar;
-        const int short_edge = w_bar > h_bar ? h_bar : w_bar;
-        long_edge = std::max(rule.align, rule.max_pixels / short_edge / rule.align * rule.align);
-    }
+    cut_long_side(rule, w_bar, h_bar);   // (min_pixels, its sides ceiled, may pass max_pixels)
     tw = w_bar;
     th = h_bar;
 }

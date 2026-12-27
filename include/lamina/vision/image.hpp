@@ -56,7 +56,8 @@ struct SizeRule {
                               ///< round() in transformers' smart_resize), not away from zero
 };
 /// The size a w x h picture is brought to (smart_resize): the sides rounded to `align`, then scaled down to at most
-/// max_pixels (the sides floored) or up to at least min_pixels (the sides ceiled), the ratio kept as the grid allows.
+/// max_pixels (the sides floored) or up to at least min_pixels (the sides ceiled), the ratio kept as the grid allows: a
+/// thin picture's short side is one `align` at least, its long one then cut to max_pixels.
 void target_size(int w, int h, const SizeRule& rule, int& tw, int& th);
 /// The size Pixtral's processor brings a w x h picture to (mtmd's longest-edge preprocessor, its OpenCV filter's): a
 /// picture past `longest` pixels a side first scaled to it, each side rounded half to even; then each side ceiled to
