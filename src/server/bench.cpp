@@ -162,12 +162,6 @@ private:
     }
 };
 
-std::string join(const std::vector<std::string>& v, const std::string& sep) {
-    std::string out;
-    for (size_t i = 0; i < v.size(); ++i) out += (i ? sep : "") + v[i];
-    return out;
-}
-
 std::string upper(std::string s) {
     for (char& c : s)
         if (c >= 'a' && c <= 'z') c = (char) (c - 'a' + 'A');
@@ -423,7 +417,7 @@ private:
     std::string tag(const std::vector<std::string>& parts) const {
         std::vector<std::string> all = parts;
         all.push_back(nonce_);
-        return join(all, "-");
+        return joined(all, "-");
     }
     Reply chat(const json& messages, int max_tokens, const json* tools = nullptr) {
         return stream_chat(t_, chat_body(messages, max_tokens, o_.think, tools), 3600, stopped_);
@@ -832,7 +826,7 @@ std::string launch_line(const json& view) {
         words.push_back(s.find(' ') != std::string::npos ? "\"" + s + "\"" : s);
     }
     const std::string exe = jget(view, "exe").is_string() ? view["exe"].get<std::string>() : "lamina-engine";
-    return std::string(strip(exe + " " + join(words, " ")));
+    return std::string(strip(exe + " " + joined(words, " ")));
 }
 
 std::string model_label(const json& machine) {
@@ -850,7 +844,7 @@ std::string fmt(const json& s, int digits = 1, const std::string& unit = "") {
            fixed(num(s["max"]), digits) + ")";
 }
 
-std::string row(const std::vector<std::string>& cells) { return "| " + join(cells, " | ") + " |"; }
+std::string row(const std::vector<std::string>& cells) { return "| " + joined(cells, " | ") + " |"; }
 
 std::vector<std::string> results_table(const json& out) {
     std::vector<std::string> lines = {
@@ -1275,7 +1269,7 @@ std::string gpu_slug(const json& machine) {
         const std::string n = std::regex_replace(name, vendor, " ");
         parts.push_back(count == 1 ? slug(n, 30) : std::to_string(count) + "x-" + slug(n, 30));
     }
-    const std::string s = join(parts, "-plus-");
+    const std::string s = joined(parts, "-plus-");
     return std::string(strip_chars(s.substr(0, std::min<size_t>(80, s.size())), "-"));
 }
 
@@ -1289,7 +1283,7 @@ std::string render_readme(const json& res) {
     const json& p = res["params"];
     std::vector<std::string> names;
     for (const json& g : jget(mc, "gpu")) names.push_back(py_str(g));
-    const std::string gpu = names.empty() ? "CPU only" : join(names, " + ");
+    const std::string gpu = names.empty() ? "CPU only" : joined(names, " + ");
     const std::string vram =
         truthy(jget(mc, "gpu_vram_mib")) ? fixed(num(mc["gpu_vram_mib"]) / 1024, 0) + " GiB VRAM" : "VRAM not read";
     std::string model = truthy(jget(mc, "model")) ? model_label(mc) : jstr(mc, "quant");
@@ -1332,7 +1326,7 @@ std::string render_readme(const json& res) {
         std::vector<std::string> kv;
         for (auto it = env.begin(); it != env.end(); ++it)
             kv.push_back("`" + it.key() + "=" + py_str(it.value()) + "`");
-        L.insert(L.end(), {"Environment of the config: " + join(kv, ", "), ""});
+        L.insert(L.end(), {"Environment of the config: " + joined(kv, ", "), ""});
     }
     const bool long32 = jget(jget(out, "prompts"), "32K").is_object();
     L.insert(
@@ -1410,7 +1404,7 @@ std::string render_readme(const json& res) {
               "background load and power limits are not recorded. Total time of the suite: " +
                   fixed(num(jget(res, "elapsed_s")), 0) + " s.",
               ""});
-    return join(L, "\n");
+    return joined(L, "\n");
 }
 
 std::string compare_table(const json& older, const json& newer) {
@@ -1450,7 +1444,7 @@ std::string compare_table(const json& older, const json& newer) {
         rows.push_back("differences:");
         rows.insert(rows.end(), notes.begin(), notes.end());
     }
-    return join(rows, "\n");
+    return joined(rows, "\n");
 }
 
 json load_results(const std::string& path) {
@@ -1556,7 +1550,7 @@ int run(const Target& t, const json& cfg, const Options& o, const std::string& l
         write_file(dir / "results.json", py_dumps(redact(res, red), false, false, 1) + "\n");
         write_file(dir / "README.md", red(render_readme(res)));
         if (const std::vector<std::string> lines = log_excerpt(log_file, log_from); !lines.empty())
-            write_file(dir / "engine-log-excerpt.txt", red(join(lines, "\n")) + "\n");
+            write_file(dir / "engine-log-excerpt.txt", red(joined(lines, "\n")) + "\n");
     } catch (const std::exception& e) {
         log_err(std::string("the report could not be written: ") + e.what());
         return 1;

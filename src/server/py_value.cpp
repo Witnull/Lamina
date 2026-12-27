@@ -301,15 +301,6 @@ std::string repr(const Val& v) {
 
 std::string py_str(const Val& v) { return v.k == K::Str ? v.s : repr(v); }
 
-std::string joined(const std::vector<std::string>& parts, std::string_view sep) {
-    std::string out;
-    for (size_t j = 0; j < parts.size(); ++j) {
-        if (j) out += sep;
-        out += parts[j];
-    }
-    return out;
-}
-
 // ============================================================================================ numbers
 namespace {
 /// the decimal digits of an integral double's magnitude, exactly

@@ -27,6 +27,30 @@ inline std::string_view trim(std::string_view s, std::string_view chars = kSpace
     return s.substr(a, s.find_last_not_of(chars) - a + 1);
 }
 
+/// `parts` with `sep` between them.
+inline std::string joined(const std::vector<std::string>& parts, std::string_view sep = ", ") {
+    std::string out;
+    for (size_t i = 0; i < parts.size(); ++i) {
+        if (i > 0) out += sep;
+        out += parts[i];
+    }
+    return out;
+}
+
+/// "A", "A and B", "A, B and C"
+inline std::string and_list(const std::vector<std::string>& parts) {
+    std::string out;
+    for (size_t i = 0; i < parts.size(); ++i) out += (i == 0 ? "" : i + 1 == parts.size() ? " and " : ", ") + parts[i];
+    return out;
+}
+
+/// "1,048,576"
+inline std::string with_commas(uint64_t n) {
+    std::string d = std::to_string(n);
+    for (size_t at = d.size(); at > 3;) d.insert(at -= 3, ",");
+    return d;
+}
+
 /// Ascending numbers as runs: {3, 4, 5, 7} -> "3-5, 7"
 inline std::string ranges_text(const std::vector<int64_t>& v) {
     std::string out;

@@ -17,6 +17,7 @@
 #include "check.hpp"
 #include "lamina/gemma4/split.hpp"
 #include "lamina/inkling2/geometry.hpp"
+#include "lamina/platform/env.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -131,7 +132,12 @@ std::string report_lines(const json& cfg, const std::vector<lamina::GpuInfo>& gp
 
 }   // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc > 1 && std::string(argv[1]).rfind("--query-gpu", 0) == 0) {   // in nvidia-smi's place (the last case)
+        std::puts("0, RTX A, 00000000:FE:00.0, GPU-one, 24576, 8.6, Disabled, 600.1\n"
+                  "1, RTX B, 00000000:FF:00.0, GPU-two, 16384, 9.0, Disabled, 600.1");
+        return 0;
+    }
     {   // a config's relative paths: from the config file's folder, or from its cwd (a relative one from that folder)
         const fs::path origin = fs::temp_directory_path() / "lamina-config-origin";
         lamina::set_config_origin(origin);
@@ -774,16 +780,16 @@ int main() {
         json c = {{"model", (md / "m.gguf").string()}, {"args", json::array()}};
         CHECK(lamina::resolve_drafter(c, "inkling2_loop").find("mtp.safetensors") != std::string::npos &&
               c["args"].size() == 2 && c["args"][1].get<std::string>().find("mtp.safetensors") != std::string::npos);
-        fs::copy_file(dir / "dspark-old.gguf", md / "dspark-old.gguf", ec);
+        fs::copy_file(dir / "dspark-old.gguf", md / "dspark-old.GGUF", ec);
         json d = {{"model", (md / "m.gguf").string()}, {"args", json::array()}};
         lamina::resolve_drafter(d, "inkling2_loop");
-        CHECK(d["args"].size() == 2 && d["args"][1].get<std::string>().find("dspark-old.gguf") != std::string::npos);
+        CHECK(d["args"].size() == 2 && d["args"][1].get<std::string>().find("dspark-old.GGUF") != std::string::npos);
         // (a safetensors file without the Markov head's table is not taken)
         safetensors(
             mtp,
             "{\"layers.0.self_attn.q_proj.weight\":{\"dtype\":\"BF16\",\"shape\":[64,32],\"data_offsets\":[0,4096]}}",
             4096);
-        fs::remove(md / "dspark-old.gguf", ec);
+        fs::remove(md / "dspark-old.GGUF", ec);
         json e = {{"model", (md / "m.gguf").string()}, {"args", json::array()}};
         CHECK(lamina::resolve_drafter(e, "inkling2_loop").empty() && e["args"].empty());
 
@@ -1341,16 +1347,35 @@ int main() {
              "  runs on GPU 3 (RTX 3060), the context also on GPU 1 (RTX 3090)\n"
              "  VRAM: the model does not fit GPU 3 beside a context, so the card keeps its dense weights (1.9 GiB) and the experts used most: about 7.4 GiB of the 13.0 GiB of experts with a short context, fewer as the context grows\n"
              "  RAM: all 13.0 GiB of experts, pinned; the CPU computes the experts a token needs that the GPU does not hold\n"
-             "  context: about 990K of the model's 1,048,576 tokens fit (731K on GPU 1, up to 258K on GPU 3 in place of experts); with \"kv\": \"q8_0\", which stores a token in about half the memory, all of them\n"
-             "  note: with about 56% of the experts on GPU 3 (under 80%), the engine's start moves layers 6-17 (6.7 GiB) to GPU 1 (RTX 3090) instead and keeps every expert on a GPU; its start says which it chose (\"layer-split\": 0 keeps the experts in RAM)\n"
+             "  context: about 990K of the model's 1,048,576 tokens fit (731K on GPU 1, up to 259K on GPU 3 in place of experts); with \"kv\": \"q8_0\", which stores a token in about half the memory, all of them\n"
+             "  note: with about 57% of the experts on GPU 3 (under 80%), the engine's start moves layers 6-17 (6.7 GiB) to GPU 1 (RTX 3090) instead and keeps every expert on a GPU; its start says which it chose (\"layer-split\": 0 keeps the experts in RAM)\n"
              "  pictures: off (--no-mmproj)\n"},
         };
         for (const Case& k : all) {
             std::vector<std::string> stops;
             const std::string got = report_lines(k.c, cards, ink, k.ram, &stops);
             CHECK(got == k.want);
+            if (got != k.want) std::fprintf(stderr, "%s:\n%s", k.name, got.c_str());
             CHECK(stops.empty() == (std::string(k.name) != "small-short"));
         }
+        // what the card leaves free is no room for experts, set as the card's or by the older flag (4 GiB past the
+        // desktop's 1.5)
+        for (const json& c : {ink_cfg(json::array({json{{"id", "GPU-b"}, {"reserve", "5632M"}}})),
+                              ink_cfg(json::array({"GPU-b"}), {"--vram-reserve-mib", "5632"})})
+            CHECK(report_lines(c, cards, ink, plenty).find("used most: about 6.0 GiB of the 13.0 GiB") !=
+                  std::string::npos);
+    }
+
+    {   // the cards nvidia-smi lists (this program in its place), those a CUDA_VISIBLE_DEVICES in "env" names alone
+        lamina::platform::set_env("LAMINA_NVIDIA_SMI", lamina::u8_str(fs::absolute(argv[0])));
+        lamina::read_visible_cards(json::object());
+        const size_t all = lamina::nvidia_gpus().size();
+        lamina::read_visible_cards({{"env", {{"CUDA_VISIBLE_DEVICES", "GPU-two"}}}});
+        const std::vector<lamina::GpuInfo> named = lamina::nvidia_gpus();
+        CHECK(all == 2 && named.size() == 1 && named[0].index == 1);
+        lamina::read_visible_cards({{"env", {{"CUDA_VISIBLE_DEVICES", 0}}}});
+        const std::vector<lamina::GpuInfo> numbered = lamina::nvidia_gpus();
+        CHECK(numbered.size() == 1 && numbered[0].uuid == "GPU-one");
     }
 
     fs::remove_all(dir, ec);

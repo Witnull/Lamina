@@ -296,7 +296,6 @@ int main(int argc, char** argv) {
             return {{"events", events_json(evs)}, {"rescued", p->rescued}, {"refused", p->refused}};
         });
     }
-    if (argc < 3) return usage();
     std::unique_ptr<Tokenizer> tok;
     try {
         tok = Tokenizer::from_gguf(argv[2]);

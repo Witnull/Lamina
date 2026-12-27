@@ -7,6 +7,7 @@
 #include "tokenizer.hpp"
 
 #include <filesystem>
+#include <functional>
 #include <initializer_list>
 #include <optional>
 #include <string>
@@ -19,6 +20,12 @@ struct ConfigError : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 
+/// a config value as text: a string's, any other as JSON writes it
+std::string value_text(const json& v);
+/// the files in `folder` (those of its folders left out) whose names `keep` takes, the smallest first; as many as could
+/// be read
+std::vector<std::filesystem::path> files_in(const std::filesystem::path& folder,
+                                            const std::function<bool(const std::string&)>& keep);
 /// the file's JSON (a BOM allowed: Notepad writes one); a mistake is said with its place in the file
 json read_config(const std::string& path);
 /// Where a config's relative paths start from: the run's config file's folder (absolute), set by main before anything
@@ -44,15 +51,17 @@ void lift_reasoning_effort_arg(json& cfg);
 /// is another (Qwen3.6-35B-A3B and Qwen3.8-27B draft with their files' own MTP block), or its file has an MTP block of
 /// its own (Qwen4-35B-A3B's, which the engine drafts with: a named file that is not there is taken out, said)
 std::string resolve_draft_layer(json& cfg, const std::string& arch);
-/// The drafter file beside the model of Inkling 2 (`arch` "inkling2" or "inkling2_loop") and of Hy4-flash
-/// ("hy_v4_flash"), for args that name none (--drafter FILE, or an earlier name of it, as above) and ask for drafts
-/// (--drafts-per-step: Inkling 2's 7 by default, Hy4-flash's none). Inkling 2: the smallest dspark-*.gguf in the
-/// model's folder, else in its dspark/ folder (unsloth's layout), else the checkpoint's mtp.safetensors in the model's
-/// folder (Lucebox's layout). Hy4-flash: DFly, a safetensors shard of model.dfly_layers.* with the checkpoint's
-/// config.json beside it (dfly_target_kv_layers), in the model's folder, else in a folder inside it (the first by
-/// name; hidden ones not looked into), in place of the model file's MTP block. A named file that is not there is
-/// taken out of them. The line for the server's window: the file found, or the warning; empty where none is found or
-/// one is named.
+/// The drafter file beside the model, for args that name none (--drafter FILE, or an earlier name of it, as above) and
+/// ask for drafts (--drafts-per-step: 0 none, Hy4-flash's default), by the model's architecture (`arch`):
+/// - Inkling 2: the smallest dspark-*.gguf in the model's folder, else in its dspark/ folder (unsloth's layout), else
+///   the checkpoint's mtp.safetensors in the model's folder (Lucebox's layout)
+/// - Hy4-flash: DFly, a safetensors shard of model.dfly_layers.* with the checkpoint's config.json beside it
+///   (dfly_target_kv_layers), in the model's folder, else in a folder inside it (the first by name; hidden ones not
+///   looked into), in place of the model file's MTP block
+/// - Gemma 4: the smallest gemma4-assistant GGUF made for the model's width
+/// - Mistral 5 Nano, where its file holds no MTP block: an MTP head that follows the model's trunk
+/// A named file that is not there is taken out of the args. The line for the server's window: the file found, or the
+/// warning; empty where none is found or one is named.
 std::string resolve_drafter(json& cfg, const std::string& arch);
 /// the config's "args" as the engine's words: a list as it is, an object's flags in its order (true a switch, false
 /// its --no- form, null left out, a list the flag's values; a value that is no text as JSON writes it)
@@ -171,6 +180,8 @@ using EngineOption = std::vector<std::string>;
 void apply_engine_options(json& cfg, std::vector<EngineOption> opts);
 /// the model file of the engine's arguments (--native), relative ones from config_base
 std::string model_file(const json& cfg);
+/// the config's "env" may hold a CUDA_VISIBLE_DEVICES: nvidia_gpus lists those cards from here on
+void read_visible_cards(const json& cfg);
 /// the engine's environment, set in this process before the engine starts: "gpu" (CUDA_DEVICE_ORDER and
 /// CUDA_VISIBLE_DEVICES), the config's "env", the offline policy
 void apply_engine_env(const json& cfg, bool offline);

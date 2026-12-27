@@ -648,12 +648,6 @@ json config_view(Service& svc) {
     return runconfig::view(svc.live_config, svc.started_config, command_line, &fs);
 }
 
-std::string joined(const std::vector<std::string>& v) {
-    std::string out;
-    for (const auto& s : v) out += (out.empty() ? "" : ", ") + s;
-    return out;
-}
-
 void post_config(Exchange& x) {
     // a few documented keys, from Lamina's own page only: {"set": {...}} changes them for this session (Apply),
     // "save": true also writes the session's values into the config file (Save configuration): the keys whose value is

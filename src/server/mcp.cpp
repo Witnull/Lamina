@@ -41,13 +41,6 @@ std::string fmt_g(double x) {
     return buf;
 }
 
-/// format(n, ",")
-std::string commas(unsigned long long n) {
-    std::string s = std::to_string(n);
-    for (int i = (int) s.size() - 3; i > 0; i -= 3) s.insert((size_t) i, ",");
-    return s;
-}
-
 /// json.loads of a str: as py_loads, but a leading BOM is refused (nlohmann's parser would skip it)
 bool loads_str(std::string_view text, json& out, std::string* err = nullptr) {
     if (starts_with(text, kBom)) {
@@ -940,7 +933,7 @@ json result_parts(const json& result, const McpMedia& media) {
                 if (data.is_string()) len = utf8_len(data.get_ref<const std::string&>());
                 else if (data.is_array() || data.is_object()) len = data.size();
                 add_text("[" + k + " (" + (block.contains("mimeType") ? py_str(block["mimeType"]) : "?") + ", " +
-                         commas(len * 3 / 4) + " bytes): not shown to the model" + because(why) + "]");
+                         with_commas(len * 3 / 4) + " bytes): not shown to the model" + because(why) + "]");
             } else {
                 add_text(py_dumps(block, false));
             }
@@ -976,8 +969,8 @@ json cap_parts(json parts, long long cap, size_t* full) {
         }
         kept.push_back(
             {{"type", "text"},
-             {"text", head_chars(text, left) + "\n\n[... truncated: the tool returned " + commas(chars) +
-                          " characters; only the first " + commas((unsigned long long) cap) + " are shown]"}});
+             {"text", head_chars(text, left) + "\n\n[... truncated: the tool returned " + with_commas(chars) +
+                          " characters; only the first " + with_commas((unsigned long long) cap) + " are shown]"}});
         cut = true;
     }
     return kept;

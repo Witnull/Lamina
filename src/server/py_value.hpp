@@ -99,8 +99,6 @@ std::string repr(const Val& v);
 /// str(): a str as is, anything else as its repr()
 std::string py_str(const Val& v);
 
-std::string joined(const std::vector<std::string>& parts, std::string_view sep = ", ");
-
 // ============================================================================================ numbers
 bool numeric(const Val& v);
 

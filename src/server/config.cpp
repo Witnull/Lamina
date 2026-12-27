@@ -28,18 +28,17 @@
 #include <map>
 #include <regex>
 #include <set>
-#include <tuple>
 
 namespace lamina {
 namespace {
 
 using platform::set_env;
 
-std::string arg_str(const json& a) { return a.is_string() ? a.get<std::string>() : py_dumps(a); }
+bool is_flag(const std::string& s) { return s.size() > 2 && starts_with(s, "--"); }
 
 std::vector<std::string> args_of(const json& cfg) {
     std::vector<std::string> out;
-    for (const auto& a : args_as_list(jget(cfg, "args"))) out.push_back(arg_str(a));
+    for (const auto& a : args_as_list(jget(cfg, "args"))) out.push_back(value_text(a));
     return out;
 }
 
@@ -60,14 +59,28 @@ std::optional<std::pair<uint32_t, uint32_t>> profile_shape(const std::string& pa
     return std::make_pair(nl, ne);
 }
 
-std::string here_path(const json& cfg, const std::string& p) { return config_path(cfg, p); }
-
 std::filesystem::path& config_origin() {
     static std::filesystem::path origin;
     return origin;
 }
 
 }   // namespace
+
+std::string value_text(const json& a) { return a.is_string() ? a.get<std::string>() : py_dumps(a); }
+
+std::vector<std::filesystem::path> files_in(const std::filesystem::path& folder,
+                                            const std::function<bool(const std::string&)>& keep) {
+    namespace fs = std::filesystem;
+    std::vector<std::pair<std::uintmax_t, fs::path>> found;
+    std::error_code ec, own;
+    for (fs::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec))
+        if (keep(u8_str(it->path().filename())) && it->is_regular_file(own))
+            found.emplace_back(it->file_size(own), it->path());
+    std::sort(found.begin(), found.end());
+    std::vector<fs::path> out;
+    for (auto& [size, path] : found) out.push_back(std::move(path));
+    return out;
+}
 
 void set_config_origin(const std::filesystem::path& folder) { config_origin() = folder; }
 
@@ -114,15 +127,14 @@ json args_as_list(const json& args) {
         }
         out.push_back("--" + it.key());
         if (v.is_array())
-            for (const json& x : v) out.push_back(arg_str(x));
-        else out.push_back(arg_str(v));
+            for (const json& x : v) out.push_back(value_text(x));
+        else out.push_back(value_text(v));
     }
     return out;
 }
 
 std::optional<json> args_as_object(const json& args) {
     if (!args.is_array()) return std::nullopt;
-    auto flag = [](const std::string& s) { return s.size() > 2 && starts_with(s, "--"); };
     auto value = [](const std::string& s) -> json {   // a number when the text is one that writes back the same
         json j;
         if (!s.empty() && (std::isdigit((unsigned char) s[0]) || s[0] == '-') && py_loads(s, j) && j.is_number() &&
@@ -132,10 +144,10 @@ std::optional<json> args_as_object(const json& args) {
     };
     json out = json::object();
     for (size_t i = 0; i < args.size();) {
-        const std::string f = arg_str(args[i]);
-        if (!flag(f)) return std::nullopt;   // a value before any flag
+        const std::string f = value_text(args[i]);
+        if (!is_flag(f)) return std::nullopt;   // a value before any flag
         size_t j = i + 1;
-        while (j < args.size() && !flag(arg_str(args[j]))) ++j;
+        while (j < args.size() && !is_flag(value_text(args[j]))) ++j;
         std::string key = f.substr(2);
         json v;
         if (j == i + 1) {
@@ -143,10 +155,10 @@ std::optional<json> args_as_object(const json& args) {
             v = !no;
             if (no) key = key.substr(3);
         } else if (j == i + 2) {
-            v = value(arg_str(args[i + 1]));
+            v = value(value_text(args[i + 1]));
         } else {
             v = json::array();
-            for (size_t k = i + 1; k < j; ++k) v.push_back(value(arg_str(args[k])));
+            for (size_t k = i + 1; k < j; ++k) v.push_back(value(value_text(args[k])));
         }
         if (out.contains(key)) return std::nullopt;   // a flag twice: the list says it, the object could not
         out[key] = std::move(v);
@@ -223,7 +235,7 @@ std::string draft_layer_script(const json& cfg) {
     const std::filesystem::path self = u8_path(self_dir());
     std::error_code ec;
     for (const std::filesystem::path& dir :
-         {self, std::filesystem::absolute(u8_path(here_path(cfg, ".")), ec), self.parent_path()}) {
+         {self, std::filesystem::absolute(u8_path(config_path(cfg, ".")), ec), self.parent_path()}) {
         const std::filesystem::path script = dir / kDraftLayerScript;
         if (std::filesystem::is_regular_file(script, ec)) return shell_word(u8_str(script.lexically_normal()));
     }
@@ -239,7 +251,7 @@ std::string draft_layer_script(const json& cfg) {
 ptrdiff_t last_drafter(json& args) {
     std::vector<size_t> at;
     for (size_t i = 0; i + 1 < args.size(); ++i)
-        if (args[i].is_string() && lamina::is_drafter_flag(args[i].get<std::string>(), arg_str(args[i + 1])))
+        if (args[i].is_string() && lamina::is_drafter_flag(args[i].get<std::string>(), value_text(args[i + 1])))
             at.push_back(i++);
     if (at.empty()) return -1;
     for (size_t k = at.size() - 1; k-- > 0;) {   // the earlier ones, from the back: the indices before them hold
@@ -249,27 +261,17 @@ ptrdiff_t last_drafter(json& args) {
     return (ptrdiff_t) (at.back() - 2 * (at.size() - 1));
 }
 
+bool is_gguf(const std::string& name) { return ends_with(lower(name), ".gguf"); }
+
 /// Inkling 2's DSpark beside the model: the smallest dspark-*.gguf in its folder, else in its dspark/ folder (unsloth's
 /// layout), else the checkpoint's own mtp.safetensors beside it (the same weights in BF16; Lucebox's files carry it),
 /// made Q8_0 as the engine loads it; empty where none is
 std::filesystem::path find_dspark(const std::filesystem::path& model_dir) {
     namespace fs = std::filesystem;
+    const auto named = [](const std::string& n) { return starts_with(n, "dspark-") && is_gguf(n); };
+    for (const fs::path& dir : {model_dir, model_dir / "dspark"})
+        if (const std::vector<fs::path> found = files_in(dir, named); !found.empty()) return found.front();
     std::error_code ec;
-    fs::path best;
-    std::uintmax_t best_size = 0;
-    for (const fs::path& dir : {model_dir, model_dir / "dspark"}) {
-        if (!fs::is_directory(dir, ec)) continue;
-        for (const fs::directory_entry& e : fs::directory_iterator(dir, ec)) {
-            const std::string n = u8_str(e.path().filename());
-            if (!e.is_regular_file(ec) || !starts_with(n, "dspark-") || !ends_with(n, ".gguf")) continue;
-            const std::uintmax_t size = e.file_size(ec);
-            if (best.empty() || size < best_size) {
-                best = e.path();
-                best_size = size;
-            }
-        }
-        if (!best.empty()) return best;
-    }
     if (const fs::path mtp = model_dir / "mtp.safetensors";
         fs::is_regular_file(mtp, ec) && lamina::inkling2::mtp_file(u8_str(mtp)))
         return mtp;
@@ -281,17 +283,14 @@ std::filesystem::path find_dspark(const std::filesystem::path& model_dir) {
 /// (dfly_target_kv_layers); of several shards the first by name; empty where none is
 std::filesystem::path dfly_in(const std::filesystem::path& dir) {
     namespace fs = std::filesystem;
-    std::error_code ec;
     std::string text;
     if (!lamina::platform::read_whole_file(dir / "config.json", text)) return {};
     if (text.find("\"dfly_target_kv_layers\"") == std::string::npos) return {};
-    std::vector<fs::path> shards;
-    for (const fs::directory_entry& e : fs::directory_iterator(dir, ec))   // (each shard's header alone is read)
-        if (e.is_regular_file(ec) && e.path().extension() == ".safetensors" &&
-            lamina::drafter_kind(u8_str(e.path())) == lamina::DrafterKind::DFly2)
-            shards.push_back(e.path());
+    std::vector<fs::path> shards = files_in(dir, [](const std::string& n) { return ends_with(n, ".safetensors"); });
     std::sort(shards.begin(), shards.end());
-    return shards.empty() ? fs::path() : shards.front();
+    for (const fs::path& s : shards)   // (each shard's header alone is read)
+        if (lamina::drafter_kind(u8_str(s)) == lamina::DrafterKind::DFly2) return s;
+    return {};
 }
 
 /// Hy4-flash's DFly beside the model, else in a folder inside the model's (the first by name that holds one; the
@@ -301,8 +300,9 @@ std::filesystem::path find_dfly(const std::filesystem::path& model_dir) {
     std::error_code ec;
     if (fs::path p = dfly_in(model_dir); !p.empty()) return p;
     std::vector<fs::path> dirs;
-    for (const fs::directory_entry& e : fs::directory_iterator(model_dir, ec))
-        if (e.is_directory(ec) && !starts_with(u8_str(e.path().filename()), ".")) dirs.push_back(e.path());
+    for (fs::directory_iterator it(model_dir, ec), end; !ec && it != end; it.increment(ec))
+        if (std::error_code own; it->is_directory(own) && !starts_with(u8_str(it->path().filename()), "."))
+            dirs.push_back(it->path());
     std::sort(dirs.begin(), dirs.end());
     for (const fs::path& d : dirs)
         if (fs::path p = dfly_in(d); !p.empty()) return p;
@@ -313,7 +313,6 @@ std::filesystem::path find_dfly(const std::filesystem::path& model_dir) {
 /// (embedding_length_out: unsloth's mtp-*.gguf); empty where none is
 std::filesystem::path find_assistant(const std::filesystem::path& model_dir, const std::string& model) {
     namespace fs = std::filesystem;
-    std::error_code ec;
     int64_t width = -1;
     try {
         const GgufFile f(model);
@@ -322,26 +321,17 @@ std::filesystem::path find_assistant(const std::filesystem::path& model_dir, con
     } catch (const std::exception&) {
         return {};
     }
-    fs::path best;
-    std::uintmax_t best_size = 0;
-    for (const fs::directory_entry& e : fs::directory_iterator(model_dir, ec)) {
-        if (!e.is_regular_file(ec) || e.path().extension() != ".gguf") continue;
-        const std::uintmax_t size = e.file_size(ec);
-        if (!best.empty() && size >= best_size) continue;
+    for (const fs::path& p : files_in(model_dir, is_gguf)) {
         try {
-            const GgufFile d(u8_str(e.path()));
+            const GgufFile d(u8_str(p));
             const MetaValue* a = d.get("general.architecture");
             const MetaValue* out = d.get(std::string(gemma4::kDraftArch) + ".embedding_length_out");
-            if (a == nullptr || a->s != gemma4::kDraftArch || out == nullptr || !out->is_int() ||
-                (int64_t) out->u != width)
-                continue;
-        } catch (const std::exception&) {
-            continue;
-        }
-        best = e.path();
-        best_size = size;
+            if (a != nullptr && a->s == gemma4::kDraftArch && out != nullptr && out->is_int() &&
+                (int64_t) out->u == width)
+                return p;
+        } catch (const std::exception&) {}
     }
-    return best;
+    return {};
 }
 
 /// What a file's MTP block must share with its model's trunk: the width, the experts, the trunk's layers (block_count
@@ -372,7 +362,6 @@ std::vector<uint64_t> trunk_facts(const GgufFile& f, const std::string& arch) {
 std::filesystem::path find_mtp_head(const std::filesystem::path& model_dir, const std::string& model,
                                     const std::string& arch) {
     namespace fs = std::filesystem;
-    std::error_code ec;
     std::vector<uint64_t> trunk;
     try {
         trunk = trunk_facts(GgufFile(gguf_split_paths(model, true).front()), arch);
@@ -380,12 +369,12 @@ std::filesystem::path find_mtp_head(const std::filesystem::path& model_dir, cons
         return {};
     }
     if (trunk.empty()) return {};
-    std::tuple<uint64_t, std::uintmax_t, fs::path> best;   // the block's bytes, the file's, its path
-    for (const fs::directory_entry& e : fs::directory_iterator(model_dir, ec)) {
-        if (!e.is_regular_file(ec) || e.path().extension() != ".gguf") continue;
+    fs::path best;   // (of two alike the smaller file: files_in's order)
+    uint64_t best_block = 0;
+    for (const fs::path& p : files_in(model_dir, is_gguf)) {
         uint64_t block = 0;
         try {
-            const GgufFile f(u8_str(e.path()));
+            const GgufFile f(u8_str(p));
             const MetaValue* a = f.get("general.architecture");
             if (a == nullptr || a->s != arch || !lamina::gguf_mtp_head(f, arch) || trunk_facts(f, arch) != trunk)
                 continue;
@@ -394,10 +383,12 @@ std::filesystem::path find_mtp_head(const std::filesystem::path& model_dir, cons
         } catch (const std::exception&) {
             continue;
         }
-        auto key = std::make_tuple(block, e.file_size(ec), e.path());
-        if (std::get<2>(best).empty() || key < best) best = std::move(key);
+        if (best.empty() || block < best_block) {
+            best = p;
+            best_block = block;
+        }
     }
-    return std::get<2>(best);
+    return best;
 }
 
 /// Whether the model file `path` (any of its shards) has an MTP block of its own (`arch`.nextn_predict_layers:
@@ -427,8 +418,8 @@ std::string resolve_draft_layer(json& cfg, const std::string& arch) {
     std::string why, into = shell_word(u8_str(model_dir)), then = ": the server takes it from beside the model";
     bool named = false;
     if (const ptrdiff_t i = last_drafter(args); i >= 0) {
-        const std::string flag = arg_str(args[i]), name = arg_str(args[i + 1]);
-        const fs::path at = fs::absolute(u8_path(here_path(cfg, name)), ec).lexically_normal();
+        const std::string flag = value_text(args[i]), name = value_text(args[i + 1]);
+        const fs::path at = fs::absolute(u8_path(config_path(cfg, name)), ec).lexically_normal();
         if (fs::is_regular_file(at, ec)) return "";   // the engine reads it (and refuses a file of another kind)
         if (own) {                                    // (the engine stops at a file it cannot read)
             args.erase((size_t) i);
@@ -510,8 +501,8 @@ std::string resolve_drafter(json& cfg, const std::string& arch) {
     // 4)
     const bool drafts = per_step.empty() ? !dfly : per_step != "0";
     if (const ptrdiff_t i = last_drafter(args); i >= 0) {
-        const std::string flag = arg_str(args[i]), name = arg_str(args[i + 1]);
-        if (fs::is_regular_file(fs::absolute(u8_path(here_path(cfg, name)), ec), ec)) return "";
+        const std::string flag = value_text(args[i]), name = value_text(args[i + 1]);
+        if (fs::is_regular_file(fs::absolute(u8_path(config_path(cfg, name)), ec), ec)) return "";
         args.erase((size_t) i);   // the engine stops at a file that is not there (Hy4-flash's with no drafts asked too)
         args.erase((size_t) i);
         if (!drafts) return "";
@@ -575,8 +566,6 @@ bool numbers_only(const std::vector<json>& items) {
 }
 
 /// a JSON value as a card setting's text: text as it is, a number as JSON writes it
-std::string card_value(const json& v) { return v.is_string() ? v.get<std::string>() : py_dumps(v); }
-
 }   // namespace
 
 std::vector<int> gpu_list(const json& cfg) {
@@ -597,11 +586,11 @@ std::optional<std::vector<std::string>> gpu_cards(const json& cfg) {
             const json& id = jget(x, "id");
             if (id.is_null())
                 throw ConfigError("\"gpu\": " + py_repr_value(x) + " names no card: {\"id\": \"RTX 3090\", ...}");
-            text = card_value(id);
+            text = value_text(id);
             for (auto it = x.begin(); it != x.end(); ++it)
-                if (it.key() != "id") text += "," + it.key() + "=" + card_value(it.value());
+                if (it.key() != "id") text += "," + it.key() + "=" + value_text(it.value());
         } else {
-            text = card_value(x);
+            text = value_text(x);
         }
         program::GpuCard card;
         std::string why;
@@ -631,7 +620,7 @@ std::optional<std::vector<json>> card_objects(const json& cfg) {
 
 json cards_json(const std::vector<json>& cards) {
     auto number = [](const json& c) {
-        const std::string id = card_value(c["id"]);
+        const std::string id = value_text(c["id"]);
         return c.size() == 1 && core::card_number(id).has_value();
     };
     const bool objects = std::all_of(cards.begin(), cards.end(), number);
@@ -659,12 +648,11 @@ EngineArgs::EngineArgs(const std::vector<std::string>& words) {
     };
     for (size_t i = 0; i < words.size(); ++i) {
         const std::string& w = words[i];
-        if (w.size() <= 2 || w.compare(0, 2, "--") != 0) continue;   // (a word no option took)
+        if (!is_flag(w)) continue;   // (a word no option took)
         const int n = words_of(w);
         if (n == 0) {
             opts_.emplace_back(w, "");
-        } else if (i + 1 < words.size() &&
-                   (n == 1 || !(words[i + 1].size() > 2 && words[i + 1].compare(0, 2, "--") == 0))) {
+        } else if (i + 1 < words.size() && (n == 1 || !is_flag(words[i + 1]))) {
             opts_.emplace_back(w, words[++i]);
         } else if (n < 0) {
             opts_.emplace_back(w, "");   // (one the table does not list, no word after it: a switch)
@@ -736,11 +724,10 @@ std::vector<std::string> engine_cards(const json& cfg) {
 }
 
 namespace {
-// CUDA_VISIBLE_DEVICES as the process started with it (the server sets its own for the engine later): the cards CUDA
-// shows this process, numbers in the bus order (main sets it) or UUIDs or their starts; nullopt: not set, or a form
-// read here as all of them (MIG)
-const std::optional<std::vector<std::string>> g_visible = [] {
-    const char* v = std::getenv("CUDA_VISIBLE_DEVICES");
+// CUDA_VISIBLE_DEVICES as the process started with it or the config's "env" sets it (the server sets its own for the
+// engine later): the cards CUDA shows this process, numbers in the bus order (main sets it) or UUIDs or their starts;
+// nullopt: not set, or a form read here as all of them (MIG)
+std::optional<std::vector<std::string>> visible_cards(const char* v) {
     std::optional<std::vector<std::string>> out;
     if (v == nullptr) return out;
     out.emplace();
@@ -751,7 +738,8 @@ const std::optional<std::vector<std::string>> g_visible = [] {
         out->push_back(lower(item));
     }
     return out;
-}();
+}
+std::optional<std::vector<std::string>> g_visible = visible_cards(std::getenv("CUDA_VISIBLE_DEVICES"));
 
 bool visible(const GpuInfo& g) {
     if (!g_visible) return true;
@@ -762,6 +750,11 @@ bool visible(const GpuInfo& g) {
     return false;
 }
 }   // namespace
+
+void read_visible_cards(const json& cfg) {
+    if (const json& v = jget(jget(cfg, "env"), "CUDA_VISIBLE_DEVICES"); !v.is_null())
+        g_visible = visible_cards(value_text(v).c_str());
+}
 
 std::optional<GpuInfo> gpu_from_smi(const std::string& line) {
     std::vector<std::string> f = split(line, ",");
@@ -964,7 +957,7 @@ std::vector<std::string> engine_args(const json& cfg) {
     std::vector<std::string> args = args_of(cfg);
     // the config's "model" when its args name none
     if (!EngineArgs(args).has("--native") && !jstr(cfg, "model").empty())
-        args.insert(args.begin(), {"--native", here_path(cfg, jstr(cfg, "model"))});
+        args.insert(args.begin(), {"--native", config_path(cfg, jstr(cfg, "model"))});
     // "gpu" as cards: a --gpu each, in place of the args' own GPU names; as numbers (the cards the engine sees): the
     // first runs the model where the args name no main GPU
     if (const auto cards = gpu_cards(cfg)) {
@@ -1009,10 +1002,10 @@ std::vector<std::string> engine_args(const json& cfg) {
     // model's shape (the one a config's earlier path to the clone's data/expert-profile.bin stands for too)
     auto at = std::find(args.begin(), args.end(), "--expert-profile");
     const bool named = at != args.end() && at + 1 != args.end();
-    const auto learned = profile_shape(here_path(cfg, save.get<std::string>()));
+    const auto learned = profile_shape(config_path(cfg, save.get<std::string>()));
     const bool builtin = !named || *(at + 1) == core::kBuiltinExpertProfile ||
-                         core::legacy_expert_profile_path(here_path(cfg, *(at + 1)));
-    const auto base = !builtin ? profile_shape(here_path(cfg, *(at + 1)))
+                         core::legacy_expert_profile_path(config_path(cfg, *(at + 1)));
+    const auto base = !builtin ? profile_shape(config_path(cfg, *(at + 1)))
                       : learned && !core::builtin_expert_profile(learned->first, learned->second).empty()
                           ? learned
                           : std::nullopt;
@@ -1053,7 +1046,7 @@ void place_named_gpus(json& cfg, std::vector<EngineOption>& opts) {
         if (o.size() > 1 && names_tiers(o[0])) tiers = o[1];
     }
     if (!cards || (!main && !tiers)) return;
-    const bool pick = lower(card_value(cards->front()["id"])) == "auto";   // the engine's pick, every other GPU a tier
+    const bool pick = lower(value_text(cards->front()["id"])) == "auto";   // the engine's pick, every other GPU a tier
     if (pick && !main) {   // its pick with these tiers: no card says that, the flag alone does
         cfg.erase("gpu");
         cfg["args"] = without_gpu_names(args_of(cfg));
@@ -1073,7 +1066,6 @@ void place_named_gpus(json& cfg, std::vector<EngineOption>& opts) {
 void apply_engine_options(json& cfg, std::vector<EngineOption> opts) {
     place_named_gpus(cfg, opts);
     if (opts.empty()) return;
-    auto flag = [](const std::string& s) { return s.size() > 2 && starts_with(s, "--"); };
     std::set<std::string> drop;
     bool drafter = false;   // the line names a drafter: the args' own go under any of its names
     for (const EngineOption& o : opts) {
@@ -1090,9 +1082,10 @@ void apply_engine_options(json& cfg, std::vector<EngineOption> opts) {
     const std::vector<std::string> args = args_of(cfg);
     json out = json::array();
     for (size_t i = 0; i < args.size();) {
-        if (flag(args[i]) && (drop.count(args[i]) > 0 ||
-                              (drafter && lamina::is_drafter_flag(args[i], i + 1 < args.size() ? args[i + 1] : "")))) {
-            for (++i; i < args.size() && !flag(args[i]);) ++i;   // its values
+        if (is_flag(args[i]) &&
+            (drop.count(args[i]) > 0 ||
+             (drafter && lamina::is_drafter_flag(args[i], i + 1 < args.size() ? args[i + 1] : "")))) {
+            for (++i; i < args.size() && !is_flag(args[i]);) ++i;   // its values
             continue;
         }
         out.push_back(args[i++]);
@@ -1103,9 +1096,9 @@ void apply_engine_options(json& cfg, std::vector<EngineOption> opts) {
 }
 
 std::string model_file(const json& cfg) {
-    if (const auto native = EngineArgs(args_of(cfg)).value("--native")) return here_path(cfg, *native);
+    if (const auto native = EngineArgs(args_of(cfg)).value("--native")) return config_path(cfg, *native);
     const std::string model = jstr(cfg, "model");   // the config's "model" when its args name none
-    return model.empty() ? "" : here_path(cfg, model);
+    return model.empty() ? "" : config_path(cfg, model);
 }
 
 const std::vector<std::pair<std::string, std::string>>& offline_env() {
@@ -1135,7 +1128,7 @@ void apply_engine_env(const json& cfg, bool offline) {
     }
     const json& env = jget(cfg, "env");   // engine settings the config carries
     if (env.is_object())
-        for (auto it = env.begin(); it != env.end(); ++it) set_env(it.key(), arg_str(it.value()));
+        for (auto it = env.begin(); it != env.end(); ++it) set_env(it.key(), value_text(it.value()));
     if (offline)   // last, so the config's own "env" cannot remove the policy
         for (const auto& [k, v] : offline_env()) set_env(k, v);
 }
@@ -1145,7 +1138,7 @@ void show_vision_gpu(const json& cfg, std::vector<GpuInfo>& gpus) {
     const json& v = jget(cfg, "vision");
     const json& dev = jget(v, "cuda_device");
     if (engine.empty() || !v.is_object() || !truthy(jget(v, "gpu")) || dev.is_null()) return;
-    const std::string spec(strip(arg_str(dev)));
+    const std::string spec(strip(value_text(dev)));
     if (spec.empty()) return;
     if (gpus.empty()) gpus = nvidia_gpus();
     const int index = find_gpu(spec, gpus);   // -1 where nvidia-smi lists nothing: the name as it is
@@ -1179,8 +1172,6 @@ std::vector<std::string> offline_blockers(const json& cfg) {
 }
 
 namespace {
-
-bool is_flag(const std::string& s) { return s.size() > 2 && starts_with(s, "--"); }
 
 /// `args` with the last place of each option alone, as the engine takes a repeated one: a switch and its --no- form
 /// are one, those the engine adds up keep every place
@@ -1285,7 +1276,7 @@ json modern_config(json cfg, bool flash) {
             for (const std::string& t : tier_names(value("--second-gpu").value_or(value("--tier-gpus").value_or(""))))
                 cards->push_back(json{{"id", t}});
         }
-        auto is_auto = [](const json& c) { return lower(card_value(c["id"])) == "auto"; };
+        auto is_auto = [](const json& c) { return lower(value_text(c["id"])) == "auto"; };
         const bool auto_main = is_auto(cards->front());
         const bool auto_tier = auto_main || std::any_of(cards->begin() + 1, cards->end(), is_auto);
         if (!((cache || keep || only) && auto_main) && !(per_tier && auto_tier)) {

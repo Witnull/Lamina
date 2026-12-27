@@ -170,12 +170,6 @@ struct RemovedAtEnd {
     }
 };
 
-std::string join(const std::vector<std::string>& v, const char* sep) {
-    std::string out;
-    for (const auto& s : v) out += (out.empty() ? "" : sep) + s;
-    return out;
-}
-
 std::string server_names(const McpHub& hub) {
     std::string out;
     for (const auto& srv : hub.servers) out += (out.empty() ? "" : ", ") + srv->name;
@@ -426,9 +420,10 @@ int write_config_file(const std::string& path, const json& cfg, const RunConfig&
         json probe = cfg;   // the draft layer, or the drafter, as a start would find it
         if (const std::string w = resolve_draft_layer(probe, arch); !w.empty()) say(w);
         if (const std::string w = resolve_drafter(probe, arch); !w.empty()) say(w);
-        log_line("wrote " + path +
-                 (kept.empty() ? "" : " (kept from the earlier file, now " + path + ".bak: " + join(kept, ", ") + ")") +
-                 "; start it with  lamina serve --config " + path);
+        log_line(
+            "wrote " + path +
+            (kept.empty() ? "" : " (kept from the earlier file, now " + path + ".bak: " + joined(kept, ", ") + ")") +
+            "; start it with  lamina serve --config " + path);
     } catch (const std::exception& e) {
         log_err(e.what());
         return 1;
@@ -1056,7 +1051,7 @@ void configure_service(Service& svc, const json& cfg, const ServerOptions& so, c
         svc.images = std::make_shared<images::ImageGen>(icfg, jstr(cfg, "log"));
         const std::vector<std::string> gone = svc.images->missing();
         if (!gone.empty())
-            log_line("image generation: missing " + join(gone, ", ") +
+            log_line("image generation: missing " + joined(gone, ", ") +
                      " - requests fail until the images section names files that are there");
         log_line("image generation: " + py_str(svc.images->model) + " " + jstr(icfg, "quant") + " on " +
                  (jstr(icfg, "backend").empty() ? "?" : jstr(icfg, "backend")) +
@@ -1078,12 +1073,12 @@ void configure_service(Service& svc, const json& cfg, const ServerOptions& so, c
     svc.opt.codex_compaction_cache = jget(cfg, "codex_compaction_cache") == true;   // opt-in
     svc.set_aliases(jget(cfg, "aliases"));                                          // other names
                                                                                     // the model answers to
-    if (!svc.aliases_now().empty()) log_line("model aliases: " + join(svc.aliases_now(), ", "));
+    if (!svc.aliases_now().empty()) log_line("model aliases: " + joined(svc.aliases_now(), ", "));
     svc.set_lora_models(jget(cfg, "lora_models"));   // names that pick LoRA adapters
     if (const json lm = svc.lora_models_now(); !lm.empty()) {
         std::vector<std::string> names;
         for (auto it = lm.begin(); it != lm.end(); ++it) names.push_back(it.key());
-        log_line("LoRA model names: " + join(names, ", "));
+        log_line("LoRA model names: " + joined(names, ", "));
     }
     svc.opt.api_key = so.api_key;
     if (!truthy(svc.opt.api_key) && cfg.contains("api_key"))   // written, but empty: a warning, not a stop
@@ -1097,14 +1092,15 @@ void configure_service(Service& svc, const json& cfg, const ServerOptions& so, c
     if (!svc.opt.allowed_hosts.empty())
         say(std::find(svc.opt.allowed_hosts.begin(), svc.opt.allowed_hosts.end(), "*") != svc.opt.allowed_hosts.end()
                 ? "[lamina] Host check off: any name reaches this server (allowed_hosts \"*\")"
-                : "[lamina] also answers to the host names " + join(svc.opt.allowed_hosts, ", ") + " (allowed_hosts)");
+                : "[lamina] also answers to the host names " + joined(svc.opt.allowed_hosts, ", ") +
+                      " (allowed_hosts)");
     svc.api_monitor = jget(cfg, "api_monitor") == true;
     if (svc.api_monitor)
         log_line(std::string("API request monitor on (/api-monitor): the last ") + std::to_string(kApiMonitorKeep) +
                  " requests' prompts and answers are kept in memory" +
                  (truthy(svc.opt.api_key) ? "" : "; anyone who can reach this server can read them (no API key)"));
     if (!svc.opt.cors_origins.empty())
-        log_line("CORS on /v1/* for " + join(svc.opt.cors_origins, ", ") +
+        log_line("CORS on /v1/* for " + joined(svc.opt.cors_origins, ", ") +
                  (truthy(svc.opt.api_key) || std::find(svc.opt.cors_origins.begin(), svc.opt.cors_origins.end(), "*") ==
                                                  svc.opt.cors_origins.end()
                       ? ""
@@ -1355,6 +1351,7 @@ int run(int argc, char** argv) {
     if (engine_kind != "lamina" && engine_kind != "mock")
         usage_error("engine (--engine): lamina or mock, not '" + engine_kind + "'");
     const bool mock = engine_kind == "mock";
+    read_visible_cards(file_cfg);
     std::vector<GpuInfo> gpus;   // nvidia-smi's: the preset's main GPU, check's list
     std::unique_ptr<RemoteModels> remote;
     std::optional<SayRedirect> remote_lines;
@@ -1482,7 +1479,7 @@ int run(int argc, char** argv) {
     if (offline) {
         const std::vector<std::string> blocked = offline_blockers(cfg);
         if (!blocked.empty())
-            usage_error("offline (--offline) cannot be strict for this profile: " + join(blocked, "; "));
+            usage_error("offline (--offline) cannot be strict for this profile: " + joined(blocked, "; "));
     }
     Started st;
     try {

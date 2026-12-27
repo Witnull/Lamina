@@ -2,6 +2,7 @@
 // Python's truthiness and dict.get, and str methods on UTF-8 text (Unicode whitespace as str.isspace has it).
 #pragma once
 
+#include "lamina/platform/text.hpp"
 #include "lamina/platform/utf8_path.hpp"
 
 #include <nlohmann/json.hpp>
@@ -105,6 +106,8 @@ private:
 /// bytes.decode("utf-8", "replace"): each ill-formed part becomes one U+FFFD, cut where CPython's decoder
 /// cuts (a truncated sequence is one part; a byte that cannot continue it starts the next)
 std::string decode_replace(std::string_view b);
+using platform::joined;
+using platform::with_commas;
 #ifdef _WIN32
 using platform::narrow;
 using platform::widen;

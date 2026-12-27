@@ -1538,14 +1538,6 @@ double Service::progress_line(double last_print, const RequestLive& st, double e
     const double el = now - s.started;
     char buf[256];
     if (!s.first_token) {
-        auto with_commas = [](int64_t v) {
-            std::string d = std::to_string(v), out;
-            for (size_t i = 0; i < d.size(); ++i) {
-                if (i && (d.size() - i) % 3 == 0) out += ',';
-                out += d[i];
-            }
-            return out;
-        };
         const auto pr = engine->progress().read;
         const std::string done = pr && pr->second ? with_commas(pr->first) + " of " + with_commas(pr->second)
                                                   : with_commas(s.prompt_tokens.value_or(0));

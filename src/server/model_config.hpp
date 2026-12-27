@@ -74,6 +74,7 @@ struct ModelFacts {
     bool one_card = false;
     int loop_first = -1, loop_last = -1;
     std::string unsupported;   ///< why the engine refuses the file ("" when it reads it)
+    bool no_model = false;     ///< it is a drafter, an adapter or another file that goes beside a model (unsupported)
 };
 /// `path`'s model (any of its shards names it); std::runtime_error when it is not a readable GGUF or a shard is missing
 /// (with `table_apart`, one that held its PLE table alone, which --ple-gguf names, is left out: gguf_split_paths)
@@ -106,8 +107,8 @@ std::string projector_problem(const std::string& path, const ModelFacts& m);
 /// Google's gemma-4-31B-it-mmproj.gguf), as llama.cpp finds one
 bool projector_name(const std::string& name);
 /// The projectors made for `m` in its folder (projector_name), the smallest first: the CPU encodes a Q8_0 one sooner
-/// than an F16 one, and that one sooner than F32
-std::vector<std::string> projectors_beside(const ModelFacts& m);
+/// than an F16 one, and that one sooner than F32; `refused` (given): the others by name, with why each is none
+std::vector<std::string> projectors_beside(const ModelFacts& m, std::string* refused = nullptr);
 
 /// What lamina's command line says about -m's config
 struct ModelOptions {
