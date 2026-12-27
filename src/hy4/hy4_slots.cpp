@@ -4,8 +4,10 @@
 #include "hy4_engine.hpp"
 #include "lamina/core/device_memory.hpp"
 #include "lamina/core/peer_link.hpp"
+#include "lamina/platform/whole_file.hpp"
 
 #include <cstdlib>
+#include <utility>
 
 namespace lamina::hy4 {
 
@@ -639,12 +641,9 @@ void Engine::save_profile(bool force) {
     if (save_path.empty()) return;
     if (!force && (save_every_min <= 0 || ms_since(last_save) < save_every_min * 60000.0)) return;
     last_save = Clock::now();
-    const std::string tmp = save_path + ".tmp";
-    FILE* f = std::fopen(tmp.c_str(), "wb");
-    if (!f) return;
     const auto& g = m->g;
     const int32_t hdr[3] = {kHy4pMagic, (int32_t) g.n_layers, (int32_t) g.n_expert};
-    bool ok = std::fwrite(hdr, 4, 3, f) == 3;
+    std::string bytes(reinterpret_cast<const char*>(hdr), sizeof hdr);
     std::vector<float> share((size_t) g.n_expert);
     for (const Layer& l : m->layers) {
         if (l.dense) continue;
@@ -655,13 +654,10 @@ void Engine::save_profile(bool force) {
             const double r = run ? l.total[e] / sum : 0.0, b = base ? l.start[e] : 0.0;
             share[e] = (float) (run && base ? 0.5 * (r + b) : run ? r : b);
         }
-        ok = ok && std::fwrite(share.data(), 4, share.size(), f) == share.size();
+        bytes.append(reinterpret_cast<const char*>(share.data()), share.size() * sizeof(float));
     }
-    ok = std::fclose(f) == 0 && ok;
-    if (ok) {
-        std::remove(save_path.c_str());
-        std::rename(tmp.c_str(), save_path.c_str());
-    }
+    if (!lamina::platform::replace_whole_file(save_path, bytes) && !std::exchange(save_failed, true))
+        std::fprintf(stderr, "lamina: the learned expert ranking cannot be written to %s\n", save_path.c_str());
 }
 
 }   // namespace lamina::hy4

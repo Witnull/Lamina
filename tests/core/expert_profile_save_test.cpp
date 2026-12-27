@@ -97,6 +97,11 @@ int main(int argc, char** argv) {
     // a second save replaces the first (the rename over an existing file)
     check(lamina::core::write_expert_profile(path, L, E, r0, err), "written again");
     check(lamina::core::read_expert_profile(path, L, E, back, slots, err) && back == r0, "replaced");
+    const std::string taken = (dir / "taken").string();   // (a folder with a file in it: nothing renames over it)
+    std::filesystem::create_directories(std::filesystem::path(taken) / "in");
+    check(!lamina::core::write_expert_profile(taken, L, E, r, err) && std::filesystem::is_directory(taken) &&
+              !std::filesystem::exists(taken + ".tmp"),
+          "a file that cannot be replaced stays, no temporary one left");
     check(!lamina::core::write_expert_profile(path, L, E, {{3, 0}}, err), "a pair out of range is refused");
     check(!lamina::core::write_expert_profile(path, L, E, {{0, 1}, {1, 1}, {0, 1}}, err),
           "a pair ranked twice is refused");

@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <iterator>
 #include <utility>
 
 namespace lamina::core {
@@ -202,25 +203,17 @@ bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_e
     }
     const uint32_t hdr[5] = {1u, (uint32_t) n_layers, (uint32_t) n_expert, (uint32_t) ranked.size(),
                              (uint32_t) ranked.size()};
-    const std::string tmp = path + ".tmp";
-    std::FILE* f = std::fopen(tmp.c_str(), "wb");
-    if (f == nullptr) {
-        err = "write_expert_profile: cannot create " + tmp;
-        return false;
-    }
     // the format is little-endian (make_profile.py's "<"): so is every machine this engine runs on
-    bool ok = std::fwrite("STRP", 1, 4, f) == 4 && std::fwrite(hdr, 4, 5, f) == 5 &&
-              (pairs.empty() || std::fwrite(pairs.data(), 2, pairs.size(), f) == pairs.size()) &&
-              std::fwrite(table.data(), 4, table.size(), f) == table.size();
-    ok = (std::fclose(f) == 0) && ok;
-    std::error_code ec;
-    if (ok) std::filesystem::rename(tmp, path, ec);   // replaces an existing file (MoveFileEx / rename(2))
-    if (!ok || ec) {
-        std::filesystem::remove(tmp, ec);
-        err = "write_expert_profile: cannot write " + path;
-        return false;
-    }
-    return true;
+    std::string bytes = "STRP";
+    const auto add = [&](const auto* values, size_t n) {
+        bytes.append(reinterpret_cast<const char*>(values), n * sizeof *values);
+    };
+    add(hdr, std::size(hdr));
+    add(pairs.data(), pairs.size());
+    add(table.data(), table.size());
+    if (platform::replace_whole_file(path, bytes)) return true;
+    err = "write_expert_profile: cannot write " + path;
+    return false;
 }
 
 ExpertCache::~ExpertCache() { close(); }

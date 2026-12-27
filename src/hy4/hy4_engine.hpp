@@ -262,6 +262,7 @@ struct Engine : CardSession, Session, lamina::core::Sessions<Engine, Session, Ca
     std::string profile_path, save_path;   // the profile started from; where the learned one goes
     double save_every_min = 1.0;
     Clock::time_point last_save = Clock::now();
+    bool save_failed = false;   // (said once)
     // counters
     double cpu_ms = 0, table_ms = 0;
     int64_t forwards = 0;
