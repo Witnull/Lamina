@@ -58,6 +58,7 @@ bool js_equal(const Val& a, const Val& b, int frames) {
 
 /// jsonschema._utils.uniq: neighbours after sorting, or every pair when the items cannot be sorted
 bool uniq(const std::vector<Val>& items, int frames) {
+    constexpr size_t kMaxPairs = 100000000;   // Python has no bound: hours on a long list of objects
     const size_t n = items.size();
     int kind = -1;
     bool sortable = true;
@@ -79,9 +80,12 @@ bool uniq(const std::vector<Val>& items, int frames) {
             return true;
         } catch (const Unordered&) {}
     }
-    for (size_t j = 1; j < n; ++j)
+    size_t pairs = 0;
+    for (size_t j = 1; j < n; ++j) {
+        if ((pairs += j) > kMaxPairs) raise("RuntimeError", "the comparison of a list's items took too long");
         for (size_t m = 0; m < j; ++m)
             if (js_equal(items[m], items[j], frames)) return false;
+    }
     return true;
 }
 }   // namespace
@@ -177,7 +181,7 @@ std::vector<std::pair<std::string, bool>> anchors_in(const Val& c, Draft d) {
 
 struct SpecSets {
     std::vector<std::string_view> value, subarray, subvalues;   ///< subresources_of's keywords
-    std::vector<std::string_view> in_value, in_child;           ///< maybe_in_subresource's
+    std::vector<std::string_view> in_value;                     ///< maybe_in_subresource's of one subschema
 };
 
 const SpecSets& spec_sets(Draft d) {
@@ -185,38 +189,31 @@ const SpecSets& spec_sets(Draft d) {
         {{},
          {"extends"},
          {"definitions", "patternProperties", "properties"},
-         {"additionalItems", "additionalProperties"},
-         {"extends", "definitions", "patternProperties", "properties"}},
+         {"additionalItems", "additionalProperties"}},
         {{"not"},
          {"allOf", "anyOf", "oneOf"},
          {"definitions", "patternProperties", "properties"},
-         {"additionalItems", "additionalProperties", "not"},
-         {"allOf", "anyOf", "oneOf", "definitions", "patternProperties", "properties"}},
+         {"additionalItems", "additionalProperties", "not"}},
         {{"additionalItems", "additionalProperties", "contains", "not", "propertyNames"},
          {"allOf", "anyOf", "oneOf"},
          {"definitions", "patternProperties", "properties"},
-         {"additionalItems", "additionalProperties", "contains", "not", "propertyNames"},
-         {"allOf", "anyOf", "oneOf", "definitions", "patternProperties", "properties"}},
+         {"additionalItems", "additionalProperties", "contains", "not", "propertyNames"}},
         {{"additionalItems", "additionalProperties", "contains", "else", "if", "not", "propertyNames", "then"},
          {"allOf", "anyOf", "oneOf"},
          {"definitions", "patternProperties", "properties"},
-         {"additionalItems", "additionalProperties", "contains", "else", "if", "not", "propertyNames", "then"},
-         {"allOf", "anyOf", "oneOf", "definitions", "patternProperties", "properties"}},
+         {"additionalItems", "additionalProperties", "contains", "else", "if", "not", "propertyNames", "then"}},
         {{"additionalItems", "additionalProperties", "contains", "contentSchema", "else", "if", "not", "propertyNames",
           "then", "unevaluatedItems", "unevaluatedProperties"},
          {"allOf", "anyOf", "oneOf"},
          {"$defs", "definitions", "dependentSchemas", "patternProperties", "properties"},
          {"additionalItems", "additionalProperties", "contains", "contentSchema", "else", "if", "not", "propertyNames",
-          "then", "unevaluatedItems", "unevaluatedProperties"},
-         {"allOf", "anyOf", "oneOf", "$defs", "definitions", "dependentSchemas", "patternProperties", "properties"}},
+          "then", "unevaluatedItems", "unevaluatedProperties"}},
         {{"additionalProperties", "contains", "contentSchema", "else", "if", "items", "not", "propertyNames", "then",
           "unevaluatedItems", "unevaluatedProperties"},
          {"allOf", "anyOf", "oneOf", "prefixItems"},
          {"$defs", "definitions", "dependentSchemas", "patternProperties", "properties"},
          {"additionalProperties", "contains", "contentSchema", "else", "if", "items", "not", "propertyNames", "then",
-          "unevaluatedItems", "unevaluatedProperties"},
-         {"allOf", "anyOf", "oneOf", "prefixItems", "$defs", "definitions", "dependentSchemas", "patternProperties",
-          "properties"}}};
+          "unevaluatedItems", "unevaluatedProperties"}}};
     return kSets[(int) d];
 }
 
@@ -464,7 +461,7 @@ Resolver maybe_in_subresource(Run& r, const std::vector<Segment>& segs, const Re
             (g.key == "items" || (spec != Draft::D2019 && g.key == "dependencies")))
             return in_subresource(r, res, sub, spec, changed);
         if (!g.index && listed(s.in_value, g.key)) continue;
-        if (g.index || !listed(s.in_child, g.key) || k >= segs.size()) return res;
+        if (g.index || !(listed(s.subarray, g.key) || listed(s.subvalues, g.key)) || k >= segs.size()) return res;
         ++k;
     }
     return in_subresource(r, res, sub, spec, changed);

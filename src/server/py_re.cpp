@@ -72,6 +72,7 @@ constexpr int64_t kMaxGroups = 1073741823;      // _sre.MAXGROUPS
 constexpr int kMaxNesting = 100;                // _parse levels (Python's recursion limit allows about 490): a
                                                 // pattern's stack, here, grows by about 2 KB a level
 constexpr uint64_t kMaxSteps = 100000000;       // the searches' budget in one validation (Python's has none)
+constexpr uint64_t kMaxFolded = 10000000;       // a pattern's characters folded one by one (IGNORECASE ranges)
 constexpr size_t kMaxMatchBytes = 256u << 20;   // a search's backtracking state (choices and undo entries)
 
 enum class Op : uint8_t {
@@ -952,6 +953,7 @@ public:
     uint32_t pc() const { return (uint32_t) prog.code.size(); }
 
 private:
+    uint64_t folded_ = 0;   ///< characters folded so far (kMaxFolded)
     void item(const Node& n, int flags);
     void literal(uint32_t ch, bool negate, int flags);
     uint32_t charset(const std::vector<Node>& set, int flags);
@@ -1017,6 +1019,9 @@ uint32_t Compiler::charset(const std::vector<Node>& set, int flags) {
                     cs.ranges.push_back({n.a, n.b});
                     break;
                 }
+                folded_ += std::min(n.b, 0xFFFFu) - std::min(n.a, 0xFFFFu);
+                if (folded_ > kMaxFolded)
+                    raise("RuntimeError", "the regular expression's character ranges are too wide");
                 for (uint32_t c = n.a; c <= std::min(n.b, 0xFFFFu); ++c) add_folded(c);
                 if (n.b > 0xFFFF) {   // the non-BMP part (IndexError in Python): a range tested on the lower case
                     (uni ? cs.uni_ranges : cs.ranges).push_back({n.a, n.b});
@@ -1238,8 +1243,12 @@ private:
             undo_.pop_back();
         }
     }
+    void spend(int64_t steps) {
+        steps_ += (uint64_t) steps;
+        if (steps_ > kMaxSteps) raise("RuntimeError", "regular expression matching took too long");
+    }
     void step() {
-        if (++steps_ > kMaxSteps) raise("RuntimeError", "regular expression matching took too long");
+        spend(1);
         if (stack_.size() * sizeof(Choice) + undo_.size() * sizeof(Undo) > kMaxMatchBytes)   // a repeat of empty steps
             raise("RuntimeError", "regular expression matching took too much memory");
     }
@@ -1359,6 +1368,7 @@ bool Machine::run(uint32_t pc, int64_t sp, int64_t& end) {
                     if (c < mn) break;
                     if (in.mode == 0 && c > mn) stack_.push_back({in.y, kGreedy, sp, undo_.size(), c - 1, pc});
                 }
+                spend(c);
                 sp += c;
                 pc = in.y;
                 continue;
