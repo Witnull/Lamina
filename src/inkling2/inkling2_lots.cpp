@@ -8,8 +8,8 @@ namespace lamina::inkling2 {
 
 size_t Engine::img_there_bytes() const {
     if (!sat) return 0;
-    const auto [r0, r1, c0, c1] = sat_span();
-    return (r1 - r0) + (c1 - c0);
+    const auto [ring, conv] = state_pieces(1);
+    return ring.n + conv.n;
 }
 
 void Engine::image_keep(int l, const uint8_t* host) {
@@ -63,17 +63,10 @@ bool Engine::image_load(int64_t pos, const uint8_t* host) {
     const bool mine = im.pos == pos && im.ck == host && im.here != nullptr && (!sat || im.there != nullptr);
     im.pos = -1;
     if (!mine) return false;
-    // (this card's: its visits' rings and states, where `snap`
-    // had them - a split's other part in there stale, unread)
-    bool ok = soft(cudaMemcpyAsync(rings, im.here, ring_bytes, cudaMemcpyDeviceToDevice, st)) &&
-              soft(cudaMemcpyAsync(conv_all, im.here + ring_bytes, conv_bytes(), cudaMemcpyDeviceToDevice, st));
+    bool ok = soft(pieces_copy(0, im.here, true)) && soft(pieces_copy(2, im.here, true));
     if (sat) {
         const OnDevice dv(sat->dev);
-        const auto [r0, r1, c0, c1] = sat_span();
-        ok = ok && soft(cudaMemcpyAsync(sat->rings + r0, im.there, r1 - r0, cudaMemcpyDeviceToDevice, sat->st)) &&
-             soft(cudaMemcpyAsync((uint8_t*) sat->conv_all + c0, im.there + (r1 - r0), c1 - c0,
-                                  cudaMemcpyDeviceToDevice, sat->st)) &&
-             soft(cudaStreamSynchronize(sat->st));
+        ok = ok && soft(pieces_copy(1, im.there, true)) && soft(cudaStreamSynchronize(sat->st));
     }
     return logits_back(host, ok);
 }

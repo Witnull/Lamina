@@ -31,22 +31,22 @@ bool Engine::live_cells(int64_t pos) {
 }
 
 bool Engine::state_io(uint8_t* host, bool out) {
-    auto io = [&](cudaStream_t s_, uint8_t* h, uint8_t* d, size_t n) {
-        return n == 0 || soft(out ? cudaMemcpyAsync(h, d, n, cudaMemcpyDeviceToHost, s_)
-                                  : cudaMemcpyAsync(d, h, n, cudaMemcpyHostToDevice, s_));
-    };
-    const auto [r0, r1, c0, c1] = sat_span();
-    const size_t cb = conv_bytes();
     const bool held = out && imaged;   // (a staged run's image, the cards being past it: image_part)
-    uint8_t* const rg = held ? snap : rings;
-    uint8_t* const cg = held ? snap + ring_bytes : (uint8_t*) conv_all;
-    bool ok = io(st, host, rg, r0) && io(st, host + r1, rg + r1, ring_bytes - r1) &&
-              io(st, host + ring_bytes, cg, c0) && io(st, host + ring_bytes + c1, cg + c1, cb - c1);
-    {
+    const auto io = [&](int part) {
+        const bool there = part == 1;
+        const cudaStream_t s = there ? sat->st : st;
+        bool ok = true;
+        for (const StatePiece& p : state_pieces(part)) {
+            uint8_t* const d = held ? (there ? sat->snap : snap) + p.img : p.live;
+            ok = ok && (p.n == 0 || soft(out ? cudaMemcpyAsync(host + p.at, d, p.n, cudaMemcpyDeviceToHost, s)
+                                             : cudaMemcpyAsync(d, host + p.at, p.n, cudaMemcpyHostToDevice, s)));
+        }
+        return ok;
+    };
+    bool ok = io(0) && io(2);
+    if (sat) {
         const OnDevice dv(sat->dev);
-        uint8_t* const rs = held ? sat->snap : sat->rings + r0;
-        uint8_t* const cs = held ? sat->snap + (r1 - r0) : (uint8_t*) sat->conv_all + c0;
-        ok = ok && io(sat->st, host + r0, rs, r1 - r0) && io(sat->st, host + ring_bytes + c0, cs, c1 - c0);
+        ok = ok && io(1);
         ok = soft(cudaStreamSynchronize(sat->st)) && ok;
     }
     return soft(cudaStreamSynchronize(st)) && ok;
@@ -57,63 +57,37 @@ bool Engine::snap_state(uint8_t* host, bool pinned, bool end, int64_t pos) {
     snap_dst = nullptr;   // (the image's name once it holds this checkpoint)
     snap_pos = -1;
     const uint8_t* const named = host;
-    auto name = [&](bool ok) {
-        if (ok) {
-            snap_dst = named;
-            snap_pos = pos;
-        }
-        return ok;
-    };
     if (!pinned) {
         if (snap_to != nullptr) snap_wait();   // (the one before is in its buffer first)
         snap_to = host;
         host = snap_via;
     }
-    if (sat) {
-        // A split: each card's visits' rings and states into that card's image behind its queued work, then to
-        // the buffer on that card's snapshot stream (this card's: the visits before and after the split's).
-        const auto [r0, r1, c0, c1] = sat_span();
-        const size_t cb = conv_bytes();
-        const uint8_t* const cv = (const uint8_t*) conv_all;
-        auto keep_ = [&](size_t at, const uint8_t* from, size_t n) {
-            return n == 0 || soft(cudaMemcpyAsync(snap + at, from, n, cudaMemcpyDeviceToDevice, st));
-        };
-        auto land = [&](size_t at, size_t n) {
-            return n == 0 || soft(cudaMemcpyAsync(host + at, snap + at, n, cudaMemcpyDeviceToHost, st_snap));
-        };
-        // (`imaged`: a staged run took the image stage by stage, the cards being past it - image_part)
-        bool ok = imaged || (soft(cudaStreamWaitEvent(st, ev_landed, 0)) && keep_(0, rings, r0) &&
-                             keep_(r1, rings + r1, ring_bytes - r1) && keep_(ring_bytes, cv, c0) &&
-                             keep_(ring_bytes + c1, cv + c1, cb - c1));
-        if (end) ok = ok && keep_(body, (const uint8_t*) lg_rows->logits, V4);
-        const int32_t held[2] = {end ? 1 : 0, 0};
-        std::memcpy(host + body + V4, held, 8);
-        ok = ok && (imaged || soft(cudaEventRecord(ev_snap, st))) && soft(cudaStreamWaitEvent(st_snap, ev_snap, 0)) &&
-             land(0, r0) && land(r1, ring_bytes - r1) && land(ring_bytes, c0) && land(ring_bytes + c1, cb - c1) &&
-             (!end || land(body, V4)) && soft(cudaEventRecord(ev_landed, st_snap));
-        const OnDevice dv(sat->dev);
-        return name(
-            ok &&
-            (imaged || (soft(cudaStreamWaitEvent(sat->st, sat->ev_landed, 0)) &&
-                        soft(cudaMemcpyAsync(sat->snap, sat->rings + r0, r1 - r0, cudaMemcpyDeviceToDevice, sat->st)) &&
-                        soft(cudaMemcpyAsync(sat->snap + (r1 - r0), (const uint8_t*) sat->conv_all + c0, c1 - c0,
-                                             cudaMemcpyDeviceToDevice, sat->st)) &&
-                        soft(cudaEventRecord(sat->ev_snap, sat->st)))) &&
-            soft(cudaStreamWaitEvent(sat->st_snap, sat->ev_snap, 0)) &&
-            soft(cudaMemcpyAsync(host + r0, sat->snap, r1 - r0, cudaMemcpyDeviceToHost, sat->st_snap)) &&
-            soft(cudaMemcpyAsync(host + ring_bytes + c0, sat->snap + (r1 - r0), c1 - c0, cudaMemcpyDeviceToHost,
-                                 sat->st_snap)) &&
-            soft(cudaEventRecord(sat->ev_landed, sat->st_snap)) && (cudaStreamQuery(sat->st), true));
-    }
-    bool ok = soft(cudaStreamWaitEvent(st, ev_landed, 0)) &&
-              soft(cudaMemcpyAsync(snap, rings, ring_bytes, cudaMemcpyDeviceToDevice, st)) &&
-              soft(cudaMemcpyAsync(snap + ring_bytes, conv_all, conv_bytes(), cudaMemcpyDeviceToDevice, st));
-    if (end) ok = ok && soft(cudaMemcpyAsync(snap + body, lg_rows->logits, V4, cudaMemcpyDeviceToDevice, st));
     const int32_t held[2] = {end ? 1 : 0, 0};
-    std::memcpy(host + body + V4, held, 8);   // (past what the copy below writes)
-    return name(ok && soft(cudaEventRecord(ev_snap, st)) && soft(cudaStreamWaitEvent(st_snap, ev_snap, 0)) &&
-                soft(cudaMemcpyAsync(host, snap, body + (end ? V4 : 0), cudaMemcpyDeviceToHost, st_snap)) &&
-                soft(cudaEventRecord(ev_landed, st_snap)));
+    std::memcpy(host + body + V4, held, sizeof held);   // (past what the copies below write)
+    // Each card's visits' rings and states into that card's image behind its queued work (`imaged`: a staged run took
+    // them, the cards being past them), then to the buffer on that card's snapshot stream.
+    bool ok = imaged || (soft(image_part(0)) && soft(image_part(2)) && (!sat || soft(image_part(1))));
+    if (end)
+        ok = ok && soft(cudaMemcpyAsync(snap + body, lg_rows->logits, V4, cudaMemcpyDeviceToDevice, st)) &&
+             soft(cudaEventRecord(ev_snap, st));
+    const auto land = [&](const uint8_t* image, size_t from, size_t at, size_t n, cudaStream_t s) {
+        return n == 0 || soft(cudaMemcpyAsync(host + at, image + from, n, cudaMemcpyDeviceToHost, s));
+    };
+    ok = ok && soft(cudaStreamWaitEvent(st_snap, ev_snap, 0));
+    for (const int part : {0, 2})
+        for (const StatePiece& p : state_pieces(part)) ok = ok && land(snap, p.img, p.at, p.n, st_snap);
+    ok = ok && (!end || land(snap, body, body, V4, st_snap)) && soft(cudaEventRecord(ev_landed, st_snap));
+    if (sat) {
+        const OnDevice dv(sat->dev);
+        ok = ok && soft(cudaStreamWaitEvent(sat->st_snap, sat->ev_snap, 0));
+        for (const StatePiece& p : state_pieces(1)) ok = ok && land(sat->snap, p.img, p.at, p.n, sat->st_snap);
+        ok = ok && soft(cudaEventRecord(sat->ev_landed, sat->st_snap));
+    }
+    if (ok) {
+        snap_dst = named;
+        snap_pos = pos;
+    }
+    return ok;
 }
 
 void Engine::snap_wait() {
@@ -129,24 +103,10 @@ void Engine::snap_wait() {
 }
 
 bool Engine::state_copy(uint8_t* host, bool to_host) {
-    const size_t V4 = (size_t) m->g.n_vocab * 4, body = ring_bytes + conv_bytes();
-    if (sat) {
-        if (to_host) {
-            const bool ok = state_io(host, true);
-            std::memset(host + body + V4, 0, 8);
-            return ok;
-        }
-        return logits_back(host, state_io(host, false));
-    }
-    if (to_host) {
-        const bool ok = soft(cudaMemcpyAsync(host, rings, ring_bytes, cudaMemcpyDeviceToHost, st)) &&
-                        soft(cudaMemcpyAsync(host + ring_bytes, conv_all, conv_bytes(), cudaMemcpyDeviceToHost, st));
-        std::memset(host + body + V4, 0, 8);
-        return soft(cudaStreamSynchronize(st)) && ok;
-    }
-    const bool ok = soft(cudaMemcpyAsync(rings, host, ring_bytes, cudaMemcpyHostToDevice, st)) &&
-                    soft(cudaMemcpyAsync(conv_all, host + ring_bytes, conv_bytes(), cudaMemcpyHostToDevice, st));
-    return logits_back(host, ok);
+    if (!to_host) return logits_back(host, state_io(host, false));
+    const bool ok = state_io(host, true);
+    std::memset(host + ring_bytes + conv_bytes() + (size_t) m->g.n_vocab * 4, 0, 8);   // (no logits with it)
+    return ok;
 }
 
 uint64_t Engine::kv_bytes(int64_t cells) const {

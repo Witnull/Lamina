@@ -69,6 +69,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <cfloat>
@@ -836,12 +837,19 @@ struct Engine : CardState, Session, lamina::core::Sessions<Engine, Session, Card
     size_t conv_bytes() const { return visits.size() * conv_floats * 4; }
     /// A visit's convolution inputs of a decode forward's rows (win_raw: conv_commit takes the states from them)
     size_t win_raw_floats() const { return (size_t) kMaxT * (size_t) m->g.conv_channels(); }
-    /// Where a split's card's visits sit in the rings and the convolution states, in bytes (the arrays have each
-    /// visit's place on either card): rings [r0, r1), states [c0, c1)
-    struct SatSpan {
-        size_t r0, r1, c0, c1;
+    /// The state's rings and convolution states by the card that has them and the stage of a staged run that leaves
+    /// them - part 0: this card's visits before the split's (without a split: every one), 1: the split's card's, 2:
+    /// this card's after them.  A piece: its place in the checkpoint, its bytes, the live state's and their place in
+    /// that card's image (the first card's is laid out as the checkpoint, the split's has its visits' alone).
+    struct StatePiece {
+        size_t at, n;
+        uint8_t* live;
+        size_t img;
     };
-    SatSpan sat_span() const;
+    std::array<StatePiece, 2> state_pieces(int part) const;
+    /// A part's pieces between the live state and an image on its card (`in`: into the live state), queued on that
+    /// card's stream, the card current
+    cudaError_t pieces_copy(int part, uint8_t* image, bool in);
     size_t state_bytes() const { return ring_bytes + conv_bytes() + (size_t) m->g.n_vocab * 4 + 8; }
 
     // timing
@@ -1497,11 +1505,10 @@ struct Engine : CardState, Session, lamina::core::Sessions<Engine, Session, Card
     int stage_run(const int32_t* tok, int64_t n, int64_t at0, int64_t total,
                   const std::function<bool(int64_t)>& progress, const std::function<bool(int64_t)>* settles,
                   const std::vector<PartMark>& inside, int64_t& done);
-    /// A checkpoint's image where the next chunk is under way before the one it follows is through: each card's
-    /// visits' rings and states into that card's image behind the stage that leaves them - 0: this card's visits
-    /// before the split's (before the next chunk's are queued), 1: the split's card's, 2: this card's after them.
-    /// snap_state sends the image on (`imaged`).
-    void image_part(int part);
+    /// A part of the state (state_pieces) into its card's image behind the work queued there.  A staged run takes a
+    /// checkpoint's image so, part by part behind the stages that leave them, where the next chunk is under way before
+    /// the one it follows is through; snap_state sends the image on (`imaged`).
+    cudaError_t image_part(int part);
     // ---- the forwards: a pass's launches, the rows a window keeps, a decode forward, a chunk, a prompt's feed
     /// The packed rows are in pinned memory once this card's stream is through; the other card is the current one
     /// after, and its segment takes them from there (a copy between the cards' own memory took 1.1 ms a crossing
@@ -1577,9 +1584,8 @@ struct Engine : CardState, Session, lamina::core::Sessions<Engine, Session, Card
     /// lot, as a start a parked conversation lends (else the full visits would read that lot's memory as it was).
     /// False: they are gone (the conversation left the park meanwhile), or there is no room for them.
     bool live_cells(int64_t pos);
-    /// A split's rings and convolution states between the two cards and `host`, now: each card's own visits' bytes,
-    /// the two cards' copies under way at once (the first card's arrays whole took the other's visits' three quarters
-    /// through its own link too: 30 ms an image on four lanes where its own part takes 8)
+    /// The rings and convolution states between the cards and `host`, now: with a split each card's visits' bytes, the
+    /// two cards' copies under way at once
     bool state_io(uint8_t* host, bool out);
     /// A checkpoint of the state the queued work leaves (a chunk's end at `pos`; `end`: the prompt's, with the logits
     /// its read left): into the image behind that work, then to `host` (state_bytes()) on the snapshot stream.

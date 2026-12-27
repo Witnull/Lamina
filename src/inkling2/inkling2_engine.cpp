@@ -92,10 +92,29 @@ std::vector<Rows::Mark> Engine::marks_in(const std::vector<PartMark>& in, int64_
     return out;
 }
 
-Engine::SatSpan Engine::sat_span() const {
-    const size_t per = 2 * (size_t) ring_cap * cell_bytes;
-    return {(size_t) sat->w0 * per, (size_t) sat->w1 * per, (size_t) sat->v0 * conv_floats * 4,
-            (size_t) sat->v1 * conv_floats * 4};
+std::array<Engine::StatePiece, 2> Engine::state_pieces(int part) const {
+    const size_t ring = 2 * (size_t) ring_cap * cell_bytes, conv = conv_floats * 4, cb = conv_bytes();   // (a visit's)
+    // where the parts begin: the split's card's visits' rings and states in the middle
+    const size_t r[4] = {0, sat ? (size_t) sat->w0 * ring : ring_bytes, sat ? (size_t) sat->w1 * ring : ring_bytes,
+                         ring_bytes};
+    const size_t c[4] = {0, sat ? (size_t) sat->v0 * conv : cb, sat ? (size_t) sat->v1 * conv : cb, cb};
+    const size_t r0 = r[part], c0 = c[part], rn = r[part + 1] - r0, cn = c[part + 1] - c0;
+    const bool there = sat && part == 1;
+    const CardSession& s = there ? static_cast<const CardSession&>(*sat) : *this;
+    return {StatePiece{r0, rn, s.rings + r0, there ? 0 : r0},
+            StatePiece{ring_bytes + c0, cn, (uint8_t*) s.conv_all + c0, there ? rn : ring_bytes + c0}};
+}
+
+cudaError_t Engine::pieces_copy(int part, uint8_t* image, bool in) {
+    const cudaStream_t s = part == 1 ? sat->st : st;
+    for (const StatePiece& p : state_pieces(part)) {
+        uint8_t* const at = image + p.img;
+        const cudaError_t e =
+            p.n == 0 ? cudaSuccess
+                     : cudaMemcpyAsync(in ? p.live : at, in ? at : p.live, p.n, cudaMemcpyDeviceToDevice, s);
+        if (e != cudaSuccess) return e;
+    }
+    return cudaSuccess;
 }
 
 bool Engine::varying(int b) const {
@@ -1013,9 +1032,7 @@ void Engine::make_cache_bufs() {
     mark_bufs_new(mk);
     if (sat) {   // (the split's card: its visits' part of the image, its marks' buffers)
         const OnDevice dv(sat->dev);
-        const size_t per = 2 * (size_t) ring_cap * cell_bytes;
-        sat->snap =
-            dalloc<uint8_t>((size_t) (sat->w1 - sat->w0) * per + (size_t) (sat->v1 - sat->v0) * conv_floats * 4);
+        sat->snap = dalloc<uint8_t>(img_there_bytes());
         sat->st_snap = stream_new();
         sat->ev_snap = event_new();
         sat->ev_landed = event_new();
@@ -2049,16 +2066,16 @@ int Engine::stage_run(const int32_t* tok, int64_t n, int64_t at0, int64_t total,
         const bool ahead = k + 1 < n_chunks && !stop && !(mark && snap == nullptr);
         const bool image = ahead && mark;
         waited += !ahead && k + 1 < n_chunks;
-        if (image) image_part(0);
+        if (image) CK(image_part(0));
         if (ahead) begin(begun = k + 1);
         stage_cv.wait(lk, [&] { return !stage_busy; });   // the split's card's stage is queued whole
         use_card(false);
         if (stage_failed != 0) throw Fatal{stage_failed};
-        if (image) image_part(1);
+        if (image) CK(image_part(1));
         stage_c_in(stage_rows(k), size(k), k & 1);
         if (ahead) post(posted = k + 1);
         stage_c_rest(stage_rows(k), size(k), p0_of(k), end_of(k) == total ? 1 : 0);
-        if (image) image_part(2);
+        if (image) CK(image_part(2));
         stream_wait();   // chunk k is through
         n_pos += size(k);
         logits_held = false;
@@ -2085,34 +2102,20 @@ int Engine::stage_run(const int32_t* tok, int64_t n, int64_t at0, int64_t total,
     return rc;
 }
 
-void Engine::image_part(int part) {
-    const auto [r0, r1, c0, c1] = sat_span();
-    const size_t cb = conv_bytes();
-    if (part == 1) {
-        const OnDevice dv(sat->dev);
-        CK(cudaStreamWaitEvent(sat->st, sat->ev_landed, 0));   // (the image before is in its buffer)
-        CK(cudaMemcpyAsync(sat->snap, sat->rings + r0, r1 - r0, cudaMemcpyDeviceToDevice, sat->st));
-        CK(cudaMemcpyAsync(sat->snap + (r1 - r0), (const uint8_t*) sat->conv_all + c0, c1 - c0,
-                           cudaMemcpyDeviceToDevice, sat->st));
-        CK(cudaEventRecord(sat->ev_snap, sat->st));
-        (void) cudaStreamQuery(sat->st);
-        return;
-    }
-    const uint8_t* const cv = (const uint8_t*) conv_all;
-    auto keep_ = [&](size_t at, const uint8_t* from, size_t n) {
-        if (n > 0) CK(cudaMemcpyAsync(snap + at, from, n, cudaMemcpyDeviceToDevice, st));
-    };
+cudaError_t Engine::image_part(int part) {
+    const bool there = part == 1;
+    const OnDevice dv(there ? sat->dev : -1);
+    const cudaStream_t s = there ? sat->st : st;
     if (part == 0) {
         snap_dst = nullptr;   // (the image holds no checkpoint's until snap_state sends it)
         snap_pos = -1;
-        CK(cudaStreamWaitEvent(st, ev_landed, 0));
-        keep_(0, rings, r0);
-        keep_(ring_bytes, cv, c0);
-    } else {
-        keep_(r1, rings + r1, ring_bytes - r1);
-        keep_(ring_bytes + c1, cv + c1, cb - c1);
-        CK(cudaEventRecord(ev_snap, st));
     }
+    // (a card's first part once the image before is in its buffer)
+    cudaError_t e = part == 2 ? cudaSuccess : cudaStreamWaitEvent(s, there ? sat->ev_landed : ev_landed, 0);
+    if (e == cudaSuccess) e = pieces_copy(part, there ? sat->snap : snap, false);
+    if (e == cudaSuccess && part != 0) e = cudaEventRecord(there ? sat->ev_snap : ev_snap, s);
+    if (there) (void) cudaStreamQuery(s);   // (the queued work goes to that card now)
+    return e;
 }
 
 void Engine::carry(bool there) {
