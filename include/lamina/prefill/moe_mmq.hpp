@@ -22,6 +22,8 @@ bool supported(int ggml_type);
 /// nothing fits.  false (said once per type) keeps that product off MMQ (the Qwen3.6 path asks it); false too where the
 /// process sees more GPUs than llama.cpp's per-device tables hold (16), whose MMQ refuses a GPU past them.
 bool fits(int ggml_type, int64_t w_rows);
+/// `fits`, and run_dense takes the type on the current device: not where its FP4 tensor cores do (native_fp4)
+bool dense_fits(int ggml_type, int64_t w_rows);
 /// The activation image a weight format's products read (quantize()'s layout of scales and sums): formats of one
 /// layout share an image of the same rows - but native_fp4's, whose image on such a card is FP4's own.  -1 for a
 /// format MMQ does not cover.

@@ -483,6 +483,8 @@ bool fits(int t, int64_t w_rows) {
     return true;
 }
 
+bool dense_fits(int t, int64_t w_rows) { return fits(t, w_rows) && !native_fp4(t); }
+
 size_t matrix_bytes(int t, int64_t rows, int64_t cols) {
     return (size_t) rows * (size_t) (cols / type_blck(t)) * type_bytes(t);
 }

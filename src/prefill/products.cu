@@ -143,7 +143,7 @@ void Products::mm(const Mat& w, float* out, int T, cudaStream_t st) {
         return;
     }
     // (a matrix MMQ does not take: the MMVQ's pieces)
-    const bool on_mmq = use_mmq && mmq::supported(w.type) && mmq::fits(w.type, w.n_out);
+    const bool on_mmq = use_mmq && mmq::supported(w.type) && mmq::dense_fits(w.type, w.n_out);
     const int image = on_mmq ? mmq::ds_layout(w.type) : kQ81Image;
     const bool fresh = pimg != image;   // the input's image for this format (the formats of one image share it)
     pimg = image;

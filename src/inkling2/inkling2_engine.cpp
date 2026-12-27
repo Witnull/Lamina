@@ -461,13 +461,18 @@ void Engine::chunk_back() {
 std::string Engine::batch_problem() {
     if (!MMQ::built()) return "this build has no MMQ kernels";
     const Geometry& g = m->g;
+    const auto dense_fits = [&](const Mat& W) {   // (on each card that runs layers)
+        if (!MMQ::dense_fits(W.type, W.n_out)) return false;
+        const OnDevice dv(sat ? sat->dev : -1);
+        return !sat || MMQ::dense_fits(W.type, W.n_out);
+    };
     for (const Layer& L : m->layers) {
         for (const Mat* W : {&L.wq, &L.wk, &L.wv, &L.wrel, &L.wgate, &L.wo}) {
             if (W->type == GgmlType::BF16) {   // BF16: widened and through a GEMM
                 bf16_chunks = true;
                 continue;
             }
-            if (!MMQ::fits(W->type, W->n_out)) return "a dense matrix's format has no MMQ kernel here";
+            if (!dense_fits(*W)) return "a dense matrix's format has no MMQ kernel here";
             lay_used[MMQ::ds_layout(W->type)] = true;
         }
         if (L.gl.gu_type == GgmlType::BF16 || L.gl.d_type == GgmlType::BF16)

@@ -1424,7 +1424,7 @@ bool Prompt::products_fit() const {
                              &l.s_gate, &l.s_up, &l.s_down})
             if (w->d) need.emplace_back(w->type, w->n_out);
         for (const auto& [t, r] : need)
-            if (!MMQ::fits(t, r)) {
+            if (!MMQ::dense_fits(t, r)) {
                 std::fprintf(stderr,
                              "lamina: no MMQ for a [%lld rows] product of type %d: prompts read %d rows a "
                              "forward\n",

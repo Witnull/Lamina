@@ -263,7 +263,7 @@ void Engine::setup_mmq() {
 }
 
 bool Engine::on_gemm(const Mat& w) const {
-    return !lamina::prefill::float_matrix(w) && (mq_dx == nullptr || !MMQ::fits(w.type, w.n_out));
+    return !lamina::prefill::float_matrix(w) && (mq_dx == nullptr || !MMQ::dense_fits(w.type, w.n_out));
 }
 
 void Engine::make_gemm() {

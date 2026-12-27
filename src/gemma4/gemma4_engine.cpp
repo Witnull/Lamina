@@ -28,7 +28,7 @@ namespace {
 bool mmq_takes(const Model& m) {
     if (!MMQ::built()) return false;
     auto ok = [](const Mat& w) {   // (an F16 or BF16 matrix on the tensor cores: mm_float)
-        return w.d == nullptr || float_matrix(w) || (MMQ::supported(w.type) && MMQ::fits(w.type, w.n_out));
+        return w.d == nullptr || float_matrix(w) || (MMQ::supported(w.type) && MMQ::dense_fits(w.type, w.n_out));
     };
     if (!ok(m.ple_model)) return false;
     for (const Layer& L : m.layers) {

@@ -1012,8 +1012,7 @@ bool load_spark(const std::string& path, const Model& m, Spark& s, std::string& 
             y.down.n_in != s.F || y.down.n_out != s.N)
             return no("a layer's matrices of another shape");
         for (const Mat* W : {&y.wk_ctx, &y.wv_ctx})
-            if (W->type != GgmlType::BF16 &&
-                !(MMQ::built() && MMQ::fits(W->type, W->n_out) && !MMQ::native_fp4(W->type)))
+            if (W->type != GgmlType::BF16 && !(MMQ::built() && MMQ::dense_fits(W->type, W->n_out)))
                 return no("context projections in a format a prompt chunk's kernels do not read");
         y.attn_norm = vec(b + "attn_norm.weight", (size_t) s.N);
         y.ffn_norm = vec(b + "ffn_norm.weight", (size_t) s.N);
