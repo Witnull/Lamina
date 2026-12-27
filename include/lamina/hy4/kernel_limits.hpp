@@ -53,5 +53,15 @@ inline ExpertTypes expert_types(uint32_t gate, uint32_t up, uint32_t down) {
     const auto held = [](uint32_t t) { return t == GgmlType::BF16 ? (int) GgmlType::Q8_0 : (int) t; };
     return {gate == up ? held(gate) : (int) GgmlType::Q8_0, held(down)};
 }
+/// A layer's routed experts' bytes in RAM, in those formats
+inline uint64_t held_expert_bytes(const TensorInfo& gate, const TensorInfo& up, const TensorInfo& down) {
+    const ExpertTypes et = expert_types(gate.type, up.type, down.type);
+    const auto bytes = [](const TensorInfo& t, int held) {
+        int elems = 0, block = 0;
+        if (!block_geometry((uint32_t) held, elems, block)) return tensor_payload_bytes(t);
+        return (uint64_t) t.elements() / (uint64_t) elems * (uint64_t) block;
+    };
+    return bytes(gate, et.gate_up) + bytes(up, et.gate_up) + bytes(down, et.down);
+}
 
 }   // namespace lamina::hy4

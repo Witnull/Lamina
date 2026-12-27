@@ -67,6 +67,9 @@ struct ModelFacts {
     std::vector<uint64_t> layer_expert_pad;   ///< what they take besides at their stride (Gemma 4's, NemoChonk's)
     int64_t n_expert = 0;
     bool bf16_experts = false;   ///< (Gemma 4's never stream: RamSplit::stream)
+    /// Hy4-flash: a layer's routed experts' bytes in RAM as its engine holds them (hy4::held_expert_bytes), the MTP
+    /// blocks' last
+    std::vector<uint64_t> layer_held_experts;
     int64_t draft_from = -1;
     bool one_card = false;
     int loop_first = -1, loop_last = -1;

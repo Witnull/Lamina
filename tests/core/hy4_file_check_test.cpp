@@ -12,6 +12,7 @@
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/core/model_check.hpp"
 #include "lamina/hy4/geometry.hpp"
+#include "lamina/hy4/kernel_limits.hpp"
 
 #include <chrono>
 #include <cstdio>
@@ -330,6 +331,22 @@ int main() {
     for (const auto& [name, type] : taken) {
         const std::string e = problem(dir.path, base, {}, {{name, type}});
         check(e.empty(), name + " in " + lamina::ggml_type_name(type) + " taken" + (e.empty() ? "" : " (" + e + ")"));
+    }
+    // a layer's experts in RAM: the file's bytes, but Q8_0 for BF16 and for a gate and an up of two types
+    {
+        const auto t = [](uint32_t type) {
+            lamina::TensorInfo i;
+            i.type = type;
+            i.shape = {256, 64, 4};
+            return i;
+        };
+        const uint64_t blocks = 256 * 64 * 4 / 32, q8 = blocks * 34, q4 = blocks * 18;
+        using T = lamina::GgmlType;
+        using lamina::hy4::held_expert_bytes;
+        check(held_expert_bytes(t(T::Q4_0), t(T::Q4_0), t(T::Q8_0)) == 2 * q4 + q8,
+              "experts held as the file has them");
+        check(held_expert_bytes(t(T::BF16), t(T::BF16), t(T::BF16)) == 3 * q8, "BF16 experts held in Q8_0");
+        check(held_expert_bytes(t(T::Q4_0), t(T::Q8_0), t(T::Q4_0)) == 2 * q8 + q4, "a mixed gate and up held in Q8_0");
     }
     std::printf(g_fail ? "FAILED: %d\n" : "all ok\n", g_fail);
     return g_fail ? 1 : 0;

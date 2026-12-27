@@ -18,6 +18,7 @@
 #include "lamina/gemma4/geometry.hpp"
 #include "lamina/gemma4/split.hpp"
 #include "lamina/hy4/engram_table.hpp"
+#include "lamina/hy4/kernel_limits.hpp"
 #include "lamina/inkling2/geometry.hpp"
 #include "lamina/kernels/cpu/expert_layout.hpp"
 #include "lamina/nemochonk/split.hpp"
@@ -37,6 +38,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <numeric>
 #include <optional>
 #include <regex>
 #include <string_view>
@@ -237,6 +239,7 @@ ModelFacts read_model(const std::string& path, bool table_apart) {
     std::optional<inkling2::Geometry> ink;   // (Inkling 2's, read from the first shard)
     std::vector<core::ExpertTensors> experts;
     int64_t trunk_layers = -1;   // (NemoChonk's: the layers after them its MTP block's)
+    std::map<size_t, std::map<std::string, TensorInfo>> hy4_experts;   // a layer's three, by the name's end
     for (const std::string& s : gguf_split_paths(path, table_apart))
         m.shards.push_back(absolute_path(s));   // a missing shard throws
     m.path = m.shards.front();
@@ -270,6 +273,8 @@ ModelFacts read_model(const std::string& path, bool table_apart) {
                     m.layer_bytes[l] += tensor_payload_bytes(t);
                     if (!exps) continue;
                     m.layer_expert_bytes[l] += tensor_payload_bytes(t);
+                    if (model_family_from_arch(m.arch) == ModelFamily::HyV4Flash)
+                        hy4_experts[l].emplace(t.name.substr(t.name.rfind(".ffn_") + 1), t);
                     if (experts.size() <= l) experts.resize(l + 1);
                     experts[l].add(t);
                 }
@@ -309,6 +314,13 @@ ModelFacts read_model(const std::string& path, bool table_apart) {
         m.layer_expert_bytes.resize((size_t) trunk_layers);
     }
     for (const core::ExpertTensors& e : experts) m.layer_expert_pad.push_back(e.pad(m.n_expert));
+    for (const auto& [l, t] : hy4_experts) {
+        const auto gate = t.find("ffn_gate_exps.weight"), up = t.find("ffn_up_exps.weight"),
+                   down = t.find("ffn_down_exps.weight");
+        m.layer_held_experts.resize(l + 1);
+        if (gate != t.end() && up != t.end() && down != t.end())   // (else the file check refuses the model)
+            m.layer_held_experts[l] = hy4::held_expert_bytes(gate->second, up->second, down->second);
+    }
     if (m.layer_full.empty() && m.layer_cell_bytes.size() != m.layer_bytes.size()) m.layer_bytes.clear();
     return m;
 }
@@ -754,6 +766,7 @@ private:
     void read_kept();
     void read_encoder();
     void hy4_drafts();
+    double hy4_in_ram() const;
     void mtp_drafts();
     void pictures();
     // a card's reserve, the image encoder's bytes on it; Inkling 2's figures
@@ -1074,7 +1087,7 @@ void ModelReport::layered() {
             gib((double) m.bytes) + ", its GPUs " + gib(vram) + " in all)");
     else fits = qwen_room();
     if (m.expert_bytes > 0 && !fits) {
-        const double in_ram = hy4 ? (double) m.expert_bytes : qwen_in_ram;
+        const double in_ram = hy4 ? hy4_in_ram() : qwen_in_ram;
         const platform::RamFit ram = platform::ram_fit((uint64_t) in_ram);
         say("  RAM: up to " + gib(in_ram) + " of experts, those the GPUs do not hold");
         if (ram.too_much()) stops.push_back(ram.say("the model's experts", "a smaller quant of the model takes less"));
@@ -1543,6 +1556,16 @@ void ModelReport::g4_drafts(const json& probe, const SplitPlan& p) {
         say(std::string("  drafts: none (no ") + gemma4::kDraftArch +
             " drafter, unsloth's mtp-*.gguf, beside the model)");
     else say("  drafts: up to " + per_step + " a window");
+}
+
+double ModelReport::hy4_in_ram() const {
+    // every routed expert, the MTP block's where the start loads it: no DFly named or beside the model, no --no-mtp
+    json probe = c;
+    (void) resolve_drafter(probe, m.arch);
+    const std::vector<std::string> pa = engine_args(probe);
+    const bool mtp = drafter_arg(pa).empty() && !EngineArgs(pa).has("--no-mtp");
+    const size_t unread = mtp ? 0 : std::min((size_t) m.mtp_layers, m.layer_held_experts.size());
+    return std::accumulate(m.layer_held_experts.begin(), m.layer_held_experts.end() - (std::ptrdiff_t) unread, 0.0);
 }
 
 void ModelReport::hy4_drafts() {
