@@ -19,6 +19,7 @@
 #include "lamina/core/kv_spans.hpp"
 #include "lamina/core/layer_split.hpp"
 #include "lamina/core/prompt_cache.hpp"
+#include "lamina/core/prompt_marks.hpp"
 #include "lamina/core/ram_experts.hpp"
 #include "lamina/core/run_owned.hpp"
 #include "lamina/core/sessions.hpp"
@@ -229,7 +230,8 @@ template <class E> int generate(E& e, const GenModeArgs& gen, const DraftArgs& d
 /// --serve's conversation cache (lamina/core/prompt_cache.hpp, the other paths' options): a request continues from the
 /// longest start of its prompt the engine holds - the live conversation's end or up to E::kRewind cells before it, one
 /// of its checkpoints (the state the cells do not hold), or a conversation another request replaced, parked in RAM or
-/// on the disk tier with its cells.
+/// on the disk tier with its cells.  Between its calls the engine's last card is the current one, as everywhere outside
+/// a pass (the head's, the sampler's and the drafter's buffers are there).
 template <class E> struct SplitCache final : lamina::core::SequenceCache {
     E& e;
     lamina::core::WarmUp* warm = nullptr;   // (null: none)
@@ -253,9 +255,9 @@ protected:
         const bool ok = lamina::core::kv_spans_copy(theirs, e.kv_spans(0, cells, cells, nullptr));
         return e.sync_cards() && ok;
     }
-    void kv_settle() override {   // (the device's sync, the warm-up paused: it would wait for the warm-up's rest)
+    void kv_settle() override {   // (every card's work, the warm-up paused: it would wait for the warm-up's rest)
         const lamina::core::WarmUp::Pause wp(warm);
-        SequenceCache::kv_settle();
+        (void) e.sync_cards();
     }
     bool state_save(int64_t, void* host, bool filled) override {
         return filled || e.state_out(static_cast<uint8_t*>(host));
@@ -345,6 +347,11 @@ private:
         uint64_t ram = 0;
     };
     std::map<const uint8_t*, OnCards> on_cards;   // by the copy's RAM buffer
+    /// The cards visited in turn, the last one current again after them
+    struct Visit {
+        E& e;
+        ~Visit() { e.use_card(e.n_cards() - 1); }
+    };
 
     /// The cards whose free VRAM holds their share of a copy of `held` cells (empty: parked copies in RAM alone)
     std::vector<bool> shares_that_fit(int64_t held) {
@@ -366,6 +373,7 @@ private:
         OnCards c;
         c.held = held;
         c.assign((size_t) e.n_cards(), nullptr);
+        const Visit visit{e};
         bool any = false;
         for (int s = 0; s < e.n_cards(); ++s) {
             if (!fit[(size_t) s]) continue;
@@ -396,6 +404,7 @@ private:
         return true;
     }
     void free_on_cards(OnCards& c) {
+        const Visit visit{e};
         for (int s = 0; s < (int) c.size(); ++s)
             if (c[(size_t) s] != nullptr) {
                 e.use_card(s);
