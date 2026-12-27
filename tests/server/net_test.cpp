@@ -35,6 +35,12 @@ void hosts() {
     CHECK(lamina::name_in("a.example.com", {".example.com"}) && lamina::name_in("example.com", {".example.com"}));
     CHECK(!lamina::name_in("badexample.com", {".example.com"}) && !lamina::name_in("a.example.com", {"example.com"}));
 
+    // a URL that opens on this computer: every address by the loopback one, an IPv6 address in brackets
+    using lamina::local_url_host;
+    for (const char* every : {"", "0.0.0.0", "::", "[::]"}) CHECK(local_url_host(every) == "127.0.0.1");
+    CHECK(local_url_host("::1") == "[::1]" && local_url_host("[::1]") == "[::1]");
+    CHECK(local_url_host("192.168.1.5") == "192.168.1.5" && local_url_host("localhost") == "localhost");
+
     // DNS rebinding: an address, this computer's names and the configured ones pass, another name does not
     const std::set<std::string> names =
         lamina::host_names_for("127.0.0.1", {"lamina.example.com", ".lab"}, {"https://chat.example.com:8443"});

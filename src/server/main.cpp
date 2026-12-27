@@ -1235,7 +1235,7 @@ int serve(Service& svc, const json& cfg, const ServerOptions& so, const CommandL
     http.start();
     svc.start_idle_unload();
     const int bound = http.port();
-    const std::string here = host == "0.0.0.0" || host.empty() || host == "::" ? "127.0.0.1" : host;
+    const std::string here = local_url_host(host);
     say("ready: http://" + here + ":" + std::to_string(bound) +
         "/v1  (OpenAI: /v1/chat/completions, Anthropic: /v1/messages, "
         "context " +
@@ -1262,13 +1262,11 @@ int serve(Service& svc, const json& cfg, const ServerOptions& so, const CommandL
 #endif
     }
     if (jget(cfg, "open_browser") == true) {   // --open-browser (--open), or the config's
-        const std::string url = "http://" + std::string(host == "0.0.0.0" || host.empty() ? "127.0.0.1" : host) + ":" +
-                                std::to_string(bound) + "/";
+        const std::string url = "http://" + here + ":" + std::to_string(bound) + "/";
         std::thread([url] { open_browser(url); }).detach();
     }
     if (!so.ready_path.empty()) {
-        const std::string rh = here.find(':') != std::string::npos && !starts_with(here, "[") ? "[" + here + "]" : here;
-        json record = {{"api_state", "ready"},  {"api_url", "http://" + rh + ":" + std::to_string(bound)},
+        json record = {{"api_state", "ready"},  {"api_url", "http://" + here + ":" + std::to_string(bound)},
                        {"bound_host", host},    {"bound_port", bound},
                        {"created_at", now_s()}, {"instance_id", svc.instance_id},
                        {"model_id", svc.model}, {"model_state", st.lazy ? "unloaded" : "ready"},
