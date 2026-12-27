@@ -1,8 +1,9 @@
 // include/lamina/vision/encoder.hpp - the image encoder: a picture's rows, the embeddings the text model reads in place
 // of its image pad tokens, from the model's projector file (mmproj: a vision tower and its adapter).
 //
-// Three projector types, the ones the engine's models have, on one tower shape (a ViT of pre-norm blocks and GELU
-// FFNs; Qwen's and Hy4's with 16x16 patches and heads of 72 values):
+// The projector types are projector_types.hpp's; the stages of Gemma 4's two and of Pixtral stand in cuda_encoder.cu's
+// header.  The others have one tower shape (a ViT of pre-norm blocks and GELU FFNs; Qwen's and Hy4's with 16x16
+// patches and heads of 72 values):
 //   qwen3vl_merger  Qwen3.8-Flash-Next, Qwen3.6-35B-A3B, Qwen3.8-27B: two patch kernels summed (a still picture is
 //                   both frames of a pair; a video's pair takes one frame each), the learned position table resized
 //                   bilinearly, 2-D rotary positions in
@@ -89,7 +90,7 @@ public:
     /// A video's group of frames (video.hpp's plan), each already at the plan's size (whole merged patches), normalized
     /// and encoded as it is: Qwen's two frames, the first through the first patch kernel and `second` through the
     /// other (null: the first again, a still picture's way); Hy4's one frame (`second` null), as a picture of that
-    /// size.  The rows as encode() gives them.  False with `err` (Inkling 2's projector takes no video).
+    /// size.  The rows as encode() gives them.  False with `err` (a projector that takes no video).
     virtual bool encode_frames(const Rgb& first, const Rgb* second, Rows& out, std::string& err) = 0;
 };
 
@@ -107,8 +108,7 @@ uint64_t encoder_gpu_bytes(const EncoderParams& params, std::string& err);
 uint64_t gpu_free_bytes(int device);
 
 /// The encoder: a GPU's (the weights and the buffers for the largest picture taken on params.device now) or the
-/// CPU's.  nullptr with `err`: a file that is not a projector of the two types, weights that do not fit, no such
-/// GPU.
+/// CPU's.  nullptr with `err`: a file that is not a projector it reads, weights that do not fit, no such GPU.
 std::unique_ptr<Encoder> open_encoder(const EncoderParams& params, std::string& err);
 
 }   // namespace lamina::vision

@@ -23,6 +23,10 @@
 //               and E4B's products clipped linears (their inputs and outputs clamped to the file's limits, mtmd's).
 //               gemma4uv: no blocks - a 48x48 patch's pixels LayerNormed, projected, normed, the positions added and
 //               normed, then the RMS norm and the projection (run_gemma4uv)
+//   Pixtral     the patches' rows RMS-normed; blocks of RMS norms, q, k and v turned by 2-D rotary positions, a gated
+//               FFN of SiLU; the rows RMS-normed, each 2x2 group's four channel by channel through the merger's
+//               matrix, two matrices with GELU (tanh) between, and a row break's row after each row of merged patches
+//               but the last
 //
 // The attention (k_vit_attn) is flash attention on the tensor cores, lamina/kernels/fa_tile64.cuh's tiles and step
 // (the qwen35 path's prompt kernel shares their K and V layout and loader), without a mask: a block takes 64 query
@@ -792,11 +796,11 @@ private:
         std::vector<uint8_t>().swap(stage_pageable_);
     }
 
-    /// A matrix as the file has it: F16 as it is, BF16 turned to FP16 (Pixtral's: F16 turned to BF16), Q8_0 as blocks
-    /// (or, for FP16 products, its values), F32 as it is.
     /// How a matrix's products read their rows: any of mul's ways, or FP16 rows alone (mul16's: q, k and v over one
     /// rounded input)
     enum class Input { any, fp16 };
+    /// A matrix as the file has it: F16 as it is, BF16 turned to FP16 (Pixtral's: F16 turned to BF16), Q8_0 as blocks
+    /// (or, for FP16 products, its values), F32 as it is.
     Mat mat(const std::string& name, int64_t n_out, int64_t n_in, Input input = Input::any) {
         const TensorInfo* info = proj_.find(name);
         if (info == nullptr) throw std::runtime_error("the projector has no tensor " + name);
@@ -1143,7 +1147,7 @@ private:
             mm0_ = mat("mm.1.weight", 4 * E, 4 * E);
             mm1_ = mat("mm.2.weight", proj, 4 * E);
             n_mid_ = 4 * E;
-            mm0_b_ = mm1_b_ = upload(std::vector<float>((size_t) std::max(n_mid_, proj), 0.0f));
+            mm0_b_ = upload(std::vector<float>((size_t) n_mid_, 0.0f));
         } else if (qwen) {
             mm0_ = mat("mm.0.weight", 4 * E, 4 * E);
             mm0_b_ = vec("mm.0.bias", 4 * E);
@@ -1545,7 +1549,7 @@ private:
         }
     }
 
-    /// Pixtral's picture (load_pixtral's weights; the stages in models/pixtral.cpp): the blocks over its patches in
+    /// Pixtral's picture (load_pixtral's weights; the stages in the file's header): the blocks over its patches in
     /// the grid's order, the merger over 2x2 groups, the adapter, and a row break's row after each row of merged
     /// patches but the last, its rows read at text positions
     void run_pixtral(const std::vector<float>& pixels, int tw, int th, Rows& out) {

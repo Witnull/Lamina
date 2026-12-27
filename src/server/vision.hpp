@@ -15,12 +15,11 @@
 // while its server says it is unchanged (an earlier turn's: not asked).  A local file a request names (a path or a
 // file:// URL) is read where the server's "media_path" (--media-path) holds it; without one any file, unless the server
 // listens beyond this computer (then none).  A URL is fetched only from a public address unless
-// "media_allow_private_urls"
-// (--media-allow-private-urls) is set.  A picture's or video's
-// http(s) URL is remembered with its bytes' hash and its server's validators: named again while its rows are cached,
-// it is reused without a request while its server's Cache-Control max-age or Expires says it is fresh, then asked for
-// with the validators, and an unchanged one (304) is not downloaded again.  A build without the
-// encoder (LAMINA_BUILD_VISION=OFF) has the class and refuses to make one.
+// "media_allow_private_urls" (--media-allow-private-urls) is set.  A picture's or video's http(s) URL is remembered
+// with its bytes' hash and its server's validators: named again while its rows are cached, it is reused without a
+// request while its server's Cache-Control max-age or Expires says it is fresh, then asked for with the validators,
+// and an unchanged one (304) is not downloaded again.  A build without the encoder (LAMINA_BUILD_VISION=OFF) has the
+// class and refuses to make one.
 #pragma once
 
 #include "json.hpp"

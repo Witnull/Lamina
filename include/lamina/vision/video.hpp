@@ -12,7 +12,7 @@
 //                   sample_frames, adaptive_resize, get_replacement) with the checkpoint's video_processor section
 //                   (61,440,000 pixels, 2 to 2,048 frames, 6 timestamp tokens a frame and 1,000 held back, a frame at
 //                   most 1,024 x 1,024 pixels): 2 frames a second, each the middle of its segment; one frame a group.
-// Inkling 2 Mini's projector takes no video.
+// The other projectors take no video (ProjectorType::video).
 //
 // A part of a video (VideoRange: qwen-vl-utils' video_start and video_end) is bounded as qwen-vl-utils'
 // calculate_video_frame_range bounds it: its first frame ceil(start * fps), its last floor(end * fps), each within the
