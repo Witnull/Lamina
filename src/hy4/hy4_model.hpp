@@ -94,6 +94,12 @@ struct Layer : LayerCells {   // (the selected session's cells)
     std::vector<float> start;   // the start profile's shares (empty: none)
     int64_t kv_cells = 0;       // LayerCells::kv's
     bool kv_q8 = false;         // its rows in q8_0 (--kv q8_0: the sparse layers'), else halves
+    /// The GPU whose slots hold expert e (one at most does), -1: none
+    int holder(int32_t e) const {
+        for (size_t gi = 0; gi < held.size(); ++gi)
+            if (held[gi].n > 0 && held[gi].slot_of[(size_t) e] >= 0) return (int) gi;
+        return -1;
+    }
     size_t kv_row() const { return kv_q8 ? (size_t) hy4k::kKvQ8Row : (size_t) hy4k::kKvRow * sizeof(__half); }
 };
 

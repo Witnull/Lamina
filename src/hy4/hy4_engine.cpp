@@ -591,9 +591,7 @@ int Engine::queue_restore(int gi) {
         if (gp.lent_from[li].empty() || l.held.empty()) continue;
         std::vector<int32_t> back;
         for (const int32_t e : gp.lent_from[li]) {
-            bool held = l.moving[(size_t) e] != 0;
-            for (const SlotSet& hs : l.held) held = held || (hs.n > 0 && hs.slot_of[(size_t) e] >= 0);
-            if (!held) back.push_back(e);
+            if (l.moving[(size_t) e] == 0 && l.holder(e) < 0) back.push_back(e);
         }
         std::stable_sort(back.begin(), back.end(),
                          [&](int32_t a, int32_t b) { return l.use[(size_t) a] > l.use[(size_t) b]; });
@@ -938,9 +936,7 @@ void Engine::cpu_part(Layer& l, int T) {
         const int ex = h_ids[e];
         l.use[(size_t) ex] += 1.f;
         l.total[(size_t) ex] += 1.f;
-        int holder = -1;
-        for (size_t gi = 0; gi < l.held.size() && holder < 0; ++gi)
-            if (l.held[gi].n > 0 && l.held[gi].slot_of[(size_t) ex] >= 0) holder = (int) gi;
+        const int holder = l.holder(ex);
         // (a tier with peer access stored its rows into `parts` itself: not merged from h_out)
         h_miss[e] = holder != 0 && !(holder > 0 && gpus[(size_t) holder].peer_rows);
         if (holder >= 0) ++gpus[(size_t) holder].hits;
@@ -960,10 +956,7 @@ void Engine::cpu_part(Layer& l, int T) {
     miss.begin(T, (int) g.n_expert, l.fmt, h_rin, Ld, acts);
     for (int e = 0; e < T * Kk; ++e) {
         const int ex = h_ids[e], t = e / Kk;
-        bool held = false;
-        for (const SlotSet& s : l.held) held = held || (s.n > 0 && s.slot_of[(size_t) ex] >= 0);
-        if (held) continue;
-        miss.add(t, ex, l.blob[(size_t) ex], h_out + (size_t) e * Ld);
+        if (l.holder(ex) < 0) miss.add(t, ex, l.blob[(size_t) ex], h_out + (size_t) e * Ld);
     }
     lookups += T * Kk;
     hits += T * Kk - n_miss;
@@ -1835,9 +1828,7 @@ void Prompt::plan_layer(Layer& mine, int T, int hf, const int32_t* ids_h, const 
         const int x = ids_h[e];
         l.use[(size_t) x] += 1.f;
         l.total[(size_t) x] += 1.f;
-        int holder = -1;
-        for (size_t d = 0; d < nd && holder < 0; ++d)
-            if (l.held[d].n > 0 && l.held[d].slot_of[(size_t) x] >= 0) holder = (int) d;
+        const int holder = l.holder(x);
         if (holder >= 0) {
             slot_ents[(size_t) holder][(size_t) l.held[(size_t) holder].slot_of[(size_t) x]].push_back(e);
             ++n_held[(size_t) holder];

@@ -775,7 +775,8 @@ struct Engine : CardSession, Session, lamina::core::Sessions<Engine, Session, Ca
     // residents a lend displaced back before the next forward - so every process writes the same output
     bool adapt = true;
     int main_dev = 0;
-    std::vector<char> tier_used;   // a forward's layer: the tiers given entries
+    size_t slot_row = 0, blob_max = 0;   // the bytes of one slot in every MoE layer; the widest expert's
+    std::vector<char> tier_used;         // a forward's layer: the tiers given entries
 
     /// The main GPU's slots (as many a layer as `main_gib` GiB hold; negative: its free VRAM less a reserve) and each
     /// of `tier_devs`' (its free VRAM less a reserve), filled by the profile's ranking (else experts in order).
@@ -787,7 +788,9 @@ struct Engine : CardSession, Session, lamina::core::Sessions<Engine, Session, Ca
     /// A layer's experts, the most used first (ties by id)
     std::vector<int32_t> ranking(const Layer& l) const;
     void upload_table(Layer& l, int gi);
-    /// Expert e into GPU gi's slot k (its blob from the RAM arena), out of any other GPU's slot
+    /// The tables of the layers and GPUs marked in `dirty` [layer][GPU] (empty: none)
+    void upload_tables(const std::vector<std::vector<char>>& dirty);
+    /// Expert e into GPU gi's slot k, empty so far (its blob from the RAM arena)
     void put_slot(Layer& l, int gi, int k, int32_t e);
     /// The GPUs' slots toward the ranking: in each layer the experts the GPUs hold together should be the most used, as
     /// many as they have slots; each of those on the CPU takes an empty slot, else the slot of the least used resident
@@ -801,7 +804,8 @@ struct Engine : CardSession, Session, lamina::core::Sessions<Engine, Session, Ca
     /// (`kMoveWindowMs`), each checked against the slots as they are now: its resident out of the slot first.  Between
     /// forwards only (the slots it empties are not being read).
     static constexpr double kMoveWindowMs = 100.0;
-    int pump();
+    static constexpr size_t kMinMoves = 8;   // in flight on a slow link too
+    void pump();
     /// Between forwards: the copies that have landed switched in, more started
     void step_moves();
     bool moves_waiting() const;
@@ -810,10 +814,10 @@ struct Engine : CardSession, Session, lamina::core::Sessions<Engine, Session, Ca
     void drain();
     /// Expert e's copy into slot k (empty) of GPU gi's slots of layer li, queued on that GPU's copy thread
     void issue(int li, int gi, int k, int32_t e);
-    /// The slot copies that have landed (`wait`: all of them, waited for) switched into their GPUs' tables: the expert
-    /// into its new slot and out of a slot it had on another GPU.  Between forwards only.  Returns the copies switched.
+    /// The slot copies that have landed (`wait`: all of them, waited for) switched into their GPUs' tables.  Between
+    /// forwards only.
+    void settle(bool wait);
     int64_t moves_landed = 0;   // copies switched in since the start
-    int settle(bool wait);
     /// Each GPU's free VRAM, for the log ("GPU 1 812, GPU 0 1210, ..." MiB)
     std::string vram_free();
     /// A tier's share of an MoE layer, on its GPU (current): the routing and the routed input from the host, its
