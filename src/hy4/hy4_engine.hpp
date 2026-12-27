@@ -1103,7 +1103,14 @@ struct Prompt {
     /// The head over the last row of a chunk of T at p0, whose streams are at Xl; with the MTP block kept up its
     /// catch-up
     void head(const float* Xl, int T, int64_t p0);
-    /// The chunk's snapshots to their checkpoint buffers, its layers' part
+    /// The rows [p0, p0 + T) of the running chunk write the snapshot at S (at a sub-chunk's end: the next one's rows,
+    /// but for the chunk's last)
+    bool snap_within(int64_t S, int64_t p0, int T) const {
+        const int64_t end = p0 + T;
+        return S > pass_p0 && S >= p0 && (S < end || (S == end && end == pass_p0 + eng_T));
+    }
+    /// The chunk's snapshots, which its layers wrote (the rings and the tails: attend, indexer), to their checkpoint
+    /// buffers
     void snaps_out();
     // what its chunks routed, by holder, and waited for the table, until count() adds them to the engine's (the stages'
     // threads each their own)

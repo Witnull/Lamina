@@ -753,25 +753,15 @@ void Prompt::head(const float* Xl, int T, int64_t p0) {
 
 void Prompt::snaps_out() {
     if (marks.empty()) return;
-    const auto& g = m->g;
-    const size_t tail_bytes = (size_t) kTail * 2 * (size_t) g.idx_dim * 4;
-    const bool whole = !later() && next == nullptr;   // every layer's state is this GPU's
     for (size_t si = 0; si < marks.size(); ++si) {
         uint8_t *sd = snap_devs[si], *host = marks[si].host;
-        // the tails as they are (a snapshot at a multiple of the pool reads none)
-        auto tail = [&](const Layer& l, size_t at) {
-            if (l.has_idx)
-                CK(cudaMemcpyAsync(sd + tail_off[at] - snap0, l.tail, tail_bytes, cudaMemcpyDeviceToDevice, st));
-        };
-        for (const Layer* l : ls) tail(*l, (size_t) l->il);
-        if (whole && m->has_mtp) tail(m->mtp, (size_t) g.n_layers);
         if (later()) {
             CK(cudaMemcpyAsync(host + snap0, sd, snap1 - snap0, cudaMemcpyDeviceToHost, st));
             continue;
         }
         // DFly's ring: it re-anchors after a restore (the MTP block's: head())
         if (E.hring && !(E.drafts_on && m->has_mtp))
-            CK(cudaMemcpyAsync(sd + hring_off, E.hring, (size_t) Engine::kHRing * (size_t) g.n_embd * 4,
+            CK(cudaMemcpyAsync(sd + hring_off, E.hring, (size_t) Engine::kHRing * (size_t) m->g.n_embd * 4,
                                cudaMemcpyDeviceToDevice, st));
         reinterpret_cast<int32_t*>(host + snap_size)[0] = 0;   // (its header: no logits follow)
         // (the second stage writes its layers' part)
@@ -846,10 +836,9 @@ void Prompt::attend(Layer& l, int T, int64_t p0) {
         __half* rh = reinterpret_cast<__half*>(l.kv);   // a ring's rows are halves
         if (p0 > lin0) hy4p::k_copy_cells<<<(unsigned) (p0 - lin0), 64, 0, st>>>(rh, ring, lin, 0, lin0, lin0);
         hy4k::k_kv_store<false><<<T, hy4k::kThreads, 0, st>>>(kva, l.kv_a_norm, lin, posc, 0, lin0, l.theta, g.eps, mr);
-        for (size_t si = 0; si < marks.size() && !l.mtp; ++si) {   // the ring as of each snapshot's S
+        for (size_t si = 0; si < marks.size(); ++si) {   // the ring as of each snapshot's S
             const int64_t S = marks[si].at;
-            // (at a sub-chunk's end: the next one's, but for the chunk's last)
-            if (S <= pass_p0 || S < p0 || S > p_end || (S == p_end && S < pass_p0 + eng_T)) continue;
+            if (!snap_within(S, p0, T)) continue;
             __half* dst = reinterpret_cast<__half*>(snap_devs[si] + ring_off[(size_t) l.il] - snap0);
             const int64_t a = std::max<int64_t>(0, S - ring);
             if (a < lin0)   // the oldest from the ring (still the chunk's predecessor's)
@@ -939,9 +928,20 @@ void Prompt::indexer(Layer& l, int T, int64_t p0) {
         hy4p::k_pool_chunk<<<(unsigned) (g_b - g_a), idd, 0, st>>>(iv, ig, l.tail, kTail, (int) p0, (int) g_a, idd,
                                                                    pool_n, l.ape, l.ipool_norm, g.eps, l.theta,
                                                                    (int) g.n_rot, l.pooled, mr);
-    const int keep = std::min(T, kTail);
-    hy4k::k_tail_store<<<keep, 128, 0, st>>>(iv + (size_t) (T - keep) * idd, ig + (size_t) (T - keep) * idd, l.tail,
-                                             posc + (T - keep), kTail, idd);
+    const auto store_tail = [&](float* tail, int64_t end) {   // the chunk's rows before `end`, as many as a tail holds
+        const int64_t from = std::max(p0, end - kTail), r0 = from - p0;
+        if (end > from)
+            hy4k::k_tail_store<<<(unsigned) (end - from), 128, 0, st>>>(iv + r0 * idd, ig + r0 * idd, tail, posc + r0,
+                                                                        kTail, idd);
+    };
+    for (size_t si = 0; si < marks.size(); ++si) {   // the tail as of each snapshot (a state cut back from it reads it)
+        const int64_t S = marks[si].at;
+        if (!snap_within(S, p0, T)) continue;
+        uint8_t* const at = snap_devs[si] + tail_off[(size_t) l.il] - snap0;
+        CK(cudaMemcpyAsync(at, l.tail, (size_t) kTail * 2 * (size_t) idd * 4, cudaMemcpyDeviceToDevice, st));
+        store_tail(reinterpret_cast<float*>(at), S);
+    }
+    store_tail(l.tail, p_end);
     hy4k::k_gemv_f32<<<dim3((unsigned) ((ih + (hy4k::kGemvRows - 1)) / hy4k::kGemvRows), T), hy4k::kThreads, 0, st>>>(
         l.iproj, xn, iw, N, ih, 1.0f / sqrtf((float) (idd * ih)));
     const int reach = (int) g.idx_reach(), ld = (int) E.score_row();
