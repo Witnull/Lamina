@@ -136,7 +136,7 @@ struct Serve {
     lamina::program::ReadShare share;                                // a prompt's read beside the slots
     std::vector<std::unique_ptr<lamina::program::BiasRow>> biases;   // a slot each, the last a request's without one
     bool reading = false;                                            // a prompt's read is under way
-    int drafts = 0;                                                  // the drafts a window (E.drafts_on)
+    int drafts = 0;                                                  // the drafter's drafts a window (E.drafts_on)
     std::vector<int32_t> prev_prompt;   // the request before's prompt: where the next one leaves it
     lamina::core::CacheOptions copt;
     std::unique_ptr<Cache> cache;   // null: off
@@ -515,7 +515,7 @@ struct Serve {
         const int64_t hits = E.hits, lookups = E.lookups;
         const long long before = r.produced;
         bool stopped = false;
-        if (E.drafts_on) {
+        if (E.windows_on()) {
             r.rows.push_back(r.next);
             const int n = (int) std::min<long long>(drafts, r.rq.max_new - r.produced);
             // (the window's history: the text before the last token, its first row's)
@@ -886,7 +886,7 @@ int generate(Engine& E, const Model& m, Args& o) {
     const auto t1 = Clock::now();
     std::vector<int32_t> gen;
     int64_t offered = 0, kept = 0, windows = 0;
-    if (E.drafts_on && forced.empty()) {   // drafted: windows of the token and the drafter's drafts, greedy
+    if (E.windows_on() && forced.empty()) {   // windows of the token and its drafts, greedy
         const lamina::kernels::SamplerParams greedy = lamina::program::sampler_params({});
         std::vector<int32_t> rows;
         int32_t x = argmax_row(lg);

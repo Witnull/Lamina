@@ -630,8 +630,10 @@ struct Engine : CardSession, Session, lamina::core::Sessions<Engine, Session, Ca
     /// The MTP block caught up with the trunk over n tokens at
     /// positions p0 .. (their states in the ring): its attention
     void mtp_catch_up(const int32_t* toks, int64_t n, int64_t p0);
+    /// Whether an answer goes by windows: a drafter's drafts or the prompt lookup's
+    bool windows_on() const { return drafts_on || lookup_min > 0; }
     /// One drafted window after x, the token at pos() (`rows`: the tokens the MTP block has not caught up with, x
-    /// last): up to n drafts (the MTP block's or DFly's), the window [x, drafts] through the trunk,
+    /// last): up to n drafts (the lookup's, else the MTP block's or DFly's), the window [x, drafts] through the trunk,
     /// row k's target token from `pick` (its logits; the history of the tokens kept so far) while it matches draft k;
     /// the state then ends after the kept drafts. `rows` becomes the window's kept tokens (x and the drafts kept),
     /// `next` the token after them (the first row's pick that is no draft, or the last row's; -1 where that row's
@@ -670,9 +672,9 @@ struct Engine : CardSession, Session, lamina::core::Sessions<Engine, Session, Ca
         if (!w.drafts.empty()) {   // the drafter's pass skipped; the MTP block over the rows before x (x comes later)
             w.looked = true;
             ++looked_windows;
-            if (!m->dfly.on && m->has_mtp && rows.size() > 1)
+            if (drafts_on && !m->dfly.on && rows.size() > 1)
                 mtp_catch_up(rows.data(), (int64_t) rows.size() - 1, P - (int64_t) rows.size() + 1);
-        } else {
+        } else if (drafts_on) {
             w.drafts = m->dfly.on ? dfly_draft(rows.back(), P, n) : draft(rows, P - (int64_t) rows.size() + 1, n);
         }
         if (trace) tr.draft += ms_since(td);

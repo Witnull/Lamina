@@ -1554,12 +1554,13 @@ void ModelReport::hy4_drafts() {
     const std::string per_step = ea.value("--drafts-per-step").value_or("");
     const std::string dfly = drafter_arg(pa);
     if (!line.empty()) say("  " + std::string(after_prefix(line, kLogPrefix).value_or(line)));
-    if (per_step.empty() || per_step == "0") say("  drafts: none (--drafts-per-step N: up to N a window)");
+    const std::string none = ea.value("--spec-lookup").value_or("") == "0" ? "none" : "the prompt lookup's alone";
+    if (per_step.empty() || per_step == "0") say("  drafts: " + none + " (--drafts-per-step N: up to N a window)");
     else if (!dfly.empty())
         say("  drafts: DFly (" + dfly + "), up to " + per_step + " a window, ~0.8 GiB of the first GPU" +
             (m.mtp_layers > 0 ? "; the file's MTP block is not loaded (3.6 GiB of RAM)" : ""));
-    else if (m.mtp_layers <= 0) say("  drafts: none (no MTP block in the file, no DFly beside it)");
-    else if (ea.has("--no-mtp")) say("  drafts: none (--no-mtp, and no DFly beside the model)");
+    else if (m.mtp_layers <= 0) say("  drafts: " + none + " (no MTP block in the file, no DFly beside it)");
+    else if (ea.has("--no-mtp")) say("  drafts: " + none + " (--no-mtp, and no DFly beside the model)");
     else
         say("  drafts: the file's MTP block, up to " + per_step +
             " a window (DFly's shard and config.json beside the model, or in a folder inside the model's, draft in its "
