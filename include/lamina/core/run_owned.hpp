@@ -1,4 +1,4 @@
-// include/lamina/core/run_owned.hpp - a model path's run (the qwen35, Hy4-flash and Inkling 2 paths): its end on an
+// include/lamina/core/run_owned.hpp - a model path's run: its end on an
 // error (Fatal, LAMINA_CK), and what it allocates freed when it ends, on an error too (Owned), with the helpers that
 // record each allocation.  The engine may run in the server's process (lamina), which an exit would end, and the
 // server starts it again there after an unload: a run gives back all it took.  A CUDA fault (core/cuda_fault.hpp) is

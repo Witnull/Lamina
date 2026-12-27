@@ -1,6 +1,7 @@
 // src/core/control_vector.cpp - see include/lamina/core/control_vector.hpp.
 #include "lamina/core/control_vector.hpp"
 
+#include "lamina/artifact/block_name.hpp"
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/artifact/gguf_reader.hpp"
 #include "lamina/kernels/cvec.hpp"
@@ -241,7 +242,7 @@ bool ControlVector::load(const ControlVectorSpec& spec, const ModelGeometry& g, 
         r.ne0 = g.n_embd;
         r.ne1 = 2;
         r.kind = WeightKind::F32;
-        table.put("blk." + std::to_string((long long) t_.layers[i]) + ".cvec", r);
+        table.put(block_name(t_.layers[i], "cvec"), r);
     }
     return true;
 }

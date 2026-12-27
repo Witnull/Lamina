@@ -45,7 +45,7 @@ FileCheckOptions file_check_options(const std::vector<std::string>& args);
 
 /// Why the engine refuses the model `path` names (any of its shards), from its files' headers alone: "" where it reads
 /// it.  The path the file's architecture picks (Qwen3.8-Flash-Next, Qwen3.6 / Qwen3.8-27B, Hy4-flash, Inkling 2,
-/// Gemma 4) is the one asked, and an architecture none of them runs is said so.
+/// Gemma 4, Mistral 5 Nano) is the one asked, and an architecture none of them runs is said so.
 std::string model_file_problem(const std::string& path, const FileCheckOptions& o = {});
 
 /// Each path's own part (its load calls it first): Qwen3.8-Flash-Next's from its shards (the PLE table's file too),

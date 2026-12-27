@@ -83,7 +83,6 @@ public:
     bool capture_all(std::string& err) override;
 
     uint64_t vram_bytes() const override { return vram_; }
-    int block_rows() const { return R_; }
 
     /// Several sessions (session_bank.hpp): the ring is the selected one's, `ring_bytes` at `ring`, which the bank
     /// exchanges; what the host knows of it goes with `select`

@@ -1,5 +1,6 @@
 // src/core/expert_source.cpp - the adapter.  See the header for the three clauses of the contract.
 #include "lamina/core/expert_source.hpp"
+#include "lamina/artifact/block_name.hpp"
 #include "lamina/artifact/gguf_reader.hpp"
 #include "lamina/core/tier_gpu.hpp"
 #include "lamina/kernels/cpu/expert_layout.hpp"
@@ -435,7 +436,7 @@ bool locate_experts_gguf(const std::vector<std::string>& shards, const lamina::k
         for (int64_t l = 0; l < lay.n_layers; ++l) {
             const auto& fm = lay.fmt[(size_t) l];
             for (int r = 0; r < 3; ++r) {
-                const std::string name = "blk." + std::to_string(l) + ".ffn_" + roles[r] + "_exps.weight";
+                const std::string name = block_prefix(l) + "ffn_" + roles[r] + "_exps.weight";
                 size_t s = 0;
                 const lamina::TensorInfo* t = model.find(name, &s);
                 if (t == nullptr || (int) t->type != (r < 2 ? fm.gu_type : fm.d_type) ||

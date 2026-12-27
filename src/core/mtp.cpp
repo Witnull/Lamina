@@ -1,6 +1,7 @@
 // src/core/mtp.cpp - see include/lamina/core/mtp.hpp.
 #include "lamina/core/mtp.hpp"
 
+#include "lamina/artifact/block_name.hpp"
 #include "lamina/artifact/draft_layer.hpp"
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/artifact/gguf_reader.hpp"
@@ -603,7 +604,7 @@ NextnExperts find_experts(const GgufModel& m, const std::string& b, const ModelG
 bool MtpDrafter::load_nextn(const std::string& path, const ModelGeometry& g, uint64_t& dense_bytes, std::string& err) {
     const std::unique_ptr<GgufModel> m = open_nextn(path, g, err);   // mapped while its tensors go to VRAM
     if (m == nullptr) return false;
-    const NextnFile f{*m, path, "blk." + std::to_string(g.n_layers) + "."};
+    const NextnFile f{*m, path, block_prefix(g.n_layers)};
     bool q8_experts = false;
     if (!nextn_dense(f, g, dense_bytes, err) || !nextn_experts(f, g, q8_experts, err)) return false;
     std::fprintf(stderr, "lamina mtp: the MTP block %s* of %s, its projections%s as Q8_0, the whole head\n",

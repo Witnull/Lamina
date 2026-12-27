@@ -7,6 +7,7 @@
 #include "family_switch.hpp"
 #include "flash_options.hpp"
 #include "kv_grow.hpp"
+#include "lamina/artifact/block_name.hpp"
 #include "lamina/artifact/draft_layer.hpp"
 #include "lamina/artifact/drafter.hpp"
 #include "lamina/artifact/ggml_type.hpp"
@@ -508,7 +509,7 @@ int FlashEngine::read_model() {
             return 1;
         }
         std::fprintf(stderr, "lamina: %zu native projection matrices, %.2f MiB of weights\n",
-                     native_dense.tensor_count(), (double) native_dense.weight_bytes() / (1024.0 * 1024.0));
+                     native_dense.tensor_count(), (double) native_dense.weight_bytes() / kMiB);
     }
     if (o.hc_q8) {
         if (!hc_q8.load(native_shards, wt, err)) {
@@ -702,7 +703,7 @@ int FlashEngine::open_ple() {
                              (unsigned long long) (ple_consts.offset[h] + ple_consts.vocab[h]));
                 return 1;
             }
-        const std::string pl = "blk." + std::to_string(g.ple_layer) + ".";
+        const std::string pl = block_prefix(g.ple_layer);
         const lamina::core::WeightRef* wk = wt.find(pl + "ple_key.weight");
         const lamina::core::WeightRef* wv = wt.find(pl + "ple_value.weight");
         const lamina::core::WeightRef* wnk = wt.find(pl + "ple_norm_key.weight");

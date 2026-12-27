@@ -679,7 +679,7 @@ std::string inkling2_file_problem(const GgufModel& m, const FileCheckOptions& o)
     floats("output_res_query.weight");
     mat("output.weight");
     for (int64_t l = 0; l < g.n_layers && fp.ok(); ++l) {
-        const std::string p = "blk." + std::to_string(l) + ".";
+        const std::string p = block_prefix(l);
         for (const char* n : {"attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_rel.weight", "attn_gate.weight",
                               "attn_output.weight"})
             mat(p + n);

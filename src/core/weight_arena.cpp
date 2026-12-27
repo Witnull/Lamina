@@ -1,5 +1,6 @@
 // src/core/weight_arena.cpp - see include/lamina/core/weight_arena.hpp.
 #include "lamina/core/weight_arena.hpp"
+#include "lamina/platform/units.hpp"
 
 #include "lamina/core/cuda_host.hpp"
 #include "lamina/core/run_owned.hpp"
@@ -13,7 +14,6 @@ namespace lamina::core {
 namespace {
 /// A weight's start (cudaMalloc's alignment) and its least size (dalloc's): the kernels' vector loads
 constexpr uint64_t kWeightAlign = 256;
-constexpr double kMiB = 1024.0 * 1024.0;
 }   // namespace
 
 WeightArena::~WeightArena() {

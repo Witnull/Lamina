@@ -49,7 +49,7 @@ inline bool widen_floats(uint32_t type, const uint8_t* src, size_t n, float* out
     return true;
 }
 
-// ---- Q2_0: 64 elements from an 18-byte block. Mirrors dequantize_row_q2_0 (ggml master 3cf03257).
+// ---- Q2_0: 64 elements from an 18-byte block. Mirrors dequantize_row_q2_0.
 inline void dequantize_q2_0(const uint8_t* block, float* out) {
     const float d = fp16_to_fp32(read_u16(block));
     const uint8_t* qs = block + 2;
@@ -120,11 +120,10 @@ inline void dequantize_iq4_nl(const uint8_t* block, float* out) {
     }
 }
 // ---- Q6_K: 256 elements from a 210-byte super-block, transcribed from dequantize_row_q6_K
-// (ggml-quants.c at 3cf03257). Layout: ql[128] low nibbles, qh[64] high 2 bits, scales[16] int8,
+// (ggml-quants.c). Layout: ql[128] low nibbles, qh[64] high 2 bits, scales[16] int8,
 // fp16 d LAST. Processed in two 128-element halves, each advancing ql by 64, qh by 32, sc by 8.
 // The `sc` indices are is+{0,2,4,6} with is = l/16 - so each 32-element group draws from 8 of the 16
-// scales, and the four output positions within a 32-group use different scales. Easy to get subtly
-// wrong, which is why it is transcribed rather than recalled.
+// scales, and the four output positions within a 32-group use different scales.
 inline void dequantize_q6_K(const uint8_t* block, float* out) {
     const uint8_t* ql = block;                          // 128 bytes
     const uint8_t* qh = block + 128;                    // 64
@@ -151,9 +150,8 @@ inline void dequantize_q6_K(const uint8_t* block, float* out) {
 }
 // ---- Q4_K: 256 elements from a 144-byte super-block. Layout is `fp16 d`, `fp16 dmin` (so the FIRST
 // four bytes are the scale pair, unlike Q6_K where d is last), `scales[12]`, `qs[128]`.
-// Both functions transcribed from ggml-quants.c at 3cf03257. The 6-bit scale/min unpacking in
-// get_scale_min_k4 is the part that is impossible to recall reliably: the low 4 bits of the second
-// half come from q[j+4], and the high 2 bits from the low halves' top bits (q[j-4] and q[j]).
+// Both functions transcribed from ggml-quants.c. In get_scale_min_k4 the low 4 bits of the second half's 6-bit
+// scales and mins come from q[j+4], and the high 2 bits from the low halves' top bits (q[j-4] and q[j]).
 inline void get_scale_min_k4(int j, const uint8_t* q, uint8_t& d, uint8_t& m) {
     lamina::kernels::scale_min_k4(j, q, d, m);
 }
@@ -179,9 +177,8 @@ inline void dequantize_q4_K(const uint8_t* block, float* out) {
 }
 // ---- Q5_K: 256 elements from a 176-byte super-block: `fp16 d`, `fp16 dmin`, `scales[12]`,
 // `qh[32]`, `qs[128]`. Same shape as Q4_K plus the 5th bit plane. Transcribed from
-// dequantize_row_q5_K (ggml-quants.c, 3cf03257). The 5th bits are selected by a mask that SHIFTS LEFT
-// BY 2 each 64-element group (u1 = 1,4,16,64; u2 = 2,8,32,128) - a recalled version would very likely
-// have used a fixed mask or a shift by 1.
+// dequantize_row_q5_K (ggml-quants.c). The 5th bits are selected by a mask that shifts left by 2 each
+// 64-element group (u1 = 1,4,16,64; u2 = 2,8,32,128).
 inline void dequantize_q5_K(const uint8_t* block, float* out) {
     const float d = fp16_to_fp32(read_u16(block));
     const float mn = fp16_to_fp32(read_u16(block + 2));
@@ -206,9 +203,9 @@ inline void dequantize_q5_K(const uint8_t* block, float* out) {
     }
 }
 // ---- Q3_K: 256 elements from a 110-byte super-block: `hmask[32]`, `qs[64]`, `scales[12]`, `fp16 d`
-// LAST. Transcribed from dequantize_row_q3_K (ggml-quants.c, 3cf03257). This type has NO `dmin` - its
+// LAST. Transcribed from dequantize_row_q3_K (ggml-quants.c). This type has NO `dmin` - its
 // scales are SIGNED 6-bit with a `- 32` bias - so it does not follow the Q4_K/Q5_K pattern at all.
-// Two details that cannot be recalled:
+// Two details:
 //   * the 12 scale bytes are bit-repacked through three 32-bit masks before use (kmask1/2 below),
 //     because 16 six-bit scales do not fit in 12 bytes linearly;
 //   * the low 2 bits are offset by -4 when the high bit is CLEAR, i.e. the correction is NEGATIVE.
@@ -246,7 +243,7 @@ inline void dequantize_q3_K(const uint8_t* block, float* out) {
     }
 }
 // ---- IQ4_XS: 256 elements from a 136-byte super-block: `fp16 d`, `uint16 scales_h`, `scales_l[4]`,
-// `qs[128]`. Transcribed from dequantize_row_iq4_xs (ggml-quants.c, 3cf03257). Reuses the IQ4_NL
+// `qs[128]`. Transcribed from dequantize_row_iq4_xs (ggml-quants.c). Reuses the IQ4_NL
 // codebook. Eight 32-element groups; each group's scale is 6 bits assembled from the LOW nibble of
 // `scales_l[ib/2]` (selected by ib%2) and TWO bits of `scales_h` at shift 2*ib - so the high bits come
 // from a 16-bit field indexed by group, not from a byte array. Then `- 32`, as in Q3_K.

@@ -10,6 +10,7 @@
 #include "lamina/kernels/native_mmvq.hpp"
 #include "lamina/platform/cpu_arch.hpp"
 #include "lamina/platform/slice_read.hpp"
+#include "lamina/platform/units.hpp"
 
 #include <cuda_runtime.h>
 #include <algorithm>
@@ -101,7 +102,7 @@ bool alloc_all(DeviceBuffer& data, uint64_t bytes, bool zero, const char* who, s
     if (status == cudaSuccess) return true;
     (void) cudaGetLastError();
     char what[96];
-    std::snprintf(what, sizeof what, "%s: %zu matrices, %.1f MiB: ", who, n, (double) bytes / (1024.0 * 1024.0));
+    std::snprintf(what, sizeof what, "%s: %zu matrices, %.1f MiB: ", who, n, (double) bytes / kMiB);
     err = what + std::string(cudaGetErrorString(status));
     return false;
 }

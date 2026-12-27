@@ -490,9 +490,6 @@ public:
         auto it = meta_.find(key);
         return it == meta_.end() ? nullptr : &it->second;
     }
-    /// A numeric array's every element, read from the mapping (MetaValue keeps short arrays' alone): integers
-    /// sign-extended to 64 bits as MetaValue::u holds them, BOOL as 0 / 1, floats converted.  False when the key is
-    /// missing or not an array of numbers.
     /// A per-layer key's `n` values: an array of n numbers, or one number for every layer; "" or what is wrong
     std::string numbers_or_one(const std::string& key, size_t n, std::vector<uint64_t>& out) const {
         if (const MetaValue* v = get(key); v && v->is_num()) {
@@ -503,6 +500,9 @@ public:
         if (out.size() != n) return key + " has " + std::to_string(out.size()) + " values, not " + std::to_string(n);
         return {};
     }
+    /// A numeric array's every element, read from the mapping (MetaValue keeps short arrays' alone): integers
+    /// sign-extended to 64 bits as MetaValue::u holds them, BOOL as 0 / 1, floats converted.  False when the key is
+    /// missing or not an array of numbers.
     bool numbers(const std::string& key, std::vector<uint64_t>* ints, std::vector<double>* reals = nullptr) const {
         const MetaValue* v = get(key);
         if (v == nullptr || v->type != MetaType::ARRAY) return false;
@@ -905,14 +905,14 @@ inline ModelFamily model_family(const GgufFile& g) {
     const MetaValue* arch = g.get("general.architecture");
     return arch ? model_family_from_arch(arch->s) : ModelFamily::Unknown;
 }
-/// The metadata shard's own architecture string, "" where it has none: its keys' prefix ("<arch>.block_count"), and
-/// the name a message gives the file.  A family may have more than one (Inkling 2: inkling2, inkling2_loop).
 /// The string key `key` of `g`, "" where it is absent or of another type
 inline std::string meta_string(const GgufFile& g, const std::string& key) {
     const MetaValue* v = g.get(key);
     return v != nullptr && v->type == MetaType::STRING ? v->s : std::string();
 }
 
+/// The metadata shard's architecture string, "" where it has none: its keys' prefix ("<arch>.block_count"), and the
+/// name a message gives the file.  A family may have more than one (Inkling 2: inkling2, inkling2_loop).
 inline std::string architecture(const GgufFile& g) { return meta_string(g, "general.architecture"); }
 
 /// The guard of Qwen3.6-35B-A3B (qwen35moe) and Qwen3.8-27B (qwen35, a dense FFN): every key the geometry is read

@@ -1,6 +1,6 @@
-// include/lamina/core/weight_arena.hpp - a model's weights on each GPU in one range of addresses (the qwen35, Hy4-flash
-// and Inkling 2 paths): a cudaMalloc a weight rounds each up to the allocator's pages, and a weight's zeroed tail
-// past bytes that fill their pages takes one page more.
+// include/lamina/core/weight_arena.hpp - a model's weights on each GPU in one range of addresses: a cudaMalloc a weight
+// rounds each up to the allocator's pages, and a weight's zeroed tail past bytes that fill their pages takes one page
+// more.
 #pragma once
 
 #include "lamina/core/vmm.hpp"

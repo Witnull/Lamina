@@ -24,8 +24,6 @@ namespace {
 namespace K = lamina::kernels;
 namespace C = lamina::kernels::cpu;
 
-constexpr double kMiB = 1024.0 * 1024.0;
-
 // ---- which experts are on the cards
 // (an answer uses other experts than its prompt, and the next answers those of the last: its tokens weigh more)
 // (an answer's moves hold the card up, and few answers are long)

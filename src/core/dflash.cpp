@@ -1,6 +1,7 @@
 // src/core/dflash.cpp - see include/lamina/core/dflash.hpp.
 #include "lamina/core/dflash.hpp"
 
+#include "lamina/artifact/block_name.hpp"
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/artifact/gguf_reader.hpp"
 #include "lamina/core/cuda_host.hpp"
@@ -161,7 +162,7 @@ bool DFlashDrafter::read_file(const std::string& path, const ModelGeometry& g, s
         {"selector_successor.weight", {(uint64_t) kDFlashRank, (uint64_t) g.n_vocab}, Kind::Table},
     };
     for (int64_t l = 0; l < L; ++l) {
-        const std::string b = "blk." + std::to_string(l) + ".";
+        const std::string b = block_prefix(l);
         for (const Want& w : std::vector<Want>{{b + "attn_norm.weight", {n}, Kind::F32},
                                                {b + "attn_conv_proj.weight", {n, dyn}, Kind::Proj},
                                                {b + "attn_conv_base", {n, k, 2}, Kind::F32},
@@ -238,7 +239,7 @@ bool DFlashDrafter::read_file(const std::string& path, const ModelGeometry& g, s
     succ_ = weights_.as<uint8_t>() + at["selector_successor.weight"];
     layers_.assign((size_t) L, Layer{});
     for (int64_t l = 0; l < L; ++l) {
-        const std::string b = "blk." + std::to_string(l) + ".";
+        const std::string b = block_prefix(l);
         Layer& y = layers_[(size_t) l];
         y.attn_norm = f32(b + "attn_norm.weight");
         y.ffn_norm = f32(b + "ffn_norm.weight");

@@ -12,9 +12,9 @@
 // `issue` also serves prefill: pass all 16 x N rows of a chunk; pages are deduplicated, sorted by offset and
 // kept at most `max_inflight` deep, so a chunk's reads can run while the previous chunk computes.
 //
-// THE ROW CACHE IS NOT THE TABLE. It keeps rows this process has already fetched (bounded, clock eviction). Measured
-// on the frozen corpus (upstream Strata's bench/results/2026-09-23-ngram-io): 1M rows (~95 MB of IQ4_NL) would serve
-// up to ~82% of reads; within one long prompt 20-34% of rows recur. Capacity 0 disables it.
+// THE ROW CACHE IS NOT THE TABLE. It keeps rows this process has already fetched (bounded, the ways of a
+// set replaced in turn): 1M rows (~95 MB of IQ4_NL) serve up to ~82% of the reads of a mixed corpus, and within one
+// long prompt 20-34% of the rows recur. Capacity 0 disables it.
 #pragma once
 
 #include "lamina/platform/direct_file.hpp"

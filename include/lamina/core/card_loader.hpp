@@ -1,5 +1,5 @@
-// include/lamina/core/card_loader.hpp - the shared loader (gguf_loader.hpp) for the engine paths that place every
-// weight on the GPUs of a layer split (Gemma 4, NemoChonk): a matrix's GGUF blocks on the current device, its upload
+// include/lamina/core/card_loader.hpp - the shared loader (gguf_loader.hpp) for the engine paths whose layers
+// lie on the GPUs of a layer split: a matrix's GGUF blocks on the current device, its upload
 // queued in that device's list for the load's end; a vector as floats; the bytes placed counted.
 #pragma once
 

@@ -1,6 +1,6 @@
-// include/lamina/core/split_cards.hpp - an engine's cards in a layer split, for the paths that hold every weight in
-// VRAM (Gemma 4, NemoChonk): each stage's Card (its GPU `dev`, stream `st`, event `ev` and buffers), the current one
-// the engine itself (its methods read its buffers as their own), the others in `cards`.
+// include/lamina/core/split_cards.hpp - an engine's cards in a layer split: each stage's Card (its GPU `dev`, stream
+// `st`, event `ev` and buffers), the current one the engine itself (its methods read its buffers as their own), the
+// others in `cards`.
 #pragma once
 
 #include "lamina/core/device_memory.hpp"
