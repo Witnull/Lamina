@@ -259,8 +259,9 @@ new conversation, or start the server with a larger `--max-context` (with `--kv-
 context takes VRAM only as a conversation reaches it).
 
 **"the engine said nothing for ... s during the request".** The engine and the server lost step, or the engine froze
-(a driver stall): the server ends the engine and the next request starts it again. A prompt that takes longer than
-that on a slow PC: raise `engine_silence_s` in the config (default 300).
+(a driver stall): the server gives the engine up, and the next request starts it again. Where a slow PC takes that long
+over a part of a prompt, raise `engine_silence_s` in the config (default 300). An engine that is still stuck two minutes
+into the next start keeps its GPU and RAM: the server then says that it must be restarted.
 
 **"this server was started without the vision encoder".** The server started without pictures: no image projector
 beside the model (`--mmproj FILE` names one), `--no-mmproj`, or a config without a `vision` section. The server's
