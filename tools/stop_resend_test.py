@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stop, edit and resend, over and over (#879, #606): every answer must be real text, never a repeated token.
+"""Stop, edit and resend, over and over: every answer must be real text, never a repeated token.
 
 The reports are an all-logits NaN (one token repeated, "!!!!") after a request was stopped and the next one, an edit
 or a resend of the same prompt, started while the engine was still winding the first down.  This drives that loop

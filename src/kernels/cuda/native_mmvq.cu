@@ -534,7 +534,7 @@ template <typename Weight, int Qi> struct SmallTraits {
 // equal to the exact layout at 2-4 columns, to float rounding at 5-8 (2 warps group the partial sums differently).
 // On the RTX 3090 (sm_86) it is no faster: per shape from 34% faster (small K, where the exact layout has 4 rows a
 // block) to 45% slower, the multi-column calls of Qwen3.8-Flash-Next's verify windows 1-5% longer (IQ3_S,
-// UD-Q4_K_XL), decode 1.6% slower on UD-IQ4_XS (PR #22).
+// UD-Q4_K_XL), decode 1.6% slower on UD-IQ4_XS.
 bool g_multi_exact = true;
 
 template <typename F, int NCOLS, int NW, int ROWS>

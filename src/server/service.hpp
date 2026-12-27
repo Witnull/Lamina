@@ -49,7 +49,7 @@ using Sink = std::function<bool(SinkKind kind, const json& value, const Event* e
 class Vision;
 struct Medium;
 /// a request's pictures and videos for GENI, as prepare() leaves them for run(): the list of the encoder's files
-/// (vision.hpp, write_media_list), the records' keys (#2228), the files it holds in the encoder's caches. run() takes
+/// (vision.hpp, write_media_list), the records' keys, the files it holds in the encoder's caches. run() takes
 /// them over; what it did not take is given back with the holder
 struct Media {
     std::string path;
@@ -82,7 +82,7 @@ struct RequestStatus {
     int reasoning_recoveries = 0;
     std::optional<int64_t> thinking_budget;
 };
-/// a text request's answer while it runs: the tool call it writes (none: null) and the answer's end (#212: not kept
+/// a text request's answer while it runs: the tool call it writes (none: null) and the answer's end (not kept
 /// once it is done)
 struct AnswerLive {
     std::optional<std::string> tool;
@@ -157,7 +157,7 @@ public:
     ServiceOptions opt;
     std::atomic<bool> api_monitor{false}, anthropic_think_unasked{true}, fit_max_tokens{true};
     std::atomic<double> idle_unload_s{0};
-    /// #564: the run's settings as the Settings view shows them: the merged config as it started (started_config),
+    /// the run's settings as the Settings view shows them: the merged config as it started (started_config),
     /// as this session has it now (live_config: POST /config's changes), the preset under the file, the keys the
     /// command line set; under config_mu
     json live_config = json::object(), started_config = json::object();
@@ -293,7 +293,7 @@ public:
     std::string say_died(const std::exception& e);
     /// the engine's single turn (an image encode or job takes it as a request does), in the line's order: a request's
     /// place is its route's (Cancel::turn_place); a client that leaves while waiting for it gives its place up
-    /// (#1999: ClientGone)
+    /// (ClientGone)
     Hold turn(Cancel* cancel = nullptr);
     /// the turn if nobody has it and nobody waits for it (empty: a request runs or waits)
     Hold try_turn() { return engine_turn_.try_take(); }

@@ -1,5 +1,5 @@
 // src/server/web/app.js - the Lamina web app: Chat, Monitor, About. No framework, no network beyond this server.
-// The Monitor tab rebuilds PR #22's dashboard idea (code-martin) on the server's own /metrics.
+// The Monitor tab rebuilds code-martin's dashboard idea on the server's own /metrics.
 "use strict";
 
 const $ = (id) => document.getElementById(id);
@@ -194,7 +194,7 @@ function setMetric(key, value, unit, sub) {
 }
 
 let lastMetrics = null, metricsFailures = 0, keyWarned = false, mcpTick = 0;
-let reqShowAll = false;   // the Monitor's request table: the last 12, or every one the server keeps (issue #35)
+let reqShowAll = false;   // the Monitor's request table: the last 12, or every one the server keeps
 async function poll() {
   try {
     const r = await fetch(reqShowAll ? "metrics?requests=all" : "metrics", {headers: headers()});
@@ -373,7 +373,7 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
     body.innerHTML = requests.slice(0, reqShowAll ? requests.length : 12).map((r) => {
       const [cls, text] = badge[r.finish] || ["", r.finish || "–"];
       const t = new Date(r.time * 1000).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit", second: "2-digit"});
-      // #588: the VRAM share; the PCIe share (--pcie-frac) beside it when there is one
+      // the VRAM share; the PCIe share (--pcie-frac) beside it when there is one
       const hit = r.hit_rate == null ? "–" : `${(r.hit_rate * 100).toFixed(1)}%` +
         (r.pcie_share ? ` <span class="muted" title="routed experts the GPU read over PCIe (--pcie-frac) or another GPU computed">+${(r.pcie_share * 100).toFixed(1)}% PCIe</span>` : "");
       // Reused tokens are not prefetched again. Match the Monitor's existing Prefill metric.
@@ -460,7 +460,7 @@ function renderMcp() {
   }).join("");
 }
 
-// ------------------------------------------------------------------ Model settings (GET / POST /config, #564)
+// ------------------------------------------------------------------ Model settings (GET / POST /config)
 // A few documented keys, for every client: the values this session runs with.  Apply changes them for the session at
 // once; a start-up setting (read when the server starts) waits for the next start, once Save configuration (shown when
 // the session has a config file) has written it into the file, and is disabled in a session that cannot keep it.
@@ -624,7 +624,7 @@ function markdown(text) {
 // ------------------------------------------------------------------ Chat
 // The sampling shown until the user changes it is the model card's thinking set. Untouched, the page sends NO sampling
 // fields: the server picks the card's set for the request's thinking state (thinking 1.0 / 0.95 / 20, not thinking
-// 0.7 / 0.8 / 20 with a presence penalty). Before 0.1.45 the page sent 0.6 itself; a stored 0.6 with the other two
+// 0.7 / 0.8 / 20 with a presence penalty). A stored temperature of 0.6 (an older page's default) with the other two
 // values untouched counts as "not set" too.
 const DEFAULTS = {thinking: "high", temperature: 1.0, top_p: 0.95, top_k: 20, max: "", seed: "", show: true, mcp: true};
 const OLD_DEFAULT_TEMPERATURE = 0.6;
@@ -845,9 +845,9 @@ function apiMessages() {
 // so the next question can build on what the tools found.
 function assistantMessages(m) {
   const ran = (m.tools || []).filter((t) => t.round != null && t.result != null && t.state !== "skipped");
-  // #1392: a turn with no answer text (only reasoning, a stop before the first content token, or an error) still goes
+  // A turn with no answer text (only reasoning, a stop before the first content token, or an error) still goes
   // back as an assistant turn, so the history keeps alternating and a reasoning model sees that it already answered.
-  // The server leaves such a turn out of the prompt itself (frontend.cpp, #843); reasoning_content rides along.
+  // The server leaves such a turn out of the prompt itself (frontend.cpp); reasoning_content rides along.
   if (!ran.length) {
     const msg = {role: "assistant", content: m.text || ""};
     if (!m.text && m.reasoning) msg.reasoning_content = m.reasoning;
@@ -1027,7 +1027,7 @@ $("export-btn").onclick = () => {
   setTimeout(() => URL.revokeObjectURL(a.href), 5000);
 };
 
-// pictures, videos and text files: the attach button, dropping them on the chat, or pasting a picture (issue #30)
+// pictures, videos and text files: the attach button, dropping them on the chat, or pasting a picture
 const TEXT_EXT = /\.(txt|md|markdown|rst|tex|py|pyi|ipynb|js|mjs|cjs|ts|tsx|jsx|vue|svelte|json|jsonl|csv|tsv|log|ya?ml|toml|ini|cfg|conf|env|xml|html?|css|scss|less|c|cc|cpp|cxx|h|hh|hpp|cu|cuh|rs|go|java|kt|kts|swift|rb|php|pl|lua|r|jl|scala|sql|sh|bash|zsh|fish|ps1|psm1|bat|cmd|diff|patch|gradle|cmake|mk|dockerfile|gitignore|proto|graphql)$/i;
 const MAX_TEXT_FILE = 512 * 1024;
 function isTextFile(f) {

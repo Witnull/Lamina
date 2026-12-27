@@ -72,7 +72,7 @@ struct CpuKernels {
     // q8k_quant_avx2 for Q8_K, the i-quant rows' activations, unless LAMINA_NO_Q8K_AVX2: ggml-cpu's x86 quantizer is
     // the scalar reference, ~3 us per token and layer on the host before the pool can start; it writes the same bytes
     bool q8k = false;
-    // LAMINA_IQ_MT_MIN (#152: pick_kernels)
+    // LAMINA_IQ_MT_MIN (pick_kernels)
     int mt_min = 2;
     // LAMINA_IQ3S_MT1's IQ3_S rows of one token on the AVX2 kernel (pick_kernels)
     bool iq3s_one = false;
@@ -119,7 +119,7 @@ NativeKernel iq_kernel(const CpuKernels& k, int type) {
     return NativeKernel::Ggml;
 }
 
-// From how many tokens the i-quant kernels run a matrix of `type` (#152), ggml's dot below.  The default 2 is the
+// From how many tokens the i-quant kernels run a matrix of `type`, ggml's dot below.  The default 2 is the
 // measured-fastest rule, but a token's expert rows then round differently alone than in a group, so greedy output can
 // depend on how many drafts a verify window held.  LAMINA_IQ_MT_MIN=1 (opt-in) uses the kernels for every group:
 // output independent of the drafting, at a measured -1..-3% decode on IQ3_S (AVX-512).
@@ -151,7 +151,7 @@ void pick_kernels(NativeFmt& f) {
         f.d_mt_min = kNvfp4MtMin;
     } else if (k.iq4nl && f.d_type == GgmlType::IQ4_NL) {
         // the IQ4_NL kernel decodes the nibbles and absolutises the weights once per block instead of once per token;
-        // #152: the gate/up rows' rule
+        // the gate/up rows' rule
         f.d_kernel = NativeKernel::Iq256;
         f.d_mt_min = k.mt_min;
     } else if ((f.d_kernel = iq_kernel(k, f.d_type)) != NativeKernel::Ggml) {
@@ -164,7 +164,7 @@ void pick_kernels(NativeFmt& f) {
 // The "is this format handled by that kernel" questions, answered here and not next to the kernels: iq_avx512.cpp is
 // compiled for AVX-512 and iq_avx2.cpp for AVX2, and these are asked on any CPU (the tests ask before they check what
 // it runs).  A function in a wide-ISA file may use that ISA anywhere in its body, so an answer that is only a
-// comparison must not come from one (#795).
+// comparison must not come from one.
 bool iq512_supported(int type) noexcept {
     return type == GgmlType::IQ2_XXS || type == GgmlType::IQ2_XS || type == GgmlType::IQ3_XXS ||
            type == GgmlType::IQ3_S || type == GgmlType::IQ2_S;

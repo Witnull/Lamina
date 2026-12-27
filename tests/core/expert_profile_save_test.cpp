@@ -1,4 +1,4 @@
-// #477: --expert-profile-save's profile - blend_learned_profile's order (each layer's counted share plus the prior's
+// --expert-profile-save's profile - blend_learned_profile's order (each layer's counted share plus the prior's
 // estimated one) and write_expert_profile's file, byte for byte tools/make_profile.py's format, read back by
 // read_expert_profile, which refuses a header whose counts the model or the file cannot hold and a pair ranked twice.
 // CPU only: no device is touched.

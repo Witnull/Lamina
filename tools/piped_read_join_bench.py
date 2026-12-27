@@ -10,7 +10,7 @@ delay one or two long cold prompts join. Every streamed token's arrival is timed
                            joiner's first token + 1 s
   aggregate_tok_s          the streams' tokens / the run's wall time (throughput of the whole run)
 
-Two scenarios without decoding streams (#1504's test): `followup` reads a cold 45K prompt alone and sends a short
+Two scenarios without decoding streams: `followup` reads a cold 45K prompt alone and sends a short
 prompt 1 s later (followup_ttft_s: how long the short one waits behind the read; long_ttft_s: what the read pays);
 `read_alone` is the same read without the follow-up (what the read costs by itself).
 

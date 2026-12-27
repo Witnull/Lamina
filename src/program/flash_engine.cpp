@@ -661,7 +661,7 @@ int FlashEngine::make_session() {
         std::fprintf(stderr, "lamina: session_init failed\n");
         return 1;
     }
-    // a run starts from a zeroed state (#167): a native pack's prompt goes through the batched path and verify
+    // a run starts from a zeroed state: a native pack's prompt goes through the batched path and verify
     // windows, which zero nothing, and the cudaMalloc'd state holds whatever the allocator last held
     lamina::core::session_zero(ss, g, main_cs);
     if (cudaStreamSynchronize(main_stream.get()) != cudaSuccess) {
@@ -1167,7 +1167,7 @@ int FlashEngine::size_cache() {
                          "lamina: the main GPU shares the system's memory: %d slots, the other experts read where they "
                          "lie in RAM (--pcie-mode %s), the prompt path's buffers its own\n",
                          rv.expert_cache, rv.pcie_mode.c_str());
-        if (rv.expert_cache == 0)   // the verify window cannot run without it (#174)
+        if (rv.expert_cache == 0)   // the verify window cannot run without it
             std::fprintf(stderr, "lamina: no VRAM is left for the expert cache: lower --max-context or close "
                                  "other programs that use the GPU\n");
     }

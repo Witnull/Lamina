@@ -117,7 +117,7 @@ void post_openai(std::shared_ptr<Exchange> xp, json req) {
     svc.load();
     if (!bias.empty()) req[LaminaEngine::kBiasKey] = std::move(bias);       // the engine's to add
     bool use_mcp = jget(req, "lamina_mcp") == true && svc.mcp != nullptr;   // the web app's opt-in
-    std::set<std::string> own;                                              // #592: a second line of defence
+    std::set<std::string> own;                                              // a second line of defence
     if (tools.is_array())
         for (const auto& t : tools)
             if (t.is_object() && jget(t, "name").is_string()) own.insert(t["name"].get<std::string>());
@@ -133,7 +133,7 @@ void post_openai(std::shared_ptr<Exchange> xp, json req) {
     }
     if (force && use_mcp) throw RequestError("a forced tool_choice with MCP tools is not supported");
     check_lora(svc, req);                // a "lora" list the adapters do not take (the engine's)
-    Cancel& cancel = x.watch_client();   // #430 #431 (#1999: before prepare, which can take long)
+    Cancel& cancel = x.watch_client();   // (before prepare, which can take long)
     Prepared p = svc.prepare(messages, tools, kw, max_new, force, &req, &cancel);
     debug_request("openai", req, messages, tools, p.max_new, p.thinking, p.ids.size());
     std::set<std::string> mcp_names;

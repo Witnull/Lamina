@@ -520,7 +520,7 @@ std::optional<std::vector<double>> cpu_times(const std::string& proc, double clk
 }
 
 /// calculate_avail_vmem(): the kernel's MemAvailable estimate where /proc/meminfo lacks it (kernels before 3.14) or
-/// gives 0 (psutil #1915)
+/// gives 0
 int64_t avail_estimate(const std::map<std::string, int64_t>& mems, const std::string& proc, int64_t page_size) {
     auto get = [&](const char* k) {
         const auto it = mems.find(k);

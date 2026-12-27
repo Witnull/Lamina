@@ -918,7 +918,7 @@ struct Started {
     json sampling_defaults = json::object();
     std::optional<std::vector<std::string>> effort_end;
     bool lazy = false;
-    // the Monitor's cards (#112), read before the engine loads: engine_gpus runs nvidia-smi when the args name a card,
+    // the Monitor's cards, read before the engine loads: engine_gpus runs nvidia-smi when the args name a card,
     // and on Linux a child forked once the expert arena is pinned would copy it where madvise refuses MADV_DONTFORK
     // (platform::keep_from_children)
     std::optional<std::vector<int>> monitor_gpus;
@@ -1000,8 +1000,8 @@ Started start_engine(json& cfg, const json& file_cfg, const ServerOptions& so, c
     }
     say(lazy ? "model unloaded; the first request loads it ..."
              : "loading the model (the first start takes a minute or two) ...");
-    const double silence = engine_silence_s(cfg);   // #481: checked by server_options
-    st.effort_end = effort_end_args(cfg, tok);      // #458
+    const double silence = engine_silence_s(cfg);   // checked by server_options
+    st.effort_end = effort_end_args(cfg, tok);
     if (st.effort_end) args.insert(args.end(), st.effort_end->begin(), st.effort_end->end());
     if (so.cfg_chdir) {
         std::error_code ec;
@@ -1044,7 +1044,7 @@ void configure_service(Service& svc, const json& cfg, const ServerOptions& so, c
             requested.is_number_integer() && requested.get<int64_t>() > 0 ? requested.get<int64_t>() : 1;
     }
     svc.opt.answer_room = jget(cfg, "answer_room") != false;
-    svc.opt.reasoning_close_retry = jget(cfg, "reasoning_close_retry") == true;   // #1053: opt-in
+    svc.opt.reasoning_close_retry = jget(cfg, "reasoning_close_retry") == true;   // opt-in
     svc.opt.literal_markers = jget(cfg, "literal_markers") != false;
     if (const json& n = jget(cfg, "short_opening_tokens"); !n.is_null()) {
         if (!n.is_number_integer() || n.get<int64_t>() < 0)
@@ -1067,8 +1067,8 @@ void configure_service(Service& svc, const json& cfg, const ServerOptions& so, c
     const json& ps = jget(cfg, "prevent_sleep");
     if (!ps.is_null() && !ps.is_boolean())
         throw ConfigError("\"prevent_sleep\" must be true or false, not " + py_repr_value(ps));
-    svc.keep_awake = KeepAwake::create(ps == true);   // #1727: opt-in, Windows only
-    if (!jget(cfg, "reasoning_effort").is_null()) {   // #1641: the thinking level of requests that name none
+    svc.keep_awake = KeepAwake::create(ps == true);   // opt-in, Windows only
+    if (!jget(cfg, "reasoning_effort").is_null()) {   // the thinking level of requests that name none
         svc.opt.config_effort =
             jstr(clean_shared_defaults({{"reasoning_effort", cfg["reasoning_effort"]}}), "reasoning_effort");
         if (!svc.opt.config_effort.empty())
@@ -1076,9 +1076,9 @@ void configure_service(Service& svc, const json& cfg, const ServerOptions& so, c
                      " (reasoning_effort in the config; a request, or the Chat "
                      "settings shared with other apps, can set its own)");
     }
-    svc.opt.codex_thread_titles = jget(cfg, "codex_thread_titles") == true;         // #923: opt-in
-    svc.opt.codex_compaction_cache = jget(cfg, "codex_compaction_cache") == true;   // #924: opt-in
-    svc.set_aliases(jget(cfg, "aliases"));                                          // #297: other names
+    svc.opt.codex_thread_titles = jget(cfg, "codex_thread_titles") == true;         // opt-in
+    svc.opt.codex_compaction_cache = jget(cfg, "codex_compaction_cache") == true;   // opt-in
+    svc.set_aliases(jget(cfg, "aliases"));                                          // other names
                                                                                     // the model answers to
     if (!svc.aliases_now().empty()) log_line("model aliases: " + join(svc.aliases_now(), ", "));
     svc.set_lora_models(jget(cfg, "lora_models"));   // names that pick LoRA adapters
@@ -1088,7 +1088,7 @@ void configure_service(Service& svc, const json& cfg, const ServerOptions& so, c
         log_line("LoRA model names: " + join(names, ", "));
     }
     svc.opt.api_key = so.api_key;
-    if (!truthy(svc.opt.api_key) && cfg.contains("api_key"))   // #569: written, but empty: a warning, not a stop
+    if (!truthy(svc.opt.api_key) && cfg.contains("api_key"))   // written, but empty: a warning, not a stop
         say_err(
             "[lamina] the api_key in the config is empty: this server has no API key (anyone who can reach it can use "
             "it); set one, or leave api_key out");
@@ -1124,7 +1124,7 @@ void configure_service(Service& svc, const json& cfg, const ServerOptions& so, c
     }
     svc.opt.before_load_ignore_failure = jget(cfg, "before_load_ignore_failure") == true;
     svc.opt.before_load_strict = jget(cfg, "before_load_strict") == true;
-    svc.anthropic_think_unasked = jget(cfg, "anthropic_thinking") != "on_request";   // #278: "model" by default
+    svc.anthropic_think_unasked = jget(cfg, "anthropic_thinking") != "on_request";   // "model" by default
     const json recovery = cfg.contains("tool_call_recovery") ? cfg["tool_call_recovery"] : json(false);
     if (!recovery.is_boolean())
         throw ConfigError("\"tool_call_recovery\" must be true or false, not " + py_repr_value(recovery));
@@ -1132,31 +1132,31 @@ void configure_service(Service& svc, const json& cfg, const ServerOptions& so, c
     const json etu = cfg.contains("env_to_user") ? cfg["env_to_user"] : json(false);
     if (!etu.is_boolean()) throw ConfigError("\"env_to_user\" must be true or false, not " + py_repr_value(etu));
     svc.opt.env_to_user = etu.get<bool>();
-    const json rs = cfg.contains("repeat_stop_tokens") ? cfg["repeat_stop_tokens"] : json(256);   // #606: 0 turns it
+    const json rs = cfg.contains("repeat_stop_tokens") ? cfg["repeat_stop_tokens"] : json(256);   // 0 turns it
                                                                                                   // off
     if (!rs.is_number_integer() || rs.get<int64_t>() < 0)
         throw ConfigError("\"repeat_stop_tokens\" must be a whole number >= 0 (0 = off), not " + py_repr_value(rs));
     svc.opt.repeat_stop_tokens = rs.get<int64_t>();
     svc.opt.effort_end = st.effort_end.has_value();
-    if (!jget(cfg, "reasoning_budget_tokens").is_null()) {   // #123: a default thinking budget for every request
+    if (!jget(cfg, "reasoning_budget_tokens").is_null()) {   // a default thinking budget for every request
         svc.set_reasoning_budget_tokens(cfg["reasoning_budget_tokens"]);
         const auto budget = svc.reasoning_budget(json::object());
         if (budget && *budget)
             log_line("thinking budget: " + std::to_string(*budget) +
                      " tokens (reasoning_budget_tokens; a request can set its own)");
     }
-    json loop = cfg.contains("reasoning_loop_recovery") ? cfg["reasoning_loop_recovery"] : json(false);   // #728
+    json loop = cfg.contains("reasoning_loop_recovery") ? cfg["reasoning_loop_recovery"] : json(false);
     if (loop == true) loop = "recover";
     if (loop != false && loop != "stop" && loop != "recover")
         throw ConfigError("\"reasoning_loop_recovery\" must be false, \"stop\" or \"recover\", not " +
                           py_repr_value(loop));
     svc.opt.reasoning_loop_recovery = loop.is_string() ? loop.get<std::string>() : "";
-    // the Monitor reads every card the engine uses (#112), the first its own (#51)
+    // the Monitor reads every card the engine uses, the first its own
     svc.opt.gpu_indices = st.monitor_gpus ? *st.monitor_gpus : engine_gpus(cfg);
     svc.opt.gpu_index = svc.opt.gpu_indices.empty() ? 0 : svc.opt.gpu_indices[0];
 }
 
-/// #564: the Settings view's settings - this session's (the merged config), the preset's under the file's, the keys
+/// the Settings view's settings - this session's (the merged config), the preset's under the file's, the keys
 /// the command line set - and the Chat settings shared with other apps, from last time
 void settings_view(Service& svc, const json& cfg, const json& preset_base, const CommandLine& cl) {
     svc.live_config = cfg;
@@ -1175,7 +1175,7 @@ void settings_view(Service& svc, const json& cfg, const json& preset_base, const
         if (on_line) svc.command_line_keys.insert(std::string(e.key));
     }
     if (cl.config.empty()) return;
-    svc.opt.config_path = cl.config;   // #564: the web page's Settings view saves into it
+    svc.opt.config_path = cl.config;   // the web page's Settings view saves into it
     std::filesystem::path sp = u8_path(cl.config);
     sp.replace_extension("");
     svc.opt.shared_path = u8_str(sp) + ".shared-settings.json";
@@ -1221,7 +1221,7 @@ int serve(Service& svc, const json& cfg, const ServerOptions& so, const CommandL
             log_err(e.what());
             std::_Exit(1);
         }
-        vision.reset();   // its directory goes with it (#914)
+        vision.reset();   // its directory goes with it
         if (hub != nullptr) hub->close();
     };
     try {
@@ -1243,7 +1243,7 @@ int serve(Service& svc, const json& cfg, const ServerOptions& so, const CommandL
     if (!cl.bench)
         say("       open http://" + here + ":" + std::to_string(bound) +
             "/ in a browser to chat; close this window to stop the model");
-    if (!so.loopback) {   // issue #26: reachable from other devices - at which address, and what can still block it
+    if (!so.loopback) {   // reachable from other devices - at which address, and what can still block it
         const std::vector<std::string> ips = lan_addresses();
         for (const auto& ip : ips)
             say("       from other devices: http://" + ip + ":" + std::to_string(bound) + "/   (API: http://" + ip +
@@ -1324,7 +1324,7 @@ int serve(Service& svc, const json& cfg, const ServerOptions& so, const CommandL
 }
 
 int run(int argc, char** argv) {
-    no_throttle_self();   // #691: a minimized console window must not slow the engine down
+    no_throttle_self();   // a minimized console window must not slow the engine down
     if (const std::optional<int> early = answer_early(argc, argv)) return *early;
     CommandLine cl;
     try {

@@ -58,7 +58,7 @@ struct Failure {
         kInvalid,     ///< a request the server refuses: std::invalid_argument (a field, the template, the engine's ERR)
         kResponses,   ///< the Responses API's own refusal (responses::ResponsesError): `status`, `body`
         kToolCall,    ///< a tool call the model wrote that does not parse
-        kNonFinite,   ///< the model's output non-finite twice in a row (#879)
+        kNonFinite,   ///< the model's output non-finite twice in a row
         kMalformed,   ///< a JSON body of the wrong shape (json::exception)
         kModelBusy,   ///< a model control while requests run or wait
         kQueueWait,   ///< the queue's deadline passed before the request's turn
@@ -111,16 +111,16 @@ public:
     std::string path;
     uint64_t ticket;                  // its place in the engine turn's line, drawn as the route accepts it
     double queued_at;                 // (mono())
-    std::shared_ptr<json> record;     // #332: this request's monitor record, when the monitor is on
+    std::shared_ptr<json> record;     // this request's monitor record, when the monitor is on
     std::shared_ptr<Cancel> cancel;   // (before watch: its thread reads it until watch is gone)
-    std::shared_ptr<Watch> watch;     // #430 #431: cancels the request when its client hangs up
+    std::shared_ptr<Watch> watch;     // cancels the request when its client hangs up
     bool reserved = false, streaming = false, finished = false;
 
     std::string header(const char* name) const { return req.get_header_value(name); }
     std::optional<std::string> param(const char* name) const;
     /// fields of the request's monitor record
     void note(const json& values);
-    /// #321: the CORS headers, for an API path and an origin the config lists in cors_origins
+    /// the CORS headers, for an API path and an origin the config lists in cors_origins
     void cors();
     /// a JSON answer (the monitor's record keeps its status and its start); `retry_after`: the Retry-After header
     void reply(int code, const json& obj, const json& headers = json::object(),
@@ -142,7 +142,7 @@ public:
     void no_local_images(const json& messages);
     /// a control request's body is small; a 413 otherwise
     bool control_body();
-    /// #430 #431: the request is cancelled as soon as its client hangs up (checked every 0.5 s)
+    /// the request is cancelled as soon as its client hangs up (checked every 0.5 s)
     Cancel& watch_client();
     /// the end of a POST (Python's finally): what this request held is given back, its record closed
     void finish();

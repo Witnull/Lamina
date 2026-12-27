@@ -1,4 +1,4 @@
-// src/server/runconfig.hpp - #564: the web page's Settings view of the run config (a port of upstream's
+// src/server/runconfig.hpp - the web page's Settings view of the run config (a port of upstream's
 // serve/runconfig.py).
 //
 // A short list of documented keys can be read and changed from Lamina's own page (GET / POST /config): the values
@@ -10,7 +10,7 @@
 // in the file - the keys write-config writes, the network and security keys (host, api_key, cors_origins,
 // trusted_origins, allowed_hosts), the MCP servers and before_load (which run programs), sampling keys not listed
 // here - is kept as it is: a save touches only the keys it names (as write-config over an earlier file keeps the
-// user's keys, #629). The earlier file is kept as <file>.bak.
+// user's keys). The earlier file is kept as <file>.bak.
 //
 // A value or a file that is not what it must be throws RequestError (frontend.hpp, Python's ValueError: a 400); a
 // file that cannot be read or written throws ConfigFileError (Python's OSError).

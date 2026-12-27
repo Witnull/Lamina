@@ -1,4 +1,4 @@
-// src/server/keepawake.hpp - the config's "prevent_sleep" (#1727, Windows only): while a request runs or waits, the
+// src/server/keepawake.hpp - the config's "prevent_sleep" (Windows only): while a request runs or waits, the
 // PC does not idle into sleep (ES_SYSTEM_REQUIRED, not the display). The state belongs to the thread that set it,
 // so one thread of its own sets and clears it.
 #pragma once

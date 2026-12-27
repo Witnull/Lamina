@@ -11,7 +11,7 @@ at the start of each shard, so HTTP range requests can read the headers and then
 `fetch` writes one raw file per tensor plus `mtp-manifest.json` (dtype, shape, source shard, byte range,
 sha256). It never downloads anything but the ranges named in the headers. Nothing here runs a model.
 
-#327: a mirror or proxy that ignores the Range header answers 200 with the whole shard - its JSON header and
+A mirror or proxy that ignores the Range header answers 200 with the whole shard - its JSON header and
 unrelated tensors - and a proxy may cut that to the requested length, so neither the size nor a hash of what was
 downloaded catches it (the drafter then accepts nothing, silently).  A range read therefore needs a 206 whose
 Content-Range is the range asked for, and every tensor of the pinned revision is checked against SHA256 below.
@@ -28,12 +28,12 @@ import time
 import urllib.error
 import urllib.request
 
-# #214: a fixed commit of the checkpoint (its `sha` from https://huggingface.co/api/models/Qwen/Qwen3.8-Flash-Next
+# a fixed commit of the checkpoint (its `sha` from https://huggingface.co/api/models/Qwen/Qwen3.8-Flash-Next
 # on 2026-09-30), so every install reads the same tensors; LAMINA_MTP_REVISION overrides it (e.g. main).  When the
 # repository no longer has it, reading stops (resolve_repo) unless LAMINA_ALLOW_UNPINNED=1.
 PINNED_REVISION = "de4b8e4d43b917e7706784d8bb445c9af86a3540"
 REVISION = os.environ.get("LAMINA_MTP_REVISION") or PINNED_REVISION
-# #495: HF_ENDPOINT (a mirror, e.g. https://hf-mirror.com) serves the same revision; the SHA256 checks below still apply
+# HF_ENDPOINT (a mirror, e.g. https://hf-mirror.com) serves the same revision; the SHA256 checks below still apply
 HF_ENDPOINT = (os.environ.get("HF_ENDPOINT") or "").strip().rstrip("/") or "https://huggingface.co"
 REPO = HF_ENDPOINT + "/Qwen/Qwen3.8-Flash-Next/resolve/%s/" % REVISION
 PINNED = HF_ENDPOINT + "/Qwen/Qwen3.8-Flash-Next/resolve/%s/" % PINNED_REVISION   # SHA256's revision
@@ -46,7 +46,7 @@ if (os.environ.get("LAMINA_SOURCE") or "").strip().lower() in ("ms", "modelscope
 DTYPE_BYTES = {"BF16": 2, "F16": 2, "F32": 4, "F8_E4M3": 1, "I64": 8, "I32": 4}
 BAD = 3                                             # `verify`'s exit code: a tensor is missing or corrupt
 
-# #327: sha256 of every MTP tensor's bytes at PINNED_REVISION (two independent fetches agree, and 29 of them were read
+# sha256 of every MTP tensor's bytes at PINNED_REVISION (two independent fetches agree, and 29 of them were read
 # again from that revision; the two expert tensors' first and last 16 MiB), so a mirror that ignored the
 # Range header (it sent the shard's start: its JSON header) is caught, and an install it corrupted is fetched again.
 SHA256 = {
@@ -172,7 +172,7 @@ def ranged(url, start, last, chunk, workers):
 
 
 def check_range(status, content_range, start, end):
-    """#327: a range read is only what was asked for when the server says so: 206 and `bytes START-END/...`."""
+    """A range read is only what was asked for when the server says so: 206 and `bytes START-END/...`."""
     if status != 206:
         raise IOError("range request not honoured: HTTP %s instead of 206 (a mirror or proxy that ignores the Range "
                       "header sends the whole file)" % status)
@@ -298,7 +298,7 @@ def fetch(out, only):
             digest = sha256_of(path)
             if want is None or digest == want:
                 break
-            os.remove(path)                         # wrong bytes (#327): the whole tensor again, once
+            os.remove(path)                         # wrong bytes: the whole tensor again, once
             if attempt and UNPINNED:
                 sys.exit("%s: the checkpoint's current tensor is not the pinned revision's (sha256 %s, pinned %s): "
                          "update Lamina" % (r["name"], digest, want))
@@ -327,7 +327,7 @@ def merged_manifest(path, fetched, rows):
 
 
 def verify(out):
-    """#327: the fetched tensors against SHA256 -> the names that are missing or wrong.  [] when they are right, or
+    """The fetched tensors against SHA256 -> the names that are missing or wrong.  [] when they are right, or
     when there is nothing to check (no tensors/, or LAMINA_MTP_REVISION names another revision).  A tensor's verdict
     is kept in tensors/verified.json by size and mtime, so a later run hashes only what changed."""
     tdir = os.path.join(out, "tensors")

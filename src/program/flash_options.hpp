@@ -66,7 +66,7 @@ struct Options {
     /// measured `h = 0.6447` (expert_cache.hpp) refers to, and compulsory-miss measured 0.4864 because it fills with
     /// whatever the prompt touched FIRST.  Empty means no profile.
     std::string expert_profile;
-    /// #477 (--serve): where to save what the run learned, as a profile `--expert-profile` reads (the routing counted
+    /// With --serve: where to save what the run learned, as a profile `--expert-profile` reads (the routing counted
     /// since the start blended with the profile it started from: blend_learned_profile); at QUIT and, once
     /// `expert_profile_save_min` minutes have passed since the last save, between requests (0: at QUIT only).
     /// Empty (the default): nothing is counted or written.
@@ -241,7 +241,7 @@ struct Options {
     /// from the longest prefix the session, one of the live conversation's checkpoints or a parked conversation
     /// holds), the parked conversations' RAM, count and shortest length, the RAM reserve they give way to, the disk
     /// tier below them (SequenceCache::open_disk), the checkpoints inside long prompts, and the role token of a short
-    /// turn the server puts right before the new assistant turn (upstream #458: the "system" of a trailing
+    /// turn the server puts right before the new assistant turn (the "system" of a trailing
     /// reasoning-effort turn, with the config's "effort_position": "end"; when the turn before the last
     /// <|im_start|> opens with it, the turn checkpoint goes in front of that turn, so it holds the conversation and
     /// not the effort).

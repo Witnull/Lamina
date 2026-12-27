@@ -1,7 +1,7 @@
 // include/lamina/kernels/kv_q4.hpp - 4-bit KV storage for the QSA layers: `--kv q4_0` (K and V) and `--kv k8v4` (V,
 // with K in INT8, kv_q8.hpp).
 //
-// Upstream's formats (PR #21, code-martin; PR #120): a head's 256 values are rotated by the orthonormal Walsh-Hadamard
+// Upstream's formats (by code-martin): a head's 256 values are rotated by the orthonormal Walsh-Hadamard
 // transform H (fwht256_warp, src/kernels/cuda/fwht.cuh), which spreads its outlier channels over all of them, and then
 // stored as 4-bit codes in blocks of 32 values with one FP16 scale each, q4_0's layout and scale, the codes rounded
 // against the stored scale (ggml's quantize_row_q4_0 truncates x (1 / d) + 8.5 against the unrounded one, and takes the

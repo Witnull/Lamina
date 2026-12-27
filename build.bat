@@ -46,7 +46,7 @@ where cmake >nul 2>nul || (echo CMake 3.22 or newer is needed: Visual Studio's "
 where ninja >nul 2>nul || (echo Ninja is needed: Visual Studio's "C++ CMake tools for Windows" has it, or ninja-build.org & exit /b 1)
 cmake --preset %PRESET% %ARGS% || exit /b 1
 cmake --build --preset %PRESET% && goto done
-rem CUDA's ptxas now and then fails to read a file it has just written (upstream #45): the same command gets past it
+rem CUDA's ptxas now and then fails to read a file it has just written: the same command gets past it
 echo (the build stopped: trying it once more)
 cmake --build --preset %PRESET% || exit /b 1
 :done

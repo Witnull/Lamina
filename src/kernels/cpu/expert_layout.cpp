@@ -90,7 +90,7 @@ const IsaLevels& isa_levels() {
 }
 }   // namespace
 
-// ---- the AVX-512 probe (#795) ----
+// ---- the AVX-512 probe ----
 //
 // iq_avx512.cpp and tq_avx512.cpp are compiled for AVX-512, and a TU compiled that way may use AVX-512 in ANY of its
 // code.  The code that decides whether this CPU has AVX-512 therefore lives here, in a file compiled for the

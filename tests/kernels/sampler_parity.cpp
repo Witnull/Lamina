@@ -184,7 +184,7 @@ float host_philox_uniform(uint64_t seed, uint64_t counter) {
 // The full SAMPLED chain, host side - the kernel's `sampler_kernel` in serial form, in llama.cpp's order:
 // penalties on the raw logits during the top_k selection (ties to the lowest index), top_p's cut in double over
 // the top_k list, the min_p prefix cut on its survivors, the temperature, and one Philox draw at
-// (seed, counter + row).  One penalties stage (issue #53: this reference used to repeat the kernel's second one).
+// (seed, counter + row).  One penalties stage (this reference used to repeat the kernel's second one).
 int sampled_reference(const std::vector<float>& l, const std::vector<int>& hist,
                       const lamina::kernels::SamplerParams& p, int row) {
     auto penal = [&](float logit, int count) {
@@ -221,7 +221,7 @@ int sampled_reference(const std::vector<float>& l, const std::vector<int>& hist,
         sel_ids.push_back(best);
         sel_logit.push_back(bv);
     }
-    // llama.cpp's order (issue #53): top_p over the whole top_k list, then min_p on its survivors
+    // llama.cpp's order: top_p over the whole top_k list, then min_p on its survivors
     const int n_sel = (int) sel_ids.size();
     int n_keep = n_sel;
     if (p.top_p < 1.0f) {
@@ -247,7 +247,7 @@ int sampled_reference(const std::vector<float>& l, const std::vector<int>& hist,
             }
     }
     const float inv_t = p.temperature > 0.0f ? 1.0f / p.temperature : 0.0f;
-    auto scaled = [&](int i) { return sel_logit[(size_t) i] * inv_t; };   // one penalties stage, before (#53)
+    auto scaled = [&](int i) { return sel_logit[(size_t) i] * inv_t; };   // one penalties stage, before
     float smx = scaled(0);
     for (int i = 1; i < n_keep; ++i) smx = std::fmax(smx, scaled(i));
     double sum = 0.0;
@@ -1016,7 +1016,7 @@ int main(int argc, char** argv) try {
         else bad += run("penalty window: tail only", {l.begin(), l.end()}, 1, p, {want}, hist, 8);
     }
 
-    // ---- fixture 9: ONE PENALTIES STAGE (issue #53), against an independently computed distribution, not the
+    // ---- fixture 9: ONE PENALTIES STAGE, against an independently computed distribution, not the
     // reference above (which had copied the kernel's mistake).  Two tokens with equal logits, token 0 in the
     // history, presence penalty 1.5, temperature 0.7: llama.cpp's chain gives token 0 the logit (0 - 1.5) / 0.7,
     // P = 1 / (1 + exp(1.5 / 0.7)) = 0.1050; a second penalty after the temperature made it 0.0255.  Over 8,000
@@ -1046,9 +1046,9 @@ int main(int argc, char** argv) try {
         const double expect = 1.0 / (1.0 + std::exp(1.5 / 0.7)), share = (double) zeros / NT9;
         const bool near = std::fabs(share - expect) < 0.014;
         std::printf("  %-34s %s (token 0 drawn %.4f of %d, expected %.4f; twice-penalised would be 0.0255)\n",
-                    "one penalties stage (#53)", near ? "yes" : "*** NO ***", share, NT9, expect);
+                    "one penalties stage", near ? "yes" : "*** NO ***", share, NT9, expect);
         if (!near) ++bad;
-        bad += run("sampled chain: #53's example", l, NT9, p, want, hist, 1);
+        bad += run("sampled chain: one penalties stage's example", l, NT9, p, want, hist, 1);
     }
 
     // ---- fixture 10: TOP_P BEFORE MIN_P (llama.cpp's order).  Probabilities 0.4 / 0.3 / 0.2 / 0.1, top_p 0.75,
@@ -1080,7 +1080,7 @@ int main(int argc, char** argv) try {
         bad += run("sampled chain: top_p then min_p", l, NT10, p, want);
     }
 
-    // ---- fixture 11: A STALE HISTORY WITH last_n = 0 IS INERT (PR #59).  A caller can hand over a history buffer
+    // ---- fixture 11: A STALE HISTORY WITH last_n = 0 IS INERT.  A caller can hand over a history buffer
     // from a previous penalised request while this request disables the penalties - the run must equal the
     // no-history run in both kernels, and the bitmap the launch did not size must stay untouched.
     {
@@ -1113,7 +1113,7 @@ int main(int argc, char** argv) try {
         bad += run("stale history, last_n=0 (greedy)", l, NT, gp, gwant, hist, 8);
     }
 
-    // ---- fixture 12: ONE HISTORY PER ROW (engine 0.1.19).  A verify window samples T rows, and row t's pick
+    // ---- fixture 12: ONE HISTORY PER ROW.  A verify window samples T rows, and row t's pick
     // follows the drafts 1..t: its penalties must count them.  The engine used to stage row 0 alone, so rows
     // 1..T-1 read slots nobody wrote.  Here every row gets `penalty_rows`' history and is pinned against a
     // per-row scalar reference; the fixture first asserts it can SEE the difference - with row 0's history
@@ -1293,7 +1293,7 @@ int main(int argc, char** argv) try {
 
     // ---- fixture 15: `penalty_rows`, host only, against the plain definition: row t = the last h tokens of
     // tail + window[0..t], -1 padded in front.  Covers a tail shorter than, equal to and longer than h, and row 0
-    // equal to the single row the engine staged before 0.1.19.
+    // equal to the single row staged for the whole window.
     {
         int wrong = 0, cases = 0;
         for (int n_tail : {0, 1, 5, 63, 64, 65, 300}) {

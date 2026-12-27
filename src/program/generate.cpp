@@ -388,7 +388,7 @@ int parse_options(int argc, char** argv, Options& o, bool& help, bool usage_on_e
             } else if (a == "--adapt-swaps") o.adapt_swaps = std::atoi(next("--adapt-swaps"));
             else if (a == "--adapt-decay") {
                 o.adapt_decay = (float) std::atof(next("--adapt-decay"));
-                // at 1 or more the usage counts grow without end and the swap gains turn NaN (upstream PR #591)
+                // at 1 or more the usage counts grow without end and the swap gains turn NaN
                 if (!(o.adapt_decay > 0.0f && o.adapt_decay < 1.0f)) {
                     std::fprintf(stderr, "--adapt-decay must be between 0 and 1 (exclusive)\n");
                     return 2;

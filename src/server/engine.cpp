@@ -567,9 +567,9 @@ std::string LaminaEngine::sampling_keys(const json& s) {
         for (size_t k = 0; k < ls.size(); ++k)
             keys += (k ? "," : "") + fr(ls[k].is_number() ? ls[k].get<double>() : 0.0);
     }
-    // "lamina_checkpoint": false - a one-shot call no later request extends: no conversation checkpoint for it (#830)
+    // "lamina_checkpoint": false - a one-shot call no later request extends: no conversation checkpoint for it
     if (const json& c = jget(s, "lamina_checkpoint"); c.is_boolean() && !c.get<bool>()) keys += " ckpt=0";
-    // #2228: the pictures' keys (hex, in prompt order): the engine matches a picture by them
+    // the pictures' keys (hex, in prompt order): the engine matches a picture by them
     if (const json& ik = jget(s, kImgKeysKey); ik.is_array() && !ik.empty()) {
         bool ok = true;
         for (const auto& k : ik)
@@ -613,7 +613,7 @@ void LaminaEngine::generate(const std::vector<int32_t>& ids, int64_t max_new, co
     out_->clear();   // nothing of an earlier request is left to read
     send(line);
     bool done = false, stopped = false;
-    // #481: how long the engine may stay silent: until the first line, the request's first prompt chunk at the slowest
+    // how long the engine may stay silent: until the first line, the request's first prompt chunk at the slowest
     // prompt reading on top of silence_s; a PP line sets it to its own chunk's time
     const double silence = silence_s;
     double allow =

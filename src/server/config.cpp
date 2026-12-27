@@ -960,10 +960,10 @@ std::vector<std::string> engine_args(const json& cfg) {
         }
         if (!text.empty()) args.insert(args.end(), {"--p2p", text});
     }
-    // the "vision" section is the engine's --vision (#1322: without it the server advertised images and the engine
+    // the "vision" section is the engine's --vision (without it the server advertised images and the engine
     // refused every picture)
     if (jget(cfg, "vision").is_object() && !EngineArgs(args).has("--vision")) args.push_back("--vision");
-    // #465 (opt-in): "parallel": N - up to N requests decode together in the engine's batch slots
+    // opt-in: "parallel": N - up to N requests decode together in the engine's batch slots
     const std::optional<int64_t> n = parallel_of(cfg);
     if (const EngineArgs ea(args); n && *n > 1 && !ea.has("--batch") && !ea.has("--slots")) {
         if (*n > kParallelMax)
@@ -971,7 +971,7 @@ std::vector<std::string> engine_args(const json& cfg) {
                      std::to_string(kParallelMax) + " requests together; it will use " + std::to_string(kParallelMax));
         args.insert(args.end(), {"--batch", std::to_string(*n)});
     }
-    // #477 (opt-in): "expert_profile_save": the engine saves what its adaptive tier learned there, and the next start
+    // opt-in: "expert_profile_save": the engine saves what its adaptive tier learned there, and the next start
     // begins from it when it is a profile of the same model
     const json& save = jget(cfg, "expert_profile_save");
     if (!save.is_string() || strip(save.get<std::string>()).empty() || EngineArgs(args).has("--expert-profile-save"))
@@ -1075,7 +1075,7 @@ const std::vector<std::pair<std::string, std::string>>& offline_env() {
 
 void apply_engine_env(const json& cfg, bool offline) {
     const std::vector<int> gpus = gpu_list(cfg);
-    if (!gpus.empty()) {   // issue #51: the GPU(s) as nvidia-smi numbers them (CUDA's own order can differ)
+    if (!gpus.empty()) {   // the GPU(s) as nvidia-smi numbers them (CUDA's own order can differ)
         std::string v;
         for (const int g : gpus) v += (v.empty() ? "" : ",") + std::to_string(g);
         set_env("CUDA_DEVICE_ORDER", "PCI_BUS_ID");

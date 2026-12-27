@@ -82,7 +82,7 @@ void openai_chunks(Service& svc, const json& req, const Prepared& p, const json&
     }
     int64_t calls = 0;
     std::map<std::string, int64_t> streamed;   // a call sent piece by piece -> its index
-    std::set<std::string> finished;            // ... and the ones whose final tool_call came (#211)
+    std::set<std::string> finished;            // ... and the ones whose final tool_call came
     const Sink sink = [&](SinkKind kind, const json& x, const Event* ev) -> bool {
         if (kind == SinkKind::kPing) {
             const json pp = want_progress ? prompt_progress(svc) : json(nullptr);
@@ -136,7 +136,7 @@ void openai_chunks(Service& svc, const json& req, const Prepared& p, const json&
             }
             return true;
         }
-        // done: a streamed call without its final tool_call is one the output ended inside, not "tool_calls" (#211)
+        // done: a streamed call without its final tool_call is one the output ended inside, not "tool_calls"
         bool whole = calls > 0;
         for (const auto& [id, i] : streamed) whole = whole && finished.count(id);
         const std::string f = jstr(x, "finish");
@@ -190,7 +190,7 @@ json openai_collect(const std::vector<json>& chunks) {
     }
     json calls = json::array();
     const bool tool_finish = jget((*last)["choices"][0], "finish_reason") == "tool_calls";
-    for (auto& [i, c] : by_index)   // a call the output ended inside (#211) is left out
+    for (auto& [i, c] : by_index)   // a call the output ended inside is left out
         if (tool_finish || is_json_text(c["function"]["arguments"].get<std::string>())) calls.push_back(c);
     json msg = {{"role", "assistant"}, {"content", content.empty() ? json(nullptr) : json(content)}};
     if (!reasoning.empty()) msg["reasoning_content"] = reasoning;
@@ -258,7 +258,7 @@ void anthropic_events(Service& svc, const json& req, const Prepared& p, const js
     int64_t index = -1;
     std::string open_kind;
     bool used_tool = false;
-    std::set<std::string> streamed, finished;   // calls sent piece by piece; those whose final tool_call came (#211)
+    std::set<std::string> streamed, finished;   // calls sent piece by piece; those whose final tool_call came
     auto close = [&] { return send("content_block_stop", {{"type", "content_block_stop"}, {"index", index}}); };
     const Sink sink = [&](SinkKind kind, const json& x, const Event* ev) -> bool {
         if (kind == SinkKind::kPing) return out(nullptr, nullptr);
@@ -324,7 +324,7 @@ void anthropic_events(Service& svc, const json& req, const Prepared& p, const js
         else if (f == "length") stop = "max_tokens";
         else throw std::out_of_range(f);
         // Anthropic's counts: input_tokens leaves out what the conversation cache held (cache_read_input_tokens). At
-        // least the last prompt token is always read: Claude Code takes input_tokens 0 as "not given" (#1013)
+        // least the last prompt token is always read: Claude Code takes input_tokens 0 as "not given"
         const int64_t n = (int64_t) p.ids.size();
         const int64_t reused = std::max<int64_t>(
             0, std::min<int64_t>(jget(x, "reused").is_number() ? x["reused"].get<int64_t>() : 0, n - 1));
@@ -362,7 +362,7 @@ json anthropic_collect(const std::vector<std::pair<std::string, json>>& events) 
             b.erase("_json");
             json input;
             if (py_loads(text.empty() ? "{}" : text, input)) b["input"] = input;
-            else blocks.pop_back();   // a call the output ended inside (#211): it has no input to give
+            else blocks.pop_back();   // a call the output ended inside: it has no input to give
         } else if (name == "message_delta") {
             msg["stop_reason"] = e["delta"]["stop_reason"];
             msg["stop_sequence"] = jget(e["delta"], "stop_sequence");
@@ -527,7 +527,7 @@ void run_with_mcp(Service& svc, const std::shared_ptr<McpHub>& hub, json message
         for (const auto& r : results) messages.push_back({{"role", "tool"}, {"content", r}});
         try {
             p = svc.prepare(messages, tools, kw, max_req, std::nullopt, nullptr, &cancel);
-        } catch (const ClientGone&) {   // #1999: the client left while a picture was prepared
+        } catch (const ClientGone&) {   // the client left while a picture was prepared
             done["finish"] = "cancel";
             break;
         }

@@ -34,10 +34,10 @@ namespace lamina::program {
 namespace {
 
 /// A serve request that failed on a CUDA fault (an illegal address: the context is lost for the whole process) hands
-/// it on at once (#224), the clock locks released first: the server gives the engine up, a standalone engine ends
+/// it on at once, the clock locks released first: the server gives the engine up, a standalone engine ends
 /// (destructors run on the lost context can hang).  An out-of-memory (a window's graph that did not fit) loses nothing:
 /// it is taken off the thread and the engine ends the ordinary way, so the request's ERR reaches the client and the
-/// next request starts the engine again (#37).  cudaGetLastError() clears a fault from the thread too: the probe asks
+/// next request starts the engine again.  cudaGetLastError() clears a fault from the thread too: the probe asks
 /// each context (cudaMemGetInfo, which does not wait for queued work).
 void hand_on_cuda_fault() {
     if (cudaPeekAtLastError() == cudaErrorMemoryAllocation) (void) cudaGetLastError();

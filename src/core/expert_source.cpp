@@ -480,7 +480,7 @@ struct ExpertReads {
 // fails).  `done` (or null): a layer whose every piece is in place.  Each layer's three matrices are runs of the
 // experts the arena holds at consecutive places (an expert's slice of a matrix is contiguous in the file and their
 // order the file's), read in pieces of a few MiB (platform/slice_read.hpp: on Windows fread through the file cache -
-// upstream #230: MSVC's std::ifstream::read splits a request into 4095-byte freads - or unbuffered reads past it; on
+// MSVC's std::ifstream::read splits a request into 4095-byte freads - or unbuffered reads past it; on
 // Linux preadv straight into the places).
 LoadStats load_experts_gguf(const ExpertReads& in, const std::function<void(int64_t)>& done,
                             const std::function<bool(int64_t)>& ready) {

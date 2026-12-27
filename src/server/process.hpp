@@ -3,7 +3,7 @@
 //
 // Windows: each contained child starts in a kill-on-close job object whose only handle is the server's, so it ends
 // however the server ends (a crash, Task Manager, the console closed), and kill() ends whatever it started too; it
-// is opted out of power throttling (#691). Linux: the kernel kills it when the server ends (PR_SET_PDEATHSIG), and
+// is opted out of power throttling. Linux: the kernel kills it when the server ends (PR_SET_PDEATHSIG), and
 // it leads its own process group, which kill() ends; the signal follows the thread that forked, so every child is
 // forked by one long-lived thread.
 #pragma once
@@ -92,7 +92,7 @@ int64_t run_command(const json& cmd, double timeout_s, std::string& why);
 /// a program's path through PATH (and PATHEXT on Windows), as shutil.which finds it; "" when there is none
 std::string which(const std::string& name, const Environment* env = nullptr);
 /// opts this process out of Windows power throttling: a minimized console window made Windows 11 move the server's
-/// threads to the E-cores (#691: generation 20% slower); false elsewhere
+/// threads to the E-cores (generation 20% slower); false elsewhere
 bool no_throttle_self();
 /// from here on the process's stderr (the engine's messages) is appended to `path`; the server's own say_err lines
 /// stay on the console

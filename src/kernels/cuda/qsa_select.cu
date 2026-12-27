@@ -138,7 +138,7 @@ block_scores_kernel(const float* __restrict__ keys, const int32_t* __restrict__ 
 // 4l..4l+3) of the key and of each of its queries' heads, REG_UB consecutive blocks a warp at a time (their loads
 // issued first).  A block's V = 4 x QG values (QG queries x 4 heads) are summed over the lanes by recursive halving:
 // at offset o (16, 8, ...) a lane keeps half of its values and adds its partner's copy of them, the butterfly's
-// addition for each value at that offset, then the plain butterfly at the offsets left (upstream's #2072 scorer), so
+// addition for each value at that offset, then the plain butterfly at the offsets left (upstream's scorer), so
 // every score is bitwise the warp form's and block_scores_kernel's.  Lane l ends with value l >> (5 - log2 V); a
 // query's head-0 lane gathers heads 1-3 and adds their relus in order.  Two groups of 4 warps for 5-8 queries, each
 // over the same blocks (the second group's key reads mostly hit L1).  2-8 queries: block_scores_kernel read the queries
@@ -665,7 +665,7 @@ __global__ void __launch_bounds__(TOPK_T) block_topk_kernel(const float* __restr
 // as many as can be resident at once take part (the barriers wait for all of a query's), launched cooperatively: a
 // GPU that cannot hold them all at once (an MPS client's share of the SMs) refuses the launch rather than hang at a
 // barrier.  The window graphs run one selection at a time on a GPU: a query's barrier state lives in device memory,
-// which its last thread block out clears.  (Upstream's #2072 split top-k took six launches.)
+// which its last thread block out clears.
 constexpr int MT_T = 256, MT_W = MT_T / 32;
 constexpr int MT_ROWS = 8;                  // rows of MT_T blocks a thread holds in registers
 constexpr int MT_CHUNK = MT_ROWS * MT_T;    // blocks a thread block takes at least

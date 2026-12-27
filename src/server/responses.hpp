@@ -1,4 +1,4 @@
-// src/server/responses.hpp - #451: OpenAI's Responses API (POST /v1/responses), stateless, on the chat path
+// src/server/responses.hpp - OpenAI's Responses API (POST /v1/responses), stateless, on the chat path
 // (a port of upstream's serve/responses.py).
 //
 // A Responses request becomes the same template messages, tools and kwargs a Chat Completions request does, runs
@@ -19,7 +19,7 @@
 //   * the official event order: response.created, response.in_progress, response.output_item.added, deltas, ...done
 //     events, response.output_item.done, and response.completed / response.incomplete / response.failed.
 //
-// Based on #630 by CC-David-CC (the item/event assembler, namespace tools, call_id ordering of tool results).
+// Based on CC-David-CC's work (the item/event assembler, namespace tools, call_id ordering of tool results).
 #pragma once
 
 #include "frontend.hpp"

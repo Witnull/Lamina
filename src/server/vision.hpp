@@ -127,7 +127,7 @@ public:
     /// a borrowing encoder, the engine running: a picture at the projector's limit through a loan, so that the
     /// first picture's time is a picture's; the log says what the loan took
     void warm_up();
-    /// for good (#914): the encoder's memory goes back and its directory (one .sve file per picture) with it
+    /// for good: the encoder's memory goes back and its directory (one .sve file per picture) with it
     ~Vision();
     bool alive();
     /// frees the encoder (its RAM, or its VRAM: the process keeps its CUDA context on the card); the encoded
@@ -172,7 +172,7 @@ public:
     /// video the cache holds
     void read_video(VideoJob& job, Cancel* cancel);
     /// the pictures and videos of one request in prompt order (a picture: encode()): the files of its earlier ones
-    /// are never evicted for a later one (#1072); a request whose client left encodes no more (#1999: ClientGone)
+    /// are never evicted for a later one; a request whose client left encodes no more (ClientGone)
     std::vector<EncodedMedium> encode_all(const std::vector<Medium>& media, Cancel* cancel);
     /// (its embeddings file, its image tokens); `source`: what load() reads, or the picture's bytes (`is_bytes`);
     /// `keep`: files the caller still needs.  An upload's reference is looked up by its id (its bytes' hash) before its
@@ -195,7 +195,7 @@ public:
     const std::string& media_path() const { return media_path_; }
     /// whether requests may name local files at all (not: listening beyond this computer without a "media_path")
     bool local_files() const { return local_files_; }
-    std::string dir;   ///< the pictures' files: a path without a space (#480: the GENI line splits at spaces)
+    std::string dir;   ///< the pictures' files: a path without a space (the GENI line splits at spaces)
 
 private:
     std::string media_path_;      ///< "media_path"

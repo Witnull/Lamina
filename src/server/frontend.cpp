@@ -178,8 +178,8 @@ std::optional<std::string> probe_generation_prompt(std::string_view source, cons
 
 std::string ChatTemplate::render(const json& messages, const json& tools, bool add_generation_prompt,
                                  const json& kwargs) const {
-    // completed empty assistant turns are no examples for the next reply; the final message stays (#843;
-    // LAMINA_KEEP_EMPTY_TURNS=1 renders them)
+    // completed empty assistant turns are no examples for the next reply; the final message stays
+    // (LAMINA_KEEP_EMPTY_TURNS=1 renders them)
     const char* keep = std::getenv("LAMINA_KEEP_EMPTY_TURNS");
     json msgs = json::array();
     for (size_t i = 0; i < messages.size(); ++i) {
@@ -563,8 +563,8 @@ std::optional<json> keep_tool_result_wrap(const json& content, const LiteralTags
 }   // namespace
 
 const LiteralTags& default_literal_tags() {
-    // #537: <think> / </think> inside a message's text is text, not the model's markers; #554: the vision markers;
-    // #2026 / 0.1.44: the tool-call and tool-result tags (all type 4: the tokenizer matches them everywhere)
+    // <think> / </think> inside a message's text is text, not the model's markers; the vision markers and
+    // the tool-call and tool-result tags (all type 4: the tokenizer matches them everywhere)
     static const LiteralTags tags = {
         {"<think>", mark_char(kMarkBase + 0x1)},          {"</think>", mark_char(kMarkBase + 0x2)},
         {"<|vision_start|>", mark_char(kMarkBase + 0x3)}, {"<|image_pad|>", mark_char(kMarkBase + 0x4)},
@@ -703,7 +703,7 @@ json late_system_to_user(json messages) {
 
 namespace {
 
-/// #460: a request's "messages" (or a message's "tool_calls") as a list of objects; a JSON string of one is decoded
+/// a request's "messages" (or a message's "tool_calls") as a list of objects; a JSON string of one is decoded
 json object_list(const json& value, const std::string& name) {
     if (value.is_null()) return json::array();
     json v = value;
@@ -749,7 +749,7 @@ json stable_tool_order(const json& tools, const std::vector<std::string>& names)
     return out;
 }
 
-/// #592: a request's "tools" as tool objects, each with a name: the OpenAI shape {"type": "function", "function":
+/// a request's "tools" as tool objects, each with a name: the OpenAI shape {"type": "function", "function":
 /// {...}} (`wrapper` "function"; a bare {"name": ...} too) or the Anthropic shape {"name": ...} (`wrapper` empty)
 json tool_list(const json& value, const std::string& wrapper) {
     if (!truthy(value)) return json::array();
@@ -789,7 +789,7 @@ json tool_list(const json& value, const std::string& wrapper) {
 
 json tool_arguments(const json& raw) {
     // a call's arguments from a client's history -> the mapping the template renders; anything but an object is
-    // kept as text under "arguments" (#510)
+    // kept as text under "arguments"
     if (raw.is_null() || (raw.is_string() && strip(raw.get_ref<const std::string&>()).empty())) return json::object();
     if (raw.is_object()) return raw;
     if (raw.is_string()) {
@@ -970,7 +970,7 @@ Converted anthropic_to_messages(json& req, const ConvertOptions& opt) {
 // ---------------------------------------------------------------------------------------------- output parser
 long param_end(std::string_view text, bool final) {
     // the first </parameter> followed (after whitespace) by the next <parameter= or </function>: the same text
-    // inside a value (a file that documents the call format, #210) is part of the value
+    // inside a value (a file that documents the call format) is part of the value
     size_t at = text.find(kParamEnd);
     while (at != std::string_view::npos) {
         const std::string_view after = lstrip(text.substr(at + kParamEnd.size()));
@@ -1241,7 +1241,7 @@ std::string QwenParser::follower(std::string_view after) const {
     }
     if (starts_with(after, "{")) return schemas_.empty() ? "text" : "json";
     if (starts_with(after, "```") || (!after.empty() && starts_with("```", after))) {
-        // #2037: the JSON call inside a Markdown fence in the explicit wrapper
+        // the JSON call inside a Markdown fence in the explicit wrapper
         const size_t f = json_fence(after);
         if (f != std::string_view::npos) {
             const std::string_view rest = after.substr(f);
@@ -1305,7 +1305,7 @@ bool QwenParser::in_code() const {
 }
 
 std::optional<bool> QwenParser::quoted_think_end(size_t i) const {
-    // #537: a </think> right after a quote or backtick and followed by anything but a line break is quoted; in the
+    // a </think> right after a quote or backtick and followed by anything but a line break is quoted; in the
     // compact flavor, whose answer follows the tag at once, one followed by that quote again
     const char before = i ? buf_[i - 1] : (line_.empty() ? '\0' : line_.back());
     if (before != '"' && before != '\'' && before != '`') return false;
@@ -1492,7 +1492,7 @@ std::vector<Event> QwenParser::feed(std::string_view delta) {
     };
     while (true) {
         if (state_ == ParseState::kRcall) {
-            // #804: a <tool_call> inside the reasoning, with tools declared: held whole until it ends; a declared
+            // a <tool_call> inside the reasoning, with tools declared: held whole until it ends; a declared
             // name is then a tool call, anything else stays reasoning text
             const std::string body = buf_.substr(kCallStart.size());
             const long end = call_end(body);
@@ -1578,7 +1578,7 @@ std::vector<Event> QwenParser::feed(std::string_view delta) {
                 }
                 return out;
             }
-            if (*quoted) {   // #537: a quoted </think> is reasoning text
+            if (*quoted) {   // a quoted </think> is reasoning text
                 out.push_back({EventKind::kReasoning, track(buf_.substr(0, i + kThinkEnd.size())), nullptr});
                 buf_ = buf_.substr(i + kThinkEnd.size());
                 continue;
@@ -1633,7 +1633,7 @@ std::vector<Event> QwenParser::feed(std::string_view delta) {
                 }
                 return out;
             }
-            // #1058: an opener inside a code fence or inline code is text (a quoted example), never a call
+            // an opener inside a code fence or inline code is text (a quoted example), never a call
             {
                 const std::string fence = fence_, line = line_;
                 const long ticks = ticks_;
@@ -1792,7 +1792,7 @@ std::vector<Event> QwenParser::finish(std::string_view reason) {
         state_ = ParseState::kContent;
     }
     if (!buf_.empty()) {
-        // an unfinished call inside the reasoning (#804) is reasoning text, never a call
+        // an unfinished call inside the reasoning is reasoning text, never a call
         const EventKind kind = state_ == ParseState::kReasoning || state_ == ParseState::kRcall ? EventKind::kReasoning
                                                                                                 : EventKind::kContent;
         const std::string text = (state_ == ParseState::kCall || state_ == ParseState::kJson) && !bare_

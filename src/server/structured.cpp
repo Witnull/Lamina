@@ -50,7 +50,7 @@ namespace lamina {
 using namespace py;
 
 namespace {
-/// the JSON object taken out of a code fence or the prose around it (#762)
+/// the JSON object taken out of a code fence or the prose around it
 std::string extract_json(std::string_view text) {
     std::string_view s = strip(text);
     if (s.empty()) return "";
@@ -328,7 +328,7 @@ std::pair<json, std::shared_ptr<const Validator>> prepare_format(const json& res
                             "Use every required field, correct types, and only allowed fields. "
                             "Put all requested writing inside the appropriate JSON string fields.\nJSON Schema:\n" +
                             (exact && has_big(*exact) ? dumps(*exact) : py_dumps(schema, false, true));
-    if (with_tools)   // /v1/responses (#782): the schema is for the final answer; a turn that calls a tool is not one
+    if (with_tools)   // /v1/responses: the schema is for the final answer; a turn that calls a tool is not one
         directive += "\nThis applies only to your final answer. To use a tool, call it as usual; the JSON object is "
                      "what you write once you are done with the tools.";
     json out = json::array();

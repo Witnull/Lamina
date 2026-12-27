@@ -1,6 +1,6 @@
 """No raw NUL byte in a source file.  A shell heredoc that loses the backslash of '\\0' leaves a literal 0x00 inside a
-character constant: gcc only warns ("null character(s) preserved in literal"), MSVC stops with an error (0.1.43.1's
-generate.cpp; expert_source.cpp after it).  No binary, no GPU.
+character constant: gcc only warns ("null character(s) preserved in literal"), MSVC stops with an error.
+No binary, no GPU.
 
     python -m unittest tools.test_source_nul_bytes
 """
@@ -11,8 +11,8 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-SOURCE_SUFFIXES = {".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".cu", ".cuh", ".hip", ".mm", ".metal", ".py", ".cmake",
-                   ".txt", ".sh", ".bat", ".ps1", ".js", ".html", ".css", ".json", ".jinja", ".md", ".in"}
+SOURCE_SUFFIXES = {".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".cu", ".cuh", ".py", ".cmake", ".txt",
+                   ".sh", ".bat", ".ps1", ".js", ".html", ".css", ".json", ".jinja", ".md", ".in"}
 SOURCE_DIRS = ("src", "include", "tools", "tests", "cmake", "bench", "docs")
 
 

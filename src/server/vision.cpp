@@ -112,7 +112,7 @@ int tiff_compression(const std::string& d) {
     return 0;
 }
 
-/// a JPEG's EXIF Orientation (1 when it has none): stb_image ignores the tag (#1229)
+/// a JPEG's EXIF Orientation (1 when it has none): stb_image ignores the tag
 int exif_orientation(const std::string& d) {
     auto u16 = [&](size_t at, bool le) -> uint32_t {
         if (at + 2 > d.size()) return 0;
@@ -301,7 +301,7 @@ std::optional<Pixels> wic_decode(const std::string& data, std::string& why) {
 }
 #endif
 
-/// #480: a directory for the pictures' rows whose path has no space (the engine's GENI line splits at spaces), this
+/// a directory for the pictures' rows whose path has no space (the engine's GENI line splits at spaces), this
 /// process's own under `lamina-vision` (lamina/platform/spill.hpp: it holds a lock there for its life, and a start
 /// removes the folders of the servers that ended without removing theirs, killed or crashed: each kept the rows of
 /// its pictures and videos, up to gigabytes): in the system temp directory while that path has none, then in the
@@ -529,7 +529,7 @@ void Vision::start() {
     auto number = [](const json& v) { return v.is_number() ? (int) v.get<double>() : 0; };
     p.threads = number(jget(cfg, "threads"));
     p.max_tokens = number(jget(cfg, "max_tokens"));
-    p.min_tokens = number(jget(cfg, "min_tokens"));   // #767
+    p.min_tokens = number(jget(cfg, "min_tokens"));
     p.q8_fp16 = lower(jstr(cfg, "q8")) == "fp16";
     {   // the header, for a video's plan (and the file a projector the encoder reads: its load says so otherwise)
         vision::Projector header;
@@ -1087,7 +1087,7 @@ std::string Vision::normalize(const std::string& data) {
         if (!p) p = ffmpeg_picture(picture_ffmpeg(), temp_files(), data, why);
         if (!p) throw std::invalid_argument("the image could not be read (" + why + ")");
     }
-    if (jpeg) *p = upright(*p, orientation);   // the camera's orientation tag, applied (#1229)
+    if (jpeg) *p = upright(*p, orientation);   // the camera's orientation tag, applied
     return bmp(*p);
 }
 

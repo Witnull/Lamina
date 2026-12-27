@@ -125,7 +125,7 @@ __device__ __forceinline__ unsigned q8_1_block(float x, int lane, uint8_t* q1, u
     ax = nan ? 0u : bits;
     const unsigned amax = __reduce_max_sync(0xffffffffu, ax);
     const float famax = __all_sync(0xffffffffu, nan) ? __uint_as_float(0x7fffffffu) : __uint_as_float(amax);
-    const float d = half_range(div_approx(famax, 127.0f));   // #606: q8_1_finite.hpp
+    const float d = half_range(div_approx(famax, 127.0f));   // q8_1_finite.hpp
     float q = 0.0f;
     if (amax != 0u && !nan) {   // roundf: half away from zero
         const float v = div_approx(x, d), r = truncf(v);

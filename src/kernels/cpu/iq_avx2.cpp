@@ -19,7 +19,7 @@
 // copy with vpdpwssd / vpdpbusd (iq_avx2_rows.inl), the same integer sums.
 //
 // This file is compiled for AVX2 and must not run anything before the engine's cpu_avx2_ok() check: no runtime
-// initializer at namespace scope (#391, 016ea2e), the switches are read on first use.
+// initializer at namespace scope, the switches are read on first use.
 #include "lamina/kernels/cpu/iq_avx2.hpp"
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/kernels/cpu/expert_layout.hpp"
@@ -57,7 +57,7 @@ namespace {
 //
 // Computed at COMPILE time (constexpr), so the file has no static constructor at all.  It is compiled for AVX2, and
 // a runtime constructor there would run before main() on every CPU, ahead of the check that refuses one without AVX2:
-// MSVC turned its variable shift into BMI2 `shlx` (#391, demetree: strata.exe exited 0xC000001D before printing
+// MSVC turned its variable shift into BMI2 `shlx` (the program exited 0xC000001D before printing
 // anything on a Sandy Bridge Xeon) and GCC vectorised the loop into AVX2 (`vpbroadcastb`, found on an AVX-only Xeon E5
 // by the Strata_Dirigo fork).
 // ksigns_iq2xs[i] is i's 7 bits plus an even-parity bit 7 (ggml-common.h); a const array is not usable in a

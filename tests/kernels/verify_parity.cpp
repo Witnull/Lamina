@@ -604,7 +604,7 @@ int test_router_rows(std::mt19937& rng, cudaStream_t s, int N = 2560, int NE = 5
                 x[40] = -5e4f;
                 x[256 + 3] = -6e4f;
                 x[256 + 20] = 6e4f;
-                x[512 + 1] = x[512 + 2] = x[512 + 3] = 3e4f;   // a block's sum past 65504 (#606)
+                x[512 + 1] = x[512 + 2] = x[512 + 3] = 3e4f;   // a block's sum past 65504
                 x[1024 + 5] = -2e7f;                           // its scale past 65504
             }
             up(d_x, x);

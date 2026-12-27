@@ -119,10 +119,10 @@ inline std::string died_text(const EngineDied& e) {
 struct EngineStarting : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
-/// the engine's logits became non-finite (#879)
+/// the engine's logits became non-finite
 struct EngineNonFinite : std::invalid_argument {
     using std::invalid_argument::invalid_argument;
-    EngineNonFinite() : std::invalid_argument("the engine's logits became non-finite (#879)") {}
+    EngineNonFinite() : std::invalid_argument("the engine's logits became non-finite") {}
 };
 /// the engine refused the request (its ERR line): a 400 with its words
 struct EngineError : std::invalid_argument {
@@ -262,7 +262,7 @@ public:
     std::string death_note() override;
     std::string given_up() override;
     static std::string sampling_keys(const json& sampling);
-    /// the scheduler's own keys in a request's sampling, for sampling_keys: the pictures' keys (#2228), the LoRA
+    /// the scheduler's own keys in a request's sampling, for sampling_keys: the pictures' keys, the LoRA
     /// adapters' scales and the chat route's logit_bias as it normalized it ({"<id>": bias})
     static constexpr const char* kImgKeysKey = "lamina_img_keys";
     static constexpr const char* kLoraKey = "lamina_lora";
@@ -356,7 +356,7 @@ private:
     std::vector<double> slot_used_;
     std::vector<json> slot_live_;   ///< /metrics: the request in each slot (null: none)
     // the lock of the slots' state above and of the admission's two lines, which are the server's, kept across
-    // restarts (#1012: waiters keep their places)
+    // restarts (waiters keep their places)
     std::mutex slot_mu_;
     std::condition_variable slot_cv_;
     FifoGate ctl_{slot_mu_, slot_cv_, admit_tier()};     ///< the control lines: one prompt read or admission at a time

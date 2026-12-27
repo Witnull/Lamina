@@ -149,7 +149,7 @@ __global__ void gr_mix_r_kernel(const float* __restrict__ R, const float* __rest
     if (mixed_h) mixed_h[i] = hf(s);
 }
 // The read's up projection (lo16 . w_up^T, BF16 in, FP32 sums over K = hc_lr) with gr_mix_r_kernel as its epilogue
-// (upstream's gr_upmix_cuda_kernel, cffe31d4): `gated` (T x hc x n_embd FP32) is neither written nor read back.  A
+// (upstream's gr_upmix_cuda_kernel): `gated` (T x hc x n_embd FP32) is neither written nor read back.  A
 // block: 128 tokens x 32 columns x the 4 streams, K in slices of 32 (cp.async, double-buffered); 8 warps of 32 tokens x
 // 16 columns x 4 streams on mma.m16n8k16 (ldmatrix), K summed in order as the product's kernel does where it keeps K
 // whole (gr_upmix_parity checks those T); a lane then mixes its (token, column) pairs of all 4 streams in registers in

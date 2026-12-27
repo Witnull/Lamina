@@ -133,7 +133,7 @@ std::string StopMatcher::flush() {
 }
 
 void check_request_sampling(json& req) {
-    if (req.is_object()) {   // #1819: llama.cpp's names; the OpenAI-style field wins when both are sent
+    if (req.is_object()) {   // llama.cpp's names; the OpenAI-style field wins when both are sent
         if (!jget(req, "repeat_penalty").is_null() && jget(req, "repetition_penalty").is_null())
             req["repetition_penalty"] = req["repeat_penalty"];
         const json& rl = jget(req, "repeat_last_n");
@@ -240,7 +240,7 @@ std::string default_model_name(const json& cfg, const std::string& arch) {
 }
 
 double reasoning_repeat_coverage(const std::string& text) {
-    // coverage of the recent words by 12-word passages seen at least three times; #1753: a tail of at most 64
+    // coverage of the recent words by 12-word passages seen at least three times; a tail of at most 64
     // repeating characters (one long word cycling a pattern) is full coverage
     constexpr size_t kTailChars = 2048, kTailPeriod = 64, kHistoryWords = 30000, kWidth = 12, kWindow = 2000;
     std::vector<uint32_t> cps;
@@ -605,7 +605,7 @@ int64_t Service::cancel_owned_requests() {
 }
 
 void Service::set_aliases(const json& value) {
-    // #297: the config's aliases, a list of names (or one comma-separated string), like llama-server's --alias
+    // the config's aliases, a list of names (or one comma-separated string), like llama-server's --alias
     std::vector<std::string> items;
     if (value.is_string()) {
         items = split(value.get<std::string>(), ",");
@@ -781,7 +781,7 @@ std::vector<std::string> Service::model_names() const {
 }
 
 std::string Service::model_for(const json& req) const {
-    // the request's own name when it is an alias (#297) or a LoRA model name, else the model's; other names are still
+    // the request's own name when it is an alias or a LoRA model name, else the model's; other names are still
     // served
     const std::string asked = jstr(req, "model");
     const std::vector<std::string> a = aliases_now();
@@ -789,7 +789,7 @@ std::string Service::model_for(const json& req) const {
 }
 
 int64_t Service::reported_ctx() {
-    // the engine's context, or the last one it reported while it restarts (#351)
+    // the engine's context, or the last one it reported while it restarts
     const int64_t c = engine->max_context();
     return c > 0 ? c : engine->known_ctx();
 }
@@ -972,7 +972,7 @@ UnloadResult Service::unload_held(std::optional<double> idle_for, bool queued_bu
 }
 
 UnloadResult Service::unload_waiting(double wait_s) {
-    // #1997: a running or queued request is waited for (up to wait_s) instead of answering "busy": the unload takes a
+    // a running or queued request is waited for (up to wait_s) instead of answering "busy": the unload takes a
     // place in the engine turn's line behind the requests that came before it, and those that come after it wait for
     // it.  (A poll of a free turn lost it to every later request under a steady load, try_turn stepping over no one
     // waiting: busy at the deadline.)
@@ -1038,7 +1038,7 @@ json Service::set_shared(const json& defaults, bool save) {
 }
 
 std::string Service::effort_default() const {
-    // the thinking level of a request that names none: the shared Chat settings, then the config's (#1641)
+    // the thinking level of a request that names none: the shared Chat settings, then the config's
     const std::string s = jstr(shared(), "reasoning_effort");
     return !s.empty() ? s : opt.config_effort;
 }
@@ -1128,7 +1128,7 @@ json Service::prefill_tok_s_mean() {
 }
 
 std::shared_ptr<json> Service::begin_request(const std::string& path, const json& req) {
-    // #332: a monitor record for this request, or null when the monitor is off (nothing is kept then)
+    // a monitor record for this request, or null when the monitor is off (nothing is kept then)
     if (!api_monitor) return nullptr;
     const std::string raw = py_dumps(req, false, false, 2);
     const json& rf = jget(req, "response_format");
@@ -1234,7 +1234,7 @@ json Service::metrics(bool all_requests) {
             std::lock_guard<std::mutex> lk(status_mu);
             running = live_reqs_.size();
         }
-        // #465: the requests running together, slot by slot; the ones not in a slot wait their turn
+        // the requests running together, slot by slot; the ones not in a slot wait their turn
         json slots = engine->slots_view();
         if (!slots.is_array()) slots = json::array();
         const auto [waiting, admitting] = engine->admission();
@@ -1411,7 +1411,7 @@ bool Service::short_opening(const json& messages) const {
 std::string Service::render_prompt(const json& messages, const json& tools, const json& request_kwargs) {
     const json kwargs = tok.form.kwargs(request_kwargs);                       // the template's own effort levels
     if (!tok.form.qwen()) return tpl->render(messages, tools, true, kwargs);   // no workarounds
-    // #458: with effort_end, a request with a non-default effort is rendered as a default one up to the answer (the
+    // with effort_end, a request with a non-default effort is rendered as a default one up to the answer (the
     // same prompt start, so the conversation cache keeps it) and its effort follows in a short system turn
     const json& effort = jget(kwargs, "reasoning_effort");
     const bool off = jget(kwargs, "enable_thinking").is_boolean() && !kwargs["enable_thinking"].get<bool>();
@@ -1445,7 +1445,7 @@ std::string Service::render_prompt(const json& messages, const json& tools, cons
 
 std::vector<int32_t> Service::encode_prompt(const json& messages, const json& tools, const json& kwargs, bool store,
                                             const std::vector<std::string>* videos) {
-    // #537: a literal tag (and a control token's text) inside a message is encoded as the text it is
+    // a literal tag (and a control token's text) inside a message is encoded as the text it is
     const Marked m = mark_think_literals(messages, tools, literals);
     std::string prompt = render_prompt(m.messages, m.tools, kwargs);
     std::vector<Span> plain;
@@ -1477,7 +1477,7 @@ std::vector<int32_t> Service::encode_prompt(const json& messages, const json& to
         }
         if (k != videos->size()) throw RequestError("the prompt and its videos do not match");
     }
-    return prompts->encode(prompt, plain, store);   // #567: only what follows the last
+    return prompts->encode(prompt, plain, store);   // only what follows the last
                                                     // literal shared with a recent prompt
 }
 

@@ -1,5 +1,5 @@
-// src/server/telemetry.hpp - hardware readings for the web app's Monitor tab (upstream's serve/telemetry.py; idea from
-// PR #22 by code-martin).
+// src/server/telemetry.hpp - hardware readings for the web app's Monitor tab (upstream's serve/telemetry.py, on
+// code-martin's idea).
 //
 // A background thread samples once a second and keeps the last 60 readings of each series for the sparklines: the
 // GPU through NVIDIA's own NVML library (nvml.dll / libnvidia-ml.so.1, installed with every driver, loaded at run
@@ -28,7 +28,7 @@ class Telemetry {
 public:
     /// `extra()`: more series to record each second (the server's tok/s). `gpu_index`: the card the engine runs on,
     /// numbered as nvidia-smi and NVML number them (by PCI bus); `gpu_indices`: all of them when the model is split
-    /// across several (#112) - the gpu_* readings are then their total (memory, power, PCIe traffic), mean (load) or
+    /// across several - the gpu_* readings are then their total (memory, power, PCIe traffic), mean (load) or
     /// hottest (temperature). "gpus" has each card's own however many there are, in this order (the engine's card
     /// first, as is "gpu_name"), and the history each card's series (gpu_util_g<index>, ...).
     explicit Telemetry(std::function<json()> extra = nullptr, int gpu_index = 0, std::vector<int> gpu_indices = {});

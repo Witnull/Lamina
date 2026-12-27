@@ -376,7 +376,7 @@ inline bool merged_rows_of(const std::map<std::string, MetaValue>& meta, MergedR
     return true;
 }
 
-/// llama.cpp's converter (since its 2280f0fd, "merge tensors on convert") writes the qwen4exp matrices that read one
+/// llama.cpp's converter (since "merge tensors on convert") writes the qwen4exp matrices that read one
 /// input as one weight [a | b], a's rows then b's: hc_{attn,ffn}_down_inject (the hyper-connection read's down
 /// projection, then its injection's `hc` rows), attn_qkv_gate (the GDN mixer's qkv, then its gate's `value_dim` rows)
 /// and ssm_beta_alpha (beta, then alpha: half each).  Each is listed in its place by its halves' names, as the files
@@ -790,13 +790,12 @@ struct MetaNumbers {
 };
 
 // The shards of one model (lamina::gguf_split_paths), opened together; tensors are looked up across all of them.
-// From eddoursul/Lamina 8029fa9, with the split-key validation of #255 (gopinath87607) made a property of the
-// model rather than of one loader: a split GGUF carries the model's metadata (general.architecture and the
-// qwen4exp keys) in its FIRST shard only, and the later shards just declare split.count / split.no /
-// split.tensors.count.  Unsloth's UD-Q4_K_XL is the extreme case: shard 1 holds the metadata and no tensor at
-// all, output.weight and token_embd.weight live in shard 2, and the PLE table in shard 4 (shard 2 in the
-// Dynamic 3.0 upload).  So the architecture is checked on `meta()` and a tensor is read from the shard that
-// holds it.
+// The split keys are checked as a property of the model, not of one loader: a split GGUF carries the model's
+// metadata (general.architecture and the qwen4exp keys) in its FIRST shard only, and the later shards just declare
+// split.count / split.no / split.tensors.count.  Unsloth's UD-Q4_K_XL is the extreme case: shard 1 holds the metadata
+// and no tensor at all, output.weight and token_embd.weight live in shard 2, and the PLE table in shard 4 (shard 2 in
+// the Dynamic 3.0 upload).  So the architecture is checked on `meta()` and a tensor is read from the shard that holds
+// it.
 //
 // Refused at construction: a later shard whose split keys disagree with shard 1's (another model's shard, or a
 // shard renamed into the family) or that names another architecture, a split model whose tensor directories do not
@@ -1111,8 +1110,8 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
             v->items.size() != v->count)
             return p + "attention.compress_ratios must list one integer for each of the " +
                    std::to_string(block_count) + " layers";
-        // A list of zeros only is a converter's placeholder, not a layer split (#2396: orcarouter's
-        // Qwen3.8-Flash-Next-Uncensored GGUFs carry 48 zeros; 0.1.43 never read the key): it is treated as absent
+        // A list of zeros only is a converter's placeholder, not a layer split (orcarouter's
+        // Qwen3.8-Flash-Next-Uncensored GGUFs carry 48 zeros): it is treated as absent
         // and the compiled pooling block is used.  A list with any non-zero entry is checked in full below.
         bool given = false;
         for (int64_t l = 0; l < g.n_layers && !given; ++l) given = v->items[(size_t) l].u != 0;
@@ -1121,7 +1120,7 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
             if (!said.exchange(true)) {
                 std::fprintf(stderr,
                              "lamina: %sattention.compress_ratios is all zeros (a converter's placeholder): "
-                             "using the compiled pooling block of %lld cells (#2396)\n",
+                             "using the compiled pooling block of %lld cells\n",
                              p.c_str(), (long long) g.idx_block);
             }
             return {};

@@ -73,7 +73,7 @@ public:
     /// An update waits while the previous one's moves are under way, instead of dropping the ones not staged yet (a
     /// tier whose moves all go out before the next window).
     void set_wait(bool on) { wait_ = on; }
-    /// The share of the routing counts kept after each update (--adapt-decay, upstream's c38dc71; 0.7 by default).
+    /// The share of the routing counts kept after each update (--adapt-decay; 0.7 by default).
     void set_decay(float f) { decay_ = f; }
     /// Its GPU sleeps (--second-gpu-sleep-us): an update queues no move while it does, and the tiers before it count
     /// its experts in full, the CPU's as they are for that time.  Between updates.

@@ -1,4 +1,4 @@
-// include/lamina/kernels/q8_1_finite.hpp - #606: the q8_1 activation block's scale and sum, kept finite.
+// include/lamina/kernels/q8_1_finite.hpp - the q8_1 activation block's scale and sum, kept finite.
 //
 // A q8_1 block stores its scale d = amax / 127 and its sum as fp16, the sum as ggml's quantizers store it: d times
 // the sum of the 32 codes (what the integer dot products and ggml's CPU backend take). A sum past 65504 (one

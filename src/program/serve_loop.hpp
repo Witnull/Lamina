@@ -105,7 +105,7 @@ private:
         std::vector<float> dprob;   // the drafts' probabilities (the draft dump's)
         PromptPlan plan;            // the prompt's parts (prompt_plan.hpp)
         int64_t batched_end = 0;    // the batched part's end (a run cut short moves it)
-        /// A window whose logits held a NaN or an infinity (upstream #879): nothing of it is used, the request
+        /// A window whose logits held a NaN or an infinity: nothing of it is used, the request
         /// ends with the finish "nonfinite", and the next one starts from an empty sequence.
         int64_t poison_at = -1;
         int64_t merge_from = 0;   // the first decode window's first position: [merge_from, n) are prompt tokens
@@ -235,7 +235,7 @@ private:
     lamina::platform::VramPolicy vram_policy;   // what to give and take back for it
     bool vram_floor_said = false;               // the cache at its floor, said once until it takes VRAM back
     lamina::core::Verifier ver;
-    /// #477 --expert-profile-save: the routing counted since the start (the verify windows' entries, and each
+    /// --expert-profile-save: the routing counted since the start (the verify windows' entries, and each
     /// prompt's as the tiers take it: kPromptUsage a layer), saved as a profile.  Off: nothing is counted or written.
     std::vector<double> prompt_heat;
     Clock::time_point profile_saved_at{};

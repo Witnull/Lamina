@@ -536,7 +536,7 @@ int main() {
         CHECK(r1.error.empty() && slots.alive());
         slots.close();
     }
-    {   //    the engine refuses R2's BGEN for slot 1 (#1994): that slot parked, slot 2 taken
+    {   //    the engine refuses R2's BGEN for slot 1: that slot parked, slot 2 taken
         g_heard.clear();
         g_slots = 3;
         lamina::LaminaEngine slots({"--max-context", "4096"}, "", false, batch_peer);

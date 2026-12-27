@@ -28,7 +28,7 @@ class Validator;
 
 /// response_format (null: none) -> (the messages with the format's directive, its validator; nullptr for none and
 /// text). RequestError (a 400) for a malformed format, an invalid schema or one nested too deep; std::runtime_error
-/// where Python raises something other than a ValueError (a 500). `with_tools`: /v1/responses with tools (#782), the
+/// where Python raises something other than a ValueError (a 500). `with_tools`: /v1/responses with tools, the
 /// schema is for the final answer.
 /// `request`, `schema_at`: the request's text and the keys that lead to its schema there, which is then read with
 /// json.loads' numbers (ints past 64 bits whole); without them, from `response_format`

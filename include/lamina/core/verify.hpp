@@ -154,7 +154,7 @@ public:
     /// The final rows and the drafter's (set_taps) of the window's rows [first, first + n), copied to the first rows,
     /// where a drafter reads its round's; n <= first
     bool rows_to_front(int first, int n, std::string& err);
-    /// The first token of the last window whose logits held a NaN or an infinity, or -1 (upstream #879): its picks are
+    /// The first token of the last window whose logits held a NaN or an infinity, or -1: its picks are
     /// not to be used, and the sequence state behind them is poisoned.  Read from flags the head's argmax wrote.
     /// LAMINA_NAN_GUARD=0: always -1.  LAMINA_NAN_INJECT=n[,n...]: the n-th call reports token 0 (a test of the path).
     /// Of its T tokens from row `first` on (counted from there).

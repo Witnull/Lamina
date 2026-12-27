@@ -314,7 +314,7 @@ void the_report(FakeLamina& srv) {
 void no_server() { CHECK(B::run({"http://127.0.0.1:9", ""}, nullptr, B::Options{}, "", 0, nullptr) == 2); }
 
 void the_cards_a_report_names(FakeLamina& srv) {
-    // #1985: only the cards the engine uses
+    // only the cards the engine uses
     B::LocalGpus two;
     two.gpus = {{"NVIDIA GeForce RTX 3060", 12288, "560.1"}, {"NVIDIA GeForce RTX 9999", 16384, "560.1"}};
     auto names = [](const json& m) { return m["gpu"]; };
@@ -339,7 +339,7 @@ void the_cards_a_report_names(FakeLamina& srv) {
     srv.set_gpu_name(b + " + " + b);
     m = B::collect_machine(srv.target(), main_and_tiers, pc);
     CHECK(names(m) == json::array({b, b}) && m["gpu_vram_mib"] == 49152);
-    // #2001: a card nvidia-smi does not list is the server's own (the engine on another vendor's card)
+    // a card nvidia-smi does not list is the server's own (the engine on another vendor's card)
     B::LocalGpus nv;
     nv.gpus = {{"NVIDIA GeForce RTX 3080 Ti", 12288, "560.1"}};
     nv.cuda = "12.6";
@@ -347,7 +347,7 @@ void the_cards_a_report_names(FakeLamina& srv) {
     m = B::collect_machine(srv.target(), json::object(), nv);
     CHECK(names(m) == json::array({"Intel Arc Pro B70"}) && m["cuda"].is_null());
     srv.set_gpu_name("NVIDIA GeForce RTX 9999");
-    // #2062: mixed cards one by one, identical ones counted
+    // mixed cards one by one, identical ones counted
     CHECK(B::gpu_slug({{"gpu", {a}}}) == "rtx-5070-ti");
     CHECK(B::gpu_slug({{"gpu", {a, "NVIDIA RTX A4000"}}}) == "rtx-5070-ti-plus-rtx-a4000");
     CHECK(B::gpu_slug({{"gpu", {"NVIDIA RTX A4000", a, "NVIDIA RTX A4000"}}}) == "2x-rtx-a4000-plus-rtx-5070-ti");

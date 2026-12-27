@@ -1,5 +1,5 @@
-"""Tests for tools/lamina_tokenizer.py: llama.cpp's reference vectors, the piece cache (0.1.41: the ids are the ones the
-merge loop gives, cache cold, warm or switched off), and the incremental prompt encoder, which must give exactly the
+"""Tests for tools/lamina_tokenizer.py: llama.cpp's reference vectors, the piece cache (the ids are the ones the merge
+loop gives, cache cold, warm or switched off), and the incremental prompt encoder, which must give exactly the
 ids of a plain encode.
 
     python -m unittest tools.test_lamina_tokenizer -v

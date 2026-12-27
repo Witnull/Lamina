@@ -672,7 +672,7 @@ private:
     const TokenGroups tg;   // the window's token groups (G of them: 2 in a split window)
     const int G;
     // the PLE block's key and value projections read only the window's PLE rows: on a branch from the window's start,
-    // beside layer 0 (from jesdga95/basalt 2ad5813), for every token at once (each row's bits as in its own call);
+    // beside layer 0 (from jesdga95/basalt), for every token at once (each row's bits as in its own call);
     // layer 1 joins it
     const bool ple_beside;
     const bool beside;   // the shared expert on a branch of its own (a window of one token group: shared())
@@ -1640,7 +1640,7 @@ void Verifier::WindowRun::take_prediction(int64_t l) {
 }
 
 // the last layer's GPU tier rows: no later doorbell bounds the graph's wait for them, and a spin kernel left running
-// when the engine ends can leave the GPU lost until a power cycle (upstream #267); a fault of the window's stream or
+// when the engine ends can leave the GPU lost until a power cycle; a fault of the window's stream or
 // of a tier ends the wait with its reason, as a layer's does.  Then the last layer's late tiers, timed
 bool Verifier::WindowRun::drain() {
     const Spun s =

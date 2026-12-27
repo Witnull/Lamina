@@ -11,9 +11,9 @@
 
 function(lamina_cuda_refusal version newest var)
   set(_why "")
-  if(version VERSION_LESS 13.0)   # #220, #224: crashes in long prompts on RTX 50 GPUs with 12.8
+  if(version VERSION_LESS 13.0)   # crashes in long prompts on RTX 50 GPUs with 12.8
     set(_why "Lamina builds with the CUDA toolkit 13.0 or newer.")
-  # upstream #892, #968: 13.2.0's and 13.2.1's nvcc (builds below V13.2.86) made garbage answers on RTX 50 GPUs
+  # 13.2.0's and 13.2.1's nvcc (builds below V13.2.86) made garbage answers on RTX 50 GPUs
   elseif(newest GREATER_EQUAL 120 AND version VERSION_GREATER_EQUAL 13.2 AND version VERSION_LESS 13.2.86)
     string(CONCAT _why "CUDA 13.2.0 and 13.2.1 compile some of the engine's kernels wrong for RTX 50 GPUs (sm_120): "
                        "their answers are garbage. Use CUDA 13.0, 13.1 or 13.2.2 and newer, or build for older GPUs only.")

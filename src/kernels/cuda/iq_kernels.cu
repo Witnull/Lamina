@@ -558,7 +558,7 @@ __global__ void quantize_q8_1_kernel(const float* __restrict__ x, block_q8_1* __
     const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     const long long ib = i / 32, iqs = i % 32;
-    q8_1_warp_block(x[i], [&] { return &y[ib]; }, (int) iqs, iqs == 0);   // #606: q8_1_finite.hpp
+    q8_1_warp_block(x[i], [&] { return &y[ib]; }, (int) iqs, iqs == 0);   // q8_1_finite.hpp
 }
 
 // ---------------------------------------------------------------- dequant (dequantize.cuh)

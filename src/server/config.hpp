@@ -29,9 +29,9 @@ void set_config_origin(const std::filesystem::path& folder);
 std::filesystem::path config_base(const json& cfg);
 /// `p` from the config: as it is when absolute (or empty, or the builtin expert profile), else from config_base
 std::string config_path(const json& cfg, const std::string& p);
-/// #2267: an option written as one element of "args" ("--ple-io mmap", "--ple-io=mmap") is split into two (said once)
+/// an option written as one element of "args" ("--ple-io mmap", "--ple-io=mmap") is split into two (said once)
 void split_joined_args(json& cfg);
-/// #1641: "--reasoning-effort X" in the args is the config's reasoning_effort, not an engine option (said once)
+/// "--reasoning-effort X" in the args is the config's reasoning_effort, not an engine option (said once)
 void lift_reasoning_effort_arg(json& cfg);
 /// Qwen3.8-Flash-Next's draft layer (`arch` "qwen4exp"), which its model files do not hold: args that name none
 /// (--drafter FILE, or an earlier name of it: artifact/drafter.hpp; of several the last, the others taken out) take
@@ -117,12 +117,12 @@ int find_gpu(const std::string& spec, const std::vector<GpuInfo>& gpus, std::str
 std::vector<int> engine_gpus(const json& cfg, const std::vector<GpuInfo>& gpus, std::string* why = nullptr);
 /// the same over nvidia-smi's list, read when the args name a GPU
 std::vector<int> engine_gpus(const json& cfg);
-/// #458: --tail-role-token for "effort_position": "end" (nullopt: the effort stays at the top)
+/// --tail-role-token for "effort_position": "end" (nullopt: the effort stays at the top)
 std::optional<std::vector<std::string>> effort_end_args(const json& cfg, const Tokenizer& tok);
 /// engine_silence_s' default: a request ends when the engine says nothing this long
 inline constexpr double kEngineSilenceDefaultS = 300.0;
 
-/// #481: seconds the engine may print nothing during a request (0: no limit)
+/// seconds the engine may print nothing during a request (0: no limit)
 double engine_silence_s(const json& cfg);
 /// "parallel", the command line's or the config's: the requests that decode together in the engine's batch slots, a
 /// whole number in 1..kParallelFlagMax (params.hpp); nullopt when unset or false, ConfigError for another value

@@ -179,11 +179,11 @@ class Tokenizer:
 
         A word longer than HEAP_MIN symbols (a long CJK run, a minified blob: one pre-token piece of thousands of
         bytes) goes to _bpe_heap, which applies the same merges in the same order without rescanning every pair
-        after each merge (#268: that rescan is O(n^2) and took seconds on an 8K-character CJK run).
+        after each merge (that rescan is O(n^2) and took seconds on an 8K-character CJK run).
         """
         if len(word) > self.HEAP_MIN:
             return self._bpe_heap(word)
-        # `self` is read ONCE, here.  #1385: an interpreter (CPython 3.14.4) was seen handing this frame an int
+        # `self` is read ONCE, here.  An interpreter (CPython 3.14.4) was seen handing this frame an int
         # for `self` partway through the scan (`'int' object has no attribute 'ranks'`).  Nothing in this class
         # can do that (no cache, decorator, slots or callback; a thread hammering test cannot make it happen),
         # so the scan below works on a local and no longer re-reads `self` once per symbol pair.
@@ -288,7 +288,7 @@ class Tokenizer:
         The split happens on the RAW text, before the byte mapping, because a special token's string is a
         literal to match rather than bytes to decompose.  Everything between the matches is tokenized
         normally - which is why a near-miss like `<|im_star` still costs ordinary tokens.  A match that starts
-        inside one of the `plain` (start, end) spans is left to the text around it (#537).
+        inside one of the `plain` (start, end) spans is left to the text around it.
 
         `marks`, when given, receives (end of the match in `text`, ids so far) for every match: the points where
         the encoding of a longer text with the same beginning can resume (PromptEncoder).
@@ -332,7 +332,7 @@ class Tokenizer:
         `parse_special` controls only the type-3 CONTROL literals such as `<|im_end|>`; the type-4
         USER_DEFINED ones such as `<think>` are matched either way.  See the note in `__init__`.
         `plain`: (start, end) spans of `text` that are ordinary text even where they spell a literal - a
-        `</think>` quoted in a message (#537) - and are tokenized with the text around them.
+        `</think>` quoted in a message - and are tokenized with the text around them.
         """
         return self._encode_matching(text, self._special_re if parse_special else self._always_re, plain)
 
@@ -380,7 +380,7 @@ class Tokenizer:
         return b"".join(self.token_bytes(i) for i in ids).decode("utf-8", errors=errors)
 
 
-# ------------------------------------------------------------------ incremental prompts (#567)
+# ------------------------------------------------------------------ incremental prompts
 def common_prefix_len(a: str, b: str) -> int:
     """Length of the longest common prefix, by slices (C speed) rather than a loop over characters."""
     n = min(len(a), len(b))
@@ -402,7 +402,7 @@ def common_prefix_len(a: str, b: str) -> int:
 
 
 def plain_agree_until(a, b, limit: int) -> int:
-    """The first position below `limit` where the `plain` spans (#537) of two texts differ - a position inside a
+    """The first position below `limit` where the `plain` spans of two texts differ - a position inside a
     span in one and not in the other - or `limit`.  Spans are (start, end), sorted and disjoint."""
     def clip(spans):
         return [(x, min(y, limit)) for x, y in spans if x < limit and y > x]
@@ -425,7 +425,7 @@ class PromptEncoder:
 
     WHY THAT IS EXACT.  Encoding splits the text at special-token matches and BPE-encodes each stretch between two
     matches on its own (`_encode_matching`): nothing crosses a match.  Whether a match is taken at position q
-    depends only on text[q : q + max_special_len] and on whether q lies inside a `plain` span (#537: a </think>
+    depends only on text[q : q + max_special_len] and on whether q lies inside a `plain` span (a </think>
     quoted in a message is text).  So if the two texts agree up to L and their plain spans agree below L, every
     decision the scan makes at a position before c = the end of some match, with c + max_special_len - 1 <= L, is
     the same for both - the same matches, the same stretches, the same ids up to c - and from c the scan starts

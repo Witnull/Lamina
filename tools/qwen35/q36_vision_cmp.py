@@ -1,11 +1,11 @@
 """vcmp.py - the picture gate: lamina-q36 against llama.cpp (mtmd) on the same GGUF + mmproj, same pictures.
 
-For each (picture, question): llama.cpp HIP (q36_mtmd_dump, encoder on the CPU like lamina-vision's) gives the prompt's
+For each (picture, question): llama.cpp GPU (q36_mtmd_dump, encoder on the CPU like lamina-vision's) gives the prompt's
 chunks, its greedy answer and every step's full logits; the encoder file of lamina-vision (venc.py) is laid over the same
 ids; lamina-q36 (--tokens ids --emb file --force llama's greedy ids) gives its logits on the same sequence.  Reported:
 the answer text agreement, the first token's logits (top-1/top-2 both, max |diff| over the top-5), the teacher-forced
 mean KL(P_llama || Q_lamina) and top-1 agreement over the steps, and - the floor - the same numbers for llama.cpp's CPU
-backend against llama.cpp HIP.
+backend against llama.cpp GPU.
 
   python q36_vision_cmp.py --dump BIN --q36 BIN --vision BIN --model GGUF --mmproj F --out DIR --pic shapes.png --pic code4217.png
                  [--lock "flock ..."] [--n 24] [--q36-args "--vision --max-context 4096"]
@@ -80,7 +80,7 @@ def main():
     ap.add_argument("--lock", default="")
     ap.add_argument("--n", type=int, default=24)
     ap.add_argument("--q36-args", default="--vision --max-context 4096")
-    ap.add_argument("--floor", action="store_true", help="also llama.cpp CPU (ngl 0) vs HIP")
+    ap.add_argument("--floor", action="store_true", help="also llama.cpp CPU (ngl 0) vs its GPU backend")
     ap.add_argument("--dump-ngl", type=int, default=99, help="llama.cpp's offloaded layers (a quant larger than the card: fewer)")
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)

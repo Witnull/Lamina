@@ -152,7 +152,7 @@ bool upload_jobs(const std::vector<Job>& jobs, const Fill& fill, const char* wha
 
 }   // namespace
 
-// (upstream PR #2673's form: one synchronous cudaMemcpy a matrix took the mapping's faults one at a time, UD-Q4_K_XL's
+// (one synchronous cudaMemcpy a matrix took the mapping's faults one at a time, UD-Q4_K_XL's
 // 2,975 MiB of dense matrices in ~1.5-2 s with the file cached)
 bool upload_parallel(const std::vector<Upload>& jobs, const char* what, std::string& err) {
     const auto copy = [](const Upload& u, uint64_t o, uint8_t* stage, uint64_t n, std::string&) {

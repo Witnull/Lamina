@@ -5,7 +5,7 @@
 //     iq_avx2_parity [--cpu N]
 //         IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S and IQ4_XS gate/up rows, IQ4_NL and Q2_0 down rows: every variant
 //         this CPU runs, 1..8 tokens, each token's rows bit for bit the scalar variant's rows for that token alone (so
-//         also the same at every width, #152); the scalar rows against ggml-cpu's vec_dot (Q2_0: a double
+//         also the same at every width); the scalar rows against ggml-cpu's vec_dot (Q2_0: a double
 //         reference), rel <= 1e-5; and where the engine's dispatch (native_gu_rows) takes one kernel for every group
 //         (NativeFmt::gu_mt_min 1), each token's rows the same alone and in a group.
 //     iq_avx2_parity --bench [--cpu N] [--nt 1,2,3,4] [--mb 256] [--reps 5] [--pairs iq3_s/iq4_nl,...] [--dispatch]
@@ -400,7 +400,7 @@ int check_q2_widths() {
     return failures;
 }
 
-// #152 through the engine's dispatch: where native_gu_rows takes one kernel for every group (NativeFmt::gu_mt_min 1:
+// through the engine's dispatch: where native_gu_rows takes one kernel for every group (NativeFmt::gu_mt_min 1:
 // ggml's dot where no multi-token kernel runs the format, IQ3_S where its grid is gathered, or every format under
 // LAMINA_IQ_MT_MIN=1), each token's gate/up rows must be the same alone and in any group.
 int check_engine_width(int type) {
@@ -408,7 +408,7 @@ int check_engine_width(int type) {
     std::string err;
     if (!cpu::native_fmt(type, 20, kH, kFF, f, err)) return 1;
     if (f.gu_mt_min != 1) {
-        std::printf("  %-8s engine: ggml's dot below %d tokens, its one-token rows round differently (#152)\n",
+        std::printf("  %-8s engine: ggml's dot below %d tokens, its one-token rows round differently\n",
                     type_name(type), f.gu_mt_min);
         return 0;
     }
@@ -508,7 +508,7 @@ int bench(const std::vector<std::string>& pairs, const std::vector<int>& nts, in
                      else cpu::q2_rows(blob + f.down_off, f.d_row, (int) (kFF / 64), a.q2p, nt, out, 0, (int) kH);
                  }});
         }
-        ms.push_back({"ggml",   // ggml-cpu's dot, token by token: the engine's one-token path (#152's rule)
+        ms.push_back({"ggml",   // ggml-cpu's dot, token by token: the engine's one-token path
                       [&](const uint8_t* blob, int nt) {
                           for (int64_t r = 0; r < kFF; ++r)
                               for (int t = 0; t < nt; ++t) {

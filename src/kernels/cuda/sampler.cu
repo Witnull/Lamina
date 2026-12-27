@@ -4,7 +4,7 @@
 //
 // THE ORDER IS THE WHOLE CONTENT OF THIS FILE.  llama.cpp builds its chain by walking `params.samplers`, whose
 // default is { PENALTIES, DRY, TOP_N_SIGMA, TOP_K, TYPICAL_P, TOP_P, MIN_P, XTC, TEMPERATURE } (`common/common.h`
-// at 3cf03257) - ONE penalties stage, first, and TEMPERATURE AFTER THE TRUNCATION FILTERS (issue #53); the order of
+// at 3cf03257) - ONE penalties stage, first, and TEMPERATURE AFTER THE TRUNCATION FILTERS; the order of
 // the `case` labels in `common/sampling.cpp` is not the order the chain runs.  Every order produces a valid token, so
 // only a comparison at the distribution level can tell them apart; the parity test does that against an
 // independently computed distribution.
@@ -375,7 +375,7 @@ __global__ void __launch_bounds__(kRowThreads) sampler_kernel(const float* __res
     taken_rounds(l, n_vocab, k, p, penal_smem, window, sel_ids, sel_logit, sv, si);
 
     // ---- top_p over the top_k list (penalised logits, descending as the selection produced them), then min_p,
-    // then temperature and one Philox draw - llama.cpp's order (issue #53).  Every thread computes the same chain
+    // then temperature and one Philox draw - llama.cpp's order.  Every thread computes the same chain
     // redundantly over `sel_*` - the same instructions in every thread - so they agree on `pick` and thread 0 writes
     // it.
     const int pick = sampled_pick(sel_ids, sel_logit, k, p, inv_t, t);

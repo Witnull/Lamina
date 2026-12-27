@@ -71,7 +71,7 @@ void bind_kv_arrays(QsaState& st, const std::vector<uint8_t*>& a) {
                   [&](auto& p, uint64_t) { p = reinterpret_cast<std::remove_reference_t<decltype(p)>>(a[i++]); });
 }
 
-// ---- the elastic K/V (--kv-grow; after Niko1221/Strata 0.1.40): one VMM range per state, each pool array at a chunk
+// ---- the elastic K/V (--kv-grow; after Niko1221/Strata): one VMM range per state, each pool array at a chunk
 // boundary in it, mapped in whole pages from the first cell on (the page table is the identity).  A state's range holds
 // its K/V arrays and the indexer's pooled keys.
 bool g_kv_elastic = false;

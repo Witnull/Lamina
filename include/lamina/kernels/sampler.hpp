@@ -2,7 +2,7 @@
 //
 //     penalties -> top_k -> top_p -> min_p -> temperature -> pick
 //
-// llama.cpp's default chain (issue #53): ONE penalties stage, first, and temperature AFTER the truncation filters;
+// llama.cpp's default chain: ONE penalties stage, first, and temperature AFTER the truncation filters;
 // top_p cuts before min_p.  `src/kernels/cuda/sampler.cu` has the details and `sampler_parity` pins them.
 #pragma once
 

@@ -6,7 +6,7 @@ The workload is five simulated coding-agent sessions over this repository's own 
 expert cache, the hyper-connection kernels, the tokenizer): a system prompt, four tools, a task (three in English, two
 in French), then tool calls whose results are the real files, at most 2,000 lines per read as agents' read tools
 return them.  Every point right after a tool result is one turn the model continues - 23 turns from ~2.5K to ~100K
-tokens with the repository as of 0.1.41, consecutive turns sharing their prefix as in a real session.  Nothing
+tokens, consecutive turns sharing their prefix as in a real session.  Nothing
 personal and nothing downloaded: anyone with this checkout gets the same requests.
 
 Arms are given as ab_engine.py takes them (NAME:key=value,...; `exe` replaces the server, lamina with its

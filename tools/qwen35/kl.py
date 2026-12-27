@@ -1,6 +1,6 @@
 """tools/qwen35/kl.py - teacher-forced KL for Qwen3.6-35B-A3B: on one token sequence per
 prompt (the prompt + llama.cpp GPU's greedy answer, from a parity.py run), the next-token distributions of
-llama.cpp HIP (the reference P), llama.cpp CPU (the noise floor) and lamina-q36ref.  Reported: mean KL(P || Q) and
+llama.cpp GPU (the reference P), llama.cpp CPU (the noise floor) and lamina-q36ref.  Reported: mean KL(P || Q) and
 the top-1 agreement over all steps, per engine; Lamina's KL is expected within 1.5x of the floor.
 
     python tools/qwen35/kl.py --ref BIN --dump BIN --model GGUF --parity DIR --out DIR [--lock "..."] [--cpu-lock "..."]
@@ -98,7 +98,7 @@ def main() -> int:
     for name, K, T in (("all steps", kl, top1), ("answers only", kl_ans, top1_ans)):
         print(f"-- {name}")
         for k in ("cpu", "lamina"):
-            print(f"{k:6s} vs llama.cpp HIP: mean KL {np.mean(K[k]):.5f} (median {np.median(K[k]):.6f}, p99 "
+            print(f"{k:6s} vs llama.cpp GPU: mean KL {np.mean(K[k]):.5f} (median {np.median(K[k]):.6f}, p99 "
                   f"{np.percentile(K[k], 99):.4f}), top-1 {np.mean(T[k]):.4f} over {len(K[k])} steps")
         print(f"ratio lamina / floor: {np.mean(K['lamina']) / max(np.mean(K['cpu']), 1e-12):.2f}")
     return 0

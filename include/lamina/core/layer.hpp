@@ -107,7 +107,7 @@ std::vector<KvArray> qsa_kv_arrays(const QsaState& st, const ModelGeometry& g);
 /// A cell's bytes in the K/V pools of format `kv` (every array, every KV head).
 uint64_t qsa_kv_cell_bytes(const ModelGeometry& g, KvFormat kv);
 
-/// THE ELASTIC K/V (--kv-grow; vmm.hpp; after Niko1221/Strata 0.1.40).  A state's K/V pools and its indexer's pooled
+/// THE ELASTIC K/V (--kv-grow; vmm.hpp; after Niko1221/Strata).  A state's K/V pools and its indexer's pooled
 /// keys get addresses for every cell of the context but physical memory only for the first `init_cells`;
 /// `qsa_kv_elastic_grow` maps more as the context grows (from chunks the expert cache gives up) and
 /// `qsa_kv_elastic_shrink` hands them back.  The addresses never move, so the captured graphs stay valid.  Set before

@@ -530,7 +530,7 @@ json input_messages(const json& req, bool late_system) {
             open_turn.reset();
             thinking.clear();
         } else if (is_str(kind, "additional_tools")) {
-            continue;   // #782 (Codex): tools the client adds as an input item; see request_tools
+            continue;   // Codex: tools the client adds as an input item; see request_tools
         } else if (is_str(kind, "item_reference")) {
             throw ResponsesError("item references need stored responses, and this server keeps none: send the items "
                                  "themselves",
@@ -563,7 +563,7 @@ RequestTools request_tools(const json& req) {
     const json& sent = jget(req, "tools");
     if (truthy(sent) && !sent.is_array()) throw ResponsesError("tools must be an array", "tools");
     json given = truthy(sent) ? sent : json::array();
-    // #782 (Codex v0.160): `additional_tools` input items carry more tool definitions (a `tools` array, as the
+    // Codex: `additional_tools` input items carry more tool definitions (a `tools` array, as the
     // request has); they join the request's own, and an item without a usable array adds nothing
     const json& input = jget(req, "input");
     if (input.is_array())
@@ -930,7 +930,7 @@ std::vector<json> Assembler::release(const std::string& text) {
 
 std::vector<json> Assembler::call_started() {
     // the first tool call of a JSON-format turn: this turn is not the final answer, so what the model wrote before the
-    // call goes out as it is, ahead of the call, and the schema is checked on the turn that ends in text (#782)
+    // call goes out as it is, ahead of the call, and the schema is checked on the turn that ends in text
     std::vector<json> out;
     if (json_mode_ && !called_) {
         std::string text;
@@ -961,7 +961,7 @@ json Assembler::call_item(const ToolCall& call) {
 std::vector<json> Assembler::finish(const json& done, const Validate& validate) {
     const json& reason = jget(done, "finish");
     const bool length = is_str(reason, "length");
-    // a call still open was cut off (its tool_call never came, #211): incomplete, whatever the finish
+    // a call still open was cut off (its tool_call never came): incomplete, whatever the finish
     const bool unfinished = item_ && is_one_of(item()["type"], {"function_call", "custom_tool_call"});
     std::vector<json> out = close(length || unfinished ? "incomplete" : "completed");
     if (json_mode_) {
@@ -969,7 +969,7 @@ std::vector<json> Assembler::finish(const json& done, const Validate& validate) 
         for (const std::string& t : json_text_) text += t;
         json_text_.clear();
         if (called_ || !validate) {
-            append(out, release(text));   // beside a tool call: as written (#782)
+            append(out, release(text));   // beside a tool call: as written
         } else {
             append(out, release(validate(text, reason.is_string() ? reason.get<std::string>() : std::string())));
         }

@@ -43,7 +43,7 @@ bool origin_allowed(std::string_view origin, const std::string& host, const std:
                     const std::vector<std::string>& origins);
 /// the config's origin list (cors_origins, trusted_origins); std::invalid_argument for a wrong entry
 std::vector<std::string> origins_of(const json& value, const std::string& key, bool wildcard);
-/// #769: why the server cannot listen on host:port, from the OS's error code
+/// why the server cannot listen on host:port, from the OS's error code
 std::string listen_problem(const std::string& host, int port, int code);
 /// binds and closes a socket on host:port: 0 when it is free, else the OS's error code
 int probe_listen(const std::string& host, int port);

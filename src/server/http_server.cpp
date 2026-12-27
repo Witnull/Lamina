@@ -46,7 +46,7 @@ constexpr size_t kChunkedBodyMax = 256u << 20;   // a million-token conversation
 const std::map<std::string, std::string> kV1V1 = {{"/v1/v1/messages", "/v1/messages"},
                                                   {"/v1/v1/messages/count_tokens", "/v1/messages/count_tokens"}};
 
-/// #1997: the `wait` of POST /unload?wait=...: absent / 0 / false: 0; 1 / true / yes: `dflt`; seconds above 1
+/// the `wait` of POST /unload?wait=...: absent / 0 / false: 0; 1 / true / yes: `dflt`; seconds above 1
 double unload_wait(const std::optional<std::string>& value, double dflt) {
     if (!value) return 0.0;
     const std::string v = lower(strip(*value));
@@ -221,7 +221,7 @@ void get_props(Exchange& x) {
     }
     params["n_predict"] = shared.contains("max_tokens") ? shared["max_tokens"] : json(-1);
     json props = {{"default_generation_settings", {{"n_ctx", svc.reported_ctx()}, {"params", params}}},
-                  {"total_slots", std::max(1, svc.engine->batch())},   // #1004: the batch slots
+                  {"total_slots", std::max(1, svc.engine->batch())},   // the batch slots
                   {"model_alias", svc.model},
                   {"chat_template", svc.tpl->source()},
                   {"chat_template_caps", svc.tpl->caps()},
@@ -256,7 +256,7 @@ void get_models(Exchange& x) {
         loaded = true;
     }
     const std::vector<std::string> aliases = svc.aliases_now();
-    if (!aliases.empty()) model["aliases"] = aliases;   // #297: each alias listed under its own id too
+    if (!aliases.empty()) model["aliases"] = aliases;   // each alias listed under its own id too
     json data = json::array({model});
     for (const auto& a : aliases) {
         json m = model;
@@ -291,7 +291,7 @@ void get_slots(Exchange& x) {
     {
         std::lock_guard<std::mutex> lk(svc.status_mu);
         busy = svc.status.cur.busy;
-        // llama.cpp's name for what the slot's context holds (#562: a context meter divides it by n_ctx)
+        // llama.cpp's name for what the slot's context holds (a context meter divides it by n_ctx)
         in_use = svc.status.cur.req ? svc.status.cur.req->prompt_tokens.value_or(0) : 0;
     }
     json slots = json::array();
@@ -314,7 +314,7 @@ void get_slots(Exchange& x) {
 
 void get_status(Exchange& x) {
     Service& svc = x.svc;
-    if (!x.authorized()) return;   // #212: it shows the end of the last answer
+    if (!x.authorized()) return;   // it shows the end of the last answer
     json s = svc.live_view().to_json();
     if (truthy(jget(s, "busy")) && jget(s, "started").is_number()) {
         s["elapsed_s"] = py_round(now_s() - s["started"].get<double>(), 1);
@@ -395,7 +395,7 @@ void do_get(Service& svc, HttpServer& server, const httplib::Request& req, httpl
                 x.raw(200, prometheus::render(svc.metrics(), server.latencies->snapshot()), prometheus::kContentType);
             return;
         }
-        // the last 12 requests; ?requests=all every one kept (the Monitor's "Show all", issue #35)
+        // the last 12 requests; ?requests=all every one kept (the Monitor's "Show all")
         const bool all = x.param("requests") == "all";
         if (x.authorized()) x.reply(200, svc.metrics(all));
         return;
@@ -421,7 +421,7 @@ void do_get(Service& svc, HttpServer& server, const httplib::Request& req, httpl
         }
         return;
     }
-    if (path == "/config") {   // #564: the Settings view's keys, as this session runs them
+    if (path == "/config") {   // the Settings view's keys, as this session runs them
         if (!x.authorized()) return;
         json view;
         try {
@@ -658,7 +658,7 @@ std::string joined(const std::vector<std::string>& v) {
 }
 
 void post_config(Exchange& x) {
-    // #564: a few documented keys, from Lamina's own page only: {"set": {...}} changes them for this session (Apply),
+    // a few documented keys, from Lamina's own page only: {"set": {...}} changes them for this session (Apply),
     // "save": true also writes the session's values into the config file (Save configuration): the keys whose value is
     // not the one the file gives; every other key of the file stays as it is
     if (!x.own_page("the run config can be changed")) return;
@@ -763,7 +763,7 @@ json error_for(const std::string& path, const std::string& message, const char* 
 ErrorAnswer server_error_answer(const Failure& f, const std::string& path) {
     using K = Failure::Kind;
     switch (f.kind) {
-        case K::kNonFinite:   // #879, twice: not the request's fault
+        case K::kNonFinite:   // twice: not the request's fault
             return {503, error_for(path, f.what, "server_error", nullptr), std::nullopt, "503: " + f.what};
         case K::kToolCall:   // the model's output, not the request
             return {502, error_for(path, f.what, "server_error", "tool_call_failed"), std::nullopt, "502: " + f.what};
@@ -783,14 +783,14 @@ ErrorAnswer server_error_answer(const Failure& f, const std::string& path) {
                     "", error};
         }
         case K::kStructured: return {502, error_json(f.what, "structured_output_failed", "structured_output_failed")};
-        case K::kGpuBusy:   // #1997: a refusal worth retrying
+        case K::kGpuBusy:   // a refusal worth retrying
             return {503, error_json(f.what, "server_error"),
                     f.retry_after ? std::optional<int>(f.retry_after) : std::nullopt};
         case K::kDied: return {503, error_json(f.told, "server_error")};   // before the answer started (not streamed)
         case K::kStarting:
         case K::kStuck:   // an unload or restart that could not end the engine
             return {503, error_json(f.what, "server_error")};
-        case K::kGone:   // #1999: the client left while the request was prepared
+        case K::kGone:   // the client left while the request was prepared
         case K::kOther: break;
     }
     return {0, nullptr, std::nullopt, "", {{"outcome", "disconnected"}}};
@@ -857,7 +857,7 @@ void do_post(Service& svc, HttpServer& server, const httplib::Request& req, http
     auto xp = std::make_shared<Exchange>(svc, server, req, res);
     Exchange& x = *xp;
     if (!x.authorized()) return;
-    std::string path = x.path;   // issue #55: Claude Code posts /v1/messages?beta=true
+    std::string path = x.path;   // Claude Code posts /v1/messages?beta=true
     if (kV1V1.count(path)) path = kV1V1.at(path);
     x.path = path;
     if (starts_with(path, "/v1/") && x.foreign_page(path != "/v1/media")) return;

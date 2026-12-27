@@ -340,7 +340,7 @@ Prepared Service::prepare(json& messages, const json& tools, const json& kwargs,
     int64_t max_new = max_new0.value_or(0);
     if (max_new <= 0 || (fit_max_tokens && room < 1)) {
         if (room < 1) {
-            forget_prompt(encoded_ids);   // a prompt refused for the context is not kept (#567)
+            forget_prompt(encoded_ids);   // a prompt refused for the context is not kept
             throw RequestError("request exceeds the context window: prompt (" + std::to_string(ids.size()) +
                                " tokens) leaves no room to answer in the context (" + std::to_string(ctx) +
                                "); requests are never truncated");
@@ -356,7 +356,7 @@ Prepared Service::prepare(json& messages, const json& tools, const json& kwargs,
                                "most " +
                                std::to_string(std::max<int64_t>(0, room)) +
                                " here), or add \"fit_max_tokens\": "
-                               "true to the config to shorten it to the room left (#545)");
+                               "true to the config to shorten it to the room left");
         }
         log_line("max_tokens " + std::to_string(max_new) + " shortened to " +
                  std::to_string(std::max<int64_t>(1, room)) + ": the prompt (" + std::to_string(ids.size()) +
@@ -374,7 +374,7 @@ Prepared Service::prepare(json& messages, const json& tools, const json& kwargs,
         std::vector<std::string> parts;
         for (const EncodedMedium& e : encoded) {
             parts.push_back(e.file);
-            // #2228: a record's key: a picture's normalized bytes' hash (the encoder's file name), a video group's
+            // a record's key: a picture's normalized bytes' hash (the encoder's file name), a video group's
             media_files->keys.insert(media_files->keys.end(), e.keys.begin(), e.keys.end());
         }
         media_files->path = media_list_path(vision->dir);
@@ -712,7 +712,7 @@ Service::Generation::Generation(Service& svc, const Prepared& p, const json& too
                      " so the answer has room (\"answer_room\": false in the config turns this off)");
     }
     if (budget && max_new > 0) {
-        // #984: a budget at or near max_tokens never fires before the reply is cut off while still thinking
+        // a budget at or near max_tokens never fires before the reply is cut off while still thinking
         const int64_t reserve = answer_reserve(max_new);
         if (*budget > max_new - reserve) {
             log_line("thinking capped at " + std::to_string(max_new - reserve) + " of max_tokens " +
@@ -734,7 +734,7 @@ Service::Generation::Generation(Service& svc, const Prepared& p, const json& too
     }
     if (!emb.empty() && !img_keys.empty()) {
         if (!sampling.is_object()) sampling = json::object();
-        sampling[LaminaEngine::kImgKeysKey] = img_keys;   // #2228: sent beside the embeddings file
+        sampling[LaminaEngine::kImgKeysKey] = img_keys;   // sent beside the embeddings file
     }
     // the LoRA adapters' scales: the request's "lora", else the server's (every adapter's, in their order)
     if (const std::vector<double> ls = s.lora_for(sampling.is_object() ? sampling : json::object()); !ls.empty()) {
@@ -796,7 +796,7 @@ void Service::Generation::outer_finally() {
 bool Service::Generation::wait_turn() {
     if (par) return true;
     // the single turn, in the order the requests came (the route's stamp: its first round; a later round of a tool
-    // loop at the line's back). #1619: a keep-alive every kQueueBeatS meanwhile; a client that left while queued
+    // loop at the line's back). A keep-alive every kQueueBeatS meanwhile; a client that left while queued
     // gives its place up
     const auto [seq, at] = cancel.turn_place(s.turn_tickets, mono_s(), true);
     Ticket place{s.engine_turn_, deadline, 0, true, seq, at};
@@ -825,7 +825,7 @@ bool Service::Generation::wait_turn() {
 }
 
 void Service::Generation::bookkeeping() {
-    // #266: this request's status, history and totals while still holding the turn
+    // this request's status, history and totals while still holding the turn
     std::lock_guard<std::mutex> lk(s.status_mu);
     if (st.busy && !timed_out) {
         const DoneFigures last = request_stats(segments);   // only this request's own DONEs count
@@ -889,7 +889,7 @@ void Service::Generation::bookkeeping() {
             log_line("raw: " + py_repr_value(json(s.tok.decode(raw_ids))));
     }
     st.busy = false;
-    st.answer.reset();   // #212: the answer's end is not kept once it is done
+    st.answer.reset();   // the answer's end is not kept once it is done
     if (par) {
         s.live_reqs_.erase(&st);
         s.status.cur = s.live_reqs_.empty() ? st : *s.live_reqs_.rbegin()->second.first;   // (st: as it ended)
@@ -910,7 +910,7 @@ void Service::Generation::start() {
             s.terminal_requests[request_id]["admitted_at"] = now_s();
         }
     }
-    // issue #27: it died in an earlier request (or was unloaded): start it again instead of failing
+    // it died in an earlier request (or was unloaded): start it again instead of failing
     if (!par) {
         s.ensure_loaded();
     } else if (!(s.loaded() && !(s.vision != nullptr && !s.vision->alive()))) {
@@ -962,7 +962,7 @@ bool Service::Generation::on_token(int32_t t) {
     }
     if (s.stop_ids.count(t)) {
         if (force && parser->state() == ParseState::kReasoning && parser->buf() == kThinkEnd) {
-            opens = true;   // #537: the held </think> was the end: the call opens there
+            opens = true;   // the held </think> was the end: the call opens there
             return false;
         }
         if (s.opt.literal_markers && marker_names < kMarkerNames && parser->buf() != kThinkEnd &&
@@ -981,7 +981,7 @@ bool Service::Generation::on_token(int32_t t) {
     run_len = t == run_tok ? run_len + 1 : 1;
     run_tok = t;
     if (s.opt.repeat_stop_tokens && run_len >= s.opt.repeat_stop_tokens) {
-        repeated = true;   // #606: a degenerate output, not an answer: end it here
+        repeated = true;   // a degenerate output, not an answer: end it here
         return false;
     }
     const std::string piece = detok.push(t);
@@ -1018,7 +1018,7 @@ bool Service::Generation::on_token(int32_t t) {
         repeat_coverage = reasoning_repeat_coverage(reasoning_text);
         if (repeat_coverage >= kLoopCoverage) {
             if (s.opt.reasoning_loop_recovery == "stop") {
-                looped = true;   // #728: end the reply here, as for a repeated token
+                looped = true;   // end the reply here, as for a repeated token
                 return false;
             }
             if (emb.empty()) {   // "recover": not for a request with pictures
@@ -1114,7 +1114,7 @@ void Service::Generation::pass() {
         finish = "error";
         timed_out = true;   // not a request of the history and totals
         throw;
-    } catch (const EngineSilent& e) {   // #481: the STOP was never acknowledged: the engine was given up
+    } catch (const EngineSilent& e) {   // the STOP was never acknowledged: the engine was given up
         finish = "error";
         s.say_died(e);
         if (!leaving && !cancel.is_set()) {
@@ -1137,23 +1137,23 @@ void Service::Generation::pass() {
 
 Service::Generation::Next Service::Generation::after_nonfinite() {
     if (!nonfinite || cancel.is_set()) return Next::kOn;
-    // #879: the engine emitted none of the poisoned window's tokens and reads its next prompt from token 0
+    // the engine emitted none of the poisoned window's tokens and reads its next prompt from token 0
     if (n == 0 && !nf_retried) {
         nf_retried = true;
         segments.resize(segments_before);   // the retry's DONE, not this one's, says what was reused
-        log_line("the engine's logits became non-finite before the first token (#879); it dropped its "
+        log_line("the engine's logits became non-finite before the first token; it dropped its "
                  "cached state: sending the request again once");
         return Next::kContinue;
     }
     if (n == 0) {
         finish = "error";
-        log_line("the engine's logits became non-finite again on the retry (#879): the request ends "
+        log_line("the engine's logits became non-finite again on the retry: the request ends "
                  "with an error");
-        throw EngineNonFinite("the model's output became non-finite (NaN) twice in a row (#879); the engine "
+        throw EngineNonFinite("the model's output became non-finite (NaN) twice in a row; the engine "
                               "has dropped its cached state - send the request again");
     }
     log_line("the engine's logits became non-finite after " + std::to_string(n) +
-             " tokens (#879): the "
+             " tokens: the "
              "reply ends here as \"length\"; the engine dropped its cached state, so the next request reads its "
              "prompt from the start");
     finish = "length";
@@ -1211,7 +1211,7 @@ Service::Generation::Next Service::Generation::after_close() {
           !opens && parser->state() == ParseState::kReasoning && parser->buf() != kThinkEnd && !(stops && stops->hit) &&
           !cancel.is_set()))
         return Next::kOn;
-    // #1053: the model wrote its reasoning and stopped before
+    // the model wrote its reasoning and stopped before
     // </think>: close the thinking once and let it answer
     close_retried = true;
     const std::vector<int32_t> extra = s.tok.encode(to_model(kReasoningClose), true);
@@ -1227,7 +1227,7 @@ Service::Generation::Next Service::Generation::after_close() {
 
 Service::Generation::Next Service::Generation::after_wrap() {
     if (!(wrap || opens) || cancel.is_set()) return Next::kBreak;
-    // #123: the thinking reached its budget: close it the way the model would (a short wrap-up and </think>)
+    // the thinking reached its budget: close it the way the model would (a short wrap-up and </think>)
     // and let it answer; the next pass's prompt is this one plus what was generated plus the wrap-up, so the
     // engine continues from the prefix it already holds. A forced call opens the same way.
     const std::vector<int32_t> spill = wrap ? s.engine->drained_tokens() : std::vector<int32_t>{};
@@ -1292,7 +1292,7 @@ void Service::Generation::end_note() {
         log_line("the reply repeated one token (" + py_repr_value(json(s.tok.decode({run_tok}))) + ") " +
                  std::to_string(run_len) +
                  " times in a row: ended as \"length\" (repeat_stop_tokens in the config; 0 turns this off). If a "
-                 "new request with a short prompt does the same, restart the server and report it (#606)");
+                 "new request with a short prompt does the same, restart the server and report it");
     }
 }
 

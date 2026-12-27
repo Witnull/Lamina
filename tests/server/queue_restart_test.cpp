@@ -82,7 +82,7 @@ int main() {
         CHECK(eng.lines(next, ctl2) && ctl2);
     }
 
-    {   // nobody starts the engine again (#1012): the request ends, not sent, and holds nothing
+    {   // nobody starts the engine again: the request ends, not sent, and holds nothing
         Restarting eng;
         Cancel cancel;
         Hold ctl;

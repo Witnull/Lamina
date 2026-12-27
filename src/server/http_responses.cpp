@@ -1,4 +1,4 @@
-// src/server/http_responses.cpp - OpenAI's Responses route (#451): stateless, on the chat path.
+// src/server/http_responses.cpp - OpenAI's Responses route: stateless, on the chat path.
 #include "http_exchange.hpp"
 
 #include "api.hpp"
@@ -40,7 +40,7 @@ std::optional<ErrorAnswer> answer_of(const Failure& f, bool collecting) {
             return a;
         }
         case K::kDied: return server(503, f.told, "server_error");
-        case K::kNonFinite: return server(503, f.what, "server_error");   // #879, twice: not the request's fault
+        case K::kNonFinite: return server(503, f.what, "server_error");   // twice: not the request's fault
         case K::kToolCall: return server(502, f.what, "tool_call_failed");
         case K::kInvalid:
         case K::kResponses: return server(500, f.what, "server_error");   // the engine's ERR line
@@ -91,7 +91,7 @@ void post_responses(std::shared_ptr<Exchange> xp, json req) {
         responses_ready(xp, req, *title);
         return;
     }
-    Cancel& cancel = x.watch_client();   // #430 #431 (#1999: before prepare, which can take long)
+    Cancel& cancel = x.watch_client();   // (before prepare, which can take long)
     Prepared p;
     json tools;
     std::shared_ptr<responses::Assembler> asm_;
@@ -136,7 +136,7 @@ void post_responses(std::shared_ptr<Exchange> xp, json req) {
         } catch (const FieldError& e) {
             throw responses::ResponsesError(e.what(), e.field);
         }
-        // #924 (opt-in): a Codex compaction request is rendered with its conversation's tools, so its prompt starts as
+        // opt-in: a Codex compaction request is rendered with its conversation's tools, so its prompt starts as
         // the cached one did; the parser and the response keep the request's own tools
         json shown = svc.opt.codex_compaction_cache ? responses::prompt_tools(req, tools) : tools;
         const json& mo = jget(req, "max_output_tokens");

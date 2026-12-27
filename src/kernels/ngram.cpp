@@ -448,7 +448,7 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, uint8_t* raw,
     }
     // A mapped table not in the file cache serves this loop as serial demand faults, a random page at a time (16 a
     // token), with only layer 0 to hide a prompt's first chunk behind: the next window's pages are asked for in one
-    // go while this window is read (upstream 62497bff; a hint, an unfetched page is faulted by the read).
+    // go while this window is read (a hint, an unfetched page is faulted by the read).
     constexpr size_t kWin = 4096;   // rows a window
     const uint8_t* const table = impl_->from_ram() ? impl_->ram : impl_->data;
     const size_t rb = impl_->row_bytes;
