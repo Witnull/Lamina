@@ -2,6 +2,8 @@
 #include "lamina/kernels/launch.hpp"
 #include "lamina/kernels/ram_experts.hpp"
 
+#include "mapped_flag.cuh"
+
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -19,20 +21,12 @@ constexpr int kPickThreads = 256;
 
 /// The next number on the door, after every thread of the block has written what it announces
 __device__ __forceinline__ void ring(const RamDoor& door) {
-    __threadfence_system();
     __syncthreads();
-    if (threadIdx.x != 0) return;
-    const uint32_t n = *door.count + 1;
-    *door.count = n;
-    *(volatile uint32_t*) door.rung = n;
+    if (threadIdx.x == 0) raise_next(door.rung, door.count);
 }
 /// The block waits for the host's answer to the last number rung
 __device__ __forceinline__ void await_answer(const RamDoor& door) {
-    if (threadIdx.x == 0) {
-        const uint32_t n = *door.count;
-        while ((int32_t) (*(volatile uint32_t*) door.done - n) < 0) __nanosleep(100);
-        __threadfence_system();
-    }
+    if (threadIdx.x == 0) await_flag(door.done, *door.count);
     __syncthreads();
 }
 

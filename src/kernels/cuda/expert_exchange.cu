@@ -2,6 +2,8 @@
 #include "lamina/kernels/expert_exchange.hpp"
 #include "lamina/kernels/launch.hpp"
 
+#include "mapped_flag.cuh"
+
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -18,17 +20,6 @@ void check_launch(const char* what) {
 constexpr int kThreads = 1024;   // a thread a load: a mapped access is a round trip of the link
 constexpr int kLinkBlocks = 4;   // a chunk's rows: a few blocks take a link as fast as the whole card
 
-/// `flag` shows `n`, after everything the block's threads have written
-__device__ __forceinline__ void raise(uint32_t* flag, uint32_t n) {
-    __threadfence_system();
-    __syncthreads();
-    if (threadIdx.x == 0) *(volatile uint32_t*) flag = n;
-}
-/// The block waits until `flag` shows `n`
-__device__ __forceinline__ void await(const uint32_t* flag, uint32_t n) {
-    while ((int32_t) (*(const volatile uint32_t*) flag - n) < 0) __nanosleep(100);
-}
-
 __global__ void __launch_bounds__(kThreads) post_kernel(const float4* __restrict__ x, const int32_t* __restrict__ ids,
                                                         const float* __restrict__ wts, int n4, int n_ent,
                                                         ExpertPost post, uint32_t* count) {
@@ -39,10 +30,8 @@ __global__ void __launch_bounds__(kThreads) post_kernel(const float4* __restrict
     }
     float4* const rows = reinterpret_cast<float4*>(post.rows);
     for (int c = i; c < n4; c += blockDim.x) rows[c] = x[c];
-    const uint32_t n = *count + 1;
     __syncthreads();
-    if (i == 0) *count = n;
-    raise(post.rung, n);
+    if (i == 0) raise_next(post.rung, count);
 }
 
 __global__ void __launch_bounds__(kThreads) take_kernel(ExpertPost post, int n4, int n_ent, float4* __restrict__ x,
@@ -52,8 +41,7 @@ __global__ void __launch_bounds__(kThreads) take_kernel(ExpertPost post, int n4,
     if (i == 0) {
         const uint32_t n = *count + 1;
         *count = n;
-        await(post.rung, n);
-        __threadfence_system();
+        await_flag(post.rung, n);
     }
     __syncthreads();
     if (i < n_ent) {
@@ -68,16 +56,15 @@ __global__ void __launch_bounds__(kThreads) answer_kernel(const float4* __restri
                                                           float4* __restrict__ rows, uint32_t* done,
                                                           const uint32_t* count) {
     for (int c = threadIdx.x; c < n4; c += blockDim.x) rows[c] = sum[c];
-    raise(done, *count);
+    __syncthreads();
+    if (threadIdx.x == 0) raise_flag(done, *count);
 }
 
-__global__ void __launch_bounds__(kThreads) add_kernel(float4* sum, bool own, int n4, ExpertAnswers a,
-                                                       const uint32_t* count) {
+__global__ void __launch_bounds__(kThreads) add_kernel(float4* sum, bool own, int n4,
+                                                       const __grid_constant__ ExpertAnswers a, const uint32_t* count) {
     if (count != nullptr) {
-        if (threadIdx.x == 0) {
-            for (int s = 0; s < a.n; ++s) await(a.done[s], *count);
-            __threadfence_system();
-        }
+        if (threadIdx.x == 0)
+            for (int s = 0; s < a.n; ++s) await_flag(a.done[s], *count);
         __syncthreads();
     }
     for (int c = blockIdx.x * blockDim.x + threadIdx.x; c < n4; c += gridDim.x * blockDim.x) {
