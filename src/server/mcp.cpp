@@ -4,6 +4,7 @@
 #include "mcp.hpp"
 
 #include "http_client.hpp"
+#include "lamina/platform/utf8_path.hpp"
 #include "log.hpp"
 #include "process.hpp"
 #include "sync.hpp"
@@ -17,10 +18,6 @@
 #include <cstdio>
 #include <cstring>
 #include <map>
-
-#ifndef _WIN32
-#include <sys/stat.h>
-#endif
 
 namespace lamina {
 namespace {
@@ -1226,17 +1223,7 @@ json check_server(const std::string& name, const json& cfg, const std::string& w
 /// open(path, encoding="utf-8-sig") read whole; false with Python's OSError text ("[Errno 2] No such file or
 /// directory: 'path'") when it cannot be
 bool read_file(const std::string& path, std::string& text, std::string& error) {
-#ifdef _WIN32
-    FILE* f = _wfopen(u8_path(path).c_str(), L"rb");
-#else
-    FILE* f = std::fopen(path.c_str(), "rb");
-    struct stat st;
-    if (f != nullptr && fstat(fileno(f), &st) == 0 && S_ISDIR(st.st_mode)) {   // Python's open() refuses a directory
-        std::fclose(f);
-        f = nullptr;
-        errno = EISDIR;
-    }
-#endif
+    FILE* f = platform::open_utf8(path);
     if (f == nullptr) {
         const int e = errno;
         error = "[Errno " + std::to_string(e) + "] " + std::strerror(e) + ": " + py_repr_str(path);

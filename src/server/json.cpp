@@ -10,13 +10,6 @@
 #include <random>
 #include <sstream>
 
-#ifdef _WIN32
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#endif
-
 namespace lamina {
 namespace {
 
@@ -443,24 +436,6 @@ std::string decode_replace(std::string_view b) {
     }
     return out;
 }
-
-#ifdef _WIN32
-std::wstring widen(std::string_view s) {
-    if (s.empty()) return {};
-    const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int) s.size(), nullptr, 0);
-    std::wstring w((size_t) n, L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.data(), (int) s.size(), w.data(), n);
-    return w;
-}
-
-std::string narrow(std::wstring_view w) {
-    if (w.empty()) return {};
-    const int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), (int) w.size(), nullptr, 0, nullptr, nullptr);
-    std::string s((size_t) n, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.data(), (int) w.size(), s.data(), n, nullptr, nullptr);
-    return s;
-}
-#endif
 
 std::string_view lstrip(std::string_view s) {
     size_t i = 0;

@@ -1,5 +1,6 @@
 // src/platform/spawn.cpp - this program run again as a child process, its output read (spawn.hpp).
 #include "lamina/platform/spawn.hpp"
+#include "lamina/platform/utf8_path.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -47,20 +48,6 @@ std::string seconds_text(double s) {
 #if defined(_WIN32)
 
 namespace {
-
-std::wstring widen(const std::string& s) {
-    std::wstring w((size_t) MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, w.data(), (int) w.size());
-    if (!w.empty()) w.pop_back();   // the terminator
-    return w;
-}
-
-std::string narrow(const std::wstring& w) {
-    const int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int) w.size(), nullptr, 0, nullptr, nullptr);
-    std::string s((size_t) std::max(0, n), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int) w.size(), s.data(), n, nullptr, nullptr);
-    return s;
-}
 
 // an argument as the C runtime's command line parser reads it back (backslashes before a quote doubled)
 void append_quoted(std::wstring& line, const std::wstring& arg) {

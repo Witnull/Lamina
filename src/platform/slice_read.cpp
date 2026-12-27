@@ -2,6 +2,7 @@
 // few at a time (the routed experts at 1.2-1.5 GiB/s from this PC's SSD); large reads go at the drive's rate (4.3-4.4
 // GiB/s), and past the cache they leave the file's pages out of RAM the arena needs.
 #include "lamina/platform/slice_read.hpp"
+#include "lamina/platform/utf8_path.hpp"
 #include "lamina/platform/workers.hpp"
 
 #include <algorithm>
@@ -36,15 +37,6 @@ struct Piece {
 };
 
 constexpr uint64_t kSector = 4096;   // unbuffered reads: offset, length and buffer in whole sectors
-
-#if defined(_WIN32)
-std::wstring widen(const std::string& s) {
-    std::wstring w((size_t) MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, w.data(), (int) w.size());
-    if (!w.empty() && w.back() == L'\0') w.pop_back();
-    return w;
-}
-#endif
 
 /// A reading thread's open files (and on Windows its read buffer), closed when it ends, on an exception too.
 struct ReaderFiles {

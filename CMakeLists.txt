@@ -230,9 +230,9 @@ target_link_libraries(gguf_reader_test PRIVATE lamina_artifact)
 add_test(NAME gguf_reader_test COMMAND gguf_reader_test)
 
 # ---- lamina_platform -------------------------------------------------------
-# The system's limits that need no CUDA: a control group's (platform/cgroup.hpp), for lamina_core's RAM figures and
-# the CPU pool's threads.
-add_library(lamina_platform STATIC src/platform/cgroup.cpp)
+# The system's parts that need no CUDA: a control group's limits (platform/cgroup.hpp), for lamina_core's RAM figures
+# and the CPU pool's threads, and paths in UTF-8 (platform/utf8_path.hpp).
+add_library(lamina_platform STATIC src/platform/cgroup.cpp src/platform/utf8_path.cpp)
 target_include_directories(lamina_platform PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 # control groups' limits read from made-up trees (CPU only)
 add_executable(platform_cgroup_test tests/platform/cgroup_test.cpp)
@@ -1317,7 +1317,7 @@ if(TARGET cpp-httplib AND TARGET ggml-base)
                                  src/server/jsonschema.cpp)
   # (include: the chat tags it shares with an engine path, lamina/gemma4/chat_tags.hpp)
   target_include_directories(lamina_text PUBLIC src/server include)
-  target_link_libraries(lamina_text PUBLIC lamina_jinja nlohmann ggml-base)
+  target_link_libraries(lamina_text PUBLIC lamina_jinja nlohmann ggml-base lamina_platform)
   add_executable(lamina-check src/server/check.cpp)
   target_link_libraries(lamina-check PRIVATE lamina_text)
   # a tool call's parameter values against the tool's schema, whole and streamed (CPU only)

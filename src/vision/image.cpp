@@ -1,5 +1,6 @@
 // src/vision/image.cpp - see include/lamina/vision/image.hpp.
 #include "lamina/vision/image.hpp"
+#include "lamina/platform/utf8_path.hpp"
 #include "lamina/vision/webp.hpp"
 
 #include <algorithm>
@@ -32,29 +33,7 @@
 #pragma GCC diagnostic pop
 #endif
 
-#ifdef _WIN32
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-#endif
-
 namespace lamina::vision {
-
-std::FILE* open_utf8(const std::string& path, bool write) {
-#ifdef _WIN32
-    const int n = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
-    if (n <= 0) return nullptr;
-    std::vector<wchar_t> wide((size_t) n);
-    if (MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, wide.data(), n) <= 0) return nullptr;
-    return _wfopen(wide.data(), write ? L"wb" : L"rb");
-#else
-    return std::fopen(path.c_str(), write ? "wb" : "rb");
-#endif
-}
 
 bool decode_memory(const uint8_t* data, size_t n, Rgb& out, std::string& err) {
     int w = 0, h = 0, channels = 0;
@@ -78,7 +57,7 @@ bool decode_memory(const uint8_t* data, size_t n, Rgb& out, std::string& err) {
 }
 
 bool decode_file(const std::string& path, Rgb& out, std::string& err) {
-    std::FILE* f = open_utf8(path, false);
+    std::FILE* f = platform::open_utf8(path);
     if (f == nullptr) {
         err = "cannot open " + path;
         return false;

@@ -1409,7 +1409,7 @@ EncodedMedium Vision::encode_video(VideoJob& job, const std::vector<std::string>
     auto* encoder = (vision::Encoder*) encoder_now(err);
     if (encoder == nullptr) throw std::invalid_argument("the video could not be read: " + err);
     const fs::path out = u8_path(dir) / (job.key + "-video.sve");
-    std::FILE* f = vision::open_utf8(u8_str(out), true);
+    std::FILE* f = platform::open_utf8(u8_str(out), true);
     if (f == nullptr) throw std::invalid_argument("the video's embeddings could not be written to " + u8_str(out));
     struct Close {
         std::FILE*& f;

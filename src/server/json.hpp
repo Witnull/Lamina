@@ -2,6 +2,8 @@
 // Python's truthiness and dict.get, and str methods on UTF-8 text (Unicode whitespace as str.isspace has it).
 #pragma once
 
+#include "lamina/platform/utf8_path.hpp"
+
 #include <nlohmann/json.hpp>
 
 #include <cstdint>
@@ -96,8 +98,8 @@ void utf8_append(std::string& out, uint32_t cp);
 /// cuts (a truncated sequence is one part; a byte that cannot continue it starts the next)
 std::string decode_replace(std::string_view b);
 #ifdef _WIN32
-std::wstring widen(std::string_view s);    ///< UTF-8 -> the Windows API's UTF-16
-std::string narrow(std::wstring_view w);   ///< the Windows API's UTF-16 -> UTF-8
+using platform::narrow;
+using platform::widen;
 #endif
 /// a random hex string of n digits (uuid.uuid4().hex[:n])
 std::string random_hex(size_t n);

@@ -1,5 +1,6 @@
 // src/vision/encoder.cpp - which encoder a picture's rows come from (include/lamina/vision/encoder.hpp).
 #include "backends.hpp"
+#include "lamina/platform/utf8_path.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -7,7 +8,7 @@
 namespace lamina::vision {
 
 bool write_rows(const std::string& path, const Rows& rows) {
-    std::FILE* f = open_utf8(path, true);
+    std::FILE* f = platform::open_utf8(path, true);
     if (f == nullptr) return false;
     const int32_t header[5] = {0x31455653, rows.n, rows.nx, rows.ny, rows.n_embd};
     const size_t floats = (size_t) rows.n * (size_t) rows.n_embd;

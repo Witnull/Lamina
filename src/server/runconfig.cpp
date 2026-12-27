@@ -24,8 +24,6 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
-#else
-#include <sys/stat.h>
 #endif
 
 namespace lamina::runconfig {
@@ -296,17 +294,7 @@ struct File {
 
 /// open() in binary, read or write (truncated); Python's OSError when it cannot
 FILE* open_file(const std::string& path, bool write) {
-#ifdef _WIN32
-    FILE* f = _wfopen(widen(path).c_str(), write ? L"wb" : L"rb");
-#else
-    FILE* f = std::fopen(path.c_str(), write ? "wb" : "rb");
-    struct stat st;
-    if (f != nullptr && fstat(fileno(f), &st) == 0 && S_ISDIR(st.st_mode)) {   // Python's open() refuses a directory
-        std::fclose(f);
-        f = nullptr;
-        errno = EISDIR;
-    }
-#endif
+    FILE* f = platform::open_utf8(path, write);
     if (f == nullptr) os_error(errno, path);
     return f;
 }

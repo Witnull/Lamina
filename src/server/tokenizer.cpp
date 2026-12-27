@@ -4,18 +4,13 @@
 #include "unicode.hpp"
 
 #include "gguf_header.h"
+#include "lamina/platform/utf8_path.hpp"
 
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <queue>
 #include <stdexcept>
-
-#if defined(_WIN32)
-#define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
-#include <windows.h>
-#endif
 
 namespace lamina {
 namespace {
@@ -68,17 +63,6 @@ bool alphabet_to_bytes(const std::string& text, std::string& out) {
     return true;
 }
 
-FILE* open_utf8(const std::string& path) {
-#if defined(_WIN32)
-    const int n = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
-    std::wstring w((size_t) std::max(n, 1), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, w.data(), n);
-    return _wfopen(w.c_str(), L"rb");
-#else
-    return std::fopen(path.c_str(), "rb");
-#endif
-}
-
 constexpr size_t kHeapMin = 64;   // longer words merge through a heap (same order as the scan)
 constexpr size_t kPieceCacheMax = 200000;
 constexpr size_t kPieceCacheBytes = 64u << 20;   // (Gemma 4's pieces are whole lines)
@@ -98,7 +82,7 @@ bool line_breaks(std::string_view s) { return !s.empty() && s.find_first_not_of(
 }   // namespace
 
 std::unique_ptr<Tokenizer> Tokenizer::from_gguf(const std::string& path) {
-    FILE* f = open_utf8(path);
+    FILE* f = platform::open_utf8(path);
     if (f == nullptr) throw std::runtime_error("cannot open " + path);
     std::string herr;
     gguf_context* g = lamina_gguf::read_header(f, herr);
