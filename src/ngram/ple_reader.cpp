@@ -162,7 +162,6 @@ struct PleReader::Impl {
     std::vector<Job> inflight;         // indexed by slot
     std::vector<Completion> delayed;   // completed but held back by fault injection
     std::deque<Job> queue;             // not yet submitted
-    std::deque<Job> queue_ahead;       // the same of the tickets asked for ahead: only once `queue` is empty
     std::unordered_map<uint32_t, TicketState> tickets;
     uint32_t next_ticket = 1;
     RowCache cache;
@@ -187,16 +186,13 @@ struct PleReader::Impl {
 
     uint8_t* slot_buf(uint32_t s) { return slab + (size_t) s * 2 * PAGE; }
     bool busy() const { return free_slots.size() < max_inflight || !delayed.empty(); }
-    bool queued() const { return !queue.empty() || !queue_ahead.empty(); }
 
     void cancel_queued() {
-        for (std::deque<Job>* const jobs : {&queue, &queue_ahead}) {
-            for (const Job& job : *jobs) {
-                auto it = tickets.find(job.ticket);
-                if (it != tickets.end() && it->second.pending > 0) --it->second.pending;
-            }
-            jobs->clear();
+        for (const Job& job : queue) {
+            auto it = tickets.find(job.ticket);
+            if (it != tickets.end() && it->second.pending > 0) --it->second.pending;
         }
+        queue.clear();
     }
 
     void record_latency(double us) {
@@ -206,12 +202,11 @@ struct PleReader::Impl {
     }
 
     bool pump() {
-        while (queued() && !free_slots.empty()) {
+        while (!queue.empty() && !free_slots.empty()) {
             const uint32_t s = free_slots.back();
             free_slots.pop_back();
-            std::deque<Job>& jobs = queue.empty() ? queue_ahead : queue;
-            inflight[s] = std::move(jobs.front());
-            jobs.pop_front();
+            inflight[s] = std::move(queue.front());
+            queue.pop_front();
             Job& j = inflight[s];
             j.issued_us = now_us();
             std::string kerr;   // a keep-alive read that cannot go out must not fail the reader
@@ -366,7 +361,7 @@ struct PleReader::Impl {
         std::unique_lock<std::mutex> lk(mu);
         for (;;) {
             // Idle: wait for work. While rows are being asked for, the wait ends in time for a keep-alive read.
-            while (!(stop || queued() || busy())) {
+            while (!(stop || !queue.empty() || busy())) {
                 const double now = now_us();
                 const double due = keepalive_due(now);
                 if (due < 0) cv_work.wait(lk);
@@ -468,7 +463,6 @@ void PleReader::close() {
             std::lock_guard<std::mutex> lk(m.mu);
             m.stop = true;
             m.queue.clear();   // unsubmitted work is dropped; in-flight reads still drain
-            m.queue_ahead.clear();
         }
         m.cv_work.notify_all();
         m.file.wake();
@@ -489,7 +483,6 @@ void PleReader::close() {
     lamina::platform::free_pages(m.slab);
     m.slab = nullptr;
     m.queue.clear();
-    m.queue_ahead.clear();
     m.tickets.clear();
     m.delayed.clear();
     m.inflight.clear();
@@ -504,7 +497,7 @@ void PleReader::close() {
 
 bool PleReader::is_open() const { return impl_->file.is_open(); }
 
-PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_raw, bool ahead) {
+PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_raw) {
     Impl& m = *impl_;
     std::unique_lock<std::mutex> lk(m.mu, std::defer_lock);
     if (m.threaded) lk.lock();
@@ -553,7 +546,7 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
         }
         j.use1 = (uint32_t) k;
         m.stats.dedup_rows += j.use1 - j.use0 - 1;
-        (ahead ? m.queue_ahead : m.queue).push_back(j);
+        m.queue.push_back(j);
         ++ts.pending;
     }
     const bool has_jobs = ts.pending > 0;

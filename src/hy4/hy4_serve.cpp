@@ -418,7 +418,7 @@ struct Serve {
         bool stopped = false;
         reading = true;
         while (done < r.fresh && !stopped) {   // whole, or beside the slots' windows a piece at a time
-            const int64_t from = done, n = piece(r.fresh - from), left = r.fresh - from - n;
+            const int64_t from = done, n = piece(r.fresh - from);
             const auto piece_from = Clock::now();
             E.img = r.geni ? &r.ir : nullptr;
             r.last = E.feed(
@@ -428,7 +428,7 @@ struct Serve {
                     pp.at(done);
                     return !in->stop.load();
                 },
-                cache ? &snaps : nullptr, left > 0 ? piece(left) : 0);
+                cache ? &snaps : nullptr);
             E.img = nullptr;
             if (done == r.fresh) break;
             stopped = r.last < 0 || in->stop.load();

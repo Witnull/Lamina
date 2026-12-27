@@ -12,7 +12,7 @@
 // `issue` also serves prefill: pass all 16 x N rows of a chunk; pages are deduplicated, sorted by offset and
 // kept at most `max_inflight` deep, so a chunk's reads can run while the previous chunk computes.
 //
-// THE ROW CACHE IS NOT THE TABLE. It keeps rows this process has already fetched (bounded, the ways of a
+// The row cache is not the table. It keeps rows this process has already fetched (bounded, the ways of a
 // set replaced in turn): 1M rows (~95 MB of IQ4_NL) serve up to ~82% of the reads of a mixed corpus, and within one
 // long prompt 20-34% of the rows recur. Capacity 0 disables it.
 #pragma once
@@ -77,10 +77,8 @@ public:
     bool is_open() const;
 
     /// Start fetching `n` rows; row i's raw bytes land at `out_raw + row_bytes * i`. `out_raw` must stay valid
-    /// until `collect` returns. Out-of-range rows produce zero bytes (the mmap path's behaviour). `ahead`: rows asked
-    /// for well before their use (a prompt's next chunk); their reads go out behind every other ticket's, so a
-    /// forward that comes meanwhile does not wait for them.
-    Ticket issue(const uint32_t* rows, size_t n, uint8_t* out_raw, bool ahead = false);
+    /// until `collect` returns. Out-of-range rows produce zero bytes (the mmap path's behaviour).
+    Ticket issue(const uint32_t* rows, size_t n, uint8_t* out_raw);
 
     /// Block until every row of the ticket is in `out_raw`. Returns false on an I/O error (message in `err`).
     bool collect(Ticket t, std::string& err);

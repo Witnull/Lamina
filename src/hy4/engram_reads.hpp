@@ -60,7 +60,6 @@ private:
         int64_t p0 = 0;
         std::vector<lamina::ngram::PleReader::Ticket> tickets;   // the modules' issued so far, from the first read
         size_t collected = 0;
-        bool ahead = false;                    // named by follow(): its reads behind a decode's
         bool dropped = false, ended = false;   // (ended: no ticket comes any more)
 
         int rows() const { return (int) toks.size() - before; }
