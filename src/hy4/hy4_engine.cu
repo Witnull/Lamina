@@ -223,12 +223,8 @@ void Engine::moe_front(Layer& l, int T) {
     if (br) fork(sb1);   // the router and its picks beside routed_down
     hy4k::k_gemv_f32<<<dim3((unsigned) ((E + (hy4k::kGemvRows - 1)) / hy4k::kGemvRows), T), hy4k::kThreads, 0, s1>>>(
         l.router, xn, logits_r, N, E, 1.f);
-    if (E <= 32 * hy4k::kRoutePer && Kk <= 32)   // (a pick a lane)
-        hy4k::k_route_w<<<(unsigned) ((T + (hy4k::kRowWarps - 1)) / hy4k::kRowWarps), hy4k::kThreads, 0, s1>>>(
-            logits_r, l.bias, E, Kk, g.w_norm, g.w_scale, T, ids, wts);
-    else
-        hy4k::k_route<<<T, std::max(32, ((E + 31) / 32) * 32), 0, s1>>>(logits_r, l.bias, E, Kk, g.w_norm, g.w_scale,
-                                                                        ids, wts);
+    hy4k::k_route_w<<<blocks(T, hy4k::kRowWarps), hy4k::kThreads, 0, s1>>>(logits_r, l.bias, E, Kk, g.w_norm, g.w_scale,
+                                                                           T, ids, wts);
     mmvq(l.r_down, xq, rin, T);
     if (br) join(sb1);
     CK(cudaMemcpyAsync(h_rin, rin, (size_t) T * Ld * 4, cudaMemcpyDeviceToHost, st));
@@ -1035,8 +1031,8 @@ void Prompt::moe_a(Layer& l, int ts, int r0, bool shared) {
     rp.N = nE;
     rp.K = N;
     lamina::kernels::gemm32(rp, {gsc, gsc_bytes}, st);
-    hy4k::k_route<<<ts, std::max(32, ((nE + 31) / 32) * 32), 0, st>>>(logits_r, l.bias, nE, K, g.w_norm, g.w_scale,
-                                                                      ids + (size_t) r0 * K, wts + (size_t) r0 * K);
+    hy4k::k_route_w<<<blocks(ts, hy4k::kRowWarps), hy4k::kThreads, 0, st>>>(
+        logits_r, l.bias, nE, K, g.w_norm, g.w_scale, ts, ids + (size_t) r0 * K, wts + (size_t) r0 * K);
     dense(l.r_down, xq, ts, rin + (size_t) r0 * Ld);
     if (shared) shared_expert(l, ts, sy + (size_t) r0 * N);
 }

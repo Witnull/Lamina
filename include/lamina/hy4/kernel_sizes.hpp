@@ -14,8 +14,8 @@ inline constexpr int kIdxPool = 4;          // cells a pooled key covers: a grou
 inline constexpr int kHeadGroup = 32;       // a block's heads (fa_tile32's rows): a layer's heads in whole groups
 inline constexpr int kHcMax = 4;            // hyper-connection streams at most: a layer's 2 hc mixes, k_hc_pre1's sums
 inline constexpr int kEmbdMax = 8192;       // the hidden width at most: a wide row kernel's shared row
-inline constexpr int kExpertMax = 1024;     // experts a layer at most: k_route's thread an expert
-inline constexpr int kPicksMax = 64;        // experts a token at most: k_route's picks
+inline constexpr int kExpertMax = 1024;     // experts a layer at most: k_route_w's lanes hold 32 each
+inline constexpr int kPicksMax = 32;        // experts a token at most: k_route_w's pick a lane
 inline constexpr int kEngramDimMax = 256;   // an Engram row's values at most: k_engram_rows' row
 
 }   // namespace lamina::hy4::sizes

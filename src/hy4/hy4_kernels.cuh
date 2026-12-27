@@ -43,6 +43,8 @@ using lamina::kernels::q8_widen4;
 using lamina::kernels::sigmoid_fast;
 using lamina::kernels::silu_fast;
 static_assert(kThreads == lamina::kernels::kRouteBlock, "k_route_w's launches take kThreads");
+static_assert(sizes::kExpertMax <= 32 * kRoutePer && sizes::kPicksMax <= 32,
+              "k_route_w: kRoutePer experts and one pick a lane");
 using lamina::kernels::warp_sum;
 
 /// The sum of v over the block (blockDim.x a multiple of 32, at most 1024): every thread gets it.
@@ -528,59 +530,6 @@ __global__ void k_add(float* y, const float* a, int64_t n) {
     if (i < n) y[i] = y[i] + a[i];
 }
 constexpr int kGemvRows = kThreads / 32;   // k_gemv_f32's rows a block of kThreads: a warp a row
-
-/// The router of row t (a block of n_expert <= 1024 threads): p = sigmoid(logit); the top k of p + bias (ties: the
-/// lower expert); their p normalized by their sum (clamped to 2^-14 from below) when `norm`, then * scale.
-__global__ void k_route(const float* logits, const float* bias, int n_expert, int k, bool norm, float scale,
-                        int32_t* ids, float* w) {
-    __shared__ float sel[sizes::kExpertMax];
-    __shared__ float prob[sizes::kExpertMax];
-    __shared__ float wv[sizes::kExpertMax / 32];
-    __shared__ int wi[sizes::kExpertMax / 32];
-    __shared__ int pick[sizes::kPicksMax];
-    const int t = blockIdx.x, e = threadIdx.x;
-    const float* lg = logits + (size_t) t * n_expert;
-    if (e < n_expert) {
-        const float p = sigmoid_fast(lg[e]);
-        prob[e] = p;
-        sel[e] = p + (bias ? bias[e] : 0.f);
-    }
-    __syncthreads();
-    const int lane = e & 31, warp = e >> 5, nw = (blockDim.x + 31) >> 5;
-    for (int j = 0; j < k; ++j) {
-        float v = e < n_expert ? sel[e] : -INFINITY;
-        int id = e;
-        lamina::kernels::warp_argmax(v, id);
-        if (lane == 0) {
-            wv[warp] = v;
-            wi[warp] = id;
-        }
-        __syncthreads();
-        if (e == 0) {
-            float bv = wv[0];
-            int bi = wi[0];
-            for (int i = 1; i < nw; ++i)
-                if (wv[i] > bv || (wv[i] == bv && wi[i] < bi)) {
-                    bv = wv[i];
-                    bi = wi[i];
-                }
-            pick[j] = bi;
-            sel[bi] = -INFINITY;
-        }
-        __syncthreads();
-    }
-    if (e == 0) {
-        float sum = 0.f;
-        for (int j = 0; j < k; ++j) sum += prob[pick[j]];
-        sum = fmaxf(sum, lamina::kernels::kF16MinNormal);
-        for (int j = 0; j < k; ++j) {
-            float v = prob[pick[j]];
-            if (norm) v = v / sum;
-            ids[(size_t) t * k + j] = pick[j];
-            w[(size_t) t * k + j] = v * scale;
-        }
-    }
-}
 
 constexpr int kPickThreads = 1024;   // k_pick's one block
 /// The best of n logits lg[i] (with `add`: + scale * add[i]) into out[0], its softmax probability's bits into out[1]
