@@ -111,7 +111,7 @@ using lamina::core::hmapped;
 using lamina::core::soft;
 using lamina::core::stream_new;
 
-constexpr int kRewind = kMaxT;   // the cells the state goes back without a checkpoint (Engine::cut)
+constexpr int kRewind = (int) lamina::core::kRingRewind;   // the cells the state goes back without a checkpoint
 /// The indexer's per-cell value / gate rows kept: a pooled group's, read in one run
 constexpr int kTail =
     (int) lamina::core::ring_cells(lamina::hy4::sizes::kIdxPool, kMaxT, kRewind, lamina::hy4::sizes::kIdxPool);

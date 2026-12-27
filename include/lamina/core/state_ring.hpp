@@ -6,6 +6,10 @@
 
 namespace lamina::core {
 
+/// The cells a path with such rings goes back without a checkpoint: a short answer and its turn's tags (a tool call
+/// the next prompt renders otherwise), a few words at a text's end
+inline constexpr int64_t kRingRewind = 64;
+
 /// The cells of a ring (a position's slot: position % cells) whose rows each read the last `reach` cells, their own
 /// among them.  A forward writes `rows` rows, one of them kept at least: the rejected ones stay written past the
 /// state's end, in the slots of its oldest cells.  From there the state goes back `rewind` cells at most, counted from

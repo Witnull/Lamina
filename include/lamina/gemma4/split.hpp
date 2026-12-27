@@ -25,7 +25,7 @@ inline bool one_card(const Geometry& g) { return g.n_ple > 0 || g.n_kv_layers < 
 inline constexpr const char* kOneCardSplit = "--layer-split: Gemma 4 E2B's and E4B's layers stay on one GPU";
 
 /// The cells the state goes back without a checkpoint (the conversation cache's free rewind)
-inline constexpr int64_t kRewind = sizes::kMaxT;
+inline constexpr int64_t kRewind = lamina::core::kRingRewind;
 
 /// A window layer's cells
 inline int64_t ring_cells(const Geometry& g) { return lamina::core::ring_cells(g.n_swa, sizes::kMaxT, kRewind); }
