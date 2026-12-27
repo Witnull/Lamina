@@ -7,9 +7,9 @@
 #include "lamina/core/device_memory.hpp"
 #include "lamina/core/expert_cache.hpp"
 #include "lamina/core/gpu_select.hpp"
+#include "lamina/core/sessions.hpp"
 #include "lamina/gemma4/geometry.hpp"
 #include "lamina/inkling2/geometry.hpp"
-#include "lamina/kernels/verify_kernels.hpp"
 #include "lamina/platform/env.hpp"
 #include "lamina/platform/whole_file.hpp"
 #include "lamina/program/engine.hpp"
@@ -25,14 +25,13 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <map>
 #include <regex>
 #include <set>
 #include <tuple>
 
 namespace lamina {
 namespace {
-
-constexpr int kParallelMax = lamina::kernels::kVerifyMaxT;   // the rows the engine's batch window holds at most
 
 using platform::set_env;
 
@@ -694,6 +693,31 @@ std::vector<std::string> EngineArgs::values(std::string_view flag) const {
     return out;
 }
 
+namespace {
+bool names_tiers(const std::string& flag) { return flag == "--second-gpu" || flag == "--tier-gpus"; }
+
+/// the GPUs --second-gpu's value names (a negative number: none)
+std::vector<std::string> tier_names(const std::string& list) {
+    std::vector<std::string> out;
+    for (const std::string& x : split(list, ",")) {
+        const std::string s(strip(x));
+        if (!s.empty() && s[0] != '-') out.push_back(s);
+    }
+    return out;
+}
+
+/// `args` without the GPUs they name
+std::vector<std::string> without_gpu_names(const std::vector<std::string>& args) {
+    std::vector<std::string> out;
+    for (size_t i = 0; i < args.size(); ++i) {
+        const std::string& a = args[i];
+        if ((a == "--main-gpu" || a == "--gpu" || names_tiers(a)) && i + 1 < args.size()) ++i;
+        else out.push_back(a);
+    }
+    return out;
+}
+}   // namespace
+
 std::vector<std::string> engine_cards(const json& cfg) {
     if (auto cards = gpu_cards(cfg)) return *cards;
     const std::vector<std::string> args = args_of(cfg);
@@ -703,16 +727,10 @@ std::vector<std::string> engine_cards(const json& cfg) {
     std::vector<std::string> tiers;
     for (size_t i = 0; i + 1 < args.size(); ++i) {
         if (args[i] == "--main-gpu") main = args[i + 1];
-        if (args[i] == "--second-gpu" || args[i] == "--tier-gpus") {
-            tiers.clear();
-            for (const std::string& x : split(args[i + 1], ",")) {
-                const std::string s(strip(x));
-                if (!s.empty() && s[0] != '-') tiers.push_back(s);
-            }
-        }
+        if (names_tiers(args[i])) tiers = tier_names(args[i + 1]);
     }
     if (!main && tiers.empty()) return out;
-    out.push_back(main.value_or("0"));
+    out.push_back(main.value_or(""));
     out.insert(out.end(), tiers.begin(), tiers.end());
     return out;
 }
@@ -851,28 +869,33 @@ int find_gpu(const std::string& spec_in, const std::vector<GpuInfo>& gpus, std::
     return -1;
 }
 
-std::vector<int> engine_gpus(const json& cfg) {
-    // (numbers alone are as given; cards named, or none, are read against nvidia-smi's list)
-    return engine_gpus(cfg, gpu_list(cfg).empty() ? nvidia_gpus() : std::vector<GpuInfo>{});
-}
+std::vector<int> engine_gpus(const json& cfg, const std::string& arch) { return engine_gpus(cfg, nvidia_gpus(), arch); }
 
-std::vector<int> engine_gpus(const json& cfg, const std::vector<GpuInfo>& gpus, std::string* why) {
+std::vector<int> engine_gpus(const json& cfg, const std::vector<GpuInfo>& gpus, const std::string& arch,
+                             std::string* why) {
+    // "gpu" as numbers: the cards the engine sees, by their places there
     const std::vector<int> listed = gpu_list(cfg);
-    if (!listed.empty()) return listed;
+    std::vector<GpuInfo> seen = listed.empty() ? gpus : std::vector<GpuInfo>(listed.size());
+    for (size_t i = 0; i < listed.size(); ++i) {
+        for (const GpuInfo& g : gpus)
+            if (g.index == listed[i]) seen[i] = g;
+        seen[i].index = (int) i;
+    }
     const std::vector<std::string> cards = engine_cards(cfg);
-    // none named (or auto first): the engine's pick, core::pick_main_gpu's rule (0 where nvidia-smi lists nothing)
-    const int picked = pick_main_gpu(gpus, {});
-    int main_gpu = picked >= 0 ? gpus[(size_t) picked].index : 0;
-    if (cards.empty()) return gpus.empty() ? std::vector<int>{} : std::vector<int>{main_gpu};
+    if (cards.empty() && seen.empty()) return {};
+    // none named (or auto first): the first of the numbers, else the engine's pick, core::pick_main_gpu's rule (0 where
+    // nvidia-smi lists nothing)
+    const int picked = listed.empty() ? pick_main_gpu(seen, {}) : 0;
+    int main_gpu = picked >= 0 && !seen.empty() ? seen[(size_t) picked].index : 0;
     auto name = [](const std::string& card) { return std::string(strip(card.substr(0, card.find(',')))); };
     auto index = [&](const std::string& spec, std::string* w) {   // a number as given when nvidia-smi lists nothing
-        if (const std::optional<int> k = core::card_number(spec); gpus.empty() && k) return *k;
-        return find_gpu(spec, gpus, w);
+        if (const std::optional<int> k = core::card_number(spec); seen.empty() && k) return *k;
+        return find_gpu(spec, seen, w);
     };
     std::vector<std::string> tiers;
-    if (const std::string m = name(cards[0]); m == "auto") {
+    if (const std::string m = cards.empty() ? "" : name(cards[0]); m == "auto") {
         tiers.push_back("auto");
-    } else {
+    } else if (!m.empty()) {
         std::string w;
         main_gpu = index(m, &w);
         if (main_gpu < 0) {   // the engine stops at it; said with what named it
@@ -884,17 +907,20 @@ std::vector<int> engine_gpus(const json& cfg, const std::vector<GpuInfo>& gpus, 
         }
     }
     for (size_t i = 1; i < cards.size(); ++i) tiers.push_back(name(cards[i]));
+    const int most = family_facts(arch).most_cards;
     std::vector<int> out = {main_gpu};
-    if (tiers.size() == 1 && tiers[0] == "auto") {   // as the engine's auto: the cards it runs on, three at most
-        for (const auto& g : gpus)
-            if (g.index != main_gpu && (g.cc == 0 || g.cc >= 80) && out.size() <= 3) out.push_back(g.index);
-        return out;
+    auto add = [&](int i) {
+        if (i >= 0 && std::find(out.begin(), out.end(), i) == out.end() && (most == 0 || (int) out.size() < most))
+            out.push_back(i);
+    };
+    if (tiers.size() == 1 && tiers[0] == "auto") {   // as the engine's auto: the cards it runs on
+        for (const GpuInfo& g : seen)
+            if (g.cc == 0 || g.cc >= 80) add(g.index);
+    } else {
+        for (const std::string& t : tiers) add(index(t, nullptr));   // (one no card matches the engine leaves out)
     }
-    for (const auto& t : tiers) {   // one no card matches the engine leaves out
-        const int i = index(t, nullptr);
-        if (i >= 0 && std::find(out.begin(), out.end(), i) == out.end() && out.size() <= 3)
-            out.push_back(i);   // kMaxGpuTiers
-    }
+    for (int& i : out)
+        if (!listed.empty()) i = listed[(size_t) i];
     return out;
 }
 
@@ -926,25 +952,26 @@ std::optional<int64_t> parallel_of(const json& cfg) {
     return n.get<int64_t>();
 }
 
+void say_parallel_limit(const json& cfg) {
+    const std::optional<int64_t> n = parallel_of(cfg);
+    const std::string most = std::to_string(core::kMostSessions);
+    if (n && *n > core::kMostSessions)
+        log_line("\"parallel\": " + std::to_string(*n) + " - the engine runs at most " + most +
+                 " requests together; it will use " + most);
+}
+
 std::vector<std::string> engine_args(const json& cfg) {
     std::vector<std::string> args = args_of(cfg);
     // the config's "model" when its args name none
     if (!EngineArgs(args).has("--native") && !jstr(cfg, "model").empty())
         args.insert(args.begin(), {"--native", here_path(cfg, jstr(cfg, "model"))});
-    // "gpu" as cards: a --gpu each, in place of the args' own GPU names
+    // "gpu" as cards: a --gpu each, in place of the args' own GPU names; as numbers (the cards the engine sees): the
+    // first runs the model where the args name no main GPU
     if (const auto cards = gpu_cards(cfg)) {
-        std::vector<std::string> kept;
-        for (size_t i = 0; i < args.size(); ++i) {
-            const std::string& a = args[i];
-            if ((a == "--main-gpu" || a == "--second-gpu" || a == "--tier-gpus" || a == "--gpu") &&
-                i + 1 < args.size()) {
-                ++i;
-                continue;
-            }
-            kept.push_back(a);
-        }
-        args = std::move(kept);
+        args = without_gpu_names(args);
         for (const std::string& c : *cards) args.insert(args.end(), {"--gpu", c});
+    } else if (const EngineArgs ea(args); !gpu_list(cfg).empty() && !ea.has("--gpu") && !ea.has("--main-gpu")) {
+        args.insert(args.begin(), {"--gpu", "0"});   // (before a --second-gpu: a --gpu after one takes its place)
     }
     // "p2p": the GPUs' peer access, the engine's --p2p - its text, or {"CARD+CARD": "MODE", ...} as its rules in order
     if (const json& p2p = jget(cfg, "p2p"); !p2p.is_null() && !EngineArgs(args).has("--p2p")) {
@@ -965,12 +992,8 @@ std::vector<std::string> engine_args(const json& cfg) {
     if (jget(cfg, "vision").is_object() && !EngineArgs(args).has("--vision")) args.push_back("--vision");
     // opt-in: "parallel": N - up to N requests decode together in the engine's batch slots
     const std::optional<int64_t> n = parallel_of(cfg);
-    if (const EngineArgs ea(args); n && *n > 1 && !ea.has("--batch") && !ea.has("--slots")) {
-        if (*n > kParallelMax)
-            log_line("\"parallel\": " + std::to_string(*n) + " - the engine runs at most " +
-                     std::to_string(kParallelMax) + " requests together; it will use " + std::to_string(kParallelMax));
+    if (const EngineArgs ea(args); n && *n > 1 && !ea.has("--batch") && !ea.has("--slots"))
         args.insert(args.end(), {"--batch", std::to_string(*n)});
-    }
     // opt-in: "expert_profile_save": the engine saves what its adaptive tier learned there, and the next start
     // begins from it when it is a profile of the same model
     const json& save = jget(cfg, "expert_profile_save");
@@ -1019,7 +1042,36 @@ std::vector<std::string> deprecated_options(const json& file, const std::vector<
     return out;
 }
 
-void apply_engine_options(json& cfg, const std::vector<EngineOption>& opts) {
+namespace {
+/// the command line's older GPU flags over the config's cards, whose places they take as the engine has a later flag
+/// take an earlier --gpu's: --main-gpu the first card's (its settings stay), --second-gpu the others' (-1: none)
+void place_named_gpus(json& cfg, std::vector<EngineOption>& opts) {
+    std::optional<std::vector<json>> cards = card_objects(cfg);
+    std::optional<std::string> main, tiers;
+    for (const EngineOption& o : opts) {
+        if (o.size() > 1 && o[0] == "--main-gpu") main = o[1];
+        if (o.size() > 1 && names_tiers(o[0])) tiers = o[1];
+    }
+    if (!cards || (!main && !tiers)) return;
+    const bool pick = lower(card_value(cards->front()["id"])) == "auto";   // the engine's pick, every other GPU a tier
+    if (pick && !main) {   // its pick with these tiers: no card says that, the flag alone does
+        cfg.erase("gpu");
+        cfg["args"] = without_gpu_names(args_of(cfg));
+        return;
+    }
+    if (pick) *cards = {json{{"id", *main}}, json{{"id", "auto"}}};
+    else if (main) cards->front()["id"] = *main;
+    if (tiers) {
+        cards->resize(1);
+        for (const std::string& t : tier_names(*tiers)) cards->push_back(json{{"id", t}});
+    }
+    cfg["gpu"] = cards_json(*cards);
+    std::erase_if(opts, [](const EngineOption& o) { return o[0] == "--main-gpu" || names_tiers(o[0]); });
+}
+}   // namespace
+
+void apply_engine_options(json& cfg, std::vector<EngineOption> opts) {
+    place_named_gpus(cfg, opts);
     if (opts.empty()) return;
     auto flag = [](const std::string& s) { return s.size() > 2 && starts_with(s, "--"); };
     std::set<std::string> drop;
@@ -1130,6 +1182,30 @@ namespace {
 
 bool is_flag(const std::string& s) { return s.size() > 2 && starts_with(s, "--"); }
 
+/// `args` with the last place of each option alone, as the engine takes a repeated one: a switch and its --no- form
+/// are one, those the engine adds up keep every place
+std::vector<std::string> last_places(const std::vector<std::string>& args) {
+    static const std::set<std::string> kAdded = {"--gpu", "--lora", "--lora-scaled", "--control-vector",
+                                                 "--control-vector-scaled"};
+    std::vector<std::vector<std::string>> options;   // each with its values
+    for (const std::string& w : args) {
+        if (is_flag(w) || options.empty()) options.emplace_back();
+        options.back().push_back(w);
+    }
+    auto key = [](const std::vector<std::string>& o) {
+        if (o.size() > 1) return o[0] + "=";
+        const auto off = after_prefix(o[0], "--no-");
+        return off ? "--" + std::string(*off) : o[0];
+    };
+    std::map<std::string, size_t> last;
+    for (size_t i = 0; i < options.size(); ++i) last[key(options[i])] = i;
+    std::vector<std::string> out;
+    for (size_t i = 0; i < options.size(); ++i)
+        if (last[key(options[i])] == i || kAdded.count(options[i][0]) > 0)
+            out.insert(out.end(), options[i].begin(), options[i].end());
+    return out;
+}
+
 /// an older flag's number with its unit
 std::string with_unit(const std::string& number, const char* u) {
     char b[48];
@@ -1160,7 +1236,7 @@ void rename_older(std::vector<std::string>& a) {
 }   // namespace
 
 json modern_config(json cfg, bool flash) {
-    std::vector<std::string> a = args_of(cfg);
+    std::vector<std::string> a = last_places(args_of(cfg));
     auto at = [&](const std::string& f) -> std::optional<size_t> {
         for (size_t i = 0; i < a.size(); ++i)
             if (a[i] == f) return i;
@@ -1178,10 +1254,11 @@ json modern_config(json cfg, bool flash) {
             a.erase(a.begin() + (std::ptrdiff_t) *i, a.begin() + (std::ptrdiff_t) j);
         }
     };
-    // the GPUs as cards: "gpu"'s, else --main-gpu's and --second-gpu's (--tier-gpus') names, the main GPU the
-    // engine's "0" when none names it; the older per-card flags their settings where a card has none of its own (its
-    // own wins, as in the engine).  Beside a "gpu" of numbers (the cards the engine sees) the flags stay, and where a
-    // setting would go to an auto card (it takes none as the first, an auto tier's stay the per-tier lists').
+    // the GPUs as cards: "gpu"'s, else --main-gpu's and --second-gpu's (--tier-gpus') names; the older per-card flags
+    // their settings where a card has none of its own (its own wins, as in the engine).  The flags stay beside a "gpu"
+    // of numbers (the cards the engine sees), where they name or set a card and none is the main GPU (the engine picks
+    // it), and where a setting would go to an auto card (it takes none as the first, an auto tier's stay the per-tier
+    // lists').
     if (gpu_list(cfg).empty()) {
         auto list = [&](const char* f) {
             std::vector<std::string> v;
@@ -1201,19 +1278,12 @@ json modern_config(json cfg, bool flash) {
             !gib.empty() || !reserve.empty() || !prefetch.empty() || !clocks.empty() || !sleep.empty() || pin;
         std::optional<std::vector<json>> cards = card_objects(cfg);
         const bool given = cards.has_value();
-        bool named = given;   // a card named: "gpu"'s, --main-gpu's or a tier
+        const auto main = value("--main-gpu");
+        const bool main_named = given || main;
         if (!given) {
-            cards.emplace();
-            const auto main = value("--main-gpu");
-            named = main.has_value();
-            cards->push_back(json{{"id", main.value_or("0")}});
-            if (const auto t = value("--second-gpu") ? value("--second-gpu") : value("--tier-gpus"))
-                for (const std::string& x : split(*t, ",")) {
-                    const std::string s(strip(x));
-                    if (s.empty() || s[0] == '-') continue;
-                    cards->push_back(json{{"id", s}});
-                    named = true;
-                }
+            cards.emplace({json{{"id", main.value_or("")}}});
+            for (const std::string& t : tier_names(value("--second-gpu").value_or(value("--tier-gpus").value_or(""))))
+                cards->push_back(json{{"id", t}});
         }
         auto is_auto = [](const json& c) { return lower(card_value(c["id"])) == "auto"; };
         const bool auto_main = is_auto(cards->front());
@@ -1240,14 +1310,16 @@ json modern_config(json cfg, bool flash) {
                 if (t == 0 && pin && std::atof(pin->c_str()) > 0) set(c, "vram-only", with_unit(*pin, "G"));
             }
             // "gpu" as it was unless a card took a setting; from the flags, unless they leave the engine's default
-            if (changed || (!given && named)) cfg["gpu"] = cards_json(*cards);
+            const bool cards_say = changed || (!given && (main || cards->size() > 1));
+            if (cards_say && main_named) cfg["gpu"] = cards_json(*cards);
             // the rest: at their default, a card's own in their place, per-tier lists without a tier, or (beside
             // "gpu"'s cards) the names, which the engine reads no more
-            for (const char* f :
-                 {"--main-gpu", "--second-gpu", "--tier-gpus", "--expert-cache", "--vram-reserve-mib", "--vram-pin-gib",
-                  "--second-gpu-gib", "--second-gpu-reserve-mib", "--second-gpu-prefetch-mb", "--second-gpu-clocks",
-                  "--second-gpu-sleep-us", "--second-gpu-pin-gib"})
-                erase(f);
+            if (!cards_say || main_named)
+                for (const char* f :
+                     {"--main-gpu", "--second-gpu", "--tier-gpus", "--expert-cache", "--vram-reserve-mib",
+                      "--vram-pin-gib", "--second-gpu-gib", "--second-gpu-reserve-mib", "--second-gpu-prefetch-mb",
+                      "--second-gpu-clocks", "--second-gpu-sleep-us", "--second-gpu-pin-gib"})
+                    erase(f);
         }
     }
     rename_older(a);

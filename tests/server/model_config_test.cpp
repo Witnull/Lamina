@@ -282,12 +282,12 @@ int main() {
     // the cards the engine works on, as it reads --main-gpu: one it cannot find gives none and why, not a guess
     auto on = [&](std::vector<std::string> a, const std::vector<lamina::GpuInfo>& gpus, std::string* why = nullptr) {
         a.insert(a.begin(), {"--native", "m.gguf"});
-        return lamina::engine_gpus(json{{"args", a}}, gpus, why);
+        return lamina::engine_gpus(json{{"args", a}}, gpus, "", why);
     };
     std::string why;
     CHECK((on({"--main-gpu", "GPU-bbb", "--second-gpu", "auto"}, pc) == std::vector<int>{1, 0, 2}));
     CHECK((on({"--main-gpu", "RTX 5070", "--second-gpu", "GPU-ccc"}, pc) == std::vector<int>{0, 2}));
-    CHECK((on({"--second-gpu", "auto"}, pc) == std::vector<int>{0, 1, 2}));   // the engine's default, GPU 0
+    CHECK((on({"--second-gpu", "auto"}, pc) == std::vector<int>{1, 0, 2}));   // no main GPU named: the engine's pick
     CHECK((on({"--main-gpu", "2", "--second-gpu", "GPU-dead"}, pc, &why) == std::vector<int>{2}) && why.empty());
     CHECK(on({"--main-gpu", "RTX 3090", "--second-gpu", "auto"}, pc, &why).empty());
     CHECK(why == "--main-gpu RTX 3090: several GPUs match RTX 3090 (name one by its UUID): 1 NVIDIA GeForce RTX 3090 "
@@ -308,8 +308,61 @@ int main() {
     CHECK(overlong(pc).empty() &&
           why == "--main-gpu 99999999999: no GPU 99999999999 (nvidia-smi lists 3) or GPU named so");
     CHECK(overlong({}).empty() && why == "--main-gpu 99999999999: nvidia-smi lists no GPU");
-    CHECK((lamina::engine_gpus(json{{"gpu", "0,2"}, {"args", {"--main-gpu", "GPU-dead"}}}, pc) ==
-           std::vector<int>{0, 2}));
+    // "gpu" as numbers: the cards the engine sees, numbered in that order; the first runs the model where the args name
+    // no main GPU, the others only as they say
+    auto among = [&](std::vector<int> numbers, std::vector<std::string> a, const std::vector<lamina::GpuInfo>& gpus) {
+        return lamina::engine_gpus(json{{"gpu", numbers}, {"args", a}}, gpus, "", &why);
+    };
+    CHECK((among({2, 0}, {"--kv", "q4_0"}, pc) == std::vector<int>{2}));
+    CHECK((among({2, 0}, {"--second-gpu", "auto"}, pc) == std::vector<int>{2, 0}));
+    CHECK((among({2, 0}, {"--main-gpu", "1", "--second-gpu", "0"}, pc) == std::vector<int>{0, 2}));
+    CHECK((among({2, 0}, {"--main-gpu", "RTX 5070"}, pc) == std::vector<int>{0}));
+    CHECK((among({2, 0}, {"--second-gpu", "GPU-bbb"}, pc) == std::vector<int>{2}));   // (a card it does not see)
+    CHECK(among({0, 2}, {"--main-gpu", "GPU-dead"}, pc).empty() && why == "--main-gpu GPU-dead: no GPU is GPU-dead");
+    CHECK((among({2, 0}, {"--second-gpu", "1"}, {}) == std::vector<int>{2, 0}));   // nvidia-smi lists nothing
+    {
+        const auto line = lamina::engine_args({{"gpu", {2, 0}}, {"args", {"--native", "m.gguf", "--second-gpu", "1"}}});
+        CHECK((line == std::vector<std::string>{"--gpu", "0", "--native", "m.gguf", "--second-gpu", "1"}));
+        const std::vector<std::string> named = {"--native", "m.gguf", "--main-gpu", "1"};
+        CHECK(lamina::engine_args({{"gpu", {2, 0}}, {"args", named}}) == named);
+    }
+    // five cards: a model whose layers go over them takes each, Qwen3.8-Flash-Next's engine four
+    {
+        std::vector<lamina::GpuInfo> five;
+        for (int i = 0; i < 5; ++i)
+            five.push_back(gpu(i, "NVIDIA RTX 4000", ("GPU-" + std::to_string(i)).c_str(), 20480, 89, false));
+        const std::vector<int> all = {0, 1, 2, 3, 4}, four = {0, 1, 2, 3};
+        for (const json& cards : {json{"auto"}, json{"GPU-0", "GPU-1", "GPU-2", "GPU-3", "GPU-4"}}) {
+            const json c = {{"gpu", cards}, {"args", {"--native", "m.gguf"}}};
+            CHECK(lamina::engine_gpus(c, five, "qwen35") == all);
+            CHECK(lamina::engine_gpus(c, five, "qwen4exp") == four);
+        }
+    }
+
+    // the command line's older GPU flags over a config's cards: the main GPU's name in the first card's place, its
+    // settings kept, the tiers' in the others'
+    {
+        const json base = {{"gpu", {{{"id", "RTX 3090"}, {"reserve", "2G"}}, "auto"}},
+                           {"args", {"--native", "m.gguf"}}};
+        auto with = [](json c, const std::vector<lamina::EngineOption>& line) {
+            lamina::apply_engine_options(c, line);
+            return lamina::engine_cards(c);
+        };
+        using Cards = std::vector<std::string>;
+        CHECK((with(base, {{"--second-gpu", "-1"}}) == Cards{"RTX 3090,reserve=2G"}));
+        CHECK((with(base, {{"--main-gpu", "1"}}) == Cards{"1,reserve=2G", "auto"}));
+        CHECK((with(base, {{"--main-gpu", "1"}, {"--tier-gpus", "0,RTX 4080"}}) ==
+               Cards{"1,reserve=2G", "0", "RTX 4080"}));
+        CHECK((with(base, {{"--kv", "q4_0"}}) == Cards{"RTX 3090,reserve=2G", "auto"}));
+        const json any = {{"gpu", {"auto"}}, {"args", {"--native", "m.gguf", "--main-gpu", "7"}}};
+        CHECK((with(any, {{"--main-gpu", "1"}}) == Cards{"1", "auto"}));
+        CHECK((lamina::engine_gpus(any, pc, "") == std::vector<int>{1, 0, 2}));
+        json alone = any;
+        lamina::apply_engine_options(alone, {{"--second-gpu", "-1"}});   // the engine's pick, and no other card
+        CHECK((lamina::engine_gpus(alone, pc, "") == std::vector<int>{1}));
+        const std::vector<std::string> line = lamina::engine_args(alone);
+        CHECK((line == std::vector<std::string>{"--native", "m.gguf", "--second-gpu", "-1"}));
+    }
 
     // the command line's engine options in place of the config's, with their values and the other form's
     json cfg = {{"args",
@@ -583,11 +636,46 @@ int main() {
         const json mixed = lamina::modern_config(
             {{"args", {"--native", "m.gguf", "--main-gpu", "1", "--second-gpu", "RTX 5070 Ti"}}}, true);
         CHECK((mixed["gpu"] == json{"1", "RTX 5070 Ti"}));
-        const json flags = lamina::modern_config(
-            {{"args",
-              {"--native", "m.gguf", "--vram-reserve-mib", "800", "--expert-cache", "512", "--vram-pin-gib", "4"}}},
-            true);
+        const json flags = lamina::modern_config({{"args",
+                                                   {"--native", "m.gguf", "--main-gpu", "0", "--vram-reserve-mib",
+                                                    "800", "--expert-cache", "512", "--vram-pin-gib", "4"}}},
+                                                 true);
         CHECK((flags["gpu"] == json{{{"id", "0"}, {"cache", "512"}, {"reserve", "800M"}, {"vram-only", "4G"}}}));
+        // set, or beside a tier, with no main GPU named (the engine picks it): no card can stand for it
+        for (const std::vector<std::string>& unnamed :
+             {std::vector<std::string>{"--vram-reserve-mib", "800"}, {"--second-gpu", "RTX 5070 Ti"}}) {
+            const json c = lamina::modern_config({{"model", "m.gguf"}, {"args", unnamed}}, true);
+            CHECK(!c.contains("gpu") && lamina::args_as_list(c["args"]) == json(unnamed));
+        }
+        // an option given twice: its last place, as the engine reads it
+        const json twice = lamina::modern_config({{"args",
+                                                   {"--native",
+                                                    "m.gguf",
+                                                    "--main-gpu",
+                                                    "0",
+                                                    "--vram-reserve-mib",
+                                                    "800",
+                                                    "--kv",
+                                                    "int8",
+                                                    "--prefill",
+                                                    "4096",
+                                                    "--no-kv-grow",
+                                                    "--main-gpu",
+                                                    "1",
+                                                    "--vram-reserve-mib",
+                                                    "auto",
+                                                    "--kv",
+                                                    "k8v4",
+                                                    "--prefill",
+                                                    "auto",
+                                                    "--kv-grow",
+                                                    "--lora",
+                                                    "a.gguf",
+                                                    "--lora",
+                                                    "b.gguf"}}},
+                                                 true);
+        CHECK((twice["gpu"] == json{{{"id", "1"}}}));
+        CHECK((lamina::args_as_list(twice["args"]) == json{"--kv", "k8v4", "--lora", "a.gguf", "--lora", "b.gguf"}));
         CHECK(flags["args"].empty() && lamina::deprecated_options(flags, lamina::engine_args(flags)).empty());
         // nothing named, nothing set: the engine's defaults, no "gpu"
         const json none = lamina::modern_config(

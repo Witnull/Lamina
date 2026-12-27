@@ -31,7 +31,8 @@ struct FamilyFacts {
     const char* lends_main_only;   ///< its engine lends the image encoder VRAM on its main GPU alone: why it lends on
                                    ///< no other ("": on any of its cards)
     DraftSource drafts;
-    bool expert_tiers;   ///< its cards after the first hold the experts used most (lamina check's words)
+    bool expert_tiers;    ///< its cards after the first hold the experts used most (lamina check's words)
+    int most_cards = 0;   ///< the cards its engine works on at most (0: any number)
 };
 
 /// Qwen4-35B-A3B's key in the table (family_key)

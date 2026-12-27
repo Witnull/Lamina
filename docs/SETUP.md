@@ -338,7 +338,9 @@ the engine generates (Linux's driver keeps a working card's clocks up by itself)
 
 A card's settings (`cache=`, `reserve=`, `vram-only=`, `prefetch=`, `clocks=`, `sleep=`, Inkling 2 Mini's `layers=`),
 each optional, and what each trades: [PARAMETERS.md](PARAMETERS.md#gpus). `"gpu"` as numbers alone (`[0, 1]`,
-`--gpu 0,1`) keeps its earlier meaning: the cards the engine sees, the first its main one. An earlier config's
+`--gpu 0,1`) keeps its earlier meaning: the cards the engine sees, numbered again from 0. With a model's preset it is
+placed over them; a config with its own `"args"` runs on the first, and on the others only where the args say so
+(`--second-gpu 1`). An earlier config's
 `--main-gpu`, `--second-gpu` and per-tier lists (`--second-gpu-clocks 0,1395-2100/9751`: a value per tier in their
 order) still work, deprecated (`lamina serve --help` lists them), a card's own setting winning over them; of `--gpu`,
 `--main-gpu` and `--second-gpu` the later takes the earlier's place (`--second-gpu -1` after a config's cards: no tiers).

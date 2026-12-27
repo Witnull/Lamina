@@ -209,7 +209,7 @@ bool engine_options_ok(const json& cfg, const std::vector<EngineOption>& opts) {
 
 /// -m: the GPU the engine runs on, as the args name it now (an engine option may have named another)
 void say_main_gpu(const json& cfg, const std::vector<GpuInfo>& gpus) {
-    const std::vector<int> on = engine_gpus(cfg, gpus);
+    const std::vector<int> on = engine_gpus(cfg, gpus, "");
     for (const GpuInfo& g : gpus)
         if (!on.empty() && g.index == on.front())
             log_line("it runs on GPU " + std::to_string(g.index) + ", " + g.name + " (--gpu names another)");
@@ -260,7 +260,7 @@ std::string no_lending(const json& cfg, const std::string& arch, std::vector<Gpu
     const json& dev = jget(v, "cuda_device");
     if (dev.is_null()) return "";
     if (gpus.empty()) gpus = nvidia_gpus();
-    const std::vector<int> on = engine_gpus(cfg, gpus);
+    const std::vector<int> on = engine_gpus(cfg, gpus, arch);
     const int card = find_gpu(dev.is_string() ? dev.get<std::string>() : py_dumps(dev), gpus);
     if (card < 0 || on.empty()) return "";   // (nvidia-smi lists nothing: the engine answers when asked)
     if (std::find(on.begin(), on.end(), card) == on.end()) return "the engine does not work on the encoder's card";
@@ -304,7 +304,7 @@ void settle_vision_gpu(json& cfg, std::vector<GpuInfo>& gpus, const std::string&
         return;
     }
     if (gpus.empty()) gpus = nvidia_gpus();
-    const std::vector<int> engine = engine_gpus(cfg, gpus);
+    const std::vector<int> engine = engine_gpus(cfg, gpus, arch);
     // "lend": the engine's main GPU, where every engine lends; without it a card beside that one, or where there is
     // none that GPU, which then lends unless the section says no
     const int main_gpu = engine.empty() ? -1 : engine.front();
@@ -857,6 +857,7 @@ ServerOptions server_options(json& cfg, const CommandLine& cl) {
     } catch (const ConfigError& e) {
         usage_error(e.what());
     }
+    say_parallel_limit(cfg);
     if (cl.settings.contains("parallel")) {   // the command line's, over a config's own --batch or --slots
         const json& args = jget(cfg, "args");
         if (args.is_array() &&
@@ -954,8 +955,8 @@ Started start_engine(json& cfg, const json& file_cfg, const ServerOptions& so, c
         redirect_stderr(log);
         lamina::platform::set_notice_sink([](const std::string& text) { log_line(text); });
     }
-    st.monitor_gpus = engine_gpus(cfg);   // in the config's "env", before the
-                                          // engine and the image encoder start
+    st.monitor_gpus = engine_gpus(cfg, tok.architecture);   // in the config's "env", before the engine and the image
+                                                            // encoder start
     st.sampling_defaults = sampling_defaults_from_config(cfg);
     if (!st.sampling_defaults.empty()) log_line("sampling defaults from the config: " + items(st.sampling_defaults));
     std::vector<std::string> args = engine_args(cfg);
@@ -1152,7 +1153,7 @@ void configure_service(Service& svc, const json& cfg, const ServerOptions& so, c
                           py_repr_value(loop));
     svc.opt.reasoning_loop_recovery = loop.is_string() ? loop.get<std::string>() : "";
     // the Monitor reads every card the engine uses, the first its own
-    svc.opt.gpu_indices = st.monitor_gpus ? *st.monitor_gpus : engine_gpus(cfg);
+    svc.opt.gpu_indices = st.monitor_gpus ? *st.monitor_gpus : engine_gpus(cfg, tok.architecture);
     svc.opt.gpu_index = svc.opt.gpu_indices.empty() ? 0 : svc.opt.gpu_indices[0];
 }
 
@@ -1425,11 +1426,13 @@ int run(int argc, char** argv) {
     if (cfg.contains("vision") && cfg["vision"].is_object())
         for (const char* key : {"mmproj", "model", "ffmpeg", "ffprobe", "temp_dir", "cache_dir"})
             if (const std::string f = jstr(cfg["vision"], key); !f.empty()) cfg["vision"][key] = config_path(cfg, f);
-    if (cl.check)
+    if (cl.check) {
+        say_parallel_limit(cfg);
         return check_report(cl.config.empty() && model.empty() ? nullptr : &cfg, gpus, "",
                             remote ? "Once downloaded, it can start." : "It can start.")
                    ? 0
                    : 1;
+    }
     // bench: the config as the report shows it, then this run's own server: this PC only, on a port of its own (not
     // the one the user's clients use), loaded at once and kept loaded, the expert profile saved into a copy
     json bench_cfg;

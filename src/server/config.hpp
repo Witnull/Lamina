@@ -78,7 +78,8 @@ json cards_json(const std::vector<json>& cards);
 /// a "gpu" value as one list: its numbers ("0,2" as 0 and 2) or its cards, each an item
 json gpu_canonical(const json& gpu);
 /// the cards the engine works on, as --gpu takes them: "gpu"'s, else the args' --gpu, else their --main-gpu and
-/// --second-gpu (names alone); empty when none names one
+/// --second-gpu (names alone, the first "" where only --second-gpu is given: the engine picks it); empty when none
+/// names one
 std::vector<std::string> engine_cards(const json& cfg);
 /// a config in the form write-config writes: the older GPU flags as cards of "gpu" (--main-gpu and --second-gpu as
 /// their names, the main GPU's flags and the per-tier lists as their settings, a card's own setting winning), but
@@ -112,11 +113,13 @@ int pick_main_gpu(const std::vector<GpuInfo>& gpus, const std::vector<int>& allo
 /// the reason in `why` when given
 int find_gpu(const std::string& spec, const std::vector<GpuInfo>& gpus, std::string* why = nullptr);
 /// the cards the engine works on (the config's "gpu", else --main-gpu and --second-gpu), the first its main one, among
-/// `gpus` (nvidia-smi's list; a number is taken as given when it is empty); empty, with the reason in `why` when
-/// given, when --main-gpu names no card or several, where the engine stops
-std::vector<int> engine_gpus(const json& cfg, const std::vector<GpuInfo>& gpus, std::string* why = nullptr);
-/// the same over nvidia-smi's list, read when the args name a GPU
-std::vector<int> engine_gpus(const json& cfg);
+/// `gpus` (nvidia-smi's list; a number is taken as given when it is empty) and no more than the engine of a model of
+/// the architecture `arch` takes; empty, with the reason in `why` when given, when --main-gpu names no card or several,
+/// where the engine stops
+std::vector<int> engine_gpus(const json& cfg, const std::vector<GpuInfo>& gpus, const std::string& arch,
+                             std::string* why = nullptr);
+/// the same over nvidia-smi's list
+std::vector<int> engine_gpus(const json& cfg, const std::string& arch);
 /// --tail-role-token for "effort_position": "end" (nullopt: the effort stays at the top)
 std::optional<std::vector<std::string>> effort_end_args(const json& cfg, const Tokenizer& tok);
 /// engine_silence_s' default: a request ends when the engine says nothing this long
@@ -127,6 +130,8 @@ double engine_silence_s(const json& cfg);
 /// "parallel", the command line's or the config's: the requests that decode together in the engine's batch slots, a
 /// whole number in 1..kParallelFlagMax (params.hpp); nullopt when unset or false, ConfigError for another value
 std::optional<int64_t> parallel_of(const json& cfg);
+/// a console line where "parallel" asks for more than the engine's sessions
+void say_parallel_limit(const json& cfg);
 /// the engine's arguments: the config's, with what "vision", "parallel" and "expert_profile_save" ask for
 std::vector<std::string> engine_args(const json& cfg);
 /// a config's own engine args as words (its "args": a list, or the object form), as the engine is given them
@@ -161,8 +166,9 @@ using EngineOption = std::vector<std::string>;
 /// after a flag that do not start with "--") and of its other form ("--kv-grow" for "--no-kv-grow" and back; a drafter
 /// file's --drafter for its earlier names, --mtp, --dspark and --dfly, and back: Hy4-flash's --no-mtp is no form of
 /// them), at the end in their order.  The engine takes an option's last value, so the command line's wins either way;
-/// the args stay without the old ones for a config that is written.
-void apply_engine_options(json& cfg, const std::vector<EngineOption>& opts);
+/// the args stay without the old ones for a config that is written.  Where "gpu" names cards, a --main-gpu or a
+/// --second-gpu takes their places there.
+void apply_engine_options(json& cfg, std::vector<EngineOption> opts);
 /// the model file of the engine's arguments (--native), relative ones from config_base
 std::string model_file(const json& cfg);
 /// the engine's environment, set in this process before the engine starts: "gpu" (CUDA_DEVICE_ORDER and

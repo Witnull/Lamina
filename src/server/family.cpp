@@ -1,6 +1,7 @@
 // src/server/family.cpp - each model family's facts (family.hpp).
 #include "family.hpp"
 
+#include "lamina/core/expert_source.hpp"
 #include "lamina/core/geometry.hpp"
 #include "lamina/kernels/sampler.hpp"
 
@@ -63,7 +64,8 @@ const FamilyFacts& family_facts(const std::string& key) {
                                    .sampling_plain = qwen4_card,
                                    .lends_main_only = "",
                                    .drafts = DraftSource::kMtpBlock,
-                                   .expert_tiers = true};
+                                   .expert_tiers = true,
+                                   .most_cards = 1 + core::kMaxGpuTiers};
     return key == kQwen4Family ? qwen4 : family_facts(model_family_from_arch(key));
 }
 
@@ -82,7 +84,8 @@ const FamilyFacts& family_facts(ModelFamily family) {
                                    .sampling_plain = qwen_plain,
                                    .lends_main_only = "",
                                    .drafts = DraftSource::kDraftLayer,
-                                   .expert_tiers = true};
+                                   .expert_tiers = true,
+                                   .most_cards = 1 + core::kMaxGpuTiers};
     static const FamilyFacts qwen36{.served_name = "qwen3.6-35b-a3b",
                                     .preset = "qwen36-ud-q4_k_xl",
                                     .sampling_thinking = qwen36_thinking,

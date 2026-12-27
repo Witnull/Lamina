@@ -823,7 +823,7 @@ private:
 
 void ModelReport::where() {
     std::string gpu_why;
-    on = engine_gpus(c, gpus, &gpu_why);
+    on = engine_gpus(c, gpus, m.arch, &gpu_why);
     if (!gpu_why.empty() && !gpus.empty()) stops.push_back(gpu_why);   // none listed: said above
     main = on.empty() ? nullptr : gpu_by_index(gpus, on.front());
     if (family == ModelFamily::Inkling2) {
