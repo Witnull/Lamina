@@ -806,6 +806,34 @@ int selftest(const std::string& dir, uint32_t rb, bool full) {
         std::this_thread::sleep_for(std::chrono::milliseconds(150));
         CHECK(rd.snapshot().keepalive_reads == 0, "keep-alive without the worker thread");
     }
+    // rows asked for ahead: a later ticket's reads pass theirs that have not gone out, and all of them come in
+    for (bool thr : {false, true}) {
+        ng::PleReader rd;
+        std::string err;
+        CHECK(rd.open(path, HEADER, N, 2, 0, err, thr, rb), "open: %s", err.c_str());
+        rd.set_injected_delay_us(5e3);
+        std::vector<uint32_t> next(400), now(4);
+        for (auto& r : next) r = rng() % N;
+        for (auto& r : now) r = rng() % N;
+        std::vector<uint8_t> on(next.size() * rb), out(now.size() * rb), want(rb);
+        const auto t_next = rd.issue(next.data(), next.size(), on.data(), /*ahead=*/true);
+        const auto t_now = rd.issue(now.data(), now.size(), out.data());
+        CHECK(rd.collect(t_now, err), "the later ticket: %s", err.c_str());
+        const uint64_t sent = rd.snapshot().reads;
+        rd.set_injected_delay_us(0);
+        CHECK(rd.collect(t_next, err), "the ticket ahead: %s", err.c_str());
+        const uint64_t all = rd.snapshot().reads;
+        CHECK(sent < all / 2, "%llu of %llu reads went out before the later ticket's (%s)", (unsigned long long) sent,
+              (unsigned long long) all, thr ? "worker" : "caller thread");
+        for (size_t i = 0; i < next.size(); ++i) {
+            expected_row(next[i], rb, want.data());
+            CHECK(!std::memcmp(want.data(), &on[i * rb], rb), "ahead: row %zu", i);
+        }
+        for (size_t i = 0; i < now.size(); ++i) {
+            expected_row(now[i], rb, want.data());
+            CHECK(!std::memcmp(want.data(), &out[i * rb], rb), "the later ticket: row %zu", i);
+        }
+    }
     // a failed read: its ticket and every later one report the error; none waits for reads that never go out
     for (bool thr : {false, true}) {
         ng::PleReader rd;

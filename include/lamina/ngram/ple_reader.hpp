@@ -77,8 +77,10 @@ public:
     bool is_open() const;
 
     /// Start fetching `n` rows; row i's raw bytes land at `out_raw + row_bytes * i`. `out_raw` must stay valid
-    /// until `collect` returns. Out-of-range rows produce zero bytes (the mmap path's behaviour).
-    Ticket issue(const uint32_t* rows, size_t n, uint8_t* out_raw);
+    /// until `collect` returns. Out-of-range rows produce zero bytes (the mmap path's behaviour). `ahead`: rows asked
+    /// for well before their use (a prompt's next chunk); their reads go out behind every other ticket's, so a
+    /// forward that comes meanwhile does not wait for them.
+    Ticket issue(const uint32_t* rows, size_t n, uint8_t* out_raw, bool ahead = false);
 
     /// Block until every row of the ticket is in `out_raw`. Returns false on an I/O error (message in `err`).
     bool collect(Ticket t, std::string& err);
