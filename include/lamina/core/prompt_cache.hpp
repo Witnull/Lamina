@@ -47,6 +47,7 @@
 #include "lamina/core/kv_spans.hpp"
 #include "lamina/core/session.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -89,8 +90,12 @@ public:
     /// replace": `per_conversation`, `per_park`), the disk tier (open_disk).
     void open(const CacheOptions& o, const std::string& per_conversation = {}, const std::string& per_park = {});
     /// The elastic K/V (--kv-grow): called before any copy of `cells` K/V cells to or from the device (a parked
-    /// conversation's restore, the live one's park), so the pools can grow to hold them first.  false: no room.
+    /// conversation's restore, the live one's park), so the pools can grow to hold them first, in the session the
+    /// engine has selected.  false: no room.
     std::function<bool(int64_t cells)> ensure_kv;
+    /// The cells an engine takes past a request's prompt at once: a conversation that comes back in begin() has the
+    /// K/V grown to the prompt's end and these, in one step.
+    int64_t room_ahead = 0;
     /// --ram-reserve-mib: the RAM the parked conversations may still take, the system's available RAM less the
     /// reserve (negative when it is below it; ConversationCache::kNoRamLimit when it cannot be read).  Unset: only
     /// the park's budget limits them.  The pinned expert arena is not swappable, so with the park's budget beside it
@@ -131,19 +136,16 @@ public:
     void append(int s, int64_t token);
     /// Session `s`'s conversation is not continued: its state is no longer what its tokens say.
     void drop(int s);
-    /// An engine short of room for the selected session's cells: of the other sessions that hold some (session_holds)
-    /// but those in `kept` (bit s: session s; the ones that decode), the one with the shortest conversation is emptied,
-    /// the conversation parked where the park takes it.  False: there is none.  Not within begin(), which does it for
-    /// a conversation that comes back.
-    bool empty_idle(uint64_t kept);
-    /// Room for `cells` cells in the selected session after begin(): ensure_kv, idle sessions emptied until it has it
-    bool make_room(int64_t cells) { return make_room(cells, busy_); }
-    /// The same for session `s`, whose answer goes on past its cells while the sessions in `busy` decode: between
-    /// windows, not while a prompt is read (its session is selected after)
-    bool make_room_for(int s, int64_t cells, uint64_t busy) {
-        use(s);
-        return make_room(cells, busy | (uint64_t) 1 << s);
-    }
+    /// An engine short of room for the cells of session `s`, which it has selected: of the other sessions that hold
+    /// some (session_holds) but those in `kept` (bit s: session s; the ones a request runs in), the one with the
+    /// shortest conversation is emptied, the conversation parked where the park takes it; `s` is selected again.
+    /// False: there is none.  Not within begin(), which does it for a conversation that comes back.
+    bool empty_idle(int s, uint64_t kept);
+    /// Room for `cells` cells in session `s`, which the engine has selected: ensure_kv, idle sessions emptied until it
+    /// has it.  Between an answer's windows or a prompt's pieces: the calls below stay the last begin()'s session's.
+    bool make_room(int s, int64_t cells, uint64_t kept);
+    /// The same for the request of the last begin()
+    bool make_room(int64_t cells) { return make_room(cur_, cells, busy_); }
     /// Session `s` was used now (a request that decoded in it ended): of sessions that hold as much, a new
     /// conversation takes the one used longest ago.
     void touch(int s);
@@ -381,13 +383,16 @@ private:
     bool resume(Seq& c, int64_t L, int64_t best, int64_t n_ids);
     /// The session's conversation starts over, empty, with `tag` (its pictures the caller's); 0.
     int64_t restart(uint64_t tag);
-    /// make_room() with the sessions that stay as they are
-    bool make_room(int64_t cells, uint64_t kept);
+    /// Room in the request's session for the `cells` cells that come back and those its prompt goes on to; the
+    /// sessions in `kept` stay as they are
+    void room_to_start(int64_t cells, uint64_t kept) { (void) make_room(cur_, std::max(cells, reach_), kept); }
+    int64_t reach_ = 0;   // the cells begin()'s request goes on to: its prompt's and room_ahead's
     /// The session's own conversation gives way to another one: parked whole where the park takes it, then empty.
     void vacate();
     /// The same for the first `cells` cells of `next`, parked in RAM: they may come in as the session's own leave.
     void vacate_for(const Seq& next, int64_t cells);
-    /// The parked cells the session is being vacated for (`host` null: none); `here`: a swap has brought them in.
+    /// The parked cells the session is being vacated for, within begin() (`host` null: none); `here`: a swap has
+    /// brought them in.
     struct Incoming {
         int64_t cells = 0, held = 0;
         uint8_t* host = nullptr;
@@ -428,6 +433,8 @@ private:
     bool parks_on_disk(const Seq& c) const;
     /// write_ahead's step for the conversation of session `at`, the next park's own, which parks on the disk tier.
     bool live_ahead(int at);
+    /// Its next block of cells, from `from` of the `L` its session holds (the one the engine has selected)
+    bool cells_ahead(Seq& c, int64_t from, int64_t L);
     /// The bytes a file (null: none yet) grows by with the cells [from, cells) and the checkpoints of `ckpts` it has
     /// no slot for; `block`, where given: those cells' blocks' bytes.
     uint64_t file_growth(const DiskFile* had, const std::vector<Ckpt>& ckpts, int64_t from, int64_t cells,

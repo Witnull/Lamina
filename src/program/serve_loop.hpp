@@ -250,7 +250,6 @@ private:
     TurnSlots<Request> slots{eng.bank.count()};
     ReadShare share{true};             // a prompt's read beside the slots
     bool reading = false;              // ... is under way, its slots lent
-    int64_t wanted = 0;                // the cells of the request the prompt cache begins
     const Request* placed = nullptr;   // the request whose sampling the verifier and the drafter have
     /// --arena-place: after a request, the arena's swaps for the residency the tiers left, a slice at a time while
     /// no request waits (the GPUs' copies from the arena are done first: nothing reads it meanwhile)

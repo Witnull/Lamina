@@ -124,6 +124,7 @@ struct Serve {
         cache = std::make_unique<Cache>(E, copt);
         cache->whole_prompt = true;   // (a prompt's end is a checkpoint with its logits)
         cache->free_rewind = kRewind;
+        cache->room_ahead = kMaxT;
         cache->ensure_kv = [this](int64_t cells) {
             if (!E.room(cells)) return false;
             E.ensure(cells);
@@ -211,6 +212,7 @@ struct Serve {
             lamina::core::WarmUp& w;
             ~Ended() { w.end(); }
         } ended{E.warm};
+        const lamina::program::TurnSlots<Request>::UnderWay under_way{slots};
         auto r = std::make_unique<Request>();
         if (!parse(line, *r) || !resume(*r) || !read(*r)) return;
         begin(*r);
@@ -263,12 +265,12 @@ struct Serve {
     }
 
     /// Room for `cells` cells in the selected session: where the main GPU's slots do not hold them, the cells of the
-    /// other sessions no slot decodes in go, their conversations parked
+    /// other sessions no request runs in go, their conversations parked
     bool make_room(int64_t cells) {
-        if (cache) return cache->make_room(cells);
+        if (cache) return cache->make_room(E.session, cells, slots.in_use());
         const int here = E.session;
         for (int s = 0; !E.room(cells) && s < E.n_sessions(); ++s) {
-            if (s == here || (slots.sessions() >> s & 1) != 0) continue;
+            if (s == here || (slots.in_use() >> s & 1) != 0) continue;
             E.select(s);
             E.empty_session();
             E.select(here);
@@ -297,6 +299,7 @@ struct Serve {
             lamina::program::print_sessions_busy();
             return false;
         }
+        slots.under_way = r.session;
         E.select(r.session);
         if (!make_room((int64_t) ids.size() + kMaxT)) {
             serve_print("ERR no VRAM for the prompt's %zu tokens of context\n", ids.size());
@@ -506,12 +509,14 @@ struct Serve {
 
     /// The answer's next window, in its session: the last token sent and its drafts
     void turn(Request& r) {
-        // (this window's cells and the next one's, which emit looks for: an idle session's where the others' have
-        // taken the room)
-        const int64_t cells = E.session_of(r.session).seq.size() + 2 * (kMaxT + 1);
         E.select(r.session);
-        if (slots.on() && cache && !reading && !E.room(cells))
-            (void) cache->make_room_for(r.session, cells, slots.sessions());
+        // (this window's cells and the next one's, which emit looks for: an idle session's where the others' have
+        // taken the room; none: the answer ends as at the context's end)
+        if (slots.on() && !make_room((int64_t) E.seq.size() + 2 * (kMaxT + 1))) {
+            r.going = false;
+            settle(r);
+            return;
+        }
         const int64_t hits = E.hits, lookups = E.lookups;
         const long long before = r.produced;
         bool stopped = false;

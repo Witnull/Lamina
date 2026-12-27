@@ -1,6 +1,6 @@
 // include/lamina/program/batch_slots.hpp - the answers in an engine's batch slots that decode in turns, a window each:
 // the window the request alone would run, in its own session, or several slots' in one pass (every serve loop's with
-// slots but the qwen35 path's).  CPU only.
+// slots).  CPU only.
 #pragma once
 
 #include "lamina/program/serve_io.hpp"
@@ -41,6 +41,15 @@ public:
             if (r) busy |= (uint64_t) 1 << r->session;
         return busy;
     }
+    /// The sessions a request runs in: the slots', and that of the one under way in none (yet)
+    uint64_t in_use() const { return sessions() | (under_way >= 0 ? (uint64_t) 1 << under_way : 0); }
+    /// The session of the request whose prompt is read, or which decodes beside the slots (-1: none)
+    int under_way = -1;
+    /// That request ends with the scope
+    struct UnderWay {
+        TurnSlots& slots;
+        ~UnderWay() { slots.under_way = -1; }
+    };
     /// `r` into its slot, which is free
     Request& put(std::unique_ptr<Request> r) {
         std::unique_ptr<Request>& slot = at_[(size_t) r->slot];

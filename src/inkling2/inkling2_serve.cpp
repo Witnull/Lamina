@@ -376,13 +376,13 @@ struct Serve {
         cache->open(copt, "", lamina::core::kib_a_token((double) E.kv_bytes(1)));
     }
 
-    /// The cells of another session no slot decodes in go for the selected one's, its conversation parked.  False:
+    /// The cells of another session no request runs in go for the selected one's, its conversation parked.  False:
     /// none holds any
     bool give_session() {
-        if (cache) return cache->empty_idle(slots.sessions());
+        if (cache) return cache->empty_idle(E.session, slots.in_use());
         const int here = E.session;
         for (int s = 0; s < E.n_sessions(); ++s) {
-            if (s == here || (slots.sessions() >> s & 1) != 0 || E.session_of(s).mapped == 0) continue;
+            if (s == here || (slots.in_use() >> s & 1) != 0 || E.session_of(s).mapped == 0) continue;
             E.select(s);
             E.empty_session();
             E.select(here);
@@ -491,6 +491,7 @@ struct Serve {
             explicit Running(Serve& serve) : s(serve) { s.running = true; }
             ~Running() {
                 s.running = false;
+                s.slots.under_way = -1;
                 s.release_clocks();
             }
         } run_(*this);
@@ -573,6 +574,7 @@ struct Serve {
             lamina::program::print_sessions_busy();
             return false;
         }
+        slots.under_way = r.session;
         E.select(r.session);
         if (cache) {
             r.reuse = (size_t) held;

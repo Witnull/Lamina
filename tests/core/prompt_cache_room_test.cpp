@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstring>
 #include <numeric>
+#include <utility>
 #include <vector>
 
 using lamina::core::SequenceCache;
@@ -30,7 +31,10 @@ constexpr int64_t kRoom = 2500;   // cells of memory, all sessions'
 class Fake : public SequenceCache {
 public:
     Fake() : SequenceCache(4, 4096, 1 << 20, 0, 100, kSessions) {
-        ensure_kv = [this](int64_t cells) { return grow(cells); };
+        ensure_kv = [this](int64_t cells) {
+            asked.emplace_back(at, cells);
+            return grow(cells);
+        };
     }
     /// A request of `ids` in turn: what it continues from, the rest read, `decoding` the sessions busy meanwhile
     int64_t ask(const std::vector<int64_t>& ids, uint64_t decoding = 0) {
@@ -47,6 +51,21 @@ public:
     int session = -1;                  // the last request's
     bool fits = false, same = false;   // its cells had room; they are its tokens'
     std::array<std::vector<uint8_t>, kSessions> dev;
+    std::vector<std::pair<int, int64_t>> asked;   // each ensure_kv: the engine's session, the cells
+    int selected() const { return at; }
+    /// The engine turns to session `s`, whose answer goes on
+    void decode_in(int s) { at = s; }
+    /// make_room() for session `s`, of `cells` cells: whether each session emptied for it was asked for the cells of
+    /// its own conversation alone, to be parked
+    bool parks_alone(int s, int64_t cells) {
+        std::array<int64_t, kSessions> held{};
+        for (size_t k = 0; k < held.size(); ++k) held[k] = (int64_t) dev[k].size();
+        asked.clear();
+        decode_in(s);
+        return make_room(s, cells, 0) && asked.size() > 1 &&
+               std::all_of(asked.begin(), asked.end(),
+                           [&](const auto& a) { return a.first == s || a.second == held[(size_t) a.first]; });
+    }
 
 protected:
     void session_select(int s) override { at = s; }
@@ -98,6 +117,36 @@ std::vector<int64_t> longer(std::vector<int64_t> t, int64_t n) {
 }
 uint64_t decodes(int s) { return 1ull << s; }
 
+/// An answer that goes on in a session that is not the last request's
+void lone_answer() {
+    Fake c;
+    c.ask(tokens(1, 900));
+    const int answers = c.session;
+    c.ask(tokens(20011, 700), decodes(answers));
+    const int idle = c.session;
+    c.ask(tokens(40007, 800), decodes(answers) | decodes(idle));
+    const int last = c.session;
+    c.decode_in(answers);
+    check(c.empty_idle(answers, decodes(answers) | decodes(last)) && c.dev[(size_t) idle].empty() &&
+              c.selected() == answers,
+          "an idle session is emptied for an answer: the engine goes on in the answer's session");
+    check(c.empty_idle(answers, decodes(answers)) && c.dev[(size_t) last].empty() && c.selected() == answers,
+          "the last request's too, once it has ended");
+}
+/// A conversation comes back longer than the idle one whose cells go for it
+void longer_request() {
+    Fake c;
+    const std::vector<int64_t> a = tokens(1, 1000), b = tokens(20011, 700), d = tokens(40007, 600);
+    c.ask(a);
+    c.ask(b);
+    c.ask(d);
+    check(c.ask(longer(a, 900)) == 1000 && c.fits && c.same, "a conversation goes on far past its cells");
+    check(c.ask(longer(d, 10)) == 600 && c.same && c.ask(longer(b, 10)) == 700 && c.same,
+          "the idle ones its cells came from were parked");
+    // (B came back from the park: the copy it came from is gone)
+    check(c.parks_alone(c.session, 2300), "a park after a return asks room for its own cells alone");
+}
+
 }   // namespace
 
 int main() {
@@ -128,11 +177,14 @@ int main() {
     const int grows = c.session;
     c.ask(d);
     const int idle = c.session;
-    check(idle != grows && !c.make_room_for(grows, 2000, decodes(idle)) && !c.dev[(size_t) idle].empty(),
+    c.decode_in(grows);
+    check(idle != grows && !c.make_room(grows, 2000, decodes(idle)) && !c.dev[(size_t) idle].empty(),
           "B's answer grows beside another that decodes: no room, and both keep their cells");
-    check(c.make_room_for(grows, 2000, 0) && c.dev[(size_t) idle].empty() && c.dev[(size_t) grows].size() == 2000,
+    check(c.parks_alone(grows, 2000) && c.dev[(size_t) idle].empty() && c.dev[(size_t) grows].size() == 2000,
           "beside an idle session: its cells go for B's");
     check(c.ask(longer(d, 20)) == 600 && c.fits && c.same, "and its conversation comes back whole");
+    lone_answer();
+    longer_request();
     std::printf(g_fail == 0 ? "all ok\n" : "%d failed\n", g_fail);
     return g_fail == 0 ? 0 : 1;
 }

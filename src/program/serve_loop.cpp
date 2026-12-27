@@ -173,10 +173,8 @@ int ServeLoop::start() {
     // the elastic K/V: a parked conversation's restore copies all its cells, and the request that takes it back goes on
     // past them
     if (kvg.on)
-        pcache->ensure_kv = [&](int64_t cells) {
-            const int64_t want = std::max(cells, wanted) + kKvAhead;
-            return (!slots.on() || kvg.room(want)) && kvg.ensure(want);
-        };
+        pcache->ensure_kv = [&](int64_t cells) { return (!slots.on() || kvg.room(cells)) && kvg.ensure(cells); };
+    pcache->room_ahead = kKvAhead;
     if (slots.on()) {
         pcache->select_session = [&](int s) { select(s); };
         pcache->empty_session = [&] { kvg.empty(); };
@@ -632,6 +630,7 @@ int ServeLoop::request(const std::string& line) {
         print_no_slot(slots.count());
         return 0;
     }
+    const TurnSlots<Request>::UnderWay under_way{slots};
     auto held = std::make_unique<Request>(*this, head->slot);
     Request& rq = *held;
     bool runs = parse(*head, rq);
@@ -742,10 +741,8 @@ int ServeLoop::resume(Request& rq, bool& runs) {
     // ---- the prompt cache: continue from the longest prefix it holds (or start from an empty sequence).
     // GENI requests are cacheable too, but only after the parser has supplied embedding/grid identities.
     rq.track = pcache->enabled();
-    wanted = rq.n;
     rq.reuse = pcache->begin(rq.ids, rq.imgs, 0, slots.sessions(), &rq.session);
-    const bool room = rq.reuse >= 0 && (!slots.on() || pcache->make_room(rq.n));
-    wanted = 0;
+    const bool room = rq.reuse >= 0 && (!slots.on() || pcache->make_room(rq.n + kKvAhead));
     if (rq.reuse < 0) {
         print_sessions_busy();
         return 0;
@@ -755,6 +752,7 @@ int ServeLoop::resume(Request& rq, bool& runs) {
         return 0;
     }
     tr("request", rq.n, rq.reuse);
+    slots.under_way = rq.session;
     select(rq.session);
     // the elastic K/V: room for this prompt (KvGrow::fit)
     if (const char* no = kvg.fit(rq.n)) {
@@ -1176,10 +1174,11 @@ bool ServeLoop::make_window(Request& rq, int T, int first, std::string& e) {
     return true;
 }
 
-// (an idle session's room where the others' have taken it; none: the answer ends as at the context's end)
+// (its next window's cells, taken now: another answer of its pass asks for its own after them; an idle session's room
+// where the others' have taken it; none: the answer ends as at the context's end)
 bool ServeLoop::has_room(Request& rq) {
     const int64_t cells = std::min<int64_t>(rq.dr.p + W, rv.max_context) + 64;
-    return !slots.on() || kvg.room(cells) || (!reading && pcache->make_room_for(rq.session, cells, slots.sessions()));
+    return !slots.on() || pcache->make_room(rq.session, cells, slots.in_use());
 }
 
 /// The routed entries counted so far: those a GPU's VRAM held, all of them, those read over PCIe
