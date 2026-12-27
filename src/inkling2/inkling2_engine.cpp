@@ -446,7 +446,8 @@ void Engine::chunk_fit(int64_t left, bool whole) {
     // stretch of eight such chunks or more.
     if (whole) {   // (a size the second set exists at)
         for (int rows = std::min(prefill_max, kStageRows); rows > prefill && want == prefill; rows /= 2)
-            if (left >= 8 * (int64_t) rows && (chunk_cap > kStageRows ? fits(rows) : holds(rows))) want = rows;
+            if (left >= kStageChunks * (int64_t) rows && (chunk_cap > kStageRows ? fits(rows) : holds(rows)))
+                want = rows;
         if (chunk_cap > kStageRows || chunk_cap < want || !fits(chunk_cap)) chunk_set(want);
         chunk_rows = want;
         return;
@@ -504,65 +505,25 @@ void Engine::init(const Model& model, int64_t max_ctx, bool q8, bool grow_cells,
     kv_q8 = q8;
     reserve = reserve_bytes;
     read_switches();
-    // (by the card: a chunk's NVFP4 experts on the FP16 tensor cores where the current one has no FP4 ones, but
-    // with LAMINA_INK_TC=0; the projections' interleaved copy from 3 rows, on an RTX 50 from 8)
-    const char* const tc_set = std::getenv("LAMINA_INK_TC");
-    const bool tc_off = tc_set != nullptr && std::atoi(tc_set) == 0;
-    auto tc_here = [tc_off] { return !tc_off && MMQ::built() && !MMQ::native_fp4(40); };
-    const int il_set = il_proj_min;
-    auto il_min = [il_set](int arch) { return il_set > 0 ? il_set : arch >= 10 ? 8 : 3; };
-    tc_on = tc_here();
-    if (const char* r = std::getenv("LAMINA_INK_TC_MIN")) tc_min = std::max(0, std::atoi(r));
-    if (const char* r = std::getenv("LAMINA_INK_TC_SEGS")) tc_segs = std::max(0, std::atoi(r));
     if (prof || nan_probe || xrow_on) use_graphs = false;
     if (nan_probe) nan_at = dzero<long long>(1);
     const Geometry& g = m->g;
-    const size_t N = (size_t) g.n_embd;
     st = stream_new();
     CK(cudaGetDevice(&main_dev));
     cell_bytes = (size_t) g.cell_bytes(kv_q8);
+    tc_on = tc_here();
+    il_proj_min = il_min(main_arch());
     make_rows(D, kMaxT, false);
     logits_h = hzero<float>((size_t) g.n_vocab);
     il_buf = dzero<uint8_t>(K::native_q8_1_il_bytes(kIlIn, kMaxT));   // (the drafter's start
                                                                       // multiplies through the head)
     for (void*& b : il_att) b = dzero<uint8_t>(K::native_q8_1_il_bytes((int) g.n_embd, kMaxT));
-    il_proj_min = il_min(main_arch());
-    if (const char* r = std::getenv("LAMINA_INK_STAGES")) {
-        stages_on = std::atoi(r) != 0;
-        stages_apart = std::atoi(r) == 2;
-    }
-    stage_log = env_on("LAMINA_INK_STAGE_LOG");
-    if (const char* r = std::getenv("LAMINA_INK_CHAIN")) chain_cross = std::atoi(r) != 0;
-    if (const char* r = std::getenv("LAMINA_INK_GROUP")) group_rows = std::max(0, std::atoi(r));
-    if (const char* r = std::getenv("LAMINA_INK_TC_PROD")) tc_prod = std::atoi(r) != 0;
-    if (const char* r = std::getenv("LAMINA_INK_GATE_FUSE")) gate_fuse = std::max(0, std::atoi(r));
     ev_q[0] = event_new();
     for (cudaEvent_t& ev : lag_ev[0]) ev = event_new();
-    if (m->sat_dev >= 0) make_sat(tc_here, il_min);
-    if (!main_clocks.empty() && main_clocks != "0") {
-        // The first card's own lock, held through every request: a card that works a part of the time (a split's,
-        // or beside the CPU's experts) is left by the driver at one clock or another.
-        std::string why;
-        const bool form = clocks.add(main_dev, main_clocks, why);
-        main_locked = form && clocks.locks(main_dev);   // (one the driver refuses: said at the add)
-        if (!form)
-            std::fprintf(stderr, "lamina: --main-gpu-clocks %s: %s: GPU %d keeps the driver's clocks\n",
-                         main_clocks.c_str(), why.c_str(), main_dev);
-    }
-    if (sat) {
-        sat->pack_main = dzero<float>((size_t) ik::kCarry * kMaxT * N);
-        sat->pin = hzero<float>((size_t) ik::kCarry * kMaxT * N);
-        // the crossings both ways: the pair's peer access (LAMINA_P2P_INK_CROSS=0, an A/B: through pinned memory)
-        lamina::core::PeerLinks::get().setup({{main_dev, sat->dev}, {sat->dev, main_dev}},
-                                             "the layer split's crossings");
-        const char* pv = std::getenv("LAMINA_P2P_INK_CROSS");
-        const lamina::core::PeerLinks& pl = lamina::core::PeerLinks::get();
-        cross_peer = (pv == nullptr || std::atoi(pv) != 0) && pl.maker(main_dev, sat->dev) >= 0;
-        cross_pull[1] = pl.maker(main_dev, sat->dev) == sat->dev;   // to the split's card
-        cross_pull[0] = pl.maker(sat->dev, main_dev) == main_dev;   // back
-        use_card(true);   // (a rows' start-up work goes to the current card's stream)
-        make_rows(sat->D, kMaxT, false);
-        use_card(false);
+    lock_main();
+    if (m->sat_dev >= 0) {
+        make_sat();
+        make_crossings();
     }
     if (sessions_asked > 1 && !(grow_cells && lamina::core::vmm_available())) {
         std::fprintf(stderr, "lamina: one session: several need cells that are mapped as the context grows (--kv-grow, "
@@ -572,18 +533,7 @@ void Engine::init(const Model& model, int64_t max_ctx, bool q8, bool grow_cells,
     make_sessions(sessions_asked);
     if (n_sessions() > 1) park_here = false;   // (each session keeps its conversation in its own lot)
     if (sp != nullptr) spark_init();
-    if (const char* f = std::getenv("LAMINA_INK_ROUTE")) {
-        route_f = std::fopen(f, "wb");
-        if (route_f != nullptr) {
-            const int32_t head[3] = {(int32_t) g.n_layers, (int32_t) g.n_expert, (int32_t) g.top_k};
-            std::fwrite("INKR", 1, 4, route_f);
-            std::fwrite(head, 4, 3, route_f);
-            for (const Layer& L : m->layers) {
-                const int64_t b = (int64_t) L.stride;
-                std::fwrite(&b, 8, 1, route_f);
-            }
-        }
-    }
+    if (const char* const f = std::getenv("LAMINA_INK_ROUTE")) route_open(f);
     if (m->in_ram) make_ram_experts();
     if (prefill > 0) make_chunks(max_ctx);
     make_visits();
@@ -600,39 +550,67 @@ void Engine::init(const Model& model, int64_t max_ctx, bool q8, bool grow_cells,
     if (m->in_ram) {
         if (env_on("LAMINA_INK_POOLBENCH")) pool_bench();
         place();
-        std::fprintf(
-            stderr,
-            "lamina: %lld of the %zu experts on the GPU (%.2f GiB), the others the CPU's (%d threads); "
-            "they give way to the cells as the context grows%s\n",
-            (long long) n_held, m->ranked.size(), (double) slot_bytes() / (double) (1ull << 30), pool->workers() + 1,
-            m->n_fixed > 0 ? (", down to the " + std::to_string(m->n_fixed) + " that RAM has no room for").c_str()
-                           : "");
     }
-    const uint64_t per_all = (uint64_t) g.n_full_visits() * 2 * cell_bytes;
-    std::string with;
+    say_started(fits);
+}
+
+void Engine::lock_main() {
+    if (main_clocks.empty() || main_clocks == "0") return;
+    std::string why;
+    const bool form = clocks.add(main_dev, main_clocks, why);
+    main_locked = form && clocks.locks(main_dev);   // (one the driver refuses: said at the add)
+    if (!form)
+        std::fprintf(stderr, "lamina: --main-gpu-clocks %s: %s: GPU %d keeps the driver's clocks\n",
+                     main_clocks.c_str(), why.c_str(), main_dev);
+}
+
+void Engine::route_open(const char* path) {
+    route_f = std::fopen(path, "wb");
+    if (route_f == nullptr) return;
+    const int32_t head[3] = {(int32_t) m->g.n_layers, (int32_t) m->g.n_expert, (int32_t) m->g.top_k};
+    std::fwrite("INKR", 1, 4, route_f);
+    std::fwrite(head, 4, 3, route_f);
+    for (const Layer& L : m->layers) {
+        const int64_t b = (int64_t) L.stride;
+        std::fwrite(&b, 8, 1, route_f);
+    }
+}
+
+void Engine::say_started(int64_t fits) const {
+    const Geometry& g = m->g;
+    if (m->in_ram) {
+        const std::string least =
+            m->n_fixed > 0 ? ", down to the " + std::to_string(m->n_fixed) + " that RAM has no room for" : "";
+        std::fprintf(stderr,
+                     "lamina: %lld of the %zu experts on the GPU (%.2f GiB), the others the CPU's (%d threads); "
+                     "they give way to the cells as the context grows%s\n",
+                     (long long) n_held, m->ranked.size(), (double) slot_bytes() / kGiB, pool->workers() + 1,
+                     least.c_str());
+    }
+    std::string held;   // the cards that hold the cells, where there are several
+    if (!cards.empty())
+        held = ": " + std::to_string(fits) + (sat ? " on the two cards with the layers" : " on this GPU");
     for (const Card& c : cards)
-        with += ", " + std::to_string(c.cap) + (sat && (c.dev == main_dev || c.dev == sat->dev) ? " more" : "") +
+        held += ", " + std::to_string(c.cap) + (sat && (c.dev == main_dev || c.dev == sat->dev) ? " more" : "") +
                 " on GPU " + std::to_string(c.dev) + " (" + c.name + ")";
-    std::fprintf(
-        stderr,
-        "lamina: a context of %lld tokens (%s cells: %.1f KiB a token over %lld full-attention "
-        "applications, %.0f MiB of window cells)%s, %s%s%s; prompts %d rows a chunk%s\n",
-        (long long) ctx, kv_q8 ? "q8_0" : "FP16", (double) per_all / 1024.0, (long long) g.n_full_visits(),
-        (double) ring_bytes / kMiB, lamina::core::sessions_note(n_sessions()).c_str(),
-        grow ? "mapped as it grows" : "allocated whole",
-        cards.empty()
-            ? ""
-            : (": " + std::to_string(fits) + (sat ? " on the two cards with the layers" : " on this GPU")).c_str(),
-        with.c_str(), prefill > 0 ? prefill : kMaxT,
-        sat && P2.cap > 0 ? (std::string(", the two cards at once") +
-                             (elastic() ? ", " + std::to_string(std::min(prefill_max, kStageRows)) + " for " +
-                                              std::to_string(8 * std::min(prefill_max, kStageRows)) + " tokens or more"
-                                        : ""))
-                                .c_str()
-        : !elastic()      ? ""
-        : m->in_ram
-            ? (", " + std::to_string(prefill_max) + " for a long part, in the VRAM of the experts used least").c_str()
-            : (", " + std::to_string(prefill_max) + " while this GPU's free VRAM holds their buffers").c_str());
+    std::string larger;   // the rows a chunk grows to, and when
+    if (sat && P2.cap > 0) {
+        const int most = std::min(prefill_max, kStageRows);
+        larger = ", the two cards at once";
+        if (elastic())
+            larger += ", " + std::to_string(most) + " for " + std::to_string(kStageChunks * most) + " tokens or more";
+    } else if (elastic()) {
+        larger = ", " + std::to_string(prefill_max) +
+                 (m->in_ram ? " for a long part, in the VRAM of the experts used least"
+                            : " while this GPU's free VRAM holds their buffers");
+    }
+    std::fprintf(stderr,
+                 "lamina: a context of %lld tokens (%s cells: %.1f KiB a token over %lld full-attention "
+                 "applications, %.0f MiB of window cells)%s, %s%s; prompts %d rows a chunk%s\n",
+                 (long long) ctx, kv_q8 ? "q8_0" : "FP16", (double) kv_bytes(1) / 1024.0, (long long) g.n_full_visits(),
+                 (double) ring_bytes / kMiB, lamina::core::sessions_note(n_sessions()).c_str(),
+                 grow ? "mapped as it grows" : "allocated whole", held.c_str(), prefill > 0 ? prefill : kMaxT,
+                 larger.c_str());
 }
 
 void Engine::read_switches() {
@@ -666,11 +644,23 @@ void Engine::read_switches() {
         il_on = (std::atoi(r) & 1) != 0;
         il_proj = (std::atoi(r) & 2) != 0;
     }
-    if (const char* r = std::getenv("LAMINA_INK_ILP")) il_proj_min = std::max(2, std::atoi(r));
+    if (const char* r = std::getenv("LAMINA_INK_ILP")) il_set = std::max(2, std::atoi(r));
     if (const char* r = std::getenv("LAMINA_INK_AHEAD")) ahead_on = std::atoi(r) != 0;
+    if (const char* r = std::getenv("LAMINA_INK_TC")) tc_off = std::atoi(r) == 0;
+    if (const char* r = std::getenv("LAMINA_INK_TC_MIN")) tc_min = std::max(0, std::atoi(r));
+    if (const char* r = std::getenv("LAMINA_INK_TC_SEGS")) tc_segs = std::max(0, std::atoi(r));
+    if (const char* r = std::getenv("LAMINA_INK_TC_PROD")) tc_prod = std::atoi(r) != 0;
+    if (const char* r = std::getenv("LAMINA_INK_GROUP")) group_rows = std::max(0, std::atoi(r));
+    if (const char* r = std::getenv("LAMINA_INK_GATE_FUSE")) gate_fuse = std::max(0, std::atoi(r));
+    if (const char* r = std::getenv("LAMINA_INK_STAGES")) {
+        stages_on = std::atoi(r) != 0;
+        stages_apart = std::atoi(r) == 2;
+    }
+    if (const char* r = std::getenv("LAMINA_INK_CHAIN")) chain_cross = std::atoi(r) != 0;
+    stage_log = env_on("LAMINA_INK_STAGE_LOG");
 }
 
-void Engine::make_sat(const std::function<bool()>& tc_here, const std::function<int(int)>& il_min) {
+void Engine::make_sat() {
     const Geometry& g = m->g;
     const size_t N = (size_t) g.n_embd;
     sat = std::make_unique<Sat>();
@@ -702,6 +692,22 @@ void Engine::make_sat(const std::function<bool()>& tc_here, const std::function<
     if (!sat_clocks.empty() && sat_clocks != "0" && !clocks.add(sat->dev, sat_clocks, why))
         std::fprintf(stderr, "lamina: --layer-split-clocks %s: %s: GPU %d keeps the driver's clocks\n",
                      sat_clocks.c_str(), why.c_str(), sat->dev);
+}
+
+void Engine::make_crossings() {
+    const size_t rows = (size_t) ik::kCarry * kMaxT * (size_t) m->g.n_embd;
+    sat->pack_main = dzero<float>(rows);
+    sat->pin = hzero<float>(rows);
+    // both ways: the pair's peer access (LAMINA_P2P_INK_CROSS=0, an A/B: through pinned memory)
+    lamina::core::PeerLinks& pl = lamina::core::PeerLinks::get();
+    pl.setup({{main_dev, sat->dev}, {sat->dev, main_dev}}, "the layer split's crossings");
+    const char* const on = std::getenv("LAMINA_P2P_INK_CROSS");
+    cross_peer = (on == nullptr || std::atoi(on) != 0) && pl.maker(main_dev, sat->dev) >= 0;
+    cross_pull[1] = pl.maker(main_dev, sat->dev) == sat->dev;   // to the split's card
+    cross_pull[0] = pl.maker(sat->dev, main_dev) == main_dev;   // back
+    use_card(true);   // (a rows' start-up work goes to the current card's stream)
+    make_rows(sat->D, kMaxT, false);
+    use_card(false);
 }
 
 void Engine::make_ram_experts() {

@@ -342,6 +342,8 @@ struct Engine : CardState, Session, lamina::core::Sessions<Engine, Session, Card
     // A chunk's NVFP4 experts on the FP16 tensor cores (nvfp4_gemm) instead of MMQ: where the card has no FP4 tensor
     // cores of its own, from tc_min rows a chunk (LAMINA_INK_TC=0: never; LAMINA_INK_TC_MIN: tests')
     int tc_min = 48;
+    bool tc_off = false;
+    int il_set = 0;          // LAMINA_INK_ILP: il_proj_min on every card (0: by the card)
     int feed_rows = kMaxT;   // rows a decode forward of a prompt part takes (LAMINA_INK_ROWS: fewer, a test's)
 
     // a visit: one application of a layer
@@ -1109,7 +1111,8 @@ struct Engine : CardState, Session, lamina::core::Sessions<Engine, Session, Card
     /// projections too)
     uint64_t chunk_bytes(int rows) const { return (uint64_t) rows * ((771ull + (sp ? 52 : 0)) << 10); }
     static constexpr int kChunkLeast = 128;   // a chunk's fewest rows: under them the decode's forwards read
-    static constexpr int kStageRows = 2048;   // the rows a staged stretch's chunk grows to at most
+    static constexpr int kStageRows = 2048;   // the rows a staged stretch's chunk grows to at most,
+    static constexpr int kStageChunks = 8;    // where the stretch has this many such chunks or more
     /// A split's prompt chunks run in stages (not while the steps are timed or probed, which wait after each)
     bool staged() const { return m->sat_dev >= 0 && stages_on && !prof && !nan_probe && !xrow_on; }
     /// The sets of chunk rows the first card holds: two where a split's chunks run in stages
@@ -1155,10 +1158,23 @@ struct Engine : CardState, Session, lamina::core::Sessions<Engine, Session, Card
     /// lookahead
     void read_switches();
 
-    /// The split's card: its stream, its decode rows' buffers, its products' interleaved copies, its clocks (tc_here
-    /// and il_min: init's choices of the tensor-core products and the interleaved projections, asked of the card
-    /// current)
-    void make_sat(const std::function<bool()>& tc_here, const std::function<int(int)>& il_min);
+    /// By the current card: whether a chunk's NVFP4 experts go on the FP16 tensor cores (it has no FP4 ones), and the
+    /// rows from which a decode forward's projections read their interleaved copies on a card of `arch`
+    bool tc_here() const { return !tc_off && MMQ::built() && !MMQ::native_fp4(GgmlType::NVFP4); }
+    int il_min(int arch) const { return il_set > 0 ? il_set : arch >= 10 ? 8 : 3; }
+    /// The first card's lock, held through every request: a card that works a part of the time (a split's, or beside
+    /// the CPU's experts) is left by the driver at one clock or another
+    void lock_main();
+    /// LAMINA_INK_ROUTE's file (route_f) begun
+    void route_open(const char* path);
+    /// The start's lines: the experts on the card, the context and where its cells are (`fits`: on the layers' cards),
+    /// a chunk's rows
+    void say_started(int64_t fits) const;
+
+    /// The split's card: its stream, its decode rows' buffers, its products' interleaved copies, its clocks
+    void make_sat();
+    /// The crossings to it and back: their packed rows, the pair's peer access, its decode rows
+    void make_crossings();
 
     /// The experts in RAM: each layer's slots and the start's heat (the ranking's order), the CPU pool and its pinned
     /// rows, and on --expert-gpu, where it has room, a copy of every RAM expert for a decode forward's entries without
