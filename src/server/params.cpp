@@ -386,6 +386,95 @@ namespace {
 bool is_option(std::string_view word) {
     return starts_with(word, "--") || word == "-h" || word == "-v" || find_param(word) != nullptr;
 }
+
+/// An option of the command line and the words after it
+struct OptionWords {
+    int argc;
+    char** argv;
+    int& at;                              ///< the option's word; moves over the values taken
+    std::string option;                   ///< "--option", without the "=value" it may carry
+    std::optional<std::string> inlined;   ///< that value
+
+    OptionWords(int argc_, char** argv_, int& at_) : argc(argc_), argv(argv_), at(at_), option(argv_[at_]) {
+        const size_t eq = option.find('=');
+        if (!starts_with(option, "--") || eq == std::string::npos) return;
+        inlined = option.substr(eq + 1);
+        option.resize(eq);
+    }
+    std::string value() {
+        if (inlined) return *inlined;
+        if (at + 1 >= argc) bad(option, "expected one argument");
+        return argv[++at];
+    }
+    void no_value() const {
+        if (inlined) bad(option, "takes no value");
+    }
+    /// another value follows: a word that is no option
+    bool more() const { return !inlined && at + 1 < argc && !is_option(argv[at + 1]); }
+    int whole(int lo, int hi) {
+        const std::string v = value();
+        try {
+            size_t used = 0;
+            const long long n = std::stoll(v, &used);
+            if (used == v.size() && n >= lo && n <= hi) return (int) n;
+        } catch (const std::exception&) {}
+        bad(option,
+            "expected a whole number in " + std::to_string(lo) + ".." + std::to_string(hi) + ", not '" + v + "'");
+    }
+    std::string path() { return u8_str(std::filesystem::absolute(u8_path(value())).lexically_normal()); }
+};
+
+/// An option of the benchmark's (src/server/bench.hpp), which have no config keys; false: it is none of them
+bool bench_option(CommandLine& cl, OptionWords& w) {
+    const std::string& o = w.option;
+    if (o == "--url") {
+        cl.bench_url = w.value();
+        return true;
+    }
+    if (o == "--compare") {   // OLD, and NEW when the next word is no option
+        cl.bench_compare.push_back(w.path());
+        if (w.more()) cl.bench_compare.push_back(w.path());
+        if (cl.bench_compare.size() > 2) bad(o, "takes one report (OLD) or two (OLD NEW)");
+        return true;
+    }
+    if (o == "--runs") {
+        cl.bench_runs = w.whole(1, 100);
+    } else if (o == "--clients") {
+        cl.bench_clients = w.whole(0, 256);
+    } else if (o == "--out") {
+        cl.bench_out = w.path();
+    } else if (o == "--long" || o == "--think") {
+        w.no_value();
+        (o == "--long" ? cl.bench_long : cl.bench_think) = true;
+    } else {
+        return false;
+    }
+    cl.bench_options = true;
+    return true;
+}
+
+/// An option of kParams into the settings
+void setting_option(json& settings, const Param& p, bool negated, OptionWords& w) {
+    if (p.kind == K::Off) {
+        w.no_value();
+        set_setting(settings, p.key, false);
+        return;
+    }
+    if (p.kind == K::Bool) {
+        if (negated) w.no_value();
+        set_setting(settings, p.key, w.inlined ? parse_value(p, w.option, *w.inlined) : json(!negated));
+        return;
+    }
+    json x = parse_value(p, w.option, w.value());
+    json* now = setting_at(settings, p.key);
+    if ((p.kind == K::List || p.kind == K::Many) && now != nullptr && now->is_array()) {
+        for (auto& e : x) now->push_back(std::move(e));   // given again: appended
+    } else if (p.kind == K::Pairs && now != nullptr && now->is_object()) {
+        for (auto it = x.begin(); it != x.end(); ++it) (*now)[it.key()] = it.value();
+    } else {
+        set_setting(settings, p.key, std::move(x));
+    }
+}
 }   // namespace
 
 CommandLine parse_command_line(int argc, char** argv) {
@@ -400,113 +489,30 @@ CommandLine parse_command_line(int argc, char** argv) {
     int i = 2;
     if (first == "write-config" && argc > 2 && !starts_with(argv[2], "-")) cl.write_config = argv[i++];
     for (; i < argc; ++i) {
-        std::string o = argv[i], v;
-        const size_t eq = o.find('=');
-        const bool inline_value = starts_with(o, "--") && eq != std::string::npos;
-        if (inline_value) {
-            v = o.substr(eq + 1);
-            o = o.substr(0, eq);
-        }
-        auto value = [&]() -> std::string {
-            if (inline_value) return v;
-            if (i + 1 >= argc) bad(o, "expected one argument");
-            return argv[++i];
-        };
+        OptionWords w(argc, argv, i);
+        const std::string& o = w.option;
+        bool negated = false;
         if (o == "-h" || o == "--help") {
             cl.help = true;
-            continue;
-        }
-        if (o == "-v" || o == "--version") {
+        } else if (o == "-v" || o == "--version") {
             cl.version = true;
-            continue;
-        }
-        if (o == "--config") {
-            cl.config = value();
-            continue;
-        }
-        if (o == "--verbose" && cl.check) {
-            if (inline_value) bad(o, "takes no value");
+        } else if (o == "--config") {
+            cl.config = w.value();
+        } else if (o == "--verbose" && cl.check) {
+            w.no_value();
             cl.verbose = true;
+        } else if (bench && bench_option(cl, w)) {
             continue;
-        }
-        static const char* const bench_flags[] = {"--url",   "--runs", "--clients", "--long",
-                                                  "--think", "--out",  "--compare"};
-        if (bench && std::find(std::begin(bench_flags), std::end(bench_flags), o) != std::end(bench_flags)) {
-            // the benchmark's (src/server/bench.hpp): command-line options, no config keys
-            auto whole = [&](int lo, int hi) {
-                const std::string v = value();
-                try {
-                    size_t used = 0;
-                    const long long n = std::stoll(v, &used);
-                    if (used == v.size() && n >= lo && n <= hi) return (int) n;
-                } catch (const std::exception&) {}
-                bad(o, "expected a whole number in " + std::to_string(lo) + ".." + std::to_string(hi) + ", not '" + v +
-                           "'");
-            };
-            auto absolute = [](const std::string& p) {
-                return u8_str(std::filesystem::absolute(u8_path(p)).lexically_normal());
-            };
-            if (o == "--long" || o == "--think") {
-                if (inline_value) bad(o, "takes no value");
-                (o == "--long" ? cl.bench_long : cl.bench_think) = true;
-                cl.bench_options = true;
-                continue;
-            }
-            if (o == "--url") {
-                cl.bench_url = value();
-                continue;
-            }
-            if (o == "--runs" || o == "--clients") {
-                (o == "--runs" ? cl.bench_runs : cl.bench_clients) = o == "--runs" ? whole(1, 100) : whole(0, 256);
-                cl.bench_options = true;
-                continue;
-            }
-            if (o == "--out") {
-                cl.bench_out = absolute(value());
-                cl.bench_options = true;
-                continue;
-            }
-            if (o == "--compare") {   // OLD, and NEW when the next word is no option
-                cl.bench_compare.push_back(absolute(value()));
-                if (!inline_value && i + 1 < argc && !is_option(argv[i + 1]))
-                    cl.bench_compare.push_back(absolute(argv[++i]));
-                if (cl.bench_compare.size() > 2) bad(o, "takes one report (OLD) or two (OLD NEW)");
-                continue;
-            }
-        }
-        bool negated = false;
-        if (const Param* p = find_param(o, &negated)) {
-            if (p->kind == K::Off) {
-                if (inline_value) bad(o, "takes no value");
-                set_setting(cl.settings, p->key, false);
-            } else if (p->kind == K::Bool) {
-                if (negated && inline_value) bad(o, "takes no value");
-                set_setting(cl.settings, p->key,
-                            negated        ? json(false)
-                            : inline_value ? parse_value(*p, o, v)
-                                           : json(true));
-            } else {
-                json x = parse_value(*p, o, value());
-                json* now = setting_at(cl.settings, p->key);
-                if ((p->kind == K::List || p->kind == K::Many) && now != nullptr && now->is_array()) {
-                    for (auto& e : x) now->push_back(std::move(e));   // given again: appended
-                } else if (p->kind == K::Pairs && now != nullptr && now->is_object()) {
-                    for (auto it = x.begin(); it != x.end(); ++it) (*now)[it.key()] = it.value();
-                } else {
-                    set_setting(cl.settings, p->key, std::move(x));
-                }
-            }
-            continue;
-        }
-        if (starts_with(o, "--") && o.size() > 2) {   // the engine's, with the values after it
+        } else if (const Param* p = find_param(o, &negated)) {
+            setting_option(cl.settings, *p, negated, w);
+        } else if (starts_with(o, "--") && o.size() > 2) {   // the engine's, with the values after it
             EngineOption eo{o};
-            if (inline_value) eo.push_back(v);
-            else
-                while (i + 1 < argc && !is_option(argv[i + 1])) eo.push_back(argv[++i]);
+            if (w.inlined) eo.push_back(*w.inlined);
+            while (w.more()) eo.push_back(w.value());
             cl.engine.push_back(std::move(eo));
-            continue;
+        } else {
+            throw std::invalid_argument("unrecognized arguments: " + std::string(argv[i]));
         }
-        throw std::invalid_argument("unrecognized arguments: " + std::string(argv[i]));
     }
     if (first == "write-config" && cl.write_config.empty() && !cl.help && !cl.version)
         throw std::invalid_argument("the file to write comes first: lamina write-config FILE [options]");
