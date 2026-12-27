@@ -42,6 +42,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -1501,6 +1502,15 @@ void launch_il(int ggml_type, int r, const void* weights, const void* x_q8_1, co
     }
     launch_check();
 }
+/// LAMINA_NATIVE_MMA=0: no products on the tensor cores, whose rounding differs from the dp4a kernels' a window of one
+/// token takes - for tests that compare a token's values in windows of any width
+bool mma_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("LAMINA_NATIVE_MMA");
+        return e == nullptr || std::atoi(e) != 0;
+    }();
+    return on;
+}
 }   // namespace
 
 bool native_mmvq_il_takes(int ggml_type, int n_in, int n_out, int ncols) {
@@ -1517,7 +1527,7 @@ void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, cons
     validate_pointer(weights);
     validate_pointer(y);
     validate_stream(stream);
-    if (ncols >= 2 && tensor_cores && !g_tune_rows &&
+    if (ncols >= 2 && tensor_cores && mma_on() && !g_tune_rows &&
         native_mma(ggml_type, weights, x_il, y, n_in, n_out, ncols, stream))
         return;
     if (iq_mmvq_il_takes(ggml_type, n_out, ncols)) {
