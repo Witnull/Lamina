@@ -162,7 +162,8 @@ bool Stage::begin(int64_t n) {
         }
     p.place_weights();
     failed_ = nullptr;
-    opened_ = read_ = 0;
+    opened_ = 1;   // (state_in's use of the streams' buffer: the first chunk's rows wait for its end)
+    read_ = 0;
     sent_ = out_rows_ = 0;
     last_in_ = nullptr;
     p.mr = E.mr;
@@ -233,7 +234,7 @@ void Stage::open(const int32_t* toks, int T, int T_next, int64_t p0, const std::
 }
 
 void Stage::send(int r0, int n, int sub) {
-    if (r0 == 0) {   // the chunk's first rows: once the stage has read the last chunk's out of the buffer
+    if (r0 == 0) {   // the chunk's first rows: once the stage has read what the buffer held (state_in's, a chunk's)
         wait([&] { return read_ == opened_; });
         if (last_in_ != nullptr) CK(lamina::core::wait_event(last_in_));
         {
@@ -277,9 +278,14 @@ void Stage::take_in(int r0, int ts, int sub, int T) {
     CK(cudaEventRecord(in_ev_[k], in_));
     CK(cudaStreamWaitEvent(p.st, in_ev_[k], 0));
     if (r0 + ts < T) return;
+    last_in_ = in_ev_[k];
+    buffer_read();
+}
+
+/// (its thread) What the streams' buffer held is read: the next chunk's rows may take its place
+void Stage::buffer_read() {
     {
         const std::lock_guard<std::mutex> lk(mu_);
-        last_in_ = in_ev_[k];
         ++read_;
     }
     cv_.notify_all();
@@ -333,6 +339,7 @@ void Stage::state_in(int64_t cells) {
         CK(cudaEventRecord(state_in_[b], in_));
     }
     CK(lamina::core::wait_stream(in_));
+    buffer_read();
 }
 
 void Stage::run(const Job& j) {

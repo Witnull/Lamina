@@ -81,6 +81,7 @@ private:
     void worker();
     void run(const Job& j);
     void state_in(int64_t cells);
+    void buffer_read();
     void cells_back(int64_t p0, int T);
     void state_back();
     /// `copies` from the stage's GPU to the main one through `back`
@@ -108,7 +109,7 @@ private:
     std::deque<Job> jobs_;
     Job opening_;   // the chunk on the main GPU
     int left_jobs_ = 0;
-    int64_t opened_ = 0, read_ = 0;   // chunks whose streams the main GPU began to write, and those read here
+    int64_t opened_ = 0, read_ = 0;   // the fills of x_h_ begun (state_in's, then a chunk's streams), and those read
     int sent_ = 0;                    // sub-chunks of the last one opened whose copies are queued
     std::vector<Mark> done_;
     std::exception_ptr failed_;
