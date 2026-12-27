@@ -15,7 +15,7 @@ PROMPTS = json.load(open(sys.argv[0].rsplit("/", 1)[0] + "/parity_prompts.json")
 ]
 
 
-def ask(port, content, n, out, i, stream=False):
+def ask(port, content, n, out, i):
     body = {"model": "x", "max_tokens": n, "temperature": 0, "chat_template_kwargs": {"enable_thinking": False},
             "messages": [{"role": "user", "content": content}]}
     t0 = time.time()

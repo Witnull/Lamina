@@ -83,7 +83,7 @@ def adapt_round(res, usage, pol):
     return len(sw)
 
 
-def simulate(windows, init, pol, reset_every=0):
+def simulate(windows, init, pol):
     res = np.zeros((NL, NE), bool)
     res[init[:, 0], init[:, 1]] = True
     usage = np.zeros((NL, NE))

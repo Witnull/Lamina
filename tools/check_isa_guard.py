@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check that no code reachable on an AVX2-only CPU can contain wider-ISA instructions (#795).
+"""Check that no code reachable on an AVX2-only CPU can contain wider-ISA instructions.
 
 Lamina compiles a few translation units for AVX-512 (expert.cpp, iq_avx512.cpp, tq_avx512.cpp) and some for AVX2 +
 AVX-VNNI (q2_avx2.cpp, iq_avx2.cpp, nvfp4_avx2.cpp, tq_avx2.cpp); the engine picks them at run time.  Two things go wrong when that is done carelessly,
@@ -35,7 +35,7 @@ WIDE_PUBLIC = {
     "act_quant_avx2", "q8k_quant_avx2",
 }
 # Compiled above the baseline and reached only behind a CPU check.  STATIC INITIALISERS in any of these run on EVERY
-# CPU at program start (#2324: nvfp4_avx2.cpp / nvfp4_avx512.cpp built a table in a constructor, the compiler used
+# CPU at program start (nvfp4_avx2.cpp / nvfp4_avx512.cpp built a table in a constructor, the compiler used
 # AVX/FMA for it, and a Westmere / Sandy Bridge Xeon died with an illegal instruction before main, with nothing in the
 # log).  The initialisers must not exist: constexpr tables, or function-local statics read behind the CPU check.
 WIDE_OBJECTS = ("expert.cpp", "iq_avx512.cpp", "iq_avx2.cpp", "q2_avx2.cpp", "nvfp4_avx2.cpp", "tq_avx512.cpp",
@@ -51,12 +51,13 @@ def is_wide(raw0, mnemonic, ops):
     return raw0 == 0x62 or WIDE_MNEMONIC.match(mnemonic) is not None or WIDE_OPERAND.search(ops) is not None
 
 
-def judge(name, obj, wide_text, guarded, weak, is_elf):
+def judge(name, obj, guarded, weak):
     """Returns None if this wide function is allowed, else the reason."""
     if guarded:
         return None
     if name.startswith("?"):                            # MSVC decorated: ?name@scope@...
-        base = re.match(r"\?+(?:\$)?([^@$?]+)", name).group(1) if re.match(r"\?+(?:\$)?([^@$?]+)", name) else name
+        m = re.match(r"\?+(?:\$)?([^@$?]+)", name)
+        base = m.group(1) if m else name
     else:                                               # demangled ELF names carry the argument list
         base = re.sub(r"\(.*$", "", name)
         base = re.sub(r"<.*$", "", base).split("::")[-1]
@@ -124,12 +125,12 @@ def run_elf(path):
         # .isra / .part / .cold clones belong to the function they were split from
         root = re.sub(r"( \[clone [^\]]*\])+$", "", name)
         is_weak = (obj, name) in weak or (obj, root) in weak
-        why = judge(root, obj, "", False, is_weak, True)
+        why = judge(root, obj, False, is_weak)
         if why:
             bad.append((name, n, first, why + (" [%s]" % obj if obj else "")))
     for (o, name), (n, first) in sorted(inits.items()):
         bad.append((name, n, first, "static initialiser holding AVX-class instructions in a wide-ISA object: it "
-                    "runs on every CPU at program start (#2324) [%s]" % o))
+                    "runs on every CPU at program start [%s]" % o))
     return report(path, funcs, {k[1]: v for k, v in wide.items()}, bad)
 
 
@@ -179,10 +180,10 @@ def run_pe(path, mapf):
             wide[(b, sym, obj)] = (n, first, guarded)
     bad = []
     for (b, sym, obj), (n, first, guarded) in sorted(wide.items()):
-        why = judge(sym, obj.split(":")[-1], "", guarded, False, False)
+        why = judge(sym, obj.split(":")[-1], guarded, False)
         # an inline function defined in a header comes out of the map as `f i`; the wide-ISA files must have none
         in_wide_obj = any(o in obj for o in WIDE_OBJECTS)
-        if why is None and in_wide_obj and not guarded and re.search(r"std@@|\?\$", sym) and not ("?A0x" in sym):
+        if why is None and in_wide_obj and not guarded and re.search(r"std@@|\?\$", sym) and "?A0x" not in sym:
             why = "template / std:: instantiation inside a wide-ISA object (COMDAT: the linker may share it)"
         if why:
             bad.append((sym, n, first, why + " [rva %x, %s]" % (b, obj)))

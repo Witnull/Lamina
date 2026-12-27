@@ -15,7 +15,7 @@ def load_prompts(path):
 
 
 class Eng:
-    def __init__(self, exe, args, env=None, log=None, quiet=False):
+    def __init__(self, exe, args, env=None, log=None):
         e = dict(os.environ)
         e.update(env or {})
         self.logf = open(log, "w") if log else subprocess.DEVNULL
@@ -73,7 +73,7 @@ class Eng:
             elif l.startswith("ERR"):
                 raise SystemExit("ERR: " + l)
 
-    def batch(self, reqs, hold_s=0.0):
+    def batch(self, reqs):
         """Admit every request (BGEN) in order, then read until every slot is done."""
         toks = [[] for _ in reqs]
         by_slot = {r["slot"]: i for i, r in enumerate(reqs)}
