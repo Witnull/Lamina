@@ -76,11 +76,6 @@ struct Failure {
     int retry_after = 0;   ///< the Retry-After seconds (0: none)
     int status = 0;        ///< kResponses: its status and body
     json body = nullptr;
-    /// a std::invalid_argument: a stream answers them alike (the engine's ERR after the response started)
-    bool invalid() const {
-        return kind == Kind::kInvalid || kind == Kind::kResponses || kind == Kind::kToolCall ||
-               kind == Kind::kNonFinite;
-    }
 };
 /// the exception being handled, sorted (call it in a catch block)
 Failure current_failure();
