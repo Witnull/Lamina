@@ -1123,6 +1123,12 @@ int main(int argc, char** argv) {
         CHECK(st.size() == 1 && st[0].find("the last GPU takes the layers from 4 on") != std::string::npos);
         out = report(small, {"--layer-split", "3,3"}, st);
         CHECK(st.size() == 1 && st[0] == lamina::gemma4::kOneCardSplit);
+        for (const lamina::ModelFacts& f : {sized(1ull << 30), small}) {   // one GPU: every layer, whatever the counts
+            json alone{{"model", f.path}, {"gpu", "GPU-a"}, {"args", json::array()}, {"vision", false}};
+            const std::string without = report_lines(alone, two, f, 100ull << 30, &st);
+            alone["args"] = {"--layer-split", "3,3"};
+            CHECK(report_lines(alone, two, f, 100ull << 30, &st) == without && st.empty());
+        }
 
         // NemoChonk: its split planned at the longest context it holds, the embedding in RAM, the file's MTP block
         // drafting with the last card (its cells there too); with --drafts-per-step 0 or no block, none

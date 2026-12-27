@@ -1332,10 +1332,9 @@ void ModelReport::split_counts(SplitPlan& p) const {   // --layer-split's stages
         p.refused = "--layer-split: " + err;
         return;
     }
-    if (counts.empty() || m.layer_bytes.empty()) return;
-    // (on one GPU NemoChonk's engine leaves the counts unread)
+    if (counts.empty() || m.layer_bytes.empty() || on.size() < 2) return;   // (one GPU takes every layer)
     if (m.one_card) p.refused = gemma4::kOneCardSplit;
-    else if (p.cards.size() > 1 || family == ModelFamily::Gemma4)
+    else if (p.cards.size() > 1)
         p.fixed =
             core::counted_stages(counts, p.cards.size(), (int) m.layer_bytes.size(), p.split.last_from, p.refused);
 }

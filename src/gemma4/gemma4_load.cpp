@@ -152,7 +152,8 @@ bool plan_stages(const lamina::GgufModel& gm, Model& m, const Placement& where, 
     const Geometry& g = m.g;
     const int nl = (int) g.n_layers;
     const std::vector<int> devs = where.devs.empty() ? std::vector<int>{Loader::current_device()} : where.devs;
-    if (one_card(g) && !where.split.empty()) {
+    const bool counted = devs.size() > 1 && !where.split.empty();   // (one GPU takes every layer)
+    if (one_card(g) && counted) {
         err = kOneCardSplit;
         return false;
     }
@@ -163,7 +164,7 @@ bool plan_stages(const lamina::GgufModel& gm, Model& m, const Placement& where, 
     for (Layer& y : m.layers) y.ex.on_card = (int) g.n_expert;
     if (one_card(g) || (devs.size() == 1 && !g.moe())) return true;
     std::vector<int> fixed;   // --layer-split's stages
-    if (!where.split.empty()) {
+    if (counted) {
         fixed = counted_stages(where.split, devs.size(), nl, last_card_from(g, draft_bytes > 0), err);
         if (fixed.empty()) return false;
     }
