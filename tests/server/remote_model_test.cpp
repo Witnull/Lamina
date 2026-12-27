@@ -360,6 +360,9 @@ void test_models_and_beside() {
     f.focus = "a/x-00002-of-00002.gguf";
     const std::vector<lamina::RemoteModel> one = lamina::remote_models(f);
     CHECK(one.size() == 1 && one[0].path == "a/x-00001-of-00002.gguf");
+    // (the extension in any case)
+    const auto upper = remote_models(listing_of({"X-00001-of-00002.GGUF", "X-00002-of-00002.GGUF"}));
+    CHECK(upper.size() == 1 && upper[0].shards.size() == 2 && upper[0].missing.empty());
 
     const lamina::RemoteListing b =
         listing_of({"m/model.gguf", "m/mmproj-F16.gguf", "m/MMPROJ-x.gguf", "m/dspark-a.gguf", "m/dspark/dspark-b.gguf",

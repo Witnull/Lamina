@@ -131,6 +131,21 @@ int main() {
                whole ? std::vector<int32_t>{abc, '\n' + 0, abc} : std::vector<int32_t>{ab, c, '\n' + 0, ab, c});
     }
     gemma4(dir);
+    {   // a header llama.cpp's reader refuses is an error here too: an alignment that is no power of two
+        const std::filesystem::path path = dir / "lamina_tokenizer_test_alignment.gguf";
+        fixture::write(path, {fixture::str("tokenizer.ggml.model", "gpt2"), fixture::u32("general.alignment", 5)}, {});
+        std::string refused;
+        try {
+            lamina::Tokenizer::from_gguf(path.string());
+        } catch (const std::exception& e) {
+            refused = e.what();
+        }
+        std::filesystem::remove(path);
+        if (refused.find("general.alignment") == std::string::npos) {
+            std::printf("an alignment of 5: \"%s\"\n", refused.c_str());
+            ++failures;
+        }
+    }
     std::printf(failures == 0 ? "tokenizer_test: ok\n" : "tokenizer_test: %d failed\n", failures);
     return failures == 0 ? 0 : 1;
 }

@@ -25,8 +25,6 @@
 #include <utility>
 #include <vector>
 
-struct gguf_context;
-
 namespace lamina {
 
 /// [a, b) byte offsets of a text
@@ -76,7 +74,7 @@ private:
     void add_literal(int32_t id, const std::string& text, int32_t type);
     void index_literals();   ///< by_first_ of lits_
     void chars_vocab(const std::vector<std::string>& texts, const std::vector<int32_t>& types);
-    void merges_from(gguf_context* g, int64_t km, const std::unordered_map<std::string, int32_t>& ids);
+    void merges_from(const std::vector<std::string>& merges, const std::unordered_map<std::string, int32_t>& ids);
     void encode_plain(std::string_view text, std::vector<int32_t>& out) const;
     /// a piece's ids (cached by encode_plain): its symbols merged, a chars_ piece's run of line breaks whole
     std::vector<int32_t> piece_ids(const std::string& piece) const;

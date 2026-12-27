@@ -9,6 +9,7 @@
 #include "lamina/artifact/draft_layer.hpp"
 #include "lamina/artifact/drafter.hpp"
 #include "lamina/artifact/gguf_reader.hpp"
+#include "lamina/artifact/gguf_split.hpp"
 #include "lamina/platform/whole_file.hpp"
 #include "lamina/platform/workers.hpp"
 
@@ -42,7 +43,7 @@ constexpr uint64_t kJsonMax = 1 * kMiB;             // a JSON file read whole
 constexpr uint64_t kSafetensorsMax = 64 * kMiB;     // as artifact/drafter.hpp's safetensors_header reads one
 constexpr double kTimeout = 60.0;                   // the connection and each read
 constexpr int kRedirectsMax = 10;                   // a GET's redirects followed at most
-constexpr uint64_t kHeaderProbeBytes = 64 * 1024;   // a safetensors header is looked at first after this much
+constexpr uint64_t kHeaderProbeBytes = 64 * 1024;   // a GGUF header is looked at first after this much
 constexpr size_t kReadsAtOnce = 6;                  // the files a fetch reads at once
 
 /// %XX for each byte but the URL's unreserved ones (and '/' with `keep_slash`)
@@ -80,31 +81,6 @@ std::string parent_of(const std::string& p) {
 std::string name_of(const std::string& p) {
     const size_t s = p.rfind('/');
     return s == std::string::npos ? p : p.substr(s + 1);
-}
-
-/// gguf_split_paths' rule on a file name: "<stem>-NNNNN-of-MMMMM.gguf", its shard number and count (1 <= no <= count);
-/// `at` where the first five digits start
-bool split_name(const std::string& name, int& no, int& count, size_t& at) {
-    static const char tag[] = "-of-";
-    const size_t t = name.rfind(tag);
-    if (t == std::string::npos || t < 6 || name[t - 6] != '-' || name.size() != t + 4 + 5 + 5 ||
-        name.compare(t + 9, 5, ".gguf") != 0)
-        return false;
-    no = count = 0;
-    for (size_t i = 0; i < 5; ++i) {
-        const char a = name[t - 5 + i], b = name[t + 4 + i];
-        if (a < '0' || a > '9' || b < '0' || b > '9') return false;
-        no = no * 10 + (a - '0');
-        count = count * 10 + (b - '0');
-    }
-    at = t - 5;
-    return count >= 1 && no >= 1 && no <= count;
-}
-std::string with_shard(std::string name, size_t at, int no) {
-    char num[12];
-    std::snprintf(num, sizeof num, "%05d", no);
-    name.replace(at, 5, num);
-    return name;
 }
 
 /// the error text of a refusal: the status, what the Hub said, what it means (the caller names what was asked for)
@@ -249,14 +225,12 @@ RemoteListing list_direct(const std::string& url) {
     l.url = url;
     l.base = u->origin() + u->path.substr(0, name_at);
     l.focus = name;
-    int no = 0, count = 0;
-    size_t at = 0, raw_at = 0;
-    int raw_no = 0, raw_count = 0;
-    if (split_name(name, no, count, at) && split_name(raw, raw_no, raw_count, raw_at)) {
-        for (int i = 1; i <= count; ++i) {
+    const SplitName split = gguf_split_name(name), raw_split = gguf_split_name(raw);
+    if (split.count > 0 && raw_split.count > 0) {
+        for (int i = 1; i <= split.count; ++i) {
             RemoteFile f;
-            f.path = with_shard(name, at, i);
-            f.url = l.base + with_shard(raw, raw_at, i) + u->query;
+            f.path = gguf_with_shard(name, split.at, i);
+            f.url = l.base + gguf_with_shard(raw, raw_split.at, i) + u->query;
             f.id = f.url;
             l.files.push_back(std::move(f));
         }
@@ -656,24 +630,16 @@ std::string RemoteCopies::error(const std::string& path) const {
     return it == error_.end() ? "" : it->second;
 }
 
-std::string RemoteCopies::listed(const std::string& local) const {
-    std::lock_guard<std::mutex> lk(mu_);
-    for (const auto& [path, at] : local_)
-        if (at == local) return path;
-    return "";
-}
-
 std::vector<RemoteModel> remote_models(const RemoteListing& l) {
     std::map<std::string, RemoteModel> sets;   // by the first shard's path
     for (const RemoteFile& f : l.files) {
         if (!ends_with(lower(f.path), ".gguf")) continue;
         const std::string name = name_of(f.path), dir = parent_of(f.path);
-        int no = 0, count = 0;
-        size_t at = 0;
+        const SplitName split = gguf_split_name(name);
         RemoteModel m;
-        if (split_name(name, no, count, at)) {
-            for (int i = 1; i <= count; ++i)
-                m.shards.push_back((dir.empty() ? "" : dir + "/") + with_shard(name, at, i));
+        if (split.count > 0) {
+            for (int i = 1; i <= split.count; ++i)
+                m.shards.push_back((dir.empty() ? "" : dir + "/") + gguf_with_shard(name, split.at, i));
         } else {
             m.shards.push_back(f.path);
         }
@@ -803,9 +769,8 @@ RemoteModels read_remote_models(const std::string& url) {
             } catch (const std::exception&) {
                 break;
             }
-            int no = 0, count = 0;
-            size_t at = 0;
-            if (total == 0 || !split_name(name_of(f.model.missing), no, count, at)) break;
+            const SplitName split = gguf_split_name(name_of(f.model.missing));
+            if (total == 0 || split.count == 0) break;
             const RemoteFound* match = nullptr;
             for (const RemoteFound& o : r.found) {
                 const std::string local =
@@ -816,14 +781,14 @@ RemoteModels read_remote_models(const std::string& url) {
                     const MetaValue *sno = g.get("split.no"), *scount = g.get("split.count"),
                                     *stc = g.get("split.tensors.count");
                     if (sno != nullptr && scount != nullptr && stc != nullptr &&
-                        g.get("general.architecture") == nullptr && sno->u + 1 == (uint64_t) no &&
-                        scount->u == (uint64_t) count && stc->u == total)
+                        g.get("general.architecture") == nullptr && sno->u + 1 == (uint64_t) split.no &&
+                        scount->u == (uint64_t) split.count && stc->u == total)
                         match = &o;
                 } catch (const std::exception&) {}
                 if (match != nullptr) break;
             }
             if (match == nullptr || !r.copies->alias(f.model.missing, match->model.path)) break;
-            const std::string shard = "shard " + std::to_string(no) + " of " + std::to_string(count);
+            const std::string shard = "shard " + std::to_string(split.no) + " of " + std::to_string(split.count);
             f.notes.push_back("its " + shard + " is " + match->model.path +
                               " (its split keys): a download keeps it under the "
                               "shard's name");
@@ -862,11 +827,9 @@ RemoteModels read_remote_models(const std::string& url) {
     for (RemoteFound& f : r.found) {
         if (f.kind != "model" || !f.error.empty()) continue;
         if (!f.model.missing.empty()) {
-            int no = 0, count = 0;
-            size_t at = 0;
-            split_name(name_of(f.model.missing), no, count, at);
-            f.error = "missing model shard " + f.model.missing + " (shard " + std::to_string(no) + " of " +
-                      std::to_string(count) + "; is the upload complete?)";
+            const SplitName split = gguf_split_name(name_of(f.model.missing));
+            f.error = "missing model shard " + f.model.missing + " (shard " + std::to_string(split.no) + " of " +
+                      std::to_string(split.count) + "; is the upload complete?)";
             continue;
         }
         for (const std::string& s : f.model.shards)

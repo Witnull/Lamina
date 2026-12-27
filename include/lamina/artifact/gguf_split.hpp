@@ -14,6 +14,36 @@
 
 namespace lamina {
 
+/// A shard's name, "<stem>-NNNNN-of-MMMMM.gguf" (the extension in any case)
+struct SplitName {
+    int no = 0, count = 0;   // its shard number and how many there are: 1 <= no <= count, or both 0 (another name)
+    size_t at = 0;           // where the number's five digits start
+};
+inline SplitName gguf_split_name(const std::string& name) {
+    static const char tag[] = "-of-";
+    const size_t t = name.rfind(tag);
+    if (t == std::string::npos || t < 6 || name[t - 6] != '-' || name.size() != t + 4 + 5 + 5) return {};
+    for (size_t i = 0; i < 5; ++i)
+        if (std::tolower((unsigned char) name[t + 9 + i]) != ".gguf"[i]) return {};
+    SplitName s;
+    for (size_t i = 0; i < 5; ++i) {
+        const char a = name[t - 5 + i], b = name[t + 4 + i];
+        if (a < '0' || a > '9' || b < '0' || b > '9') return {};
+        s.no = s.no * 10 + (a - '0');
+        s.count = s.count * 10 + (b - '0');
+    }
+    if (s.no < 1 || s.no > s.count) return {};
+    s.at = t - 5;
+    return s;
+}
+/// `name` with the shard number `no` in place of the one at `at` (SplitName::at)
+inline std::string gguf_with_shard(std::string name, size_t at, int no) {
+    char num[12];   // room for any int (GCC's -Wformat-truncation), though the name's field takes 5 digits
+    std::snprintf(num, sizeof num, "%05d", no);
+    name.replace(at, 5, num);
+    return name;
+}
+
 // Split models: `<name>-00001-of-0000N.gguf` ... `<name>-0000N-of-0000N.gguf`, as llama.cpp's gguf-split names
 // them.  Given ANY shard's path, the shards in split order (the metadata shard, 00001, first); a file without that
 // suffix is a model of one shard.  Only the five digits of the shard number are rewritten, so the directory, the
@@ -22,30 +52,15 @@ namespace lamina {
 // as llama.cpp's --ple) a missing later shard is left out instead, and GgufModel takes the shards present only where
 // what is missing is that table alone.
 inline std::vector<std::string> gguf_split_paths(const std::string& any, bool table_apart = false) {
-    static const char tag[] = "-of-";
-    const size_t at = any.rfind(tag);
-    // "...-NNNNN-of-MMMMM.gguf": five digits before the tag, five after it, then the extension in any case
-    if (at == std::string::npos || at < 6 || any[at - 6] != '-' || any.size() != at + 4 + 5 + 5) return {any};
-    for (size_t i = 0; i < 5; ++i)
-        if (std::tolower((unsigned char) any[at + 9 + i]) != ".gguf"[i]) return {any};
-    int no = 0, n = 0;
-    for (size_t i = 0; i < 5; ++i) {
-        const char a = any[at - 5 + i], b = any[at + 4 + i];
-        if (a < '0' || a > '9' || b < '0' || b > '9') return {any};
-        no = no * 10 + (a - '0');
-        n = n * 10 + (b - '0');
-    }
-    if (n < 1 || no < 1 || no > n) return {any};
+    const SplitName split = gguf_split_name(any);
+    if (split.count == 0) return {any};
     std::vector<std::string> out;
-    for (int i = 1; i <= n; ++i) {
-        char num[12];   // room for any int (GCC's -Wformat-truncation), though the name's field takes 5 digits
-        std::snprintf(num, sizeof num, "%05d", i);
-        std::string p = any;
-        p.replace(at - 5, 5, num);
+    for (int i = 1; i <= split.count; ++i) {
+        std::string p = gguf_with_shard(any, split.at, i);
         if (!std::ifstream(p, std::ios::binary)) {
             if (table_apart && i > 1) continue;
             throw std::runtime_error("missing model shard " + p + " (shard " + std::to_string(i) + " of " +
-                                     std::to_string(n) + "; is the download complete?)");
+                                     std::to_string(split.count) + "; is the download complete?)");
         }
         out.push_back(std::move(p));
     }

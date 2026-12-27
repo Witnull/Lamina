@@ -3,8 +3,7 @@
 #include "json.hpp"
 #include "unicode.hpp"
 
-#include "gguf_header.h"
-#include "lamina/platform/utf8_path.hpp"
+#include "lamina/artifact/gguf_reader.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -82,24 +81,14 @@ bool line_breaks(std::string_view s) { return !s.empty() && s.find_first_not_of(
 }   // namespace
 
 std::unique_ptr<Tokenizer> Tokenizer::from_gguf(const std::string& path) {
-    FILE* f = platform::open_utf8(path);
-    if (f == nullptr) throw std::runtime_error("cannot open " + path);
-    std::string herr;
-    gguf_context* g = lamina_gguf::read_header(f, herr);
-    std::fclose(f);
-    if (g == nullptr) throw std::runtime_error(path + " is not a readable GGUF file: " + herr);
-    struct Free {
-        gguf_context* g;
-        ~Free() { gguf_free(g); }
-    } free_g{g};
-
-    auto key = [&](const char* k) { return gguf_find_key(g, k); };
-    auto str = [&](const char* k) -> std::string {
-        const int64_t i = key(k);
-        return i >= 0 && gguf_get_kv_type(g, i) == GGUF_TYPE_STRING ? gguf_get_val_str(g, i) : "";
+    const GgufFile g(path);
+    auto str = [&](const std::string& k) {
+        const MetaValue* v = g.get(k);
+        return v != nullptr && v->type == MetaType::STRING ? v->s : std::string();
     };
-    const int64_t kt = key("tokenizer.ggml.tokens"), km = key("tokenizer.ggml.merges");
-    if (kt < 0 || km < 0) throw std::runtime_error(path + " carries no tokenizer (tokenizer.ggml.tokens / merges)");
+    std::vector<std::string> texts, merges;
+    if (!g.strings("tokenizer.ggml.tokens", texts) || !g.strings("tokenizer.ggml.merges", merges))
+        throw std::runtime_error(path + " carries no tokenizer (tokenizer.ggml.tokens / merges)");
     const std::string model = str("tokenizer.ggml.model");
     if (model != "gpt2" && model != "gemma4")
         throw std::runtime_error(path + ": expected a byte-level BPE tokenizer (model 'gpt2') or Gemma 4's, got '" +
@@ -113,52 +102,30 @@ std::unique_ptr<Tokenizer> Tokenizer::from_gguf(const std::string& path) {
     t->split_ = *split;
     t->set_chat_template(str("tokenizer.chat_template"));
     t->architecture = str("general.architecture");
-    if (const int64_t ke = key((t->architecture + ".embedding_length").c_str()); ke >= 0) {
-        if (gguf_get_kv_type(g, ke) == GGUF_TYPE_UINT32) t->embedding_length = gguf_get_val_u32(g, ke);
-        else if (gguf_get_kv_type(g, ke) == GGUF_TYPE_UINT64) t->embedding_length = (int64_t) gguf_get_val_u64(g, ke);
-    }
-    for (int64_t i = 0, n = gguf_get_n_kv(g); i < n; ++i) {
-        const std::string k = gguf_get_key(g, i);
-        if (k.rfind("tokenizer.ggml.", 0) != 0 || k.size() < 9 || k.compare(k.size() - 9, 9, "_token_id") != 0)
-            continue;
-        int64_t v = -1;
-        switch (gguf_get_kv_type(g, i)) {
-            case GGUF_TYPE_UINT32: v = gguf_get_val_u32(g, i); break;
-            case GGUF_TYPE_INT32: v = gguf_get_val_i32(g, i); break;
-            case GGUF_TYPE_UINT64: v = (int64_t) gguf_get_val_u64(g, i); break;
-            case GGUF_TYPE_INT64: v = gguf_get_val_i64(g, i); break;
-            default: continue;
-        }
-        t->special_ids[k.substr(15, k.size() - 15 - 9)] = v;
-    }
+    if (const MetaValue* width = g.get(t->architecture + ".embedding_length"); width != nullptr && width->is_int())
+        t->embedding_length = (int64_t) width->u;
+    for (const auto& [k, v] : g.metadata())
+        if (v.is_int())
+            if (const auto name = after_prefix(k, "tokenizer.ggml."); name && ends_with(*name, "_token_id"))
+                t->special_ids[std::string(name->substr(0, name->size() - 9))] = (int64_t) v.u;
 
-    const size_t n_tok = gguf_get_arr_n(g, kt);
-    std::vector<std::string> texts(n_tok);
+    const size_t n_tok = texts.size();
     std::unordered_map<std::string, int32_t> ids;
     ids.reserve(n_tok * 2);
-    for (size_t i = 0; i < n_tok; ++i) {
-        texts[i] = gguf_get_arr_str(g, kt, i);
-        ids.emplace(texts[i], (int32_t) i);
-    }
+    for (size_t i = 0; i < n_tok; ++i) ids.emplace(texts[i], (int32_t) i);
     if (ids.size() != n_tok)
         throw std::runtime_error("vocabulary has duplicate tokens: " + std::to_string(n_tok) + " entries, " +
                                  std::to_string(ids.size()) + " unique");
     std::vector<int32_t> types(n_tok, 1);
-    if (const int64_t ky = key("tokenizer.ggml.token_type");
-        ky >= 0 && gguf_get_arr_n(g, ky) == n_tok && gguf_get_arr_type(g, ky) == GGUF_TYPE_INT32) {
-        const int32_t* d = (const int32_t*) gguf_get_arr_data(g, ky);
-        types.assign(d, d + n_tok);
-    }
-
-    if (const int64_t ks = key("tokenizer.ggml.suppress_tokens");
-        ks >= 0 && gguf_get_kv_type(g, ks) == GGUF_TYPE_ARRAY && gguf_get_arr_type(g, ks) == GGUF_TYPE_INT32) {
-        const int32_t* d = (const int32_t*) gguf_get_arr_data(g, ks);
-        for (size_t i = 0, n = gguf_get_arr_n(g, ks); i < n; ++i)
-            if (d[i] >= 0 && (size_t) d[i] < n_tok) t->suppress.push_back(d[i]);
-    }
+    std::vector<uint64_t> list;
+    if (g.numbers("tokenizer.ggml.token_type", &list) && list.size() == n_tok)
+        std::transform(list.begin(), list.end(), types.begin(), [](uint64_t v) { return (int32_t) v; });
+    if (g.numbers("tokenizer.ggml.suppress_tokens", &list))
+        for (const uint64_t id : list)
+            if (id < n_tok) t->suppress.push_back((int32_t) id);
     if (t->chars_) {
         t->chars_vocab(texts, types);
-        t->merges_from(g, km, ids);
+        t->merges_from(merges, ids);
         return t;
     }
 
@@ -186,7 +153,7 @@ std::unique_ptr<Tokenizer> Tokenizer::from_gguf(const std::string& path) {
         if (it == ids.end()) throw std::runtime_error("the vocabulary lacks the byte token of " + std::to_string(b));
         t->byte_token_[b] = it->second;
     }
-    t->merges_from(g, km, ids);
+    t->merges_from(merges, ids);
     return t;
 }
 
@@ -235,11 +202,11 @@ void Tokenizer::chars_vocab(const std::vector<std::string>& texts, const std::ve
     index_literals();
 }
 
-void Tokenizer::merges_from(gguf_context* g, int64_t km, const std::unordered_map<std::string, int32_t>& ids) {
-    const size_t n_merge = gguf_get_arr_n(g, km);
-    merges_.reserve(n_merge * 2);
-    for (size_t i = 0; i < n_merge; ++i) {
-        const std::string m = gguf_get_arr_str(g, km, i);
+void Tokenizer::merges_from(const std::vector<std::string>& merges,
+                            const std::unordered_map<std::string, int32_t>& ids) {
+    merges_.reserve(merges.size() * 2);
+    for (size_t i = 0; i < merges.size(); ++i) {
+        const std::string& m = merges[i];
         const size_t sp = m.find(' ');
         if (sp == std::string::npos || m.find(' ', sp + 1) != std::string::npos)
             throw std::runtime_error("merge " + std::to_string(i) + " is not a pair: " + m);

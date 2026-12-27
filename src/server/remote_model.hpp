@@ -94,8 +94,6 @@ public:
     std::string local(const std::string& path) const;
     /// why `path` could not be read ("" where it was, or it was not tried)
     std::string error(const std::string& path) const;
-    /// a listing's path from its copy's ("" where `local` is none of the copies)
-    std::string listed(const std::string& local) const;
     const std::string& root() const { return root_; }     ///< the copies' folder
     uint64_t bytes_read() const { return bytes_read_; }   ///< over the network so far
     size_t files_read() const { return files_read_; }   ///< the files read so far (one of several paths of one id once)

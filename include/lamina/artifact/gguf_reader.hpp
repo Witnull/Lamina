@@ -32,6 +32,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <vector>
 
@@ -574,24 +575,40 @@ public:
         }
         return true;
     }
-    /// The index of a string array's first element that starts with `prefix` (`exact`: that is `prefix`), read from
-    /// the mapping (MetaValue keeps short arrays' alone), or -1
-    int64_t find_string(const std::string& key, const std::string& prefix, bool exact = false) const {
+    /// Each element of a string array in turn, read from the mapping (MetaValue keeps short arrays' alone), until
+    /// `visit(index, text)` returns false.  False when the key is missing or not an array of strings.
+    template <class Visit> bool each_string(const std::string& key, const Visit& visit) const {
         const MetaValue* v = get(key);
-        if (v == nullptr || v->type != MetaType::ARRAY || v->elem != MetaType::STRING) return -1;
+        if (v == nullptr || v->type != MetaType::ARRAY || v->elem != MetaType::STRING) return false;
         uint64_t at = v->data;
         for (uint64_t i = 0; i < v->count; ++i) {
             uint64_t n = 0;
-            if (at + 8 > size_) return -1;
+            if (at + 8 > size_) return false;
             std::memcpy(&n, base_ + at, 8);
             at += 8;
-            if (n > size_ - at) return -1;
-            if ((exact ? n == prefix.size() : n >= prefix.size()) &&
-                std::memcmp(base_ + at, prefix.data(), prefix.size()) == 0)
-                return (int64_t) i;
+            if (n > size_ - at) return false;
+            if (!visit(i, std::string_view((const char*) base_ + at, (size_t) n))) break;
             at += n;
         }
-        return -1;
+        return true;
+    }
+    /// A string array's every element; false when the key is missing or not an array of strings
+    bool strings(const std::string& key, std::vector<std::string>& out) const {
+        out.clear();
+        return each_string(key, [&](uint64_t, std::string_view s) {
+            out.emplace_back(s);
+            return true;
+        });
+    }
+    /// The index of a string array's first element that starts with `prefix` (`exact`: that is `prefix`), or -1
+    int64_t find_string(const std::string& key, const std::string& prefix, bool exact = false) const {
+        int64_t found = -1;
+        each_string(key, [&](uint64_t i, std::string_view s) {
+            if (exact ? s != prefix : s.substr(0, prefix.size()) != prefix) return true;
+            found = (int64_t) i;
+            return false;
+        });
+        return found;
     }
     /// The vocabulary's token whose text is `text` (tokenizer.ggml.tokens), or -1
     int64_t token_id(const std::string& text) const { return find_string("tokenizer.ggml.tokens", text, true); }
