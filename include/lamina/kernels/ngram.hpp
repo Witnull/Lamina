@@ -6,21 +6,18 @@
 //     with 64-bit multiply/xor and no tensor op at all.  `qwen4exp.cpp` L1092-1124, where the source says
 //     outright that it is host-side because "ggml has no int64 and no xor".
 //   * `PleTable`  - the row gather.  `per_layer_token_embd.weight` is IQ4_NL (Q8_0 in the unsloth UD-Q5_K_XL and
-//     larger files; unsloth's engram tables, swapped in for a quant's own, also Q5_1 and BF16) and is NOT IN THE
-//     PACK: it is 51.2e9 elements (28.8 GB as IQ4_NL, 38.4 Q5_1, 54.4 Q8_0, 102.4 BF16) in a GGUF, and the engine
+//     larger files; unsloth's engram tables, swapped in for a quant's own, also Q5_1 and BF16) and is not in the
+//     pack: it is 51.2e9 elements (28.8 GB as IQ4_NL, 38.4 Q5_1, 54.4 Q8_0, 102.4 BF16) in a GGUF, and the engine
 //     reads it from there.
 //
-// THE HASH IS THE ONE PLACE IN THIS MODEL WHERE A WRONG BIT IS SILENTLY PLAUSIBLE.  Every one of its
-// properties has a rival reading that produces a valid index in range:
+// The hash's rules, where another reading would still give valid indices (tests/ngram/ngram_rows_test.cpp asserts
+// each):
 //
-//   * XOR, not sum.  Two equal tokens with equal multipliers cancel to zero under XOR and double under sum.
-//   * `%` vocab_size, not `& (vocab_size-1)`.  The vocab sizes are 20000003, 20000023, 20000033, ... - not
-//     powers of two, so a mask would be a different function.
-//   * the EOS cut propagates FORWARD: an EOS at any position replaces that position AND every older one.
-//   * a missing predecessor is `LLAMA_TOKEN_NULL = -1`, tested as `t < 0`.  Token id 0 is a REAL token.
-//   * the token's OWN eos does not cut its own context - only the predecessors are examined.
-//
-// tests/ngram/ngram_rows_test.cpp asserts each on inputs where its rival reading gives other rows.
+//   * XOR, not sum.
+//   * `%` vocab_size, not a mask: the vocabularies' sizes (20000003, 20000023, ...) are not powers of two.
+//   * an EOS at any position replaces that position and every older one.
+//   * a missing predecessor is `LLAMA_TOKEN_NULL = -1`, tested as `t < 0`: token id 0 is a token.
+//   * the token's own EOS does not cut its context: only the predecessors are examined.
 #pragma once
 
 #include "lamina/artifact/ggml_type.hpp"
@@ -114,12 +111,10 @@ void ngram_rows(const int32_t* tokens, const int32_t* prev, int n_tokens, const 
 /// One row of `head_dim` values of a table of GGML type `type` (one `ple_row_bytes` takes) -> floats, the values ggml's
 /// `to_float` gives (`lamina/artifact/dequant.hpp`'s blocks).
 ///
-/// THE NIBBLE ORDER IS SPLIT-HALF, NOT INTERLEAVED, and that is the trap of the 4- and 5-bit blocks.
-/// `dequantize_row_iq4_nl` is
+/// The nibble order of the 4- and 5-bit blocks is split-half, not interleaved.  `dequantize_row_iq4_nl` is
 ///     y[j]           = d * kvalues[qs[j] & 0xf];
 ///     y[j + QK4_NL/2] = d * kvalues[qs[j] >> 4];
-/// so byte j carries elements j and j+16 - NOT 2j and 2j+1, which is the natural reading and which produces
-/// a perfectly plausible embedding of the wrong 160 values.
+/// so byte j carries elements j and j+16.
 void ple_dequant_row(int type, const uint8_t* row, float* out, int head_dim = PLE_HEAD_DIM);
 
 /// How the table's rows are read. `Direct` is the default: unbuffered 4 KiB reads from the SSD,
@@ -128,7 +123,7 @@ void ple_dequant_row(int type, const uint8_t* row, float* out, int head_dim = PL
 /// (unbuffered, so the file cache holds no second copy), then from RAM: a 16K-token prompt chunk's 262K random
 /// row reads take ~0.6 s from the SSD.
 ///
-/// NEVER KEEP THE SHARD MAPPED WHILE READING IT DIRECT: a live section on the same file serializes the unbuffered
+/// Never keep the shard mapped while reading it direct: a live section on the same file serializes the unbuffered
 /// reads (a token's five times as long). Direct mode drops its own mapping after the header parse; nothing else in
 /// the process may hold one.
 enum class PleIo { Direct, Mmap, Ram };
@@ -186,11 +181,8 @@ public:
     /// once if no load is running.
     void wait_ram_load();
 
-    /// Opens the GGUF that holds the table read-only.  The tensor's data does NOT start at file offset 0: its
-    /// offset is relative to the GGUF's DATA SECTION, and a table-only file's header before it is 192 bytes.
-    /// Reading at 0 would silently decode the header plus 192 bytes of shifted rows - still plausible values,
-    /// which is why the reader takes the offset from a real GGUF parse (`GgufFile`, the project's validated
-    /// reader) and checks that the tensor exactly fills its span, up to the next tensor or the end of the file.
+    /// Opens the GGUF that holds the table read-only, and checks that the tensor exactly fills its span, up to the next
+    /// tensor or the end of the file (its offset is relative to the data section, behind the header).
     bool open(const std::string& gguf_path, std::string& err);
     void close();
     bool is_open() const;
@@ -212,24 +204,5 @@ private:
     struct Impl;
     Impl* impl_ = nullptr;
 };
-
-// ================================ THE PLE GATHER'S PREFETCH ================================
-//
-// A token's sixteen rows read from the mapping are sixteen SEPARATE page faults into a 26.8 GB mapping: milliseconds
-// a token for 1,440 B (90 B a row), latency and not bandwidth, the sixteen pages taken one at a time when the table
-// is not in the file cache. `PrefetchVirtualMemory` issues them in one call (Linux:
-// `madvise(MADV_WILLNEED)` a row, on the system's page size), wherever the mapped rows are read: `ahead` (a decode
-// step's and the verify windows'), `gather_batch` (a window ahead).
-
-// ---- NOTE ON `madvise(MADV_RANDOM)` ------------------------------------------------------------------
-// A token gathers 16 rows scattered over 28.8 GB, so read-ahead on a mapping is pure waste and would evict
-// useful pages: `madvise(MADV_RANDOM)` on Linux, and on Windows, which has no equivalent of the advice,
-// `FILE_FLAG_RANDOM_ACCESS` at CreateFile time (it suppresses the cache-manager's read-ahead for the whole
-// handle; `PrefetchVirtualMemory` is the positive case).  Only `PleIo::Mmap`, the A/B arm, reads through the
-// mapping - Direct (the default) and Ram read unbuffered (FILE_FLAG_NO_BUFFERING, O_DIRECT) - and `GgufFile`
-// maps with neither, so that arm gets the DEFAULT sequential read-ahead on a random access pattern.  Saying so
-// is the point: a comment claiming MADV_RANDOM here would be a comment about code that does not run.  The
-// advice belongs in `GgufFile::open`, which this module does not own.
-// ------------------------------------------------------------------------------------------------------
 
 }   // namespace lamina::kernels

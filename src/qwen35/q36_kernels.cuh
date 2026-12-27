@@ -8,6 +8,7 @@
 
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/kernels/activation.cuh"
+#include "lamina/kernels/expert_groups.cuh"
 #include "lamina/kernels/f16_bits.hpp"
 #include "lamina/kernels/fast_math.cuh"
 #include "lamina/kernels/native_router.hpp"
@@ -37,6 +38,7 @@ using lamina::kernels::fexp_fm;
 using lamina::kernels::fmul_fm;
 using lamina::kernels::frcp_fm;
 using lamina::kernels::q8_1_warp_block;
+using lamina::kernels::rank_entries;
 using lamina::kernels::sigmoid_expf;
 using lamina::kernels::warp_max;
 using lamina::kernels::warp_sum;
@@ -147,8 +149,8 @@ k_moe_out_small(float* x, const float* parts, const int32_t* prow, const float* 
 }
 
 /// native_router.cu's route_token<256, 8> (its softmax copied, the same expressions; warp_topk's picks) for n_tok <=
-/// kRouteGroupTokens tokens (one warp each) and, in the same launch, group_rank (lamina/kernels/expert_groups.cuh)'s
-/// grouping of the picks.  block (32, kRouteGroupTokens).  HY as group_rank.
+/// kRouteGroupTokens tokens (one warp each) and, in the same launch, the picks grouped (expert_groups.cuh's
+/// rank_entries).  block (32, kRouteGroupTokens).  HY as group_rank.
 constexpr int kRouteGroupTokens = 8;
 template <bool HY>
 __global__ void __launch_bounds__(32 * kRouteGroupTokens)
@@ -194,37 +196,9 @@ k_route_group(const float* __restrict__ logits, int32_t* __restrict__ ids, float
         if (lane < K) weights[(size_t) tk * K + lane] = selected * inverse_selected_sum;
     }
     __syncthreads();
-    const int n_ent = n_tok * K;
-    const int e = tk * 32 + lane;   // the entries are the first n_ent threads
-    const int id = e < n_ent ? sids[e] : 0;
-    const bool valid = e < n_ent && (!HY || slot_of[id] >= 0);
-    int rank = 0;
-    if (valid) {
-        for (int e2 = 0; e2 < n_ent; ++e2) {
-            const int id2 = sids[e2];
-            if (HY && slot_of[id2] < 0) continue;
-            if (id2 < id || (id2 == id && e2 < e)) ++rank;
-        }
-        ent_dst[rank] = e;
-        ent_tok[rank] = e / K;
-        sid[rank] = id;
-    }
-    __syncthreads();
-    int nv = 0;
-    for (int e2 = 0; e2 < n_ent; ++e2) nv += (!HY || slot_of[sids[e2]] >= 0) ? 1 : 0;
-    if (valid && (rank == 0 || sid[rank - 1] != sid[rank])) {
-        int g = 0;
-        for (int q = 1; q < rank; ++q) g += sid[q - 1] != sid[q] ? 1 : 0;
-        g += rank > 0 ? 1 : 0;
-        grp_ptr[g] = (unsigned long long) (blobs + (size_t) (HY ? slot_of[id] : id) * blob);
-        grp_start[g] = rank;
-    }
-    if (e == 0) {
-        int G = nv > 0 ? 1 : 0;
-        for (int q = 1; q < nv; ++q) G += sid[q - 1] != sid[q] ? 1 : 0;
-        grp_start[G] = nv;
-        *n_groups = G;
-    }
+    // the entries are the first threads of the block
+    rank_entries<HY>(sids, sid, tk * 32 + lane, n_tok * K, K, slot_of, blobs, blob, grp_ptr, grp_start, n_groups,
+                     ent_dst, ent_tok);
 }
 
 }   // namespace q36k

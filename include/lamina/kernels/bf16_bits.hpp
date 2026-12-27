@@ -3,14 +3,7 @@
 // bf16 is the TOP HALF of an f32, so `f32_from_bf16` is a shift and needs no rounding at all.  The forward
 // direction does: ggml's `ggml_compute_fp32_to_bf16` adds `((i >> 16) & 1) + 0x7FFF` and truncates 16 bits.
 //
-// **THE `& 1` IS ON BIT 16**, the lowest KEPT bit, which is what makes an exact tie round to EVEN.  Using bit
-// 15 there is a plausible mistake: it differs only on exact ties, i.e. almost never on real data, which is
-// exactly why it would survive any amount of end-to-end testing.
-//
-// WHY THIS IS SEPARATE FROM `f16_bits.hpp`: fp16 and bf16 are not two spellings of one idea.  fp16 has 5
-// exponent bits and 10 mantissa bits; bf16 has 8 and 7.  A conversion routine written for one and reused for
-// the other is wrong in a way that produces plausible numbers - bf16's 2^-9 relative precision looks like a
-// small fp16 error and is not small at all next to fp16's 2^-11.
+// The `& 1` is on bit 16, the lowest kept bit, so that an exact tie rounds to even.
 #pragma once
 
 #include "lamina/kernels/hd.hpp"
@@ -22,7 +15,7 @@ namespace lamina::kernels {
 
 /// Round-to-nearest-even f32 -> bf16, returned as raw bits in the LOW half of the uint16.
 ///
-/// **A NaN IS PASSED THROUGH, QUIETED, AS `ggml_compute_fp32_to_bf16` DOES.**  The rounding add alone
+/// A NaN is passed through, quieted, as `ggml_compute_fp32_to_bf16` does.  The rounding add alone
 /// carries out of the mantissa for a NaN (0x7FFFFFFF would give 0x8000, -0, and 0x7F800001 0x7F80, +inf),
 /// masking it.  The test is on the magnitude bits, the result keeps the sign and the top mantissa bits and sets
 /// the quiet bit (64 = bit 6 of the bf16).  Every non-NaN input, infinities included, takes the rounding add.

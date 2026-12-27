@@ -1,6 +1,6 @@
 // include/lamina/kernels/shared_expert.hpp - the shared expert, host-callable.
 //
-//     h = silu(x @ gate_shexp.T) * (x @ up_shexp.T)      <- SILU ON GATE
+//     h = silu(x @ gate_shexp.T) * (x @ up_shexp.T)      <- SILU on gate
 //     h = h @ down_shexp.T
 //     g = sigmoid(x @ gate_inp_shexp)                     one SCALAR per token
 //     return h * g[:, None]

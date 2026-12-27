@@ -1,6 +1,6 @@
 // include/lamina/kernels/expf_contract.hpp - the SwiGLU's expf under --expert-math exact, on the CPU and the GPU alike.
 //
-// ARM optimized-routines' expf (glibc's since 2.27; MIT / Apache-2.0 WITH LLVM-exception), with the three products its
+// ARM optimized-routines' expf (glibc's since 2.27; MIT / Apache-2.0 with llvm-exception), with the three products its
 // FMA build fuses fused here too: exp(x) = 2^(k/32) * 2^(r/32), k the integer nearest x * 32/ln2, 2^(i/32) from a
 // table scaled by k's high bits, 2^(r/32) a cubic.  Within 0.502 ULP.  The C runtimes' expf differ (MSVC's UCRT is not
 // glibc's), so the CPU pool takes this one where the GPU must match it bit for bit.  Each operation is its own

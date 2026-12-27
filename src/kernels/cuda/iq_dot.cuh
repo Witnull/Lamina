@@ -1410,7 +1410,7 @@ inline int fmt_qk(int t) {
     // clang-format on
 }
 
-// The --expert-math exact dots below each compute ONE ROW PER EIGHT-LANE GROUP: lane l = lane & 7 of a group owns
+// The --expert-math exact dots below each compute one row per eight-lane group: lane l = lane & 7 of a group owns
 // AVX2 accumulator l, and the group reduces its eight accumulators with width-8 shuffles.  A warp's four groups
 // therefore take four rows at once (the callers pass each group its own row), and every group performs exactly the
 // operations of the one-row-per-warp form, so the values are bitwise unchanged.  Every lane receives its own group's

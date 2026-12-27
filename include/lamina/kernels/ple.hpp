@@ -8,20 +8,15 @@
 //     s[c]      = sum_d(key[c]*query[c]) / sqrt(n_embd)
 //     gate[c]   = sigmoid(sign(s) * sqrt(max(|s|, 1e-6)))     signed square root, then sigmoid
 //     gated[c]  = value * gate[c]                        value broadcast over the hc streams
-//     normalized= grouped_norm(gated, ple_norm_conv)     <-- THE CONV INPUT
+//     normalized= grouped_norm(gated, ple_norm_conv)     the conv input
 //     conv      = sum_k kW[k][c] * padded[hist + t - (kern-1-k)*dil][c]
 //     out       = hidden + gated + silu(conv)
 //
-// **`normalized` IS THE CONV INPUT, NOT THE GATED VALUES.**  The source pads `normalized` - the grouped_norm of
-// the gated values, not the gated values themselves - and ggml's graph builds it that way; a reading that pads
-// the gated values ("the padded gated values") is plausible and wrong.  This header takes the HISTORY OF
-// NORMALIZED ROWS, which is what the state actually is.
+// The conv's history is of normalized rows, not of the gated values.
 //
-// WHERE THE WEIGHTS LIVE, and the two different layouts in play.  `ple_conv1d.weight` has manifest shape
-// [4, 10240] with ne0 = 4 fast, so ggml's flat index is `k + 4*c`; a (4, 10240) row-major array's flat index
-// is `k*10240 + c`.  They are transposes, and the source's own view
-// (`ggml_view_2d(tWc, 1, hc_dim, nb[1], k*nb[0])`) confirms which is meant.  `ple_key` and `ple_value` are
-// [2560, n] with ne0 = 2560 fast, which IS the row-major orientation.
+// `ple_conv1d.weight` is [4, 10240] with ne0 = 4 fast: ggml's flat index is `k + 4*c`, the transpose of a (4, 10240)
+// row-major array's (the source's view: `ggml_view_2d(tWc, 1, hc_dim, nb[1], k*nb[0])`).  `ple_key` and `ple_value` are
+// [2560, n] with ne0 = 2560 fast, the row-major orientation.
 #pragma once
 
 #include "lamina/core/geometry.hpp"

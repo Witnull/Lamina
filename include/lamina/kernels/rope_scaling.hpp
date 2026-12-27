@@ -1,6 +1,6 @@
 // include/lamina/kernels/rope_scaling.hpp - rope scaling: extending the context past the trained one.
 //
-// WHAT IT IS.  The model's RoPE is trained over `orig_ctx` positions (the file's context length unless
+// What it is.  The model's RoPE is trained over `orig_ctx` positions (the file's context length unless
 // --yarn-orig-ctx names another).  Scaling re-uses positions past that by rescaling the rotation angles; the
 // Flash-Next path's command line sets it (it reads no `rope.scaling` keys).  Three types, the llama.cpp set:
 //
@@ -11,7 +11,7 @@
 //           pairs are interpolated, and the pairs in between blend - plus a magnitude correction
 //           `mscale` that keeps the attention temperature where training put it
 //
-// THE MATH IS GGML'S, TRANSCRIBED, NOT RE-DERIVED.  ggml (ggml.c, ggml-cuda/rope.cu; transcribed at llama.cpp
+// The math is ggml's, transcribed, not re-derived.  ggml (ggml.c, ggml-cuda/rope.cu; transcribed at llama.cpp
 // 3cf03257, the same in the build's ggml, which truncates the correction dims by default as that commit always did)
 // is the numerical contract (the same standing `native_rope.cu` declares): ramp, correction dims, the
 // interpolation mix and the mscale formula below are line-for-line that source, with the MIT
@@ -20,10 +20,10 @@
 // speaks in PAIR indices - so `rope_yarn_ramp` here takes the pair index and compares it against
 // `corr_dims` directly.  Same numbers, one less division per call site.
 //
-// HOW IT REACHES THE ROPE.  Every rope kernel takes the resolved constants as kernel arguments
+// How it reaches the rope.  Every rope kernel takes the resolved constants as kernel arguments
 // (`RopeKernelArgs`, through `rope_scaled_angle`), in an instance of its own: the unscaled kernels carry no scaling.
 //
-// **A RUN'S CONSTANTS, SET BEFORE CAPTURE.**  A CUDA graph bakes kernel ARGUMENTS at capture
+// A run's constants, set before capture.  A CUDA graph bakes kernel arguments at capture
 // time, so the scaling must be fixed before `session_init` captures the layers - which is exactly
 // the constraint the per-token positions already respect by living in device memory (the window's staging).
 // `rope_scaling_set()` is called at each run's start (lamina's server runs one model after another in its process),

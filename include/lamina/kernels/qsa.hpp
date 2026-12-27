@@ -93,20 +93,11 @@ inline int64_t qsa_selection_width(int64_t n_kv, const QsaShapes& s) {
 /// The largest selection width, at any context: the capacity of a selection's ids.
 inline int64_t qsa_max_selection_width(const QsaShapes& s) { return s.idx_top_k + s.idx_block - 1; }
 
-/// THE PER-TOKEN VALUES EVERY QSA KERNEL NEEDS, IN DEVICE MEMORY.
+/// The per-token values every QSA kernel needs, in device memory.
 ///
-/// This exists so the QSA layer can be a CUDA graph.  A graph bakes kernel ARGUMENTS in at capture time, so any
-/// per-token argument is frozen at its first-token value on replay - silently, because the graph still runs and
-/// still produces finite output.  So the kernels read these from here, and every argument list is constant across
-/// tokens (the launches are sized from constant capacities).
-///
-/// WHAT IT PREVENTS, concretely: with `pos` frozen, `kv_append_steps` writes every token to cell 0, the block scores
-/// and the selection see one cell, and attention runs over a single cell for the whole sequence.  Finite, plausible,
-/// and indistinguishable from "the model does not use its context".
-///
-/// The four entries are NOT independent - `n_kv = pos+1` and `width = qsa_selection_width(n_kv, s)` - which is
-/// exactly why they live in one buffer with one writer: `qsa_step_fill` computes all four from `pos`, so a caller
-/// cannot update one and forget another.
+/// A CUDA graph bakes kernel arguments in at capture, so the kernels read what changes with a token from here, and
+/// every argument list is constant across tokens (the launches are sized from constant capacities).  The four entries
+/// follow from `pos`: `qsa_step_fill` computes them all.
 ///
 /// It is written by the caller's copy: in the graphs copy_from_mapped_multi, a kernel that re-reads mapped memory at
 /// replay - so the same buffer works in a captured graph and in a direct launch; on the prompt path one copy a chunk.
@@ -118,12 +109,10 @@ enum QsaStep : int {
     kStepCount = 4,
 };
 
-/// Fills a HOST array of `kStepCount` int32 from `pos`, so a caller can upload it in one copy.  Keeping the
-/// arithmetic here rather than at the call site is the point of the buffer: `n_kv` and `width` are derived,
-/// and a caller computing them by hand is a caller who can compute them differently.
+/// Fills a host array of `kStepCount` int32 from `pos`, which a caller uploads in one copy.
 void qsa_step_fill(int32_t* host_step, int64_t pos, const QsaShapes& s);
 
-/// WHERE THE INDEXER'S PER-SEQUENCE STATE LIVES (native_qsa_indexer.hpp).  One set per QSA layer per sequence, every
+/// Where the indexer's per-sequence state lives (native_qsa_indexer.hpp).  One set per QSA layer per sequence, every
 /// pointer a DEVICE pointer.
 ///
 ///   tail      (idx_block - 1, idx_dim) f32  the RAW tail: cells of the block being filled, slot = pos % idx_block

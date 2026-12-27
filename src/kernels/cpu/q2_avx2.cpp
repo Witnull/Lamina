@@ -11,7 +11,7 @@
 //   * Of a pair's integer sums, lanes 0-1 of each 128-bit half are values 0..31 of the block (one activation chunk)
 //     and lanes 2-3 values 32..63 (the next): the per-chunk scale is a precomputed per-token lane pattern
 //     (ActQ::pscale), not a broadcast.
-//   * THE -1 CODE OFFSET IS SUBTRACTED IN THE INTEGERS: each lane minus the exact sum of the activations it
+//   * The -1 code offset is subtracted in the integers: each lane minus the exact sum of the activations it
 //     paired with (ActQ::psum), so sum((c-1)q) is exact.
 //   * ONE FMA per two blocks per token: acc += (d0 x4 | d1 x4) * (float(isum) * pscale).
 //

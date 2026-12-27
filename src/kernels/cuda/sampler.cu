@@ -2,9 +2,9 @@
 //
 //     penalties -> top_k -> top_p -> min_p -> temperature -> pick
 //
-// THE ORDER IS THE WHOLE CONTENT OF THIS FILE.  llama.cpp builds its chain by walking `params.samplers`, whose
+// The order is the whole content of this file.  llama.cpp builds its chain by walking `params.samplers`, whose
 // default is { PENALTIES, DRY, TOP_N_SIGMA, TOP_K, TYPICAL_P, TOP_P, MIN_P, XTC, TEMPERATURE } (`common/common.h`
-// at 3cf03257) - ONE penalties stage, first, and TEMPERATURE AFTER THE TRUNCATION FILTERS; the order of
+// at 3cf03257) - one penalties stage, first, and temperature after the truncation filters; the order of
 // the `case` labels in `common/sampling.cpp` is not the order the chain runs.  Every order produces a valid token, so
 // only a comparison at the distribution level can tell them apart; the parity test does that against an
 // independently computed distribution.
@@ -81,7 +81,7 @@ constexpr int kScanWindow = 64;
 /// The window's copy in words: sorted (sorted_len's) past kScanWindow entries
 __host__ __device__ __forceinline__ int window_words(int hlen) { return hlen > kScanWindow ? sorted_len(hlen) : hlen; }
 
-/// **PENALTY MEMBERSHIP AS A BITMAP, COUNTS FROM THE SORTED WINDOW.**  The window touches at most `hlen` ids of a
+/// Penalty membership as a bitmap, counts from the sorted window.  The window touches at most `hlen` ids of a
 /// quarter-million vocabulary: the bitmap over the vocabulary is every candidate's O(1) test, and a hit's count is
 /// its run in a sorted copy of the window, two binary searches, where a scan of the window a hit cost D x W compares
 /// a row on one SM (6 ms a greedy row at a window of 4,096, 111 ms a one-block top_k of 20); a window of up to
@@ -185,13 +185,13 @@ __device__ __forceinline__ bool block_best(float& v, int& i, int n_vocab, float*
     return lane == 0;
 }
 
-/// **THE GREEDY ARGMAX, ONE BLOCK PER TOKEN, COVERING THE VOCABULARY.**
+/// The greedy argmax, one block per token, covering the vocabulary.
 ///
 /// The grid is over tokens and the BLOCK over the vocabulary: a block reduction needs every thread of the block, so
 /// the scan cannot run in a launch whose threads are tokens, where one thread would walk a row's 248,320 logits in a
 /// dependent loop on one SM.
 ///
-/// **THE TIE RULE IS THE CORRECTNESS ARGUMENT.**  A serial scan walking `v` ascending with `if (s > bv)` lets the
+/// The tie rule is the correctness argument.  A serial scan walking `v` ascending with `if (s > bv)` lets the
 /// LOWEST index win a tie.  Each thread keeps that rule over its own strided subset and the reduction resolves two
 /// candidates by taking the larger value and, on equality, the SMALLER index - the same total order, which
 /// `sampler_parity` and the logits against llama.cpp hold it to.
@@ -306,16 +306,16 @@ __device__ __forceinline__ int sampled_pick(const int* sel_ids, const float* sel
     return pick;
 }
 
-/// **THE SAMPLED PATH, ONE BLOCK PER TOKEN.**  The selection is `k` argmax rounds, and an argmax over the
+/// The sampled path, one block per token.  The selection is `k` argmax rounds, and an argmax over the
 /// vocabulary parallelises exactly like `sampler_greedy_kernel` (block over the vocab), so the rounds run back to
 /// back inside a block-per-token launch: per token `k x n_vocab / 1024` plus `k` block reductions.
 ///
-/// THE SEMANTICS ARE A SERIAL SCAN'S, EXACTLY.  Each round's argmax resolves ties to the LOWEST index (a serial
+/// The semantics are a serial scan's, exactly.  Each round's argmax resolves ties to the lowest index (a serial
 /// scan's strict `>` keeps the first maximum it meets), so the kept sequence - both its set and its order - is the
 /// serial one; `top_p`'s cut reads that order in double arithmetic; temperature and the Philox draw apply after the
 /// cut.  `sampler_parity` pins all of it against the host reference.
 ///
-/// **KEPT AS THE REFERENCE, BEHIND `LAMINA_OLD_SAMPLER=1`.**  Two costs remain in it: the `taken`
+/// Kept as the reference, behind `LAMINA_OLD_SAMPLER=1`.  Two costs remain in it: the `taken`
 /// sweep is O(k) per logit per round, O(k^2 x n_vocab) per row (47 M shared-memory compares at k = 20, 500 M at
 /// 64), and the double-precision tail runs on all 1,024 threads where one warp suffices - GeForce issues FP64 at
 /// 1/64 of FP32.  The kernels after this one remove both and select the same list in the same order.
@@ -360,7 +360,7 @@ __global__ void __launch_bounds__(kRowThreads) sampler_kernel(const float* __res
 
 // ---- the same list, in the same order, without the `taken` sweep ----
 //
-// THE SELECTION ORDER.  `sampler_kernel`'s rounds rank a candidate (value, id) before (value', id') when value >
+// The selection order.  `sampler_kernel`'s rounds rank a candidate (value, id) before (value', id') when value >
 // value', or value == value' and id < id' - each thread's ascending scan keeps the first maximum it meets (strict
 // `>`), and the reductions resolve a tie to the lower id.  That is a strict total order (-0 and +0 compare equal and
 // fall to the id, as there), so round i picks the i-th logit of the order.  NaN and -inf are never picked (`s > bv`
@@ -387,7 +387,7 @@ __device__ __forceinline__ void take_first(float& bv, int& bi, float ov, int oi)
 // equal - an id is in one lane at most, and two sentinels are the same pair), so every lane ends with the same pair.
 __device__ __forceinline__ void warp_first(float& bv, int& bi) { warp_argmax(bv, bi); }
 
-/// **THE TAIL ON ONE WARP, WITH `sampler_kernel`'S ARITHMETIC.**  `sel_ids` / `sel_logit` (shared, `k` entries) are
+/// The tail on one warp, with `sampler_kernel`'s arithmetic.  `sel_ids` / `sel_logit` (shared, `k` entries) are
 /// the top_k list in selection order; the 32 lanes of one warp call this and lane 0 writes `out[t]`.  The old tail
 /// ran on all 1,024 threads, each computing the same ~4k double `exp`s - FP64 issues at 1/64 of FP32 on GeForce.
 /// Here the lanes share the `exp`s (one per entry, into `ex`) and then the quotients, and lane 0 alone runs the two
@@ -463,7 +463,7 @@ __device__ void sampled_tail_warp(const int* sel_ids, const float* sel_logit, in
     }
 }
 
-/// **THE ONE-BLOCK SAMPLED PATH: `sampler_kernel` WITHOUT THE `taken` SWEEP.**  Round i's candidates are the logits
+/// The one-block sampled path: `sampler_kernel` without the `taken` sweep.  Round i's candidates are the logits
 /// strictly AFTER round i-1's pick in the selection order, `s < prev_v || (s == prev_v && v > prev_i)`, which is
 /// exactly the set `taken` left: the picks so far are the first i of the order, so what comes after the last one is
 /// what has not been picked.  The round is then the same block argmax with the same tie rule, so the list is the
@@ -569,7 +569,7 @@ __device__ __forceinline__ void warp_merge_lists(const int2* lists, int nl, int 
     }
 }
 
-/// **SPLIT STAGE 1: THE top_k OF EACH 4,096-LOGIT BLOCK.**  Grid (blocks per row, rows), 128 threads.  Each warp
+/// Split stage 1: the top_k of each 4,096-logit block.  Grid (blocks per row, rows), 128 threads.  Each warp
 /// loads its 1,024 penalised logits once into registers (lane + 32 j: every load is one coalesced 128-byte line)
 /// and runs `k` warp-argmax rounds over them with the threshold of `sampler_one_block_kernel` - no shared memory
 /// and no block barrier per round.  Warp 0 then merges the four warp lists into the block's list in `cand`
@@ -587,7 +587,7 @@ sampler_split_part_kernel(const float* __restrict__ logits, int n_vocab, const i
 
     int hlen = 0;
     const int* hrow = penalty_tail(history, history_len, t, p, hlen);
-    // The membership bitmap of THIS BLOCK'S 4,096 logits (512 bytes, not the vocabulary's 31 KB): the same test, and
+    // The membership bitmap of this block's 4,096 logits (512 bytes, not the vocabulary's 31 KB): the same test, and
     // each hit's exact count over the whole window, taken before the logits load (warp_history_count, by the warp
     // whose logits hold it) into `counts` by its offset in the block: the register loop below reads it alone.
     __shared__ unsigned int bits[kSplitBlockSpan / 32];
@@ -669,7 +669,7 @@ sampler_split_part_kernel(const float* __restrict__ logits, int n_vocab, const i
     }
 }
 
-/// **SPLIT STAGE 2: ONE WARP PER ROW MERGES THE BLOCK LISTS, THEN RUNS THE TAIL.**  The row's lists (at most 64 x
+/// Split stage 2: one warp per row merges the block lists, then runs the tail.  The row's lists (at most 64 x
 /// 64 entries, 32 KB) are copied to shared memory, merged into the row's top_k list, and `sampled_tail_warp` picks.
 __global__ void __launch_bounds__(32) sampler_split_merge_kernel(const int2* __restrict__ cand, int n_blocks,
                                                                  int n_vocab, const SamplerParams p, int k,

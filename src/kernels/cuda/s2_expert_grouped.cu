@@ -1,6 +1,6 @@
 // src/kernels/cuda/s2_expert_grouped.cu - the grouped GPU experts.  Read the header first.
 //
-// THE ARITHMETIC IS THE CPU Q2_0 KERNELS' (src/kernels/cpu/q2_avx2.cpp), a warp two output rows at a time:
+// The arithmetic is the CPU Q2_0 kernels' (src/kernels/cpu/q2_avx2.cpp), a warp two output rows at a time:
 //
 //     sum_j (c_j - 1) * d_w * xhat_j * d_x   ==   d_w * d_x * ( sum_j c_j*xhat_j  -  sum_j xhat_j )
 //
@@ -70,9 +70,9 @@ __global__ void swiglu_quantize_q8_0_scaled_kernel(const float* __restrict__ gat
     q8_0_scaled_warp_block(xv, blocks + b * kQ8_0Bytes, scales + b, lane);
 }
 
-// ---- THE DOT PRODUCT'S INTEGERS FROM FEW INSTRUCTIONS.
+// ---- The dot product's integers from few instructions.
 //
-// **INSIDE A CHUNK, WHICH CODE MEETS WHICH ACTIVATION IN A `dp4a` WORD IS FREE.**  `s = sum_e code_e * x_e` and
+// Inside a chunk, which code meets which activation in a `dp4a` word is free.  `s = sum_e code_e * x_e` and
 // `hx = sum_e x_e` are exact integer sums (|s| <= 32 * 3 * 128), so any grouping of the 32 products into words
 // gives the same two integers.  The grouping used here costs no transposition of the codes: `(w >> 2f) & 0x03030303`
 // holds field `f` of each of a code word's four bytes - elements `4b + f`, plus 16 for the second word - so it is
@@ -104,7 +104,7 @@ __device__ __forceinline__ void expand_codes(uint2 cb, int m[8]) {
 
 // The 32 int8 of the `block_q8_0` at `xb` regrouped into `X[0..7]` (see above), and their sum `hx`.
 //
-// **NINE ALIGNED WORD LOADS INSTEAD OF 32 BYTE LOADS.**  The caller guarantees a 4-byte aligned activation row, so
+// Nine aligned word loads instead of 32 byte loads.  The caller guarantees a 4-byte aligned activation row, so
 // chunk `c`'s int8 start at `34c + 2`, i.e. 0 bytes (odd `c`) or 2 bytes (even `c`) into an aligned word; the
 // words are read aligned and funnel-shifted into place.  The ninth word is read only in the 2-byte case, and then
 // it lies inside block `c + 1` of the same row: both row lengths (80 and 20 chunks) are even, so an even chunk is
@@ -213,7 +213,7 @@ constexpr int D_ROWS = 64;    // down rows per block: 8 per warp
 
 // ---- The kernels: a block = rows of ONE group, the group's activations staged once into shared memory.
 //
-// **THE STAGED ACTIVATIONS ARE WORD-MAJOR.**  Chunk-major (`[k][c * 8 + j]`) would put lane `L`'s word `j` at
+// The staged activations are word-major.  Chunk-major (`[k][c * 8 + j]`) would put lane `L`'s word `j` at
 // `8L + j`, so lanes `L, L + 4, L + 8, ...` would share a bank on every one of the chunk's eight reads.  The staging
 // writes, once per (entry, chunk):
 //

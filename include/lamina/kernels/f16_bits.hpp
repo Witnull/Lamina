@@ -1,6 +1,6 @@
 // include/lamina/kernels/f16_bits.hpp - the fp16 conversions, written out, as bits.
 //
-// WHY WRITTEN OUT.  One conversion for the host and the device: plain C++ translation units (the host's loaders, the
+// Why written out.  One conversion for the host and the device: plain C++ translation units (the host's loaders, the
 // artifact's dequantizers, the parity tests' references) have no `__float2half`, and F16C is an x86 extension, so the
 // kernels and the host take the same integer code from here, the same bits on both (f16_bits_test: against the CPU's
 // F16C over every fp16 and every f32 pattern; on the device `__float2half_rn` rounds alike, NaN payloads aside) - but
@@ -46,7 +46,7 @@ LAMINA_HD inline uint16_t f16_from_f32(float f) {
     int exp = (int) rawexp - 127 + 15;
     uint32_t man = x & 0x7FFFFFu;
     // TWO different things reach here and they must not be conflated: an f32 inf/NaN (raw exponent 255) stays
-    // an inf/NaN, and a FINITE value too large for fp16 (1e30) SATURATES TO INF.  `exp >= 31` alone with
+    // an inf/NaN, and a finite value too large for fp16 (1e30) saturates to inf.  `exp >= 31` alone with
     // `man ? NaN : inf` would make a NaN of every overflowing finite value (numpy: 1e30, 65536 and 1e45 are inf).
     if (rawexp == 0xFFu) return (uint16_t) (sign | 0x7C00u | (man ? 0x200u : 0u));   // inf, or a quiet/NaN
     if (exp >= 31) return (uint16_t) (sign | 0x7C00u);                               // finite overflow -> inf

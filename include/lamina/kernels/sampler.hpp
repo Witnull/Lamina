@@ -55,13 +55,13 @@ struct SamplerParams {
 
 // logits (n_tokens, n_vocab) -> one sampled token id per row in `out`.
 //
-// **`logits` AND `out` ARE DEVICE POINTERS.**  This is a CUDA kernel launch, not a host function, and nothing
+// `logits` and `out` are device pointers.  This is a CUDA kernel launch, not a host function, and nothing
 // in the parameter names or the types says so - `const float* logits` reads exactly like a host buffer.
 // Measured: passing host memory for `logits` faults inside the kernel with an ILLEGAL MEMORY ACCESS that is
 // reported by whatever synchronising call happens NEXT, which will be somewhere else entirely and will name a
 // buffer that has nothing to do with it.  A sticky async fault does not know where it came from.
 //
-// `history` is (n_tokens, history_len) int32 - ONE ROW PER TOKEN ROW, at a stride of `history_len` - the most
+// `history` is (n_tokens, history_len) int32 - one row per token row, at a stride of `history_len` - the most
 // recent tokens that row's pick follows, with any unused slots set to -1; only the last `p.penalty_last_n` of
 // each row are counted, and ids outside [0, n_vocab) are ignored.  Pass nullptr and 0 when no penalties apply.
 // A verify window's rows need DIFFERENT histories: row t follows the window's drafts 1..t (`penalty_rows`).

@@ -120,7 +120,7 @@ void kv_append_rows(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_tabl
 void qsa_step_fill(int32_t* host_step, int64_t pos, const QsaShapes& s) {
     if (host_step == nullptr) return;
     if (pos < 0) fail("qsa_step_fill: pos < 0");
-    // ONE PLACE COMPUTES ALL FOUR, which is the whole reason the step state is a BUFFER rather than four separate
+    // One place computes all four, which is the whole reason the step state is a buffer rather than four separate
     // parameters: `n_kv`, `n_bid` and `width` are DERIVED from `pos`, so a caller filling them in itself could fill
     // them inconsistently.  One copy of the record updates all of them and no entry point takes a per-token scalar.
     const int64_t n_kv = pos + 1;

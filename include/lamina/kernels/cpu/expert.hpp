@@ -2,10 +2,8 @@
 // layout (the draft layer's experts), the planar quantized activation (`ActQ`), and the Q2_0 rows in the GGUF block
 // layout (src/kernels/cpu/q2_avx2.cpp).
 //
-// THE CONTRACT THAT MATTERS, because collapsing it is invisible and cannot match ggml's logits: one Q2_0
-// WEIGHT block is QK=64 weights with one fp16 scale, while one ACTIVATION chunk is QKA=32 elements with
-// its OWN scale.  So a weight block spans TWO activation chunks with two different scales.  Using one scale
-// per weight block is the natural-looking mistake.
+// A Q2_0 weight block is QK = 64 weights with one fp16 scale, an activation chunk QKA = 32 elements with a scale of its
+// own: a weight block spans two activation chunks with two scales.
 #pragma once
 
 #include "lamina/core/geometry.hpp"

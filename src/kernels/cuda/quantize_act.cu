@@ -37,9 +37,7 @@ constexpr int QK_K = 256;
 /// ggml-quants.c's `nearest_int`, transcribed rather than replaced.
 ///
 /// The magic number is 1.5 * 2^23: adding it forces the mantissa's integer part into the low bits, and the
-/// mask/subtract recover it.  The reason it is transcribed and not written as `rintf` is that the two differ
-/// on exact ties - and that is the whole point of the constant, so a "cleaner" rewrite would silently change
-/// which way ties go.
+/// mask/subtract recover it.  `rintf` differs from it on exact ties.
 __device__ __forceinline__ int nearest_int_dev(float fval) {
     const float val = fval + 12582912.0f;
     int i;
@@ -78,7 +76,7 @@ __global__ void quantize_q8_K_kernel(const float* __restrict__ x, uint8_t* __res
     }
     const float iscale = -127.0f / max;   // -127, NOT -128; see the header
     for (int j = 0; j < QK_K; ++j) {
-        // `__fmul_rn`, NOT `iscale * xb[j]`.  ggml computes the product, ROUNDS IT TO F32, and then adds
+        // `__fmul_rn`, not `iscale * xb[j]`.  ggml computes the product, rounds it to F32, and then adds
         // 12582912.0f inside `nearest_int`.  Written as a plain expression, nvcc CONTRACTS the multiply into
         // the add as an FMA - which is a more accurate product but not the same one, and it flips the result
         // wherever the true product sits just off a .5 boundary (about 1 element of 524,288); `__fmul_rn` pins

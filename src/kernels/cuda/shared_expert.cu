@@ -2,17 +2,10 @@
 //
 // The shared expert (shared_expert_parity checks it against a float64 host reference):
 //
-//     h = silu(x @ gate_shexp.T) * (x @ up_shexp.T)      <- SILU GOES ON GATE, not on up
-//     h = h @ down_shexp.T                                (nt, n_embd)
-//     g = sigmoid(x @ gate_inp_shexp)                     (nt,) ONE SCALAR PER TOKEN
-//     return h * g[:, None]
-//
-// TWO THINGS HERE WERE LONG BELIEVED WRONG.  SILU GOES ON THE GATE TENSOR: the opposite reading is plausible, produces
-// the right shapes, and is wrong.  And `ffn_gate_inp_shexp` is `(n_embd,)` whose output is "one value per token" - a
-// SCALAR gate obtained by dotting that vector with the hidden state, NOT a per-expert gate and NOT a per-dimension
-// elementwise one.  Both were live readings of the same shapes until the source comment settled them.
-//
-// The result is ADDED to the routed output - not router-weighted, not renormalised against it.
+//     h = silu(x @ gate_shexp.T) * (x @ up_shexp.T)      SiLU on gate, not on up
+//     h = h @ down_shexp.T                               (nt, n_embd)
+//     g = sigmoid(x @ gate_inp_shexp)                    one scalar per token: the vector (n_embd,) dotted with x
+//     return h * g[:, None]                              added to the routed output, not weighted by the router
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/kernels/activation.cuh"
 #include "lamina/kernels/bf16_gemv.hpp"

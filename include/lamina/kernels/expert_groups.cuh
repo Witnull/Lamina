@@ -63,13 +63,13 @@ constexpr int kGroupRankEntries = 64;    // group_rank: its block, an entry a th
 constexpr int kGroupScanExperts = 512;   // group_scan: its block, an expert a thread
 constexpr int kGroupScanEntries = 128;   // and the entries it takes
 
-/// The rank form, n_ent <= 64: one block of 64 threads ranks each entry by (expert id, entry) in parallel
+/// The rank form's work, an entry a thread `e` of one block: each entry ranked by (expert id, entry).  `ids`: the
+/// entries' experts, `sid`: n_ent ints of shared memory
 template <bool HY>
-__global__ void group_rank(const int32_t* ids, int n_ent, int K_, const int32_t* slot_of, const uint8_t* blobs,
-                           unsigned long long blob, unsigned long long* grp_ptr, int32_t* grp_start, int32_t* n_groups,
-                           int32_t* ent_dst, int32_t* ent_tok) {
-    __shared__ int sid[kGroupRankEntries];
-    const int e = threadIdx.x;
+__device__ __forceinline__ void rank_entries(const int32_t* ids, int* sid, int e, int n_ent, int K_,
+                                             const int32_t* slot_of, const uint8_t* blobs, unsigned long long blob,
+                                             unsigned long long* grp_ptr, int32_t* grp_start, int32_t* n_groups,
+                                             int32_t* ent_dst, int32_t* ent_tok) {
     const int id = e < n_ent ? ids[e] : 0;
     const bool valid = e < n_ent && group_held<HY>(slot_of, id);
     int rank = 0;
@@ -99,6 +99,16 @@ __global__ void group_rank(const int32_t* ids, int n_ent, int K_, const int32_t*
         grp_start[G] = nv;
         *n_groups = G;
     }
+}
+
+/// The rank form, n_ent <= 64: one block of 64 threads
+template <bool HY>
+__global__ void group_rank(const int32_t* ids, int n_ent, int K_, const int32_t* slot_of, const uint8_t* blobs,
+                           unsigned long long blob, unsigned long long* grp_ptr, int32_t* grp_start, int32_t* n_groups,
+                           int32_t* ent_dst, int32_t* ent_tok) {
+    __shared__ int sid[kGroupRankEntries];
+    rank_entries<HY>(ids, sid, (int) threadIdx.x, n_ent, K_, slot_of, blobs, blob, grp_ptr, grp_start, n_groups,
+                     ent_dst, ent_tok);
 }
 
 /// The scan form, n_ent <= 128 and n_expert <= 512: one block of 512 threads - the experts' counts, two scans over them

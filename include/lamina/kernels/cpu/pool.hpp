@@ -4,13 +4,13 @@
 // almost exactly.  So the pool's job is not to be clever - it is to keep every physical core reading expert bytes
 // for the whole layer, and to be cheap enough that a layer's phases cost less than one expert.
 //
-// WHY A FLAT BATCH AND NOT A RING.  A "lock-free SPMC ring" is what you need when jobs arrive while others
+// Why a flat batch and not a ring.  A "lock-free SPMC ring" is what you need when jobs arrive while others
 // are still being computed.  Here they cannot: the host must SUM all the experts' outputs
 // before the next layer starts, so a layer is a barrier by construction and the queue never holds more than
 // one batch.  A ring would add a wrap-around to get wrong and buy nothing.  What is kept from the ring is
 // the part that matters: `head`/`done` are single fetch_add counters, one claim per task, no lock.
 //
-// THE PHASE PROTOCOL, because this is where a pool usually goes wrong.  One atomic word holds the phase's
+// The phase protocol, because this is where a pool usually goes wrong.  One atomic word holds the phase's
 // epoch, whether it is open, and how many workers are parked.  The host writes a phase's jobs while the
 // previous phase is closed, then opens the next epoch; a worker joins with a compare-exchange on the whole
 // word, so it can only join the phase it saw open.  The host closes a phase once `done == n` AND every
@@ -19,7 +19,7 @@
 // claim a job from the NEXT batch.  Closing is what makes a late worker harmless: one that notices a phase
 // only after the host finished it (it was asleep, or descheduled) finds it closed and waits for the next.
 //
-// HOW A PARKED WORKER WAITS.  It spins on the word (`cpu_relax`: PAUSE, arm64's YIELD) for `kParkSpinTicks`, which
+// How a parked worker waits.  It spins on the word (`cpu_relax`: PAUSE, arm64's YIELD) for `kParkSpinTicks`, which
 // covers a layer's phases, opened microseconds apart.  Past that, where the CPU has MONITORX / MWAITX (AMD) or
 // UMONITOR / UMWAIT (Intel's WAITPKG: the same wait, in C0.1, its deadline `kWaitTicks` on; platform/cpu_wait.hpp),
 // it waits in them for the next store to the word: through a round a worker is parked most of the time (a layer's
@@ -134,18 +134,10 @@ struct ThreadAffinity {
     std::vector<uint64_t> mask;
 };
 
-/// **THE RESERVATION IS A FICTION UNLESS THE HOST IS ACTUALLY PUT THERE.**
-///
-/// `CorePlacement` keeps the workers off the host's core so that the host loop can spin on `cudaEventQuery`
-/// without stealing a worker's cycles.  Nothing in the pool can enforce the other half of that, so this is it:
-/// the host loop calls this on entry and restores on exit (`HostPin`).
-///
-/// MEASURED on a 6-core CPU, and this is why it exists: the pool ran at **36.32 GB/s on 5 workers with nothing else
-/// running** - 5/6 of the 44.14 GB/s six cores read - and at **26.9 GB/s inside the host loop**, where the unpinned
-/// spinning host is free to land on a worker's core or its SMT sibling.  That 1.35x is not the kernel.
-///
 /// Pins the calling thread to `core` (a processor as physical_cores numbers them: Windows Group * 64 + bit) and
-/// returns the PREVIOUS affinity; pass it to `restore_thread_affinity`.
+/// returns the affinity before, for `restore_thread_affinity`.  `CorePlacement` keeps the workers off the host's core;
+/// the host loop, which spins on `cudaEventQuery`, must stay there (`HostPin`): on a worker's core or its SMT sibling
+/// it takes a quarter of the pool's read rate.
 ThreadAffinity pin_current_thread(int core);
 void restore_thread_affinity(const ThreadAffinity& previous);
 
@@ -251,7 +243,7 @@ private:
     platform::CpuWait wait_ = platform::CpuWait::None;
     int njobs_ = 0;
     double ms_drain_ = 0.0;
-    // ---- EACH ATOMIC GETS ITS OWN CACHE LINE, AND THE PARK LOOP WRITES NOTHING SHARED.
+    // ---- Each atomic gets its own cache line, and the park loop writes nothing shared.
     //
     // Adjacent atomics that workers and the host contend on invalidate each other on every access, and a
     // diagnostic counter the park loop once incremented on every iteration hammered the very line the host

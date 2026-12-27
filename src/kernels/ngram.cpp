@@ -323,14 +323,9 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
     impl_->n_rows = t->shape[1];
     impl_->data = impl_->file->tensor_data(*t);
 
-    // THE CHECK THAT MAKES THE OFFSET FALSIFIABLE.  The manifest's `shard2_tensor.offset` is 0, but that is
-    // the offset within the GGUF's DATA SECTION: the file's first 192 bytes are a header, and reading at 0
-    // would decode the header plus 192 bytes of shifted rows - still plausible IQ4_NL, and wrong for every
-    // row.  `GgufFile` parses the header, so `tensor_data` is already correct; this asserts the tensor
-    // exactly fills its span - up to the next tensor or the end of the file, less the alignment padding -
-    // which is what makes the whole arrangement checkable rather than assumed.  A wrong data offset would
-    // leave a different remainder.  (The table fills ISTA's shard 2, unsloth's table shard and its engram files
-    // alone; the shard 2 of unsloth's Dynamic 3.0 UD-Q4_K_XL holds other tensors too.)
+    // The tensor must fill its span exactly - up to the next tensor or the end of the file, less the alignment padding:
+    // a wrong data offset, whose shifted rows would still decode, leaves another remainder.  (The table's shard may
+    // hold other tensors too.)
     const uint64_t need = impl_->n_rows * (uint64_t) impl_->row_bytes;
     uint64_t end = impl_->file->file_size() - impl_->file->data_start();
     for (const auto& o : impl_->file->tensors())
