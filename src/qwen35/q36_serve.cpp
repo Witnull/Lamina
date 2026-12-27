@@ -22,6 +22,8 @@
 using lamina::program::serve_print;   // the --serve protocol's replies (serve_io.hpp)
 
 namespace lamina::qwen35 {
+using lamina::program::failed;
+using lamina::program::refused;
 
 // ------------------------------------------------------------------------------------------------ sampling
 using lamina::program::parse_ids;
@@ -907,10 +909,8 @@ int parse_args(int argc, char** argv, Args& o) {
             o.chunk = v == "auto" ? 0 : std::atoi(v.c_str());
         } else if (o.gen.parse(a, next)) {
         } else if (a == "--spec-follow") {
-            if (const std::string e = lamina::program::read_tokens_file(next(), o.follow); !e.empty()) {
-                std::fprintf(stderr, "lamina: --spec-follow: %s\n", e.c_str());
-                return 2;
-            }
+            if (const std::string e = lamina::program::read_tokens_file(next(), o.follow); !e.empty())
+                return refused("--spec-follow: " + e);
         } else if (a == "--bench-pp") o.bench_pp = std::atoi(next().c_str());
         else if (a == "--bench-tg") o.bench_tg = std::atoi(next().c_str());
         else if (a == "--no-graph") o.graph = false;
@@ -974,11 +974,8 @@ int parse_args(int argc, char** argv, Args& o) {
                     char* e = nullptr;
                     const float s_ = c == std::string::npos ? 0.f : std::strtof(item.c_str() + c + 1, &e);
                     if (c == std::string::npos || c == 0 || e == item.c_str() + c + 1 || *e != '\0' ||
-                        !std::isfinite(s_)) {
-                        std::fprintf(stderr, "lamina: --lora-scaled takes FNAME:SCALE[,FNAME:SCALE], not '%s'\n",
-                                     item.c_str());
-                        return 2;
-                    }
+                        !std::isfinite(s_))
+                        return refused("--lora-scaled takes FNAME:SCALE[,FNAME:SCALE], not '" + item + "'");
                     sp.path = item.substr(0, c);
                     sp.scale = s_;
                 }
@@ -988,10 +985,7 @@ int parse_args(int argc, char** argv, Args& o) {
             o.lora_no_apply = true;               // loaded at scale 0: a request names its own
         else if (o.cache_opts.parse(a, next)) {   // --serve's prompt cache (every path's flags)
         } else if (std::string e; lamina::core::parse_control_vector_flag(a, next, o.extras.cvec, e)) {
-            if (!e.empty()) {
-                std::fprintf(stderr, "lamina: %s\n", e.c_str());
-                return 2;
-            }
+            if (!e.empty()) return refused(e);
         } else {   // under --serve too: a flag this path does not have is refused, not skipped
             std::fprintf(stderr, "lamina: unknown argument for Qwen3.6-35B-A3B and Qwen3.8-27B: %s\n", a.c_str());
             std::fprintf(stderr,
@@ -1001,30 +995,15 @@ int parse_args(int argc, char** argv, Args& o) {
             return 2;
         }
     }
-    if (o.model.empty()) {
-        std::fprintf(stderr, "lamina: --model is required\n");
-        return 2;
-    }
-    if (o.mtp_d < 0 || o.mtp_d > 7) {
-        std::fprintf(stderr, "lamina: --drafts-per-step takes 0 .. 7\n");
-        return 2;
-    }
-    if (o.chunk < 0 || o.chunk > 4096 || o.ctx < 256) {
-        std::fprintf(stderr, "lamina: bad --chunk / --max-context\n");
-        return 2;
-    }
-    if (o.kv != "fp16" && o.kv != "q8_0") {
-        std::fprintf(stderr, "lamina: --kv takes fp16 or q8_0 on this path\n");
-        return 2;
-    }
+    if (const std::string e = lamina::program::options_problem("--model", o.model, o.kv); !e.empty()) return refused(e);
+    if (o.mtp_d < 0 || o.mtp_d > 7) return refused("--drafts-per-step takes 0 .. 7");
+    if (o.chunk < 0 || o.chunk > 4096 || o.ctx < 256) return refused("bad --chunk / --max-context");
     for (const LoraSpec& sp : o.extras.loras) {   // the adapters' headers now (no GPU yet): a wrong file fails a check
                                                   // too
         try {
             const lamina::GgufFile f(sp.path);
-            if (const std::string pe = lamina::core::lora_file_problem(f); !pe.empty()) {
-                std::fprintf(stderr, "lamina: --lora %s: %s\n", sp.path.c_str(), pe.c_str());
-                return 2;
-            }
+            if (const std::string pe = lamina::core::lora_file_problem(f); !pe.empty())
+                return refused("--lora " + sp.path + ": " + pe);
         } catch (const std::exception& ex) {
             std::fprintf(stderr, "lamina: --lora %s: %s\n", sp.path.c_str(), ex.what());
             return 2;
@@ -1050,10 +1029,8 @@ int setup(Args& o, Model& m, std::vector<std::unique_ptr<Engine>>& stages) {
     o.extras.sessions = o.sessions;
     std::string err;
     try {
-        if (!load(o.model, m, err, o.stage_gpus, o.layer_split, o.ctx, o.ctx_auto, o.chunk, o.extras)) {
-            std::fprintf(stderr, "lamina: %s\n", err.c_str());
-            return 1;
-        }
+        if (!load(o.model, m, err, o.stage_gpus, o.layer_split, o.ctx, o.ctx_auto, o.chunk, o.extras))
+            return failed(err);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "lamina: %s\n", e.what());
         return 1;
@@ -1104,10 +1081,7 @@ int setup(Args& o, Model& m, std::vector<std::unique_ptr<Engine>>& stages) {
     for (auto& S : stages) {
         S->init(m, o.ctx, o.chunk, o.sessions, o.vision, o.serve_mode && o.cache_opts.chain > 0);
         o.experts.serve = o.serve_mode;
-        if (!place_experts(m, *S, o.experts, err)) {
-            std::fprintf(stderr, "lamina: %s\n", err.c_str());
-            return 1;
-        }
+        if (!place_experts(m, *S, o.experts, err)) return failed(err);
         if (E.split && S->ram.on()) {
             std::fprintf(stderr,
                          "lamina: the layers of GPU %d do not fit its VRAM beside their K / V: --layer-split moves "
@@ -1182,17 +1156,12 @@ int generate(Engine& E, const Model& m, Args& o) {
         }
         return 0;
     }
-    if (o.gen.tokens.empty()) {
-        std::fprintf(stderr, "lamina: --tokens, --serve or --bench-pp is required\n");
-        return 2;
-    }
+    if (o.gen.tokens.empty()) return refused("--tokens, --serve or --bench-pp is required");
     std::vector<int32_t> prompt, forced;   // (as a request's: the vocabulary's ids, the context)
     if (const std::string e =
             lamina::program::gen_inputs(o.gen.tokens, o.gen.force, m.g.n_vocab, E.ctx - 8, prompt, forced, o.gen.n_gen);
-        !e.empty()) {
-        std::fprintf(stderr, "lamina: %s\n", e.c_str());
-        return 2;
-    }
+        !e.empty())
+        return refused(e);
     // --spec-follow: the text the drafted run emits (the model's picks left aside), the run as long as it at most
     std::vector<int32_t> follow;
     if (std::string e; !o.follow.empty() && (!lamina::program::parse_id_list(o.follow.c_str(), follow, e) ||
@@ -1206,15 +1175,9 @@ int generate(Engine& E, const Model& m, Args& o) {
     std::vector<int32_t> gen;
     ImageCells ir;
     if (!o.gen.emb.empty()) {
-        if (!o.vision) {
-            std::fprintf(stderr, "lamina: --emb needs --vision\n");
-            return 2;
-        }
+        if (!o.vision) return refused("--emb needs --vision");
         const std::string ve = build_images(o.gen.emb, prompt, m, {}, ir);
-        if (!ve.empty()) {
-            std::fprintf(stderr, "lamina: %s\n", ve.c_str());
-            return 2;
-        }
+        if (!ve.empty()) return refused(ve);
         E.set_images(&ir);
         std::fprintf(stderr, "lamina: %zu picture(s), %zu rows, text after them at cell + %d\n", ir.pictures.size(),
                      ir.rows.size() / (size_t) m.g.n_embd, (int) (ir.next - (int64_t) prompt.size()));

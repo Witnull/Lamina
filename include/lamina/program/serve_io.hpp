@@ -226,6 +226,23 @@ std::string gen_inputs(const std::string& tokens, const std::string& force, int6
 /// --tokens-file: the file's text in `text`, read as --tokens' list (a prompt past a command line's length): "" or the
 /// message (a file that cannot be read, or one holding a NUL byte, where the list would end unseen)
 std::string read_tokens_file(const std::string& path, std::string& text);
+/// "lamina: <why>" on stderr, and the exit code of what failed
+inline int failed(const std::string& why) {
+    std::fprintf(stderr, "lamina: %s\n", why.c_str());
+    return 1;
+}
+/// ... of a command line or a model that is not taken
+inline int refused(const std::string& why) {
+    failed(why);
+    return 2;
+}
+/// What the command line of every family but Flash-Next's must say: its model (`flag` names it) and a K/V format of
+/// theirs; "" or the message
+inline std::string options_problem(const char* flag, const std::string& model, const std::string& kv) {
+    if (model.empty()) return std::string(flag) + " is required";
+    if (kv != "fp16" && kv != "q8_0") return "--kv takes fp16 or q8_0 on this path";
+    return "";
+}
 /// A flag's value, the argument after argv[i] (`i` moved to it): where none follows, "lamina: <flag> needs a value"
 /// and core::Fatal{2}
 const char* flag_value(int argc, char** argv, int& i);

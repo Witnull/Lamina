@@ -11,6 +11,8 @@
 #include "lamina/program/encoder_loan.hpp"
 #include "lamina/program/read_share.hpp"
 
+using lamina::program::failed;
+using lamina::program::refused;
 using lamina::program::serve_print;
 
 namespace lamina::hy4 {
@@ -760,10 +762,8 @@ int parse_args(int argc, char** argv, Args& o) {
             o.adapt = std::atoi(next()) != 0;   // 0: the start's placement stays (Engine::adapt)
         else if (a == "--prompt-split") {       // prompts in two stages, from this layer on a tier
             const std::string v = next();
-            if (v.find(',') != std::string::npos) {
-                std::fprintf(stderr, "lamina: --prompt-split takes one layer on Hy4-flash's path (two stages)\n");
-                return 2;
-            }
+            if (v.find(',') != std::string::npos)
+                return refused("--prompt-split takes one layer on Hy4-flash's path (two stages)");
             o.split = std::atoi(v.c_str());
         } else if (a == "--prompt-split-from") o.split_from = std::max<int64_t>(0, std::atoll(next()));
         else if (a == "--tier-doorbell") o.tier_doorbell = true;   // the tiers' shares queued behind doorbells
@@ -772,18 +772,11 @@ int parse_args(int argc, char** argv, Args& o) {
         else if (a == "--tier-gpus") {               // the expert tiers' GPUs (CUDA ordinals, the family switch's)
             for (const int32_t d : lamina::program::parse_ids(next())) o.tier_devs.push_back((int) d);
         } else {
-            std::fprintf(stderr, "lamina: Hy4-flash's path does not take %s\n", a.c_str());
-            return 2;
+            return refused("Hy4-flash's path does not take " + a);
         }
     }
-    if (o.model.empty()) {
-        std::fprintf(stderr, "lamina: --native MODEL is required\n");
-        return 2;
-    }
-    if (o.kv != "fp16" && o.kv != "q8_0") {
-        std::fprintf(stderr, "lamina: --kv takes fp16 or q8_0 on this path\n");
-        return 2;
-    }
+    if (const std::string e = lamina::program::options_problem("--native MODEL", o.model, o.kv); !e.empty())
+        return refused(e);
     // --serve starts from the ranking built into the programs where none is named (a learned one still comes first)
     if (o.serve && o.profile.empty()) o.profile = lamina::core::kBuiltinExpertProfile;
     std::string err;
@@ -792,17 +785,13 @@ int parse_args(int argc, char** argv, Args& o) {
                 o.dfly_flag, o.dfly_path, lamina::DrafterKind::DFly2, "Hy4-flash",
                 "DFly2 or DFly2.1, the last shard of the tencent/Hy4-flash or Hy4.1-flash checkpoint with its config.json "
                 "beside it (the model file's MTP block without one)");
-            !e.empty()) {
-            std::fprintf(stderr, "lamina: %s\n", e.c_str());
-            return 2;
-        }
+            !e.empty())
+            return refused(e);
         lamina::hy4::DFlyConfig c;
         lamina::SafeTensors st;
         if (!lamina::hy4::read_dfly_config(std::filesystem::path(o.dfly_path).parent_path().string(), c, err) ||
-            !st.open(o.dfly_path, err)) {
-            std::fprintf(stderr, "lamina: %s\n", err.c_str());
-            return 2;
-        }
+            !st.open(o.dfly_path, err))
+            return refused(err);
     }
     return 0;
 }
@@ -825,11 +814,8 @@ int configure(Engine& E, Model& m, const Args& o) {
     if (!o.adapt) E.move_at_start = E.move_budget = 0;
     E.tier_doorbell = o.tier_doorbell;
     E.vision = o.vision || !o.gen.emb.empty();
-    if (E.vision && m.image_pad < 0) {
-        std::fprintf(stderr,
-                     "lamina: the model's vocabulary has no image pad token, so --vision has no cells to fill\n");
-        return 2;
-    }
+    if (E.vision && m.image_pad < 0)
+        return refused("the model's vocabulary has no image pad token, so --vision has no cells to fill");
     E.make_sessions(o.serve ? o.sessions : 1);
     E.init(m, o.max_ctx, o.threads);
     E.snap_every = o.copt.every;
@@ -840,25 +826,18 @@ int configure(Engine& E, Model& m, const Args& o) {
 /// Generate mode: --tokens (with --emb's pictures) read, --n tokens greedy (--force's ids fed in their place),
 /// the full logits (--dump-full-logits) and the run's numbers
 int generate(Engine& E, const Model& m, Args& o) {
-    if (o.gen.tokens.empty()) {
-        std::fprintf(stderr, "lamina: --tokens is required\n");
-        return 2;
-    }
+    if (o.gen.tokens.empty()) return refused("--tokens is required");
     std::vector<int32_t> prompt, forced;
     if (const std::string e = lamina::program::gen_inputs(o.gen.tokens, o.gen.force, m.g.n_vocab, E.ctx - kMaxT, prompt,
                                                           forced, o.gen.n_gen);
-        !e.empty()) {
-        std::fprintf(stderr, "lamina: %s\n", e.c_str());
-        return 2;
-    }
+        !e.empty())
+        return refused(e);
     ImgReq ir;
     if (!o.gen.emb.empty()) {
         if (const std::string ve =
                 lamina::program::image_cells(o.gen.emb, prompt, {m.image_pad, m.video_pad}, m.g.n_embd, {}, ir);
-            !ve.empty()) {
-            std::fprintf(stderr, "lamina: --emb: %s\n", ve.c_str());
-            return 2;
-        }
+            !ve.empty())
+            return refused("--emb: " + ve);
         E.img = &ir;
         E.mrope_set(&ir);
     }
@@ -1005,10 +984,8 @@ int run_engine(int argc, char** argv, bool check_only) {
     }
     if (!load(o.model, o.table_file, m, kLoadThreads, o.arena_pin, o.use_mtp && o.dfly_path.empty(), o.file_cache,
               {o.profile_save, o.profile}, o.serve, err) ||
-        (!o.dfly_path.empty() && !load_dfly(o.dfly_path, m, err))) {
-        std::fprintf(stderr, "lamina: %s\n", err.c_str());
-        return 1;
-    }
+        (!o.dfly_path.empty() && !load_dfly(o.dfly_path, m, err)))
+        return failed(err);
     Engine E;
     if (const int rc = configure(E, m, o); rc != 0) return rc;
     Prompt P(E);   // its buffers before the slots take the GPUs' free memory

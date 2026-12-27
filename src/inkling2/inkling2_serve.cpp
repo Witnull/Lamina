@@ -13,6 +13,8 @@
 
 #include <algorithm>
 
+using lamina::program::failed;
+using lamina::program::refused;
 using lamina::program::serve_print;
 
 namespace lamina::inkling2 {
@@ -1027,10 +1029,7 @@ int parse_args(int argc, char** argv, Args& o) {
         else if (a == "--warm-ms") o.warm_ms = std::max(0, std::atoi(next()));
         else if (a == "--clocks-hold") {   // a time with its unit (1s, 500ms)
             std::string e;
-            if (!lamina::program::parse_seconds(next(), o.clocks_hold, e)) {
-                std::fprintf(stderr, "lamina: --clocks-hold %s\n", e.c_str());
-                return 2;
-            }
+            if (!lamina::program::parse_seconds(next(), o.clocks_hold, e)) return refused("--clocks-hold " + e);
         } else if (a == "--main-cells")
             o.main_cells = std::max<int64_t>(0, std::atoll(next()));   // (tests: fewer on this card)
         else if (a == "--cell-spread") o.cell_spread = std::max<int64_t>(0, std::atoll(next()));
@@ -1040,9 +1039,7 @@ int parse_args(int argc, char** argv, Args& o) {
             o.dspark_flag = a;
             o.dspark = next();
             if (!lamina::is_drafter_flag(a, o.dspark)) {   // --mtp N: another path's earlier draft count
-                std::fprintf(stderr, "lamina: %s %s is no file: Inkling 2's drafts a window are --drafts-per-step N\n",
-                             a.c_str(), o.dspark.c_str());
-                return 2;
+                return refused(a + " " + o.dspark + " is no file: Inkling 2's drafts a window are --drafts-per-step N");
             }
         } else if (a == "--expert-vram")
             o.expert_vram = (uint64_t) (std::max(0.0, std::atof(next())) * kGiB);   // (in GiB, as the hy4 path's)
@@ -1051,10 +1048,8 @@ int parse_args(int argc, char** argv, Args& o) {
                                                                                     // or a size (6G, 9500M)
             const std::string v = next();
             std::string e;
-            if (v != "auto" && (!lamina::program::parse_size(v, o.expert_vram, e) || o.expert_vram == 0)) {
-                std::fprintf(stderr, "lamina: --expert-cache takes auto or a size above 0 (6G, 9500M) on this path\n");
-                return 2;
-            }
+            if (v != "auto" && (!lamina::program::parse_size(v, o.expert_vram, e) || o.expert_vram == 0))
+                return refused("--expert-cache takes auto or a size above 0 (6G, 9500M) on this path");
         } else if (a == "--expert-profile") o.expert_profile = next();   // the ranking the experts are placed by
         else if (a == "--expert-profile-save") o.expert_save = next();   // what the routing made of it, written there
         else if (a == "--expert-profile-save-every")
@@ -1074,8 +1069,7 @@ int parse_args(int argc, char** argv, Args& o) {
         else if (a == "--seed") o.gen_smp.seed = std::strtoull(next(), nullptr, 10);
         else if (o.copt.parse(a, [&] { return std::string(next()); }, false)) {   // the prompt cache's flags
         } else {
-            std::fprintf(stderr, "lamina: Inkling 2's path does not take %s\n", a.c_str());
-            return 2;
+            return refused("Inkling 2's path does not take " + a);
         }
     }
     for (size_t i = 0; i < cell_gpus.size(); ++i) {   // (the last clocks: every card's after it)
@@ -1083,32 +1077,18 @@ int parse_args(int argc, char** argv, Args& o) {
         o.cells.push_back(
             {cell_gpus[i], keep, cell_clocks.empty() ? "" : cell_clocks[std::min(i, cell_clocks.size() - 1)]});
     }
-    if (o.model.empty()) {
-        std::fprintf(stderr, "lamina: --native MODEL is required\n");
-        return 2;
-    }
-    if (o.kv != "fp16" && o.kv != "q8_0") {
-        std::fprintf(stderr, "lamina: --kv takes fp16 or q8_0 on this path\n");
-        return 2;
-    }
-    if (o.max_ctx < 0) {
-        std::fprintf(stderr, "lamina: --max-context takes a number of tokens\n");
-        return 2;
-    }
+    if (const std::string e = lamina::program::options_problem("--native MODEL", o.model, o.kv); !e.empty())
+        return refused(e);
+    if (o.max_ctx < 0) return refused("--max-context takes a number of tokens");
     if (!o.dspark.empty() && o.drafts != 0)   // a file that is not there, or another model's drafter: said as that
         if (const std::string e =
                 lamina::drafter_mismatch(o.dspark_flag, o.dspark, lamina::DrafterKind::DSpark, "Inkling 2",
                                          "DSpark, a dspark-*.gguf or the checkpoint's mtp.safetensors");
-            !e.empty()) {
-            std::fprintf(stderr, "lamina: %s\n", e.c_str());
-            return 2;
-        }
+            !e.empty())
+            return refused(e);
     if (!o.layer_split.empty() && o.layer_split != "0" &&
-        (std::sscanf(o.layer_split.c_str(), "%d:%d-%d", &o.split_dev, &o.split_a, &o.split_b) != 3 ||
-         o.split_dev < 0)) {
-        std::fprintf(stderr, "lamina: --layer-split takes DEV:A-B, a card's CUDA ordinal and its layers\n");
-        return 2;
-    }
+        (std::sscanf(o.layer_split.c_str(), "%d:%d-%d", &o.split_dev, &o.split_a, &o.split_b) != 3 || o.split_dev < 0))
+        return refused("--layer-split takes DEV:A-B, a card's CUDA ordinal and its layers");
     return 0;
 }
 
@@ -1259,10 +1239,7 @@ int load_all(Args& o, Model& m, Spark& spark, Loaded& ld) {
     ld.lo = load_options(o, main_dev, ld.loan);
     check_peers(o, main_dev);
     std::string err;
-    if (!load(o.model, m, ld.lo, err)) {
-        std::fprintf(stderr, "lamina: %s\n", err.c_str());
-        return 1;
-    }
+    if (!load(o.model, m, ld.lo, err)) return failed(err);
     // (the loader's own split: that cell card runs layers, by its clocks=, and the others hold cells as before)
     if (const auto it =
             std::find_if(o.cells.begin(), o.cells.end(), [&](const CellCard& c) { return c.dev == m.sat_dev; });
@@ -1272,10 +1249,7 @@ int load_all(Args& o, Model& m, Spark& spark, Loaded& ld) {
     }
     ld.reach = lamina::inkling2::drafter_reach(o.dspark_reach, m.in_ram, o.max_ctx, ld.lo.sessions);
     if (o.dspark.empty() || o.drafts == 0 || !drafter_fits(o, m, ld)) return 0;
-    if (!load_spark(o.dspark, m, spark, err)) {
-        std::fprintf(stderr, "lamina: %s\n", err.c_str());
-        return 1;
-    }
+    if (!load_spark(o.dspark, m, spark, err)) return failed(err);
     std::fprintf(stderr, "lamina: the drafter (%d layers, a block of %d rows): %.2f GiB on the GPU, loaded in %.1f s\n",
                  spark.n_layer, spark.block, spark.gib, spark.load_s);
     return 0;
@@ -1285,12 +1259,9 @@ int load_all(Args& o, Model& m, Spark& spark, Loaded& ld) {
 /// code with the reason on stderr
 int configure(const Args& o, const Model& m, Spark& spark, const Loaded& ld, Engine& E, Drafts& dr) {
     E.vision = o.vision || !o.gen.emb.empty();
-    if (E.vision && m.image_pad < 0) {
-        std::fprintf(stderr,
-                     "lamina: the model's chat template names no token for a picture's rows, so --vision has no "
-                     "cells to fill\n");
-        return 2;
-    }
+    if (E.vision && m.image_pad < 0)
+        return refused(
+            "the model's chat template names no token for a picture's rows, so --vision has no cells to fill");
     E.cpu_threads = o.cpu_threads;
     E.expert_gpu = m.in_ram ? o.expert_gpu : -1;
     E.profile_save = o.expert_save;
@@ -1327,34 +1298,24 @@ int configure(const Args& o, const Model& m, Spark& spark, const Loaded& ld, Eng
 /// Generate mode: --tokens (with --emb's pictures), --n tokens greedy, sampled or drafted, --force's ids fed in
 /// their place, --dump-full-logits
 int generate(Engine& E, Drafts& dr, const Model& m, Args& o) {
-    if (o.gen.tokens.empty()) {
-        std::fprintf(stderr, "lamina: --tokens is required\n");
-        return 2;
-    }
+    if (o.gen.tokens.empty()) return refused("--tokens is required");
     std::vector<int32_t> prompt, forced;
     if (const std::string e =
             lamina::program::gen_inputs(o.gen.tokens, o.gen.force, m.g.n_vocab, E.ctx, prompt, forced, o.gen.n_gen);
-        !e.empty()) {
-        std::fprintf(stderr, "lamina: %s\n", e.c_str());
-        return 2;
-    }
+        !e.empty())
+        return refused(e);
     ImgReq ir;
     if (!o.gen.emb.empty()) {
         if (const std::string ve = lamina::program::image_cells(o.gen.emb, prompt, {m.image_pad}, m.g.n_embd, {}, ir);
-            !ve.empty()) {
-            std::fprintf(stderr, "lamina: --emb: %s\n", ve.c_str());
-            return 2;
-        }
+            !ve.empty())
+            return refused("--emb: " + ve);
         E.img = &ir;
     }
     const lamina::program::OwnedFile dump = o.gen.open_dump();
     std::FILE* const ff = dump.get();
     if (E.sat || E.main_locked) E.clocks.hold();   // (the run is one request)
     const auto t0 = Clock::now();
-    if (E.feed(prompt.data(), (int64_t) prompt.size(), nullptr) != 0) {
-        std::fprintf(stderr, "lamina: no VRAM for the prompt's cells\n");
-        return 1;
-    }
+    if (E.feed(prompt.data(), (int64_t) prompt.size(), nullptr) != 0) return failed("no VRAM for the prompt's cells");
     CK(cudaStreamSynchronize(E.st));
     const double pp_ms = ms_since(t0);
     E.prof_print("the prompt");

@@ -14,6 +14,8 @@
 #include <vector>
 
 namespace lamina::nemochonk {
+using lamina::program::failed;
+using lamina::program::refused;
 
 namespace {
 
@@ -65,30 +67,18 @@ int parse_args(int argc, char** argv, Args& o) {
         else if (a == "--no-graph") o.graphs = false;
         else if (o.copt.parse(a, [&] { return std::string(next()); }, false)) {
         } else {
-            std::fprintf(stderr, "lamina: Mistral 5 Nano's path does not take %s\n", a.c_str());
-            return 2;
+            return refused("Mistral 5 Nano's path does not take " + a);
         }
     }
-    if (o.model.empty()) {
-        std::fprintf(stderr, "lamina: --native MODEL is required\n");
-        return 2;
-    }
-    if (!o.serve && o.gen.tokens.empty()) {
-        std::fprintf(stderr, "lamina: --serve or --tokens is required\n");
-        return 2;
-    }
-    if (o.kv != "fp16" && o.kv != "q8_0") {
-        std::fprintf(stderr, "lamina: --kv takes fp16 or q8_0 on this path\n");
-        return 2;
-    }
+    if (const std::string e = lamina::program::options_problem("--native MODEL", o.model, o.kv); !e.empty())
+        return refused(e);
+    if (!o.serve && o.gen.tokens.empty()) return refused("--serve or --tokens is required");
     if (!o.drafter.empty()) {
         if (const std::string e =
                 lamina::drafter_mismatch(o.drafter_flag, o.drafter, lamina::DrafterKind::NemoChonkMtp, "Mistral 5 Nano",
                                          "its MTP head (the model file's block, or unsloth's mtp-*.gguf)");
-            !e.empty()) {
-            std::fprintf(stderr, "lamina: %s\n", e.c_str());
-            return 2;
-        }
+            !e.empty())
+            return refused(e);
     }
     return 0;
 }
@@ -109,10 +99,7 @@ int run_engine(int argc, char** argv, bool check_only) {
     Model m;
     m.kv_q8 = o.kv == "q8_0";
     m.vision = o.vision || !o.gen.emb.empty();
-    if (!load(o.model, m, where, MtpSource{o.drafts > 0, o.drafter}, err)) {
-        std::fprintf(stderr, "lamina: %s\n", err.c_str());
-        return 1;
-    }
+    if (!load(o.model, m, where, MtpSource{o.drafts > 0, o.drafter}, err)) return failed(err);
     std::vector<uint64_t> reserve;   // (by stage)
     for (const int d : m.stages.dev)
         reserve.push_back(

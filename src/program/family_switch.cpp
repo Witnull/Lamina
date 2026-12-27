@@ -12,6 +12,7 @@
 #include "lamina/core/gpu_select.hpp"
 #include "lamina/platform/text.hpp"
 #include "lamina/program/card_flags.hpp"
+#include "lamina/program/serve_io.hpp"
 #include "lamina/qwen35/engine.hpp"
 #if defined(LAMINA_HAVE_HY4)
 #include "lamina/hy4/engine.hpp"
@@ -44,6 +45,7 @@ namespace {
 using lamina::program::CardGpu;
 using lamina::program::GpuCard;
 using lamina::program::PathFlag;
+using lamina::program::refused;
 
 /// The family switch's reading of a command line: the family of --native's file (Unknown when it is not readable here:
 /// the engine below says why), its GPUs, and the line without them.
@@ -219,10 +221,7 @@ int run_path(const Path& path, SwitchLine& q) {
     const std::vector<CardGpu> on = gpus_of(q.cards, gpus);
     if (on.empty()) return 2;
     std::vector<PathFlag> flags;
-    if (std::string err; !path.flags(on, flags, err)) {
-        std::fprintf(stderr, "lamina: --gpu: %s\n", err.c_str());
-        return 2;
-    }
+    if (std::string err; !path.flags(on, flags, err)) return refused("--gpu: " + err);
     for (const PathFlag& f : flags) q.add(f);
     const auto named = [&](const CardGpu& g) {
         return "GPU " + std::to_string(g.device) + ", " + gpus[(size_t) g.device].name;
@@ -239,10 +238,7 @@ int switch_family(int argc, char** argv, bool run) {
     SwitchLine q = switch_line(argc, argv);
     const std::optional<Path> path = path_of(q.family);
     if (!path) return lamina::program::kOwnFile;
-    if (!q.bad.empty()) {
-        std::fprintf(stderr, "lamina: --gpu: %s\n", q.bad.c_str());
-        return 2;
-    }
+    if (!q.bad.empty()) return refused("--gpu: " + q.bad);
     return run ? run_path(*path, q) : path->check((int) q.rest.size(), q.rest.data());
 }
 

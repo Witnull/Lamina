@@ -210,8 +210,8 @@ std::string flash_ple_problem(const GgufModel& m, const ModelGeometry& g, const 
     for (const char* n : {"ple_key.weight", "ple_value.weight", "ple_norm_key.weight", "ple_norm_query.weight",
                           "ple_norm_conv.weight", "ple_conv1d.weight"})
         if (m.find(block_name(g.ple_layer, n)) == nullptr)
-            return "the pack has no " + block_name(g.ple_layer, "ple_*") +
-                   " tensors, so the PLE cannot be wired - and running without it is a DIFFERENT MODEL";
+            return "the model has no " + block_name(g.ple_layer, "ple_*") +
+                   " tensors, which its per-layer embedding needs";
     return {};
 }
 

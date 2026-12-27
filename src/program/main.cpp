@@ -8,7 +8,7 @@
 #include <string_view>
 
 int main(int argc, char** argv) {
-    // UNBUFFERED, BECAUSE THE INTERESTING OUTPUT IS THE OUTPUT BEFORE A CRASH. `stdout` redirected to a pipe or a
+    // Unbuffered, because the interesting output is the output before a crash. `stdout` redirected to a pipe or a
     // file is block-buffered, so a program that dies loses every line it had already printed.
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     // the check of peer copies between GPUs, in a process of its own (core::PeerLinks)

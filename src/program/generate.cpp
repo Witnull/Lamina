@@ -22,6 +22,8 @@
 
 namespace {
 
+using lamina::program::refused;
+
 /// --p2p taken out of the line (into `line`, argc and argv pointing at it) and read; with `start`, its rules (the last
 /// --p2p's, "auto" where the line has none) given to core::PeerLinks: the GPUs' peer access, one setting per pair for
 /// every path of this start, whatever an earlier line of the process set.  0, else 2 with the reason said.
@@ -31,25 +33,16 @@ int take_p2p(int& argc, char**& argv, std::vector<char*>& line, bool start) {
     for (size_t i = 1; i < line.size();) {
         const std::string a = line[i];
         if (a == "--p2p") {
-            if (i + 1 >= line.size()) {
-                std::fprintf(stderr, "lamina: --p2p needs a value: auto, off or rules (CARD+CARD=MODE, ...)\n");
-                return 2;
-            }
+            if (i + 1 >= line.size()) return refused("--p2p needs a value: auto, off or rules (CARD+CARD=MODE, ...)");
             text = line[i + 1];
             std::vector<lamina::core::PeerRule> rules;
-            if (std::string err; !lamina::core::parse_peer_rules(text, rules, err)) {
-                std::fprintf(stderr, "lamina: --p2p %s\n", err.c_str());
-                return 2;
-            }
+            if (std::string err; !lamina::core::parse_peer_rules(text, rules, err)) return refused("--p2p " + err);
             line.erase(line.begin() + (std::ptrdiff_t) i, line.begin() + (std::ptrdiff_t) i + 2);
             continue;
         }
         ++i;
     }
-    if (std::string err; start && !lamina::core::PeerLinks::get().configure(text, err)) {
-        std::fprintf(stderr, "lamina: --p2p %s\n", err.c_str());
-        return 2;
-    }
+    if (std::string err; start && !lamina::core::PeerLinks::get().configure(text, err)) return refused("--p2p " + err);
     argc = (int) line.size();
     line.push_back(nullptr);
     argv = line.data();
