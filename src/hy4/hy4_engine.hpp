@@ -449,8 +449,10 @@ struct Engine : CardSession, Session, lamina::core::Sessions<Engine, Session, Ca
     /// A checkpoint of `s`'s belongs at the state's end (feed takes those inside its tokens, none at their end)
     bool snap_due(const Snaps& s) const { return pos() % snap_every == 0 || s.wants(pos()); }
     /// n tokens into the state; `on(done)` after each piece (false: stop there); `snaps`: the read's checkpoints
-    /// (null: none taken).  Returns the logits row of the last token (host_logits), -1 when stopped first.
-    int feed(const int32_t* toks, int64_t n, const std::function<bool(int64_t)>& on, const Snaps* snaps = nullptr);
+    /// (null: none taken); `after`: the tokens past them that the next call feeds, whose Engram rows are read while
+    /// these run.  Returns the logits row of the last token (host_logits), -1 when stopped first.
+    int feed(const int32_t* toks, int64_t n, const std::function<bool(int64_t)>& on, const Snaps* snaps = nullptr,
+             int64_t after = 0);
 
     // ---- the state the conversation cache keeps (Cache, Serve).  The sparse layers' cells and the pooled keys are by
     // position: what a shorter state keeps is already right, and a parked conversation keeps a copy of them

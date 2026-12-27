@@ -1134,7 +1134,8 @@ struct CutShort {
 };
 }   // namespace
 
-int Engine::feed(const int32_t* toks, int64_t n, const std::function<bool(int64_t)>& on, const Snaps* snaps) {
+int Engine::feed(const int32_t* toks, int64_t n, const std::function<bool(int64_t)>& on, const Snaps* snaps,
+                 int64_t after) {
     static const std::vector<int64_t> none;
     int64_t done = 0;
     int last = 0;
@@ -1167,7 +1168,8 @@ int Engine::feed(const int32_t* toks, int64_t n, const std::function<bool(int64_
                 if (snaps)   // (in two stages a chunk's end is a snapshot too: the state there is never on one GPU)
                     at = snaps_between(p0, p0 + T + (staged && more ? 1 : 0), snap_every, snaps_kept, snaps->wanted);
                 std::vector<Mark> marks = prompt->marks_for(std::move(at), snaps);
-                prompt->run(toks + done + sd, T, (int) std::min<int64_t>(size, seg - sd - T), marks);
+                const int64_t past = after >= chunk_min ? std::min(after, chunk_cap) : 0;
+                prompt->run(toks + done + sd, T, (int) (more ? std::min<int64_t>(size, seg - sd - T) : past), marks);
                 if (staged) marks = stage->landed(false);
                 for (const Mark& k : marks) snaps->take(k.at, k.host);   // (in order)
                 if (snaps && !staged && more && snap_due(*snaps)) snaps->take(pos(), nullptr);

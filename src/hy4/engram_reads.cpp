@@ -113,6 +113,7 @@ void EngramReads::follow(const int32_t* toks, int T) {
     seq.insert(seq.end(), toks, toks + T);
     std::shared_ptr<Chunk> c = chunk_of(seq, T, now_->p0 + now_->rows());
     next_ = std::move(c);
+    next_->ahead = true;
     {
         const std::lock_guard<std::mutex> lk(mu_);
         to_issue_.push_back(next_);
@@ -173,7 +174,7 @@ void EngramReads::issue(Chunk& c, std::unique_lock<std::mutex>& lk) {
         const std::function<void()> idle = std::exchange(idle_[e], nullptr);
         lk.unlock();
         if (idle) idle();
-        const auto ticket = reader_.issue(ids_.data() + (e - lo) * T * heads, T * heads, place(e));
+        const auto ticket = reader_.issue(ids_.data() + (e - lo) * T * heads, T * heads, place(e), c.ahead);
         lk.lock();
         c.tickets.push_back(ticket);
         cv_.notify_all();
