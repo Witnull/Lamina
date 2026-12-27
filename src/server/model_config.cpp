@@ -400,6 +400,111 @@ std::vector<std::string> projectors_beside(const ModelFacts& m, std::string* ref
     return out;
 }
 
+namespace {
+
+/// The name of the preset for a model Lamina runs; ConfigError: why it runs it not
+std::string preset_of(const ModelFacts& m) {
+    if (m.no_model) throw ConfigError(m.path + ": " + m.unsupported);
+    const std::string name = preset_name(family_key(m.arch, m.n_embd), m.quantized_by);
+    if (name.empty())
+        throw ConfigError(
+            m.path + ": not a model Lamina runs: its architecture is " + (m.arch.empty() ? "not named" : m.arch) +
+            ", and Lamina runs Qwen3.8-Flash-Next, Qwen4-35B-A3B, Qwen3.6-35B-A3B, Qwen3.8-27B, Hy4-flash, "
+            "Inkling 2 Mini, Gemma 4 and Mistral 5 Nano");
+    if (!m.unsupported.empty()) throw ConfigError(m.path + ": " + m.unsupported);
+    return name;
+}
+
+/// The image projector, in a build with the image encoder: the one named, else the one beside the model; "": none, as
+/// `why_not` says
+std::string find_mmproj(const ModelOptions& o, const ModelFacts& m, std::string& why_not) {
+    if (o.no_mmproj) {
+        why_not = "--no-mmproj";
+        return "";
+    }
+    if (!o.mmproj.empty()) {
+        const std::string path = absolute_path(o.mmproj);
+        if (const std::string why = projector_problem(path, m); !why.empty())
+            throw ConfigError("--mmproj " + o.mmproj + ": " + why);
+        if (!vision_built()) throw ConfigError("--mmproj " + o.mmproj + ": " + vision_not_built());
+        return path;
+    }
+    const std::vector<std::string> found = projectors_beside(m);
+    if (found.empty())
+        why_not = "no image projector made for it (a GGUF named *mmproj*) beside the model; --mmproj names one";
+    else if (!vision_built()) why_not = vision_not_built();
+    else return found.front();
+    return "";
+}
+
+/// The preset's args for this model and this PC.  `main_card`: the main GPU picked ("": the engine picks its own);
+/// `in_cards`: "gpu" names it
+json args_from_preset(const json& preset, const std::string& model, bool pictures, const std::string& main_card,
+                      bool in_cards) {
+    json args = json::array();
+    const json& from = jget(preset, "args");
+    bool main_named = in_cards;
+    for (size_t i = 0; from.is_array() && i < from.size(); ++i) {
+        const std::string a = value_text(from[i]), v = i + 1 < from.size() ? value_text(from[i + 1]) : std::string();
+        // (the preset's drafter - --drafter, or an earlier name of it - is found beside the model: resolve_draft_layer,
+        // resolve_drafter; its profile is the engine's own)
+        const bool found_later = a == "--expert-profile" || is_drafter_flag(a, v);
+        if (a == "--vision" && !pictures) continue;
+        if (i + 1 >= from.size() || !(a == "--native" || a == "--main-gpu" || found_later)) {
+            args.push_back(from[i]);
+            continue;
+        }
+        ++i;   // its value
+        if (a == "--native") {
+            args.push_back(a);
+            args.push_back(model);
+        } else if (a == "--main-gpu" && !main_card.empty()) {
+            args.push_back(a);
+            args.push_back(main_card);
+            main_named = true;
+        }
+    }
+    if (!main_card.empty() && !main_named) {
+        args.push_back("--main-gpu");
+        args.push_back(main_card);
+    }
+    return args;
+}
+
+/// The preset's cards: the first the main GPU picked (its settings kept), the others the preset's, or with "gpu"
+/// numbers given (the cards it may use) the others of those, in their order
+json cards_from_preset(const std::vector<std::string>& preset_cards, const std::vector<int>& allowed,
+                       const std::vector<GpuInfo>& gpus, int main_gpu) {
+    json cards = json::array();
+    if (preset_cards.empty()) return cards;
+    const std::string& first = preset_cards.front();
+    const size_t comma = first.find(',');
+    // (none picked: the engine picks its own, as the note says)
+    cards.push_back((main_gpu >= 0 ? gpu_spec(gpus[(size_t) main_gpu], gpus) : std::string("0")) +
+                    (comma == std::string::npos ? "" : first.substr(comma)));
+    for (size_t i = 1; allowed.empty() && i < preset_cards.size(); ++i) cards.push_back(preset_cards[i]);
+    for (const int number : allowed) {
+        if (main_gpu >= 0 && number == gpus[(size_t) main_gpu].index) continue;
+        for (const GpuInfo& g : gpus)
+            if (g.index == number) cards.push_back(gpu_spec(g, gpus));
+    }
+    return cards;
+}
+
+/// The preset's encoder ("gpu", "lend": on the engine's main GPU, its VRAM borrowed from the engine for each new
+/// picture) on this PC's cards (no "cuda_device"), its CPU threads the encoder's default for the pictures that find no
+/// VRAM there (a physical core each, at most 16)
+json vision_from_preset(const json& preset, const std::string& mmproj, const std::string& model) {
+    json v = json::object();
+    for (auto it = preset.begin(); it != preset.end(); ++it)
+        if (it.key() != "exe" && it.key() != "cuda_device" && it.key() != "threads") v[it.key()] = *it;
+    v["mmproj"] = mmproj;
+    v["model"] = model;
+    return v;
+}
+
+}   // namespace
+
 ModelConfig config_from_model(const ModelOptions& o, const std::vector<GpuInfo>& gpus) {
     ModelConfig mc;
     try {
@@ -408,14 +513,7 @@ ModelConfig config_from_model(const ModelOptions& o, const std::vector<GpuInfo>&
         throw ConfigError(o.model + ": " + e.what());
     }
     const ModelFacts& m = mc.model;
-    if (m.no_model) throw ConfigError(m.path + ": " + m.unsupported);
-    mc.preset = preset_name(family_key(m.arch, m.n_embd), m.quantized_by);
-    if (mc.preset.empty())
-        throw ConfigError(
-            m.path + ": not a model Lamina runs: its architecture is " + (m.arch.empty() ? "not named" : m.arch) +
-            ", and Lamina runs Qwen3.8-Flash-Next, Qwen4-35B-A3B, Qwen3.6-35B-A3B, Qwen3.8-27B, Hy4-flash, "
-            "Inkling 2 Mini, Gemma 4 and Mistral 5 Nano");
-    if (!m.unsupported.empty()) throw ConfigError(m.path + ": " + m.unsupported);
+    mc.preset = preset_of(m);
     json p;
     try {
         p = preset(mc.preset);
@@ -433,28 +531,11 @@ ModelConfig config_from_model(const ModelOptions& o, const std::vector<GpuInfo>&
                                : "[lamina] no GPU of compute capability 8.0 or newer: the engine starts on its "
                                  "GPU 0");
 
-    // pictures: the projector (named, else the one beside the model), in a build with the image encoder
-    std::string mmproj, why_not;
-    if (o.no_mmproj) {
-        why_not = "--no-mmproj";
-    } else if (!o.mmproj.empty()) {
-        mmproj = absolute_path(o.mmproj);
-        if (const std::string why = projector_problem(mmproj, m); !why.empty())
-            throw ConfigError("--mmproj " + o.mmproj + ": " + why);
-        if (!vision_built()) throw ConfigError("--mmproj " + o.mmproj + ": " + vision_not_built());
-    } else if (const std::vector<std::string> found = projectors_beside(m); found.empty()) {
-        why_not = "no image projector made for it (a GGUF named *mmproj*) beside the model; --mmproj names one";
-    } else if (!vision_built()) {
-        why_not = vision_not_built();
-    } else {
-        mmproj = found.front();
-    }
-    if (mmproj.empty() || !jget(p, "vision").is_object()) {
-        mmproj.clear();
-        mc.notes.push_back("[lamina] no pictures: " + (why_not.empty() ? "its preset reads none" : why_not));
-    } else {
-        mc.notes.push_back("[lamina] pictures: " + mmproj + " (--no-mmproj: none)");
-    }
+    std::string why_not = "its preset reads none";
+    std::string mmproj = find_mmproj(o, m, why_not);
+    if (!jget(p, "vision").is_object()) mmproj.clear();
+    mc.notes.push_back(mmproj.empty() ? "[lamina] no pictures: " + why_not
+                                      : "[lamina] pictures: " + mmproj + " (--no-mmproj: none)");
 
     // the files a run writes: beside the written config, else beside the program
     std::error_code ec;
@@ -466,92 +547,28 @@ ModelConfig config_from_model(const ModelOptions& o, const std::vector<GpuInfo>&
         stem = u8_str(w.stem());
     }
 
-    json args = json::array();
-    const json& pa = jget(p, "args");
     const std::optional<std::vector<std::string>> preset_cards = gpu_cards(p);
-    bool main_named = preset_cards.has_value();   // the cards name it (below)
-    for (size_t i = 0; pa.is_array() && i < pa.size(); ++i) {
-        const std::string a = value_text(pa[i]), v = i + 1 < pa.size() ? value_text(pa[i + 1]) : std::string();
-        if (a == "--native" && i + 1 < pa.size()) {
-            args.push_back(a);
-            args.push_back(m.path);
-            ++i;
-        } else if ((a == "--expert-profile" || is_drafter_flag(a, v)) && i + 1 < pa.size()) {
-            // the preset's drafter (--drafter, or an earlier name of it) is found beside the model
-            // (resolve_draft_layer, resolve_drafter), its profile is the engine's own
-            ++i;
-        } else if (a == "--main-gpu" && i + 1 < pa.size()) {
-            if (main_gpu >= 0) {
-                args.push_back(a);
-                args.push_back(gpu_spec(gpus[(size_t) main_gpu], gpus));
-                main_named = true;
-            }
-            ++i;
-        } else if (a == "--vision") {
-            if (!mmproj.empty()) args.push_back(a);
-        } else {
-            args.push_back(pa[i]);
-        }
-    }
-    if (main_gpu >= 0 && !main_named) {
-        args.push_back("--main-gpu");
-        args.push_back(gpu_spec(gpus[(size_t) main_gpu], gpus));
-    }
-    // the preset's cards: the first the main GPU picked here (its settings kept), the others the preset's, or with
-    // "gpu" numbers given (the cards it may use) the others of those, in their order
-    json cards = json::array();
-    if (preset_cards && !preset_cards->empty()) {
-        const std::string& first = preset_cards->front();
-        const size_t comma = first.find(',');
-        // (none picked: the engine picks its own, as the note says)
-        cards.push_back((main_gpu >= 0 ? gpu_spec(gpus[(size_t) main_gpu], gpus) : std::string("0")) +
-                        (comma == std::string::npos ? "" : first.substr(comma)));
-        if (!o.allowed_gpus.empty()) {
-            for (const int g : o.allowed_gpus)
-                if (main_gpu < 0 || g != gpus[(size_t) main_gpu].index)
-                    for (const GpuInfo& gi : gpus)
-                        if (gi.index == g) cards.push_back(gpu_spec(gi, gpus));
-        } else {
-            for (size_t i = 1; i < preset_cards->size(); ++i) cards.push_back((*preset_cards)[i]);
-        }
-    }
-
     json& cfg = mc.cfg;
     cfg = json::object();
+    for (auto it = p.begin(); it != p.end(); ++it) mc.preset_keys.push_back(it.key());
     for (auto it = p.begin(); it != p.end(); ++it) {
         const std::string& k = it.key();
-        mc.preset_keys.push_back(k);
-        if (k == "args") {
-            cfg[k] = args;
-        } else if (k == "model") {
-            cfg[k] = m.path;
-        } else if (k == "gpu" && preset_cards) {
-            cfg[k] = cards;
-        } else if (k == "cwd" || k == "lib_dirs") {   // the paths are absolute; the release loads no library of its own
-        } else if (k == "model_name") {
-            cfg[k] = name;
-        } else if (k == "log") {
-            cfg[k] = u8_str(dir / (stem + ".log"));
-        } else if (k == "expert_profile_save") {
-            cfg[k] = u8_str(dir / (stem + "-learned.bin"));
-        } else if (k == "vision") {
-            if (mmproj.empty()) continue;
-            json v = json::object();
-            // the preset's encoder ("gpu", "lend": on the engine's main GPU, its VRAM borrowed from the engine for
-            // each new picture) on this PC's cards (no "cuda_device"), its CPU threads the encoder's default for
-            // the pictures that find no VRAM there (a physical core each, at most 16)
-            for (auto vt = it->begin(); vt != it->end(); ++vt) {
-                const std::string& vk = vt.key();
-                if (vk == "exe" || vk == "cuda_device" || vk == "threads") continue;
-                v[vk] = vk == "mmproj" ? json(mmproj) : vk == "model" ? json(m.path) : *vt;
-            }
-            for (const char* need : {"mmproj", "model"})
-                if (!v.contains(need)) v[need] = std::string(need) == "mmproj" ? mmproj : m.path;
-            cfg[k] = std::move(v);
-        } else {
-            cfg[k] = *it;
-        }
+        if (k == "cwd" || k == "lib_dirs")
+            continue;   // the paths are absolute; the release loads no library of its own
+        if (k != "vision") cfg[k] = *it;
+        else if (!mmproj.empty()) cfg[k] = vision_from_preset(*it, mmproj, m.path);
     }
+    const auto replace = [&](const char* key, json value) {
+        if (cfg.contains(key)) cfg[key] = std::move(value);
+    };
+    replace("model", m.path);
+    replace("args", args_from_preset(p, m.path, !mmproj.empty(),
+                                     main_gpu >= 0 ? gpu_spec(gpus[(size_t) main_gpu], gpus) : std::string(),
+                                     preset_cards.has_value()));
+    if (preset_cards) replace("gpu", cards_from_preset(*preset_cards, o.allowed_gpus, gpus, main_gpu));
+    replace("model_name", name);
+    replace("log", u8_str(dir / (stem + ".log")));
+    replace("expert_profile_save", u8_str(dir / (stem + "-learned.bin")));
     return mc;
 }
 
