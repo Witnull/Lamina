@@ -185,7 +185,6 @@ bool Stage::map(int d, int64_t more) {
            r.vm->map_range(0, r.chunks(), [&] { return E.spare_of(d).take(); });
 }
 
-/// The thread out of its jobs and the GPUs idle, after an error on either stage's side
 void Stage::stop() {
     {
         std::unique_lock<std::mutex> lk(mu_);
@@ -194,6 +193,7 @@ void Stage::stop() {
         cv_.notify_all();
         cv_.wait(lk, [&] { return left_jobs_ == 0; });
     }
+    if (lamina::core::cuda_faulted()) return;   // (a lost context gets no call)
     for (const MoeDev& d : p.devs) {
         const OnDevice ds(d.dev);
         (void) cudaDeviceSynchronize();

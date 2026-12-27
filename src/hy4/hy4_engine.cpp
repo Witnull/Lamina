@@ -1143,6 +1143,19 @@ void Engine::host_logits(int r, std::vector<float>& out) {
     if (trace) tr.logits += ms_since(t0);
 }
 
+namespace {
+/// A prompt part that an error cuts short, which ends the run: the GPUs idle (its second stage's thread first) before
+/// the part's memory goes
+struct CutShort {
+    Stage* second;
+    ~CutShort() {
+        if (std::uncaught_exceptions() == 0) return;
+        if (second != nullptr) second->stop();
+        if (!lamina::core::cuda_faulted()) (void) cudaDeviceSynchronize();
+    }
+};
+}   // namespace
+
 int Engine::feed(const int32_t* toks, int64_t n, const std::function<bool(int64_t)>& on, const Snaps* snaps) {
     int64_t done = 0;
     int last = 0;
@@ -1155,18 +1168,11 @@ int Engine::feed(const int32_t* toks, int64_t n, const std::function<bool(int64_
         if (chunks && base_lent) prompt->base_take();
         const int64_t seg = chunks ? n - done : std::min<int64_t>(n - done, (p / snap_every + 1) * snap_every - p);
         const bool staged = chunks && stage != nullptr && stage->begin(seg);
+        const CutShort cut_short{staged ? stage : nullptr};
         const bool passes = chunks && pass_cap > chunk_cap && seg >= 2 * chunk_cap && prompt->pass_begin();
         int64_t step = passes ? pass_cap : chunks ? chunk_cap : kMaxT;
         if (staged) step = std::min(step, (seg + Stage::kPieces - 1) / Stage::kPieces);
         const int64_t pieces = (seg + step - 1) / step, size = (seg + pieces - 1) / pieces;
-        struct PartEnd {   // the part's buffers back however it ends
-            Stage* s;
-            Prompt* p;
-            ~PartEnd() {
-                if (s) s->end();
-                if (p) p->pass_end();
-            }
-        } part_end{staged ? stage : nullptr, passes ? prompt : nullptr};
         bool stopped = false;
         int T = 0;
         for (int64_t sd = 0; sd < seg && !stopped; sd += T) {
@@ -1206,7 +1212,9 @@ int Engine::feed(const int32_t* toks, int64_t n, const std::function<bool(int64_
             for (const Mark& k : stage->landed(true)) snaps->take(k.at, k.host);
             stage->finish();
             if (!stopped) prompt->head(prompt->X, T, pos() - T);
+            stage->end();
         }
+        if (passes) prompt->pass_end();
         if (stopped) return -1;
         done += seg;
         if (snaps && !chunks && pos() % snap_every == 0 && done < n) snaps->take(pos(), nullptr);

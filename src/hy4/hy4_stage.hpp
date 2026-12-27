@@ -56,7 +56,10 @@ struct Stage {
     std::vector<Mark> landed(bool all);
     /// Every chunk run and the state back on the main GPU, the last row's streams in the first row of its X
     void finish();
+    /// The part's end: its chunks back to the slots, the experts they held queued back
     void end();
+    /// The thread out of its jobs and the GPUs idle, after an error on either stage's side
+    void stop();
 
     /// (its thread) A sub-chunk's streams into the stage's X
     void take_in(int r0, int ts, int sub, int T);
@@ -75,7 +78,6 @@ private:
         size_t n;
     };
     bool map(int d, int64_t more);
-    void stop();
     void push(Job j);
     void wait(const std::function<bool()>& until);
     void worker();
