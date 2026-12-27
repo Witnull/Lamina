@@ -47,6 +47,7 @@ struct Ckpt {
     /// nothing to read (an engine that keeps that output: SequenceCache::whole_prompt).
     bool end = false;
     bool pinned = false;   ///< `host` is a pinned buffer
+    int64_t peak = 0;      ///< Seq::most_held as it was saved
 };
 
 /// A parked copy's buffer and its release: `drop` frees it where set (SequenceCache's, which tells an engine that
@@ -77,6 +78,10 @@ struct Seq {
     std::vector<int64_t> tokens;
     std::vector<ImgKey> imgs;
     std::vector<Ckpt> ckpts;
+    /// The most cells its live state held before it went back without a checkpoint (0: it never did).  What was written
+    /// past its end since stays in the state's rings, so the next way back counts from here too.
+    int64_t peak = 0;
+    int64_t most_held() const { return std::max(peak, (int64_t) tokens.size()); }
     std::unique_ptr<uint8_t[], KvFree> kv;   ///< cells [0, kv_cells) of every K/V state (parked conversations only)
     int64_t kv_cells = 0;
     uint64_t kv_bytes = 0;
@@ -150,15 +155,15 @@ inline int64_t shared_start(const std::vector<T>& a, const std::vector<ImgKey>& 
 }
 
 /// Cells of `seq` a prompt can continue from: the whole sequence when it is a prefix of the prompt (live only: the
-/// state is there) - or the start they share where the sequence goes on past it by `free_rewind` cells at most (an
-/// engine that cuts its state that far back without a checkpoint) - else its best checkpoint within the start they
+/// state is there) - or the start they share where its state held `free_rewind` cells more at most (Seq::most_held;
+/// an engine that cuts its state that far back without a checkpoint) - else its best checkpoint within the start they
 /// share (shared_start: its pictures the same ones; its position; -1: none).  One token at least is left to process -
 /// but with `ends` a checkpoint of a prompt's end (Ckpt::end) serves the whole prompt.
 inline int64_t reusable(const Seq& seq, const std::vector<int64_t>& ids, const std::vector<ImgKey>& imgs, bool live,
                         bool ends = false, int64_t free_rewind = 0) {
     const int64_t most = (int64_t) ids.size() - 1;
     const int64_t lcp = shared_start(seq.tokens, seq.imgs, ids, imgs, most + (ends ? 1 : 0));
-    if (live && lcp > 0 && (int64_t) seq.tokens.size() - lcp <= free_rewind && lcp <= most) return lcp;
+    if (live && lcp > 0 && seq.most_held() - lcp <= free_rewind && lcp <= most) return lcp;
     int64_t best = -1;
     for (const Ckpt& c : seq.ckpts)
         if (c.pos <= lcp && (c.pos <= most || c.end) && c.pos > best) best = c.pos;

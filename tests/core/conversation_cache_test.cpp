@@ -152,6 +152,12 @@ int main() {
               "a prompt leaving the live sequence within free_rewind of its end continues from there");
         check(reusable(live, edited, {}, true, false, 8) == 1000 && reusable(live, near, {}, false, false, 8) == 4000,
               "further back, or a parked one, from a checkpoint as before");
+        Seq rewound = conv(5000, {1000, 4000});
+        rewound.peak = 5005;
+        check(reusable(rewound, near, {}, true, false, 8) == 4000 &&
+                  reusable(rewound, near, {}, true, false, 10) == 4995 &&
+                  reusable(rewound, prompt(6000), {}, true, false, 8) == 5000,
+              "one already gone back: from the most cells its state held");
         Seq pics = conv(5000, {1000, 4000});
         pics.imgs = {{2000, 11}};
         check(reusable(pics, prompt(6000), {{2000, 12}}, false) == 1000, "a changed image clamps the match before it");

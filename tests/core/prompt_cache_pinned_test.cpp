@@ -12,7 +12,8 @@
 //      (no allocation of theirs failed);
 //   4. an engine that cuts its live state a few cells back without a checkpoint (SequenceCache::free_rewind): a
 //      prompt that leaves the live conversation within them continues there through state_rewind, one that leaves
-//      it further back from its checkpoint;
+//      it further back from its checkpoint; rewinds in a row, and from a checkpoint taken after one, count from the
+//      most cells the state held;
 //   5. the parked copies' kv_drop: clear() tells the engine of each one, the cache's end of none (the engine ends
 //      with it);
 //   6. a buffer whose checkpoint the engine lost inside a run (copies into it may still be queued): the next prepare()
@@ -265,6 +266,48 @@ int main() {
         check(c.begin(far, none) == 1000 && c.rewound == 1995,
               "one that leaves it 20 cells before its end continues from the checkpoint at 1,000");
         check(all(c.state, 0xD1), "... with the state saved there");
+    }
+    // ... and rewinds in a row: `free_rewind` cells from the most the state held, not from each one's end
+    {
+        Fake c(4);
+        c.free_rewind = 8;
+        const std::vector<int64_t> t = tokens(1, 2000);
+        const auto left_at = [&](int64_t at) {   // a prompt that leaves the conversation there, by one token
+            std::vector<int64_t> ids(t.begin(), t.begin() + at);
+            ids.push_back(900000 + at);
+            return ids;
+        };
+        const auto ask = [&](int64_t at) {   // ... read: where it continued from
+            const std::vector<int64_t> ids = left_at(at);
+            const int64_t from = c.begin(ids, none);
+            c.set(from, ids.data() + from, (int64_t) ids.size() - from);
+            return from;
+        };
+        c.begin(t, none);
+        c.set(0, t.data(), 1000);
+        c.checkpoint(1000);
+        c.set(1000, t.data() + 1000, 1000);
+        check(ask(1995) == 1995 && ask(1992) == 1992, "two rewinds within 8 cells of the most it held");
+        c.checkpoint(1993);
+        check(ask(1990) == 1000, "a third past them: from a checkpoint, though it is 3 cells before the end");
+        check(ask(985) == 0, "(before the first checkpoint: read again)");
+
+        c.begin(t, none);
+        c.set(0, t.data(), 1000);
+        c.checkpoint(1000);
+        c.set(1000, t.data() + 1000, 1000);
+        check(ask(1994) == 1994, "a rewind of 6");
+        c.checkpoint(1995);   // the state as the rewind left it
+        std::vector<int64_t> on = left_at(1994);
+        const std::vector<int64_t> tail = tokens(800000, 50);
+        on.insert(on.end(), tail.begin(), tail.end());
+        check(c.begin(on, none) == 1995, "the conversation goes on from there");
+        c.set(1995, on.data() + 1995, 50);
+        std::vector<int64_t> edited(on.begin(), on.begin() + 1995);
+        edited.push_back(910000);
+        check(c.begin(edited, none) == 1995 && c.rewound == 1994, "an edit goes back to that checkpoint");
+        c.set(1995, edited.data() + 1995, 1);
+        check(ask(1990) == 1000, "a rewind from it counts from the most its saved state held");
     }
     // 5. the parked copies' kv_drop
     {

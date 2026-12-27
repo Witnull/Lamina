@@ -104,8 +104,9 @@ public:
     /// conversation after it (an edited message, an answer in another rendering) continues from there.  Unset, a
     /// conversation keeps its last prompt's end only.
     bool keep_ends = false;
-    /// An engine that cuts its live state this many cells back without a checkpoint (state_rewind): a prompt that
-    /// leaves the live conversation within them continues from where it leaves it.  0: none.
+    /// An engine that cuts its live state this many cells back, counted from the most it held, without a checkpoint
+    /// (state_rewind): a prompt that leaves the live conversation within them continues from where it leaves it.  0:
+    /// none.
     int64_t free_rewind = 0;
     uint64_t ckpt_bytes() const { return ckpt_bytes_; }
     /// Whether the live conversation holds a checkpoint at `pos` (a read's marks skip one it has).
@@ -229,8 +230,8 @@ protected:
     virtual bool state_load(int64_t pos, const void* host) = 0;
     /// An empty sequence.
     virtual void state_zero() = 0;
-    /// The live state cut back to `pos` (free_rewind cells or fewer before its end) without a checkpoint; false: it
-    /// could not be.
+    /// The live state cut back to `pos` (free_rewind cells or fewer before the most it held) without a checkpoint;
+    /// false: it could not be.
     virtual bool state_rewind(int64_t pos) {
         (void) pos;
         return false;

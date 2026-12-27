@@ -873,7 +873,7 @@ void SequenceCache::take_chain(Seq& s, int64_t keep_upto, int64_t L, bool has_en
     }
     if (!has_end)
         if (const Buffer h = save(L, {}); h.p != nullptr)
-            s.ckpts.push_back({L, h.p, false, h.pinned});   // (at L still)
+            s.ckpts.push_back({L, h.p, false, h.pinned, live_.most_held()});   // (at L still)
 }
 
 void SequenceCache::take_record(Seq& s, int64_t L) const {
@@ -895,6 +895,7 @@ bool SequenceCache::restore(Seq& seq, int64_t pos, bool prefix, bool parked, boo
         if (copy && !here && !kv_copy(cells, seq.kv_cells, seq.kv.get(), false)) return false;
         if (file && !disk_get_kv(*seq.file, cells)) return false;
     }
+    live().peak = ck->peak;
     if (ck->host != nullptr) return state_load(pos, ck->host);
     // a checkpoint in the conversation's file: read into a buffer it keeps, or one that goes back after the load
     if (keep) return load_ckpt(seq, pos) && state_load(pos, ck->host);
@@ -951,6 +952,7 @@ int64_t SequenceCache::restart(uint64_t tag) {
     drop_file_of(c);
     c.tokens.clear();
     c.imgs.clear();
+    c.peak = 0;
     c.tag = tag;
     state_zero();
     return 0;
@@ -1022,7 +1024,10 @@ int64_t SequenceCache::start_continue(const Start& st, int64_t n_ids, const std:
 }
 
 bool SequenceCache::resume(Seq& c, int64_t L, int64_t best, int64_t n_ids) {
-    if (best < L && L - best <= free_rewind && best < n_ids) return state_rewind(best);
+    if (best < L && c.most_held() - best <= free_rewind && best < n_ids) {
+        c.peak = c.most_held();
+        return state_rewind(best);
+    }
     if (best < L || best == n_ids) return restore(c, best, false, false, true);
     return true;
 }
@@ -1038,6 +1043,7 @@ int64_t SequenceCache::start_borrow_session(const Start& st, const std::vector<I
     vacate();
     const Ckpt* const ck = load_ckpt(lender, best) ? lender.find(best) : nullptr;
     if (ck == nullptr || !kv_from(st.from, best) || !state_load(best, ck->host)) return restart(tag);
+    live().peak = ck->peak;
     return started(lender, best, imgs, tag);
 }
 
@@ -1148,7 +1154,7 @@ void SequenceCache::checkpoint(int64_t pos, void* filled, bool end) {
     if (end) drop_end();   // a conversation keeps its last prompt's end: the one before goes
     const Buffer h = save(pos, f);
     if (h.p == nullptr) return;
-    live_.ckpts.push_back({pos, h.p, end, h.pinned});   // the newest: positions stay ascending
+    live_.ckpts.push_back({pos, h.p, end, h.pinned, live_.most_held()});   // the newest: positions stay ascending
     enforce_cap(live_);
 }
 
