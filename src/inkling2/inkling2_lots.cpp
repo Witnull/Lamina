@@ -231,7 +231,7 @@ void Engine::drop_lot(int l) {
             ++it;
             continue;
         }
-        for (const Seg& sg : it->second) graph_drop(sg.exec);
+        segs_drop(it->second);
         it = seg_graphs.erase(it);
     }
 }

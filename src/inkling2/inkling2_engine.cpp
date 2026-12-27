@@ -21,6 +21,19 @@ void Engine::seg_cut(Seg sg) {
     if (!capture_only) CK(cudaGraphLaunch(sg.exec, st));
 }
 
+void Engine::segs_drop(std::vector<Seg>& segs) {
+    for (const Seg& sg : segs) graph_drop(sg.exec);
+    segs.clear();
+}
+
+cudaGraphExec_t& Engine::graph_of(const GraphKey& key) {
+    return key.shared.empty() ? graphs[key] : shared_graphs.of(key, graph_drop);
+}
+
+std::vector<Engine::Seg>& Engine::segs_of(const GraphKey& key) {
+    return key.shared.empty() ? seg_graphs[key] : shared_segs.of(key, segs_drop);
+}
+
 void Engine::card_lock(const Card& c) {
     if (!(sat && (c.dev == main_dev || c.dev == sat->dev)) && !(xc && c.dev == xc->dev))
         clocks.sleep(c.dev, c.cells == 0);
@@ -2240,7 +2253,7 @@ void Engine::window_ahead(const std::vector<int32_t>& rows, const std::vector<la
     use_set((int) (passes_begun++ % 2));   // (its last pass has landed: the pinned rows are read)
     put_shared(rows, of);
     const GraphKey key = shared_key(of);
-    std::vector<Seg>& segs = seg_graphs[key];
+    std::vector<Seg>& segs = segs_of(key);
     if (segs.empty())
         capture_segs(segs, key, false);   // (whole before any of it runs: its end waits for the pass before)
     parts.clear();
@@ -2259,7 +2272,7 @@ void Engine::window_ahead(const std::vector<int32_t>& rows, const std::vector<la
 void Engine::window_end(const std::vector<lamina::core::SessionRows>& of) {
     use_set((int) (passes_ended++ % 2));
     CK(cudaStreamWaitEvent(st, ev_back[set], 0));
-    const std::vector<Seg>& segs = seg_graphs[shared_key(of)];
+    const std::vector<Seg>& segs = segs_of(shared_key(of));   // (used last but for the next pass's: held)
     const auto back = std::find_if(segs.begin(), segs.end(), [](const Seg& sg) { return sg.cross == 0; });
     for (auto sg = back + 1; sg != segs.end(); ++sg) CK(cudaGraphLaunch(sg->exec, st));
     lg_rows = &D;
@@ -2295,8 +2308,7 @@ void Engine::capture_segs(std::vector<Seg>& segs, const GraphKey& key, bool run)
     } catch (...) {       // a recording that throws: the segment it records ended, the ones made dropped
         capture_abandon(st);
         capturing = false;
-        for (const Seg& sg : segs) graph_drop(sg.exec);
-        segs.clear();
+        segs_drop(segs);
         throw;
     }
     capturing = false;
@@ -2311,7 +2323,7 @@ void Engine::run_window(const GraphKey& key) {
         prof_collect();
     } else if (far_mode || moe_cuts || sat) {   // cells on cards, experts in RAM, a
                                                 // layer split: the graph in segments
-        std::vector<Seg>& segs = seg_graphs[key];
+        std::vector<Seg>& segs = segs_of(key);
         if (segs.empty()) {
             capture_segs(segs, key, true);
         } else {
@@ -2354,7 +2366,7 @@ void Engine::run_window(const GraphKey& key) {
         }
         if (n_head > 0) lg_rows = &D;
     } else {
-        cudaGraphExec_t& exec = graphs[key];
+        cudaGraphExec_t& exec = graph_of(key);
         if (exec == nullptr) exec = graph_capture(st, [&] { launches(D, T, n_head, p0, !waits); });
         CK(cudaGraphLaunch(exec, st));
         if (n_head > 0) lg_rows = &D;

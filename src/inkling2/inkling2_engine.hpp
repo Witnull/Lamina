@@ -29,6 +29,7 @@
 #include "lamina/core/expert_cache.hpp"
 #include "lamina/core/gguf_loader.hpp"
 #include "lamina/core/gpu_select.hpp"
+#include "lamina/core/last_used.hpp"
 #include "lamina/core/model_check.hpp"
 #include "lamina/core/prompt_marks.hpp"
 #include "lamina/core/run_owned.hpp"
@@ -289,6 +290,14 @@ struct Engine : CardState, Session, lamina::core::Sessions<Engine, Session, Card
         }
     };
     std::map<GraphKey, cudaGraphExec_t> graphs;
+    // The shared passes' graphs, one for each way the sessions divide a pass's rows: the ones used last stay, as each
+    // takes VRAM the cells do not get (each PassSet has its own)
+    static constexpr size_t kSharedGraphs = 24;
+    lamina::core::LastUsed<GraphKey, cudaGraphExec_t> shared_graphs{kSharedGraphs};
+    /// The forward's graph (or its segments) that `key` asks for, null (or none) until it is captured
+    cudaGraphExec_t& graph_of(const GraphKey& key);
+    struct Seg;
+    std::vector<Seg>& segs_of(const GraphKey& key);
     int prefill = 1024;   // rows a prompt chunk takes (0: prompts through the decode's forwards)
     // A chunk grows to prefill_max rows for a part that long while the VRAM free above the reserve holds its larger
     // buffers beside the cells it will write (~0.75 MiB a row); they stay until the cells ask for their VRAM
@@ -458,7 +467,9 @@ struct Engine : CardState, Session, lamina::core::Sessions<Engine, Session, Card
         int home = -1;
     };
     std::map<GraphKey, std::vector<Seg>> seg_graphs;   // by the forward's key (graphs', far_mode and moe_cuts too)
-    std::vector<Seg>* cur_segs = nullptr;              // the one being captured
+    lamina::core::LastUsed<GraphKey, std::vector<Seg>> shared_segs{2 * kSharedGraphs};
+    static void segs_drop(std::vector<Seg>& segs);
+    std::vector<Seg>* cur_segs = nullptr;   // the one being captured
     bool capturing = false;
     bool capture_only = false;   // ... its segments run later
     /// The launches captured so far as a segment of their own (`sg`: what follows it), run
