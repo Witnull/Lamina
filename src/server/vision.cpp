@@ -50,6 +50,16 @@ template <class T, class Is> T* touched(std::vector<T>& list, Is is) {
     return &list.back();
 }
 
+/// a file being made: removed unless it is `done`
+struct Unfinished {
+    fs::path path;
+    bool done = false;
+    ~Unfinished() {
+        std::error_code ec;
+        if (!done) fs::remove(path, ec);
+    }
+};
+
 /// the warm-up's picture: a grey square well above any limit (the encoder scales it down: a picture at its limit)
 vision::Rgb warmup_picture() {
     constexpr int kSide = 2048;
@@ -1102,7 +1112,7 @@ std::vector<EncodedMedium> Vision::encode_all(const std::vector<Medium>& media, 
         std::vector<std::string> keep;
         for (const EncodedMedium& e : out) keep.push_back(e.file);
         if (m.video != nullptr) {
-            out.push_back(encode_video(*m.video, keep));
+            out.push_back(encode_video(*m.video, keep, cancel));
             continue;
         }
         if (m.cached) {   // (its URL unchanged: the rows held for this request)
@@ -1116,21 +1126,16 @@ std::vector<EncodedMedium> Vision::encode_all(const std::vector<Medium>& media, 
     return out;
 }
 
-EncodedMedium Vision::encode_video(VideoJob& job, const std::vector<std::string>& keep) {
+EncodedMedium Vision::encode_video(VideoJob& job, const std::vector<std::string>& keep, Cancel* cancel) {
 #if LAMINA_VISION
     constexpr uintmax_t kVideoCacheBytes = (uintmax_t) 4 << 30;   // the videos' rows kept on the drive at most
     constexpr size_t kVideoCacheItems = 32;
+    const std::lock_guard<std::mutex> lk(mu_);
     {
-        const std::lock_guard<std::mutex> lk(cache_mu_);
+        const std::lock_guard<std::mutex> cache_lk(cache_mu_);
         if (const auto* hit = touched(video_cache_, [&](const auto& v) { return v.first == job.key; }))
             return hit->second.enc;
     }
-    // planned from the cache and dropped from it since: read now
-    if (job.cached) {
-        job.cached = false;
-        read_video(job, nullptr);
-    }
-    std::lock_guard<std::mutex> lk(mu_);
     const auto t0 = std::chrono::steady_clock::now();
     struct LeaseEnd {   // a video encoded outside encode_all: its lease ends with it
         Vision& v;
@@ -1142,6 +1147,7 @@ EncodedMedium Vision::encode_video(VideoJob& job, const std::vector<std::string>
     auto* encoder = (vision::Encoder*) encoder_now(err);
     if (encoder == nullptr) throw std::invalid_argument("the video could not be read: " + err);
     const fs::path out = u8_path(dir) / (job.key + "-video.sve");
+    Unfinished file{out};
     std::FILE* f = platform::open_utf8(u8_str(out), true);
     if (f == nullptr) throw std::invalid_argument("the video's embeddings could not be written to " + u8_str(out));
     struct Close {
@@ -1156,6 +1162,7 @@ EncodedMedium Vision::encode_video(VideoJob& job, const std::vector<std::string>
     if (groups <= 0 || job.pixels.size() != job.frames.size())
         throw std::invalid_argument("the video could not be read: its frames were not read");
     for (int g = 0; g < groups; ++g) {
+        if (cancel != nullptr && cancel->is_set()) throw ClientGone();
         vision::Rgb a;
         a.w = job.width;
         a.h = job.height;
@@ -1182,6 +1189,7 @@ EncodedMedium Vision::encode_video(VideoJob& job, const std::vector<std::string>
         throw std::invalid_argument("the video's embeddings could not be written to " + u8_str(out));
     }
     f = nullptr;
+    file.done = true;
     if (lend_ && loaded_ != nullptr) loaded_->pictures += groups;
     job.pixels.clear();
     job.pixels.shrink_to_fit();
@@ -1216,6 +1224,7 @@ EncodedMedium Vision::encode_video(VideoJob& job, const std::vector<std::string>
 #else
     (void) job;
     (void) keep;
+    (void) cancel;
     throw std::invalid_argument(std::string("the video could not be read: ") + vision_not_built());
 #endif
 }
@@ -1241,7 +1250,9 @@ std::string Vision::put_media(const std::string& bytes) {
                      media_cache_->dir().c_str(), err.c_str());
     }
     const fs::path p = u8_path(temp_files()) / ("upload-" + id);
+    Unfinished file{p};
     write_file(p, bytes);
+    file.done = true;
     media_.push_back({id, u8_str(p), bytes.size()});
     uintmax_t total = 0;
     for (const Upload& u : media_) total += u.bytes;
@@ -1348,12 +1359,11 @@ std::pair<std::string, int64_t> Vision::encode(const std::string& source, bool i
     if (encoder == nullptr) throw std::invalid_argument("the image could not be read: " + err);
     if (!encoder->encode(picture, rows, err)) throw std::invalid_argument("the image could not be read: " + err);
     if (lend_ && loaded_ != nullptr) ++loaded_->pictures;
-    if (!vision::write_rows(u8_str(out), rows)) {
-        std::error_code ec;
-        fs::remove(out, ec);
+    Unfinished file{out};
+    if (!vision::write_rows(u8_str(out), rows))
         throw std::invalid_argument("the image could not be read: its embeddings could not be written to " +
                                     u8_str(out));
-    }
+    file.done = true;
     const std::pair<std::string, int64_t> result{u8_str(out), rows.n};
     const std::lock_guard<std::mutex> cache_lk(cache_mu_);
     cache_.push_back({key, result});

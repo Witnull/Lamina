@@ -119,8 +119,6 @@ public:
     /// that has no room, the CPU encodes.  Set once the engine exists, and called under the service's turn.
     using Lend = std::function<void*(int device, uint64_t bytes, std::string& why)>;
     void set_lender(Lend lend, std::function<void()> unlend);
-    /// whether it borrows ("lend" with a GPU)
-    bool lends() const { return lend_; }
     /// a borrowing encoder, the engine running: a picture at the projector's limit through a loan, so that the
     /// first picture's time is a picture's; the log says what the loan took
     void warm_up();
@@ -210,8 +208,8 @@ private:
     /// the cached rows of the picture `key` in `m`, held until the request is done with them and made the
     /// most recently used; false for none
     bool held_picture(const std::string& key, Medium& m);
-    /// a video's groups through the encoder into its file (mu_ held by the caller's lock)
-    EncodedMedium encode_video(VideoJob& job, const std::vector<std::string>& keep);
+    /// a video's groups through the encoder into its file, ended between two of them by `cancel` (ClientGone)
+    EncodedMedium encode_video(VideoJob& job, const std::vector<std::string>& keep, Cancel* cancel);
     /// the encoder for a picture (mu_ held): the resident one, or a borrowing one's lease, made now
     void* encoder_now(std::string& err);
     void lease_end();
