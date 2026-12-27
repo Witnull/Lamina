@@ -194,7 +194,7 @@ The `images` section ([USING.md](USING.md#image-generation)).
 | `--images-gpu-policy auto\|keep\|unload` | `images.gpu_policy` | `auto` | The text model during a job: kept loaded, stopped, or by the free VRAM. |
 | `--images-reload lazy\|eager` | `images.reload` | `lazy` | A model stopped for a job loads again with the next request, or at the job's end. |
 | `--images-need-mib N` | `images.need_mib` | by the job's size | The VRAM a job takes. |
-| `--images-out-dir DIR` | `images.out_dir` | a temporary folder | Where the images go. |
+| `--images-out-dir DIR` | `images.out_dir` | a temporary folder, removed with the server | Where the images go. |
 | `--images-keep-files N` | `images.keep_files` | 64 | The newest images kept there. |
 | `--images-steps N` | `images.steps` | 8 | The denoising steps of a request that names none. |
 | `--images-sigmas S` | `images.sigmas` | Turbo's schedule's | The schedule's sigmas. |

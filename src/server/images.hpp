@@ -28,6 +28,8 @@
 #include "process.hpp"
 #include "sync.hpp"
 
+#include "lamina/platform/spill.hpp"
+
 #include <array>
 #include <cstdint>
 #include <filesystem>
@@ -132,12 +134,16 @@ public:
     json model;                  ///< the name it is listed under: "model_name", else kModelName
     std::string policy;          ///< gpu_policy: auto, keep or unload
     std::string reload;          ///< lazy or eager: when an unloaded engine starts again
-    std::filesystem::path dir;   ///< the stored images and the jobs' folders: out_dir, else a new temporary folder
+    std::filesystem::path dir;   ///< the stored images and the jobs' folders: out_dir, else temporary_dir()
     int64_t keep_files = 64;
     std::string log;
 
 private:
     void prune();
+    /// a temporary folder of this process's, only its user's to read (an image's name is its access), removed with
+    /// this; a server that ended without removing its own leaves it to the next start
+    std::filesystem::path temporary_dir();
+    platform::SpillDir own_dir_;
 
     mutable std::mutex state_mu_;   // totals_, last_, progress_
     std::mutex run_mu_;             // one sd-cli at a time even when the service's turn is not taken

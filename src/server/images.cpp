@@ -686,10 +686,19 @@ ImageGen::ImageGen(const json& cfg_, std::string log_) : cfg(cfg_), log(std::mov
     model = or_else(jget(cfg, "model_name"), std::string(kModelName));
     const json& out = jget(cfg, "out_dir");
     if (truthy(out) && !out.is_string()) throw ConfigTypeError("TypeError", path_type_error(out));
-    dir =
-        truthy(out) ? u8_path(path_str(out.get<std::string>())) : make_temp_dir(u8_path(temp_dir()), "lamina-images-");
+    dir = truthy(out) ? u8_path(path_str(out.get<std::string>())) : temporary_dir();
     fs::create_directories(dir);
     keep_files = py_int(or_else(jget(cfg, "keep_files"), kKeepFilesDefault));
+}
+
+fs::path ImageGen::temporary_dir() {
+    std::string err;
+    if (!own_dir_.open(u8_str(u8_path(temp_dir()) / "lamina-images"), err))
+        return make_temp_dir(u8_path(temp_dir()), "lamina-images-");   // (that folder is another user's)
+    const fs::path own = u8_path(own_dir_.path());
+    std::error_code ec;
+    fs::permissions(own, fs::perms::owner_all, ec);
+    return own;
 }
 
 std::vector<std::string> ImageGen::missing() const {
