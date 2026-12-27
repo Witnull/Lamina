@@ -1,8 +1,8 @@
 // tests/core/gemma4_split_test.cpp - Gemma 4's layer split over GPUs (lamina/gemma4/split.hpp): the fewest cards that
 // hold the layers, each card's bytes in proportion to its room or its layers to its speed, the drafter's layers on the
-// last card, and on random layers and rooms the spread within every card's room on fill_stages' cards; the rings,
-// cells, one-card rule and
-// --layer-split counts both plans size it by; the longest context a split holds (lamina/core/layer_split.hpp's
+// last card, and on random layers and rooms the spread within every card's room on fill_stages' cards; the rings
+// (a rewind's cells among them), cells, one-card rule and --layer-split counts both plans size it by; the context
+// asked for, the trained one at most; the longest context a split holds (lamina/core/layer_split.hpp's
 // most_cells, NemoChonk's plan); the MoE layers' experts a plan keeps in RAM (RamSplit, both paths').  CPU only.
 #include "lamina/gemma4/split.hpp"
 
@@ -95,6 +95,13 @@ int main() {
         b.speed[1] = 0;
         check(b.start_ends({}, 0, 0) == Ends({6, 10}), "a start: one speed unknown");
     }
+
+    lamina::core::Placement where;
+    where.ctx = 1000000;
+    check(where.within(262144).ctx == 262144 && where.within(2000000).ctx == 1000000,
+          "--max-context: the trained context at most");
+    where.ctx = 0;
+    check(where.within(262144).ctx == 0, "no --max-context: none planned with");
 
     // the facts both plans size a split by: six layers, a full one in three, 2 K/V heads of 256 (full) and 128 wide
     lamina::gemma4::Geometry g;

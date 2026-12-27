@@ -1006,8 +1006,16 @@ int main() {
               st[0].find("GPU 1 does not hold the model with room for its context") != std::string::npos);
         lamina::ModelFacts small = sized(1ull << 30);
         small.one_card = true;   // (on its card, the context past what the card's room holds)
+        small.context = 4000000;
         out = report(small, {"--max-context", "2000000"}, st);
         CHECK(st.size() == 1 && st[0].rfind("--max-context 2000000 is past the about", 0) == 0);
+        // past the trained context: planned at the trained one, which the start takes; auto: as without it
+        for (const uint64_t layer : {1ull << 30, 4ull << 30}) {   // (one card, two)
+            const std::string trained = report(sized(layer), {"--max-context", "262144"}, st);
+            CHECK(st.empty() && report(sized(layer), {"--max-context", "2000000"}, st) == trained && st.empty());
+            out = report(sized(layer), json::array(), st);
+            CHECK(report(sized(layer), {"--max-context", "auto"}, st) == out && st.empty());
+        }
 
         // --layer-split: its counts in place of the fewest cards, refused as the start refuses them
         out = report(sized(3ull << 30), {"--layer-split", "3,3"}, st);
@@ -1123,7 +1131,9 @@ int main() {
             out = report(shared, {"--expert-split", "1", "--layer-split", counts}, st);
             CHECK(st.size() == 1 && st[0].find(refusal) == 0);
         }
-        out = report(shared, {"--expert-split", "1", "--max-context", "1000000000"}, st);
+        lamina::ModelFacts longer = shared;
+        longer.context = 2000000000;
+        out = report(longer, {"--expert-split", "1", "--max-context", "1000000000"}, st);
         CHECK(st.size() == 1 && st[0].find("--max-context 1000000000 is past the about ") == 0);
         // nothing set: the layers where a card's speed is unknown, else the experts, the layers' other parts on the
         // fastest card or evenly on equal ones

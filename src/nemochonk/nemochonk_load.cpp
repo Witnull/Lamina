@@ -489,7 +489,7 @@ bool load(const std::string& path, Model& m, const Placement& where, const MtpSo
     m.chat.starts = {tag(kSystem), tag(kInst), tag(kResults), tag(kTools), tag(kSettings)};
     m.chat.ends = {tag(kSystemEnd), tag(kInstEnd), tag(kEos), tag(kResultsEnd), tag(kToolsEnd), tag(kSettingsEnd)};
     m.chat.bos = tag(kBos);
-    if (!plan_stages(gm, mtp_file, m, where, err)) return false;
+    if (!plan_stages(gm, mtp_file, m, where.within(m.g.n_ctx), err)) return false;
     const bool own_mtp = mtp_file == &gm;
     const Geometry& g = m.g;
     const int S = m.stages.count();

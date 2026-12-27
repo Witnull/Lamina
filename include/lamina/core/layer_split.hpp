@@ -42,6 +42,13 @@ struct Placement {
     int64_t draft_vocab = 0;   // the draft head's token ids (a copy of their rows: RamSplit::spare)
     bool ram_stream = true;    // (RamSplit::stream)
     SplitBy by = SplitBy::Layers;
+
+    /// The same for a model of a trained context of `trained` cells: the start takes no more, whatever ctx asks
+    Placement within(int64_t trained) const {
+        Placement p = *this;
+        p.ctx = std::min(ctx, trained);
+        return p;
+    }
 };
 
 /// A layer split as placed: each stage's GPU and the layer after its last, in order (one GPU: one stage)

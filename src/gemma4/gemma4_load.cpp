@@ -234,7 +234,7 @@ bool load(const std::string& path, Model& m, const Placement& where, uint64_t dr
     const lamina::GgufModel& gm = *m.file;
     if (err = lamina::core::gemma4_file_problem(gm); !err.empty()) return false;
     if (err = read_geometry(gm.meta(), m.g); !err.empty()) return false;
-    if (!plan_stages(gm, m, where, draft_bytes, err)) return false;
+    if (!plan_stages(gm, m, where.within(m.g.n_ctx), draft_bytes, err)) return false;
     const Geometry& g = m.g;
     const int S = (int) m.stage_dev.size();
     Loader L(gm, m.weights);

@@ -717,7 +717,8 @@ private:
     /// the layers', the cards' rooms, the experts in pinned RAM) and the stages over them at the plan's cells:
     /// --max-context's, else `default_cells`, or with `longest` the longest context the split holds in steps of `grain`
     struct SplitPlan {
-        std::string drafter, set;   // the drafter as the start finds it, --max-context
+        std::string drafter;   // as the start finds it
+        int64_t asked = 0;     // --max-context's cells (asked_context)
         double draft_bytes = 0, plan_cells = 0, default_cells = 0, on_card = 0;
         double beside = 0, ram_beside = 0;           // what the engine keeps on a card, and with experts in RAM (GiB)
         uint64_t card_cell = 0, ram_card_cell = 0;   // ... a cell of its context (ModelFacts::card_cell_bytes)
@@ -748,8 +749,13 @@ private:
     void split_experts(const SplitPlan& p);
     bool experts_instead(const SplitPlan& p);
     void say_experts(const SplitPlan& p, const core::ExpertPlan& x);
-    /// A split model's context line, or its stop (`stop`: none fits): `fits` cells, --max-context's `set`
-    void split_context(double fits, const std::string& set, const std::string& stop);
+    /// --max-context's cells as the split engines take them: 0 for none (auto), the trained context at most
+    int64_t asked_context() const {
+        const std::string n = EngineArgs(engine_args(c)).value("--max-context").value_or("");
+        return std::clamp<int64_t>(std::atoll(n.c_str()), 0, (int64_t) whole);
+    }
+    /// A split model's context line, or its stop (`stop`: none fits): `fits` cells, `asked` of --max-context
+    void split_context(double fits, int64_t asked, const std::string& stop);
     /// The split's bytes, then the experts its cards leave in pinned RAM at --max-context's cells (else `plan_cells`),
     /// as the engines' plan_stages
     void split_ram(SplitPlan& p, double plan_cells) const;
@@ -1265,12 +1271,12 @@ void ModelReport::nemochonk() {
 void ModelReport::split_ends(SplitPlan& p) const {   // the stages, at the cells the start plans with
     if (main == nullptr || !p.refused.empty()) return;
     const auto ends = [&](int64_t cells) { return p.split.ends_at(p.fixed, cells); };
-    if (!p.set.empty()) p.plan_cells = std::atof(p.set.c_str());
+    if (p.asked > 0) p.plan_cells = (double) p.asked;
     else if (p.longest && p.cards.size() > 1 && !m.layer_bytes.empty())
         p.plan_cells = (double) std::max(
             p.grain, core::most_cells(p.grain, (int64_t) whole, [&](int64_t cells) { return !ends(cells).empty(); }));
     else p.plan_cells = p.longest ? whole : p.default_cells;
-    p.ends = p.split.start_ends(p.fixed, (int64_t) p.plan_cells, (int64_t) (p.set.empty() ? whole : p.plan_cells));
+    p.ends = p.split.start_ends(p.fixed, (int64_t) p.plan_cells, (int64_t) (p.asked > 0 ? p.plan_cells : whole));
     // (Gemma 4's engine starts on the counts as given, its context what they leave)
     if (p.ends.empty() && family == ModelFamily::Gemma4) p.ends = p.fixed;
 }
@@ -1347,16 +1353,14 @@ void ModelReport::split_counts(SplitPlan& p) const {   // --layer-split's stages
 }
 
 void ModelReport::split_ram(SplitPlan& p, double plan_cells) const {
-    p.set = EngineArgs(engine_args(c)).value("--max-context").value_or("");
+    p.asked = asked_context();
     p.host_extra = 0;
     if (main == nullptr) return;
     const double beside = p.beside;
     const auto plan = [&] {
         split_bytes(p);
         split_counts(p);
-        if (p.refused.empty())
-            p.split.fill_ram(p.fixed,
-                             (int64_t) (p.set.empty() ? std::min(whole, plan_cells) : std::atof(p.set.c_str())));
+        if (p.refused.empty()) p.split.fill_ram(p.fixed, p.asked > 0 ? p.asked : (int64_t) std::min(whole, plan_cells));
     };
     plan();
     if (!p.split.held.empty() && prefill_auto()) {   // (planned again with the larger chunks' buffers, as the engines)
@@ -1405,7 +1409,7 @@ void ModelReport::split_one_card(const SplitPlan& p) {   // the model on its car
     say("  VRAM: " + no(*main) + " holds the model (" + gib(p.on_card) + ")" +
         (p.drafter.empty() ? "" : ", its drafter") + " and K and V for about " + kt(std::min(fits, whole)) +
         " tokens (" + std::to_string(cell_total() >> 10) + " KiB a token)");
-    split_context(fits, p.set,
+    split_context(fits, p.asked,
                   no(*main) + " does not hold the model with room for its context: a larger GPU, or another beside "
                               "it in its config's \"gpu\"");
 }
@@ -1435,7 +1439,7 @@ void ModelReport::split_cards(const SplitPlan& p) {   // each card its layers, t
         say("  RAM: " + p.host_what + ", " + gib((double) m.host_bytes + p.host_extra) + ", pinned");
     say("  VRAM: " + where + ", the last with " + p.last_what + "; K and V for about " +
         kt(std::min(std::max(0.0, fits), whole)) + " tokens (" + std::to_string(cell_total() >> 10) + " KiB a token)");
-    split_context(fits, p.set, "its GPUs do not hold the model's context");
+    split_context(fits, p.asked, "its GPUs do not hold the model's context");
 }
 
 /// What a split of `p`'s model by its experts over p.cards is planned for (the engine's expert_ask)
@@ -1449,7 +1453,7 @@ core::ExpertAsk ModelReport::expert_ask(SplitPlan p) const {
     core::ExpertAsk ask;
     ask.speed = p.split.speed;
     ask.n_layers = (int) m.layer_bytes.size();
-    ask.ctx = p.set.empty() ? 0 : std::atoll(p.set.c_str());
+    ask.ctx = p.asked;
     ask.grain = p.grain;
     ask.most = (int64_t) whole;
     ask.ample = nemochonk::kAmpleCells;
@@ -1469,7 +1473,7 @@ core::ExpertAsk ModelReport::expert_ask(SplitPlan p) const {
 void ModelReport::split_experts(const SplitPlan& asked) {
     if (main == nullptr) return;
     SplitPlan p = asked;
-    p.set = EngineArgs(engine_args(c)).value("--max-context").value_or("");
+    p.asked = asked_context();
     split_bytes(p);
     const std::string list = EngineArgs(engine_args(c)).value("--layer-split").value_or("");
     std::vector<int> counts;
@@ -1537,15 +1541,15 @@ void ModelReport::say_experts(const SplitPlan& p, const core::ExpertPlan& x) {
     say("  VRAM: " + layers + " with " + p.last_what + ", each layer's " + std::to_string(split.n_expert) +
         " experts over its GPUs: " + shares + "; K and V for about " + kt((double) longest) + " tokens (" +
         std::to_string(cell_total() >> 10) + " KiB a token)");
-    split_context((double) longest, p.set, "its GPUs do not hold the model's context");
+    split_context((double) longest, p.asked, "its GPUs do not hold the model's context");
 }
 
-void ModelReport::split_context(double fits, const std::string& set, const std::string& stop) {
+void ModelReport::split_context(double fits, int64_t asked, const std::string& stop) {
     if (fits < 1.0) stops.push_back(stop);
-    else if (!set.empty() && std::atof(set.c_str()) > fits)
-        stops.push_back("--max-context " + set + " is past the about " + kt(fits) +
+    else if ((double) asked > fits)
+        stops.push_back("--max-context " + std::to_string(asked) + " is past the about " + kt(fits) +
                         " tokens its GPUs hold K and V for");
-    else if (set.empty()) context(fits, "", fits >= whole ? "" : " (--max-context N sets fewer)");
+    else if (asked == 0) context(fits, "", fits >= whole ? "" : " (--max-context N sets fewer)");
 }
 
 void ModelReport::g4_drafts(const json& probe, const SplitPlan& p) {
