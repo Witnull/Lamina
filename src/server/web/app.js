@@ -230,7 +230,7 @@ function render(m) {
   } else if (live.state === "generating") {
     setPill("generating", `Generating · ${fmt(live.tok_s, 1)} tok/s`);
   } else {
-    setPill("idle", "Idle");
+    setPill("idle", live.state === "unloaded" ? "Unloaded" : "Idle");
   }
   if (live.queued > 0) setPill("queued", `${live.queued} queued`);
   if (tab === "monitor") renderMonitor(live, hw, st, eng, h, last, m.requests || [], m.totals, m.requests_kept);
@@ -251,7 +251,7 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
   const on = live.queued > 0 ? "queued" : live.state;
   for (const b of document.querySelectorAll("#state-badges .st-badge")) b.classList.toggle("on", b.dataset.s === on || b.dataset.s === live.state);
   const prog = $("state-progress");
-  let label = "Waiting for a request", detail = "", pct = 0;
+  let label = live.state === "unloaded" ? "Model unloaded" : "Waiting for a request", detail = "", pct = 0;
   if (live.state === "reading") {
     label = "Reading prompt";
     prog.dataset.tone = "info";
@@ -275,10 +275,11 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
   $("state-bar").style.width = `${pct}%`;
 
   // the eight cards
+  const running = live.state === "reading" || live.state === "generating";
   const speed = live.state === "generating" ? live.tok_s : last ? last.decode_tok_s : null;
   setMetric("speed", speed == null ? null : fmt(speed, 1), "t/s",
             live.state === "generating" ? "Decode now" : last ? "Decode last request" : "Decode");
-  const prefill = live.state !== "idle" ? live.prefill_tok_s_mean
+  const prefill = running ? live.prefill_tok_s_mean
                 : last && last.prompt_ms > 0 ? Math.max(0, last.prompt_tokens - (last.reused || 0)) / (last.prompt_ms / 1000) : null;
   setMetric("prefill", prefill == null ? null : fmt(prefill), "t/s",
             live.state === "reading" ? "Prefill now" : live.state === "generating" ? "Prefill this request" : last ? "Prefill last request" : "Prefill");
@@ -325,7 +326,7 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
   // context fill: the running request, else the last one
   const ctx = eng.max_context || 0;
   let used = 0;
-  if (live.state !== "idle") used = (live.prompt_tokens || 0) + (live.generated || 0);
+  if (running) used = (live.prompt_tokens || 0) + (live.generated || 0);
   else if (last) used = (last.prompt_tokens || 0) + (last.output_tokens || 0);
   const frac = ctx ? Math.min(1, used / ctx) : 0;
   $("ctx-fill").setAttribute("stroke-dasharray", `${(235.6 * frac).toFixed(1)} 314.2`);
@@ -408,7 +409,7 @@ function renderAbout(eng, hw, st) {
     ["Images", eng.images ? "on" : "off"],
   ]);
   facts($("facts-hw"), [
-    ["GPU", st.gpu_name ? `${st.gpu_name}${hw.gpu_mem_total ? `, ${gb(hw.gpu_mem_total, 0)} GB` : ""}` : (st.gpu_note || "not readable (NVML)")],
+    ["GPU", st.gpu_name ? `${st.gpu_name}${hw.gpu_mem_total ? `, ${gb(hw.gpu_mem_total, 0)} GB` : ""}` : "not readable (NVML)"],
     ["CPU", st.cpu_name ? `${st.cpu_name}${st.threads ? `, ${st.threads} threads` : ""}` : null],
     ["RAM", hw.ram_total ? `${gb(hw.ram_total, 0)} GB` : null],
   ]);
@@ -557,13 +558,16 @@ $("cfg-save").addEventListener("click", async () => {
 
 // ------------------------------------------------------------------ Markdown (escaped first, then formatted)
 function inline(s) {
-  const codes = [];
-  s = s.replace(/`([^`\n]+)`/g, (_, c) => { codes.push(c); return `\u0000${codes.length - 1}\u0000`; });
+  const held = [];   // the code spans' and the links' tags, which nothing after them formats
+  const hold = (html) => { held.push(html); return `\u0000${held.length - 1}\u0000`; };
+  s = s.replace(/`([^`\n]+)`/g, (_, c) => hold(`<code class="inline">${esc(c)}</code>`));
+  // (a URL may hold a pair of brackets: .../Foo_(bar))
+  s = s.replace(/\[([^\]\n]+)\]\((https?:\/\/(?:[^()\s\u0000]|\([^()\s\u0000]*\))+)\)/g, (_, text, url) =>
+    hold(`<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">`) + text + hold("</a>"));
   s = esc(s)
     .replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>")
-    .replace(/(^|[^*\w])\*([^*\n]+)\*(?![*\w])/g, "$1<em>$2</em>")
-    .replace(/\[([^\]\n]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
-  return s.replace(/\u0000(\d+)\u0000/g, (_, i) => `<code class="inline">${esc(codes[+i])}</code>`);
+    .replace(/(^|[^*\w])\*([^*\n]+)\*(?![*\w])/g, "$1<em>$2</em>");
+  return s.replace(/\u0000(\d+)\u0000/g, (_, i) => held[+i] || "");
 }
 function codeBlock(lang, code) {
   return `<div class="st-code"><div class="st-code__head"><span>${esc(lang || "code")}</span>` +
@@ -701,12 +705,16 @@ function msgEl(m, i) {
 // the result as the model read it.  Its body is built only while open: a result can be 20,000 characters.
 const TOOL_STATE = {writing: ["st-badge--reading", "Writing"], running: ["st-badge--generating", "Running"], done: ["", "Done"],
                     error: ["st-badge--error", "Error"], skipped: ["st-badge--queued", "Not run"]};
+// a path's file name ("": none), as it is written where an escape of it is no UTF-8
+function fileName(path) {
+  const name = path.split(/[?#]/)[0].split("/").pop() || "";
+  try { return decodeURIComponent(name); } catch (e) { return name; }
+}
 // a tool result's picture or video (its content part, as the model read it) as a chip: its file's name, or its kind
 // (an upload's), and a video's part
 function mediaChip(p) {
   const video = p.type === "video_url", url = ((video ? p.video_url : p.image_url) || {}).url || "";
-  let name = "";
-  try { name = url.startsWith("lamina-media:") ? "" : decodeURIComponent(url.split(/[?#]/)[0].split("/").pop() || ""); } catch (e) {}
+  const name = url.startsWith("lamina-media:") ? "" : fileName(url);
   const clock = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
   const part = video && (p.video_start != null || p.video_end != null)
     ? ` ${clock(p.video_start || 0)}–${p.video_end != null ? clock(p.video_end) : "end"}` : "";
@@ -1105,7 +1113,7 @@ function linkKind(url, html = "") {
   return null;
 }
 function addLink(url, kind) {
-  const name = decodeURIComponent(new URL(url).pathname.split("/").pop() || "") || (kind === "video" ? "video" : "picture");
+  const name = fileName(new URL(url).pathname) || (kind === "video" ? "video" : "picture");
   const a = {kind, name, link: url, url};
   attachments.push(a);
   renderAttachments();

@@ -12,7 +12,7 @@
   --st-font-mono:ui-monospace,"SF Mono","Cascadia Code",Consolas,"Liberation Mono",monospace; /* (derived) */
   --st-fs-xs:12px;  --st-fs-sm:13px; --st-fs-md:14px; --st-fs-base:16px;
   --st-fs-lg:18px;  --st-fs-xl:24px; --st-fs-stat:32px; --st-fs-display:40px;
-  --st-fw-regular:400; --st-fw-medium:500; --st-fw-bold:700; --st-fw-black:900;
+  --st-fw-medium:500; --st-fw-bold:700; --st-fw-black:900;
   --st-lh-tight:1.1; --st-lh-body:1.55;
 
   /* spacing (4pt) */
@@ -34,7 +34,6 @@
   --st-ink:#221e1f;
   --st-ink-soft:#303030;
   --st-ink-muted:#6f6f6f;        /* Gainsty #7a7a7a darkened slightly for 4.5:1 on white */
-  --st-icon:#2F384C;             /* Anron default */
 
   --st-accent:#10b981;
   --st-accent-hover:#0c8a60;
@@ -66,7 +65,6 @@
   --st-ink:#eef1f3;
   --st-ink-soft:#c7cdd3;
   --st-ink-muted:#8e979f;
-  --st-icon:#c7cdd3;
 
   --st-accent:#34d399;
   --st-accent-hover:#4ade80;
