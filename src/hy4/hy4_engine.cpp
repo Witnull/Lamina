@@ -1164,8 +1164,7 @@ int Engine::feed(const int32_t* toks, int64_t n, const std::function<bool(int64_
         // snap_every taking its checkpoint there; the decode's forwards: a segment up to the next multiple (a
         // checkpoint there) or the end
         const int64_t p = pos();
-        const bool chunks = prompt != nullptr && n - done >= chunk_min;
-        if (chunks && base_lent) prompt->base_take();
+        const bool chunks = prompt != nullptr && n - done >= chunk_min && prompt->base_take();
         const int64_t seg = chunks ? n - done : std::min<int64_t>(n - done, (p / snap_every + 1) * snap_every - p);
         const bool staged = chunks && stage != nullptr && stage->begin(seg);
         const CutShort cut_short{staged ? stage : nullptr};
@@ -1267,20 +1266,23 @@ void Prompt::base_give() {
     if (E.adapt) E.plan_moves(512, false);   // the new slots filled by the ranking now, not 32 copies per 128 tokens
 }
 
-void Prompt::base_take() {
-    if (!lend_base || base_mapped) return;
-    const int64_t n = ranges[0].chunks();
-    E.base_lent = false;
-    if (!E.lend_chunks(0, n)) {
-        std::fprintf(stderr, "lamina: the prompt path's buffers could not be taken back from the slots\n");
-        throw Fatal{1};
+bool Prompt::base_take() {
+    if (!lend_base || base_mapped) return true;
+    lamina::core::VmmRange& vm = *ranges[0].vm;
+    base_mapped = E.lend_chunks(0, vm.chunks());
+    if (base_mapped && !vm.map_range(0, vm.chunks(), [&] { return E.spare.take(); })) {
+        base_mapped = false;
+        E.spare.unmap_from(vm, 0, vm.chunks());
+        E.slots_back(0);
+        E.queue_restore(0);
     }
-    auto take = [&] { return E.spare.take(); };
-    if (!ranges[0].vm->map_range(0, n, take)) {
-        std::fprintf(stderr, "lamina: the prompt path's buffers could not be mapped again\n");
-        throw Fatal{1};
-    }
-    base_mapped = true;
+    E.base_lent = !base_mapped;
+    if (!base_mapped)
+        std::fprintf(stderr,
+                     "lamina: the main GPU's slots cannot give the prompt path its buffers back beside the context's "
+                     "cells: this prompt is read %d rows a forward\n",
+                     kMaxT);
+    return base_mapped;
 }
 
 void Prompt::mark(int k) {

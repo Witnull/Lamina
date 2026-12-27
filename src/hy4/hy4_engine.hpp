@@ -952,8 +952,9 @@ struct Prompt {
     void base_commit();
     /// Between prompts (an answer N tokens long): the buffers' chunks to the main GPU's slots, which grow into them
     void base_give();
-    /// A prompt part: the buffers mapped again, the slots past what is left giving way
-    void base_take();
+    /// A prompt part: the buffers mapped again, the slots past what is left giving way; false, said: the context's
+    /// cells have taken too many of the slots (the part goes through the decode's forwards)
+    bool base_take();
     bool lent_live = false;
     int rows_now = 0;                         // the running set's rows
     int64_t pass_p0 = 0;                      // the running pass's first position
