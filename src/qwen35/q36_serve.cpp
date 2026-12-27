@@ -1220,17 +1220,7 @@ int generate(Engine& E, const Model& m, Args& o) {
         std::fprintf(stderr, "lamina: %zu picture(s), %zu rows, text after them at cell + %d\n", ir.pictures.size(),
                      ir.rows.size() / (size_t) m.g.n_embd, (int) (ir.next - (int64_t) prompt.size()));
     }
-    struct FileClose {
-        void operator()(std::FILE* f) const { std::fclose(f); }
-    };
-    std::unique_ptr<std::FILE, FileClose> ff;   // --dump-full-logits' file, closed at every return
-    if (!o.gen.dump_full.empty()) {
-        ff.reset(std::fopen(o.gen.dump_full.c_str(), "wb"));
-        if (!ff) {
-            std::fprintf(stderr, "lamina: --dump-full-logits: cannot write %s\n", o.gen.dump_full.c_str());
-            return 2;
-        }
-    }
+    lamina::program::OwnedFile ff = o.gen.open_dump();
     const auto t0 = Clock::now();
     E.process(prompt.data(), (int64_t) prompt.size(), [](int64_t) {});
     E.images_read();

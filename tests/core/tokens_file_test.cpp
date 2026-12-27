@@ -1,6 +1,8 @@
 // tests/core/tokens_file_test.cpp - --tokens-file's reader (program/serve_io.hpp, read_tokens_file), every path's: the
 // file's bytes as --tokens' text, which gen_inputs reads as the prompt; a file that is not there and one holding a NUL
-// byte are errors. CPU only.
+// byte are errors.  And --dump-full-logits' file (GenModeArgs::open_dump): one that cannot be written ends the run. CPU
+// only.
+#include "lamina/core/fatal.hpp"
 #include "lamina/program/serve_io.hpp"
 
 #include <cstdint>
@@ -73,6 +75,23 @@ int main() {
     const std::string nul = (dir / "zero-byte.txt").string();
     check(read_tokens_file(nul, text) == "cannot read the tokens file " + nul + ": it holds a NUL byte",
           "a file holding a NUL byte, where the list would end unseen: the message");
+
+    lamina::program::GenModeArgs gen;
+    check(gen.open_dump() == nullptr, "no --dump-full-logits: no file");
+    gen.dump_full = (dir / "logits.bin").string();
+    {
+        const lamina::program::OwnedFile f = gen.open_dump();
+        check(f != nullptr && std::fwrite("ab", 1, 2, f.get()) == 2, "--dump-full-logits: its file, open to write");
+    }
+    check(fs::file_size(gen.dump_full, ec) == 2, "closed at its end");
+    gen.dump_full = (dir / "gone" / "logits.bin").string();
+    int code = 0;
+    try {
+        (void) gen.open_dump();
+    } catch (const lamina::core::Fatal& e) {
+        code = e.code;
+    }
+    check(code == 2, "a file that cannot be written: the run ends with 2");
 
     fs::remove_all(dir, ec);
     std::printf(g_fail == 0 ? "tokens_file_test OK\n" : "tokens_file_test: %d FAILED\n", g_fail);

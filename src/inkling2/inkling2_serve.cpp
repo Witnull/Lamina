@@ -1347,7 +1347,8 @@ int generate(Engine& E, Drafts& dr, const Model& m, Args& o) {
         }
         E.img = &ir;
     }
-    FILE* ff = o.gen.dump_full.empty() ? nullptr : std::fopen(o.gen.dump_full.c_str(), "wb");
+    const lamina::program::OwnedFile dump = o.gen.open_dump();
+    std::FILE* const ff = dump.get();
     if (E.sat || E.main_locked) E.clocks.hold();   // (the run is one request)
     const auto t0 = Clock::now();
     if (E.feed(prompt.data(), (int64_t) prompt.size(), nullptr) != 0) {
@@ -1397,7 +1398,6 @@ int generate(Engine& E, Drafts& dr, const Model& m, Args& o) {
     }
     const double tg_ms = ms_since(t1);
     E.prof_print("generation");
-    if (ff) std::fclose(ff);
     lamina::program::print_gen(gen);
     lamina::program::print_gen_times(prompt.size(), pp_ms, gen.size(), tg_ms,
                                      drafts.summary() + E.ram_summary() + "; MiB of VRAM free: " + E.vram_free());

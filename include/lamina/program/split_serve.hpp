@@ -61,9 +61,8 @@ namespace lamina::program {
 /// leaves free (the first's --vram-reserve-mib, else its --stage-reserve-mib, else its default), the clocks each is
 /// locked at while a request runs (--stage-clocks: its card's clocks=, none by default) and how long after it, and
 /// the warm-up after a pause (--warm-ms), the batch slots' sessions (--batch), parked conversations kept on the cards
-/// (--park-vram), who runs the experts
-/// the cards do not hold (--ram-experts, --pool-workers), whether those they hold follow the text (--ram-moves) and
-/// whether a prompt's others may stream (--ram-stream)
+/// (--park-vram), who runs the experts the cards do not hold (--ram-experts, --pool-workers), whether those they hold
+/// follow the text (--ram-moves) and whether a prompt's others may stream (--ram-stream)
 struct SplitArgs {
     /// a lock's seconds past a request: a follow-up finds the cards' clocks up
     static constexpr double kClocksHold = 1.0;
@@ -235,7 +234,7 @@ template <class E> int generate(E& e, const GenModeArgs& gen, const DraftArgs& d
         }
         e.img = &ir;
     }
-    FILE* ff = gen.dump_full.empty() ? nullptr : std::fopen(gen.dump_full.c_str(), "wb");
+    const OwnedFile ff = gen.open_dump();
     const auto t0 = std::chrono::steady_clock::now();
     e.feed(prompt.data(), (int64_t) prompt.size());
     e.img = nullptr;
@@ -248,7 +247,7 @@ template <class E> int generate(E& e, const GenModeArgs& gen, const DraftArgs& d
         out.push_back(t);
         if (ff) {
             host_logits(e, row, lg);
-            std::fwrite(lg.data(), 4, lg.size(), ff);
+            std::fwrite(lg.data(), sizeof(float), lg.size(), ff.get());
         }
         return (int) out.size() < n_gen;
     };
@@ -262,7 +261,6 @@ template <class E> int generate(E& e, const GenModeArgs& gen, const DraftArgs& d
         a = answer.tally();
     }
     const double tg_ms = lamina::core::ms_since(t1);
-    if (ff) std::fclose(ff);
     if (a.windows > 0)
         std::fprintf(stderr,
                      "lamina: %lld windows (%lld from the prompt lookup), %lld drafts offered, %lld kept (%.1f%%), "

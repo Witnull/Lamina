@@ -862,7 +862,8 @@ int generate(Engine& E, const Model& m, Args& o) {
         E.img = &ir;
         E.mrope_set(&ir);
     }
-    FILE* ff = o.gen.dump_full.empty() ? nullptr : std::fopen(o.gen.dump_full.c_str(), "wb");
+    const lamina::program::OwnedFile dump = o.gen.open_dump();
+    std::FILE* const ff = dump.get();
     const auto t0 = Clock::now();
     const double tab_p = E.table_ms;
     const lamina::ngram::ReaderStats rs0 = E.reader.snapshot();
@@ -940,7 +941,6 @@ int generate(Engine& E, const Model& m, Args& o) {
     }
     const double tg_ms = ms_since(t1);
     E.trace_print("generation");
-    if (ff) std::fclose(ff);
     lamina::program::print_gen(gen);
     char tail[128];
     std::snprintf(tail, sizeof tail,

@@ -15,6 +15,7 @@
 #include <cstdarg>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -228,6 +229,11 @@ std::string read_tokens_file(const std::string& path, std::string& text);
 /// A flag's value, the argument after argv[i] (`i` moved to it): where none follows, "lamina: <flag> needs a value"
 /// and core::Fatal{2}
 const char* flag_value(int argc, char** argv, int& i);
+/// A file closed at its end
+struct FileClose {
+    void operator()(std::FILE* f) const { std::fclose(f); }
+};
+using OwnedFile = std::unique_ptr<std::FILE, FileClose>;
 /// Generate mode's flags, every engine path's: --tokens and --tokens-file (the last of the two is the prompt), --n,
 /// --force, --dump-full-logits, --emb (the pictures' rows, the image encoder's file)
 struct GenModeArgs {
@@ -236,6 +242,8 @@ struct GenModeArgs {
     /// `a` with its value from next(), where it is one of these: true (a --tokens-file that cannot be read: its
     /// message and core::Fatal{2})
     bool parse(const std::string& a, const std::function<std::string()>& next);
+    /// --dump-full-logits' file, open to write (none given: null); one that cannot be: its message and core::Fatal{2}
+    OwnedFile open_dump() const;
 };
 /// Generate mode's answer: "gen: <id> <id> ..." on the serve output (stdout)
 void print_gen(const std::vector<int32_t>& gen);

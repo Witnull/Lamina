@@ -421,6 +421,16 @@ bool GenModeArgs::parse(const std::string& a, const std::function<std::string()>
     return true;
 }
 
+OwnedFile GenModeArgs::open_dump() const {
+    if (dump_full.empty()) return nullptr;
+    OwnedFile f(std::fopen(dump_full.c_str(), "wb"));
+    if (!f) {
+        std::fprintf(stderr, "lamina: --dump-full-logits: cannot write %s\n", dump_full.c_str());
+        throw core::Fatal{2};
+    }
+    return f;
+}
+
 void print_gen_times(size_t prompt, double pp_ms, size_t generated, double gen_ms, const std::string& tail) {
     std::fprintf(stderr, "lamina: prompt %zu tokens in %.1f ms (%.1f tok/s), %zu generated in %.1f ms (%.2f tok/s)%s\n",
                  prompt, pp_ms, (double) prompt / (pp_ms / 1000.0), generated, gen_ms,
