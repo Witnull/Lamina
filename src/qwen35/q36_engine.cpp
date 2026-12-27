@@ -1082,12 +1082,13 @@ void Engine::say_ramp(const std::vector<float>& ms) const {
 void Engine::warmup() {
     const auto t0 = Clock::now();
     ram.warm_up(true);
-    const int32_t filler = 198;   // a newline: any token works
+    const int32_t filler = 198;                    // a newline: any token works
+    constexpr int kSteps = kGemmT + 2 + kVerify;   // the cells of the steps after the chunk
     // a split's stages timed on a chunk of tmax rows behind one of kRampFirst that loads their kernels, when the cache
     // holds both and the steps below: the ramp of a prompt's chunks; the ids spread over the vocabulary, so the
     // experts' routes spread as a text's do
-    const bool timed = split && (int64_t) kRampFirst + tmax + kGemmT + 2 + kVerify <= ctx;
-    std::vector<int32_t> toks((size_t) tmax + (timed ? kRampFirst : 0), filler);
+    const bool timed = overlaps() && (int64_t) kRampFirst + tmax + kSteps <= ctx;
+    std::vector<int32_t> toks((size_t) (timed ? kRampFirst + tmax : std::min(tmax, ctx - kSteps)), filler);
     constexpr size_t kSpread = 7919;   // a prime
     if (timed)
         for (size_t i = 0; i < toks.size(); ++i) toks[i] = (int32_t) (i * kSpread % (size_t) m->g.n_vocab);

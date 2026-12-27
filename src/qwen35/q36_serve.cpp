@@ -1200,6 +1200,7 @@ int setup(Args& o, Model& m, std::vector<std::unique_ptr<Engine>>& stages) {
             std::fprintf(stderr, "lamina: chunk rule: free %.2f GiB, main experts %.2f GiB, chunk %d\n", fr / kGiB,
                          experts / kGiB, o.chunk);
     }
+    o.chunk = std::min(o.chunk, o.ctx);   // (no prompt has more rows)
     for (auto& S : stages) {
         S->init(m, o.ctx, o.chunk, o.sessions, o.vision, o.serve_mode && o.cache_opts.chain > 0);
         o.experts.serve = o.serve_mode;
