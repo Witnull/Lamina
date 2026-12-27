@@ -80,6 +80,23 @@ inline uint64_t gdp_window_bytes(const Geometry& g) {
     return sizes::kMaxT * (2 * g.ssm_channels() + (1 + kHouseholder) * g.ssm_heads) * sizeof(float);
 }
 
+/// The widest rows a forward's buffers take: a product's input (the MTP block's: a token's embedding and the trunk's
+/// output side by side) and its output, the MLPs' hidden rows, an expert's
+struct Widths {
+    size_t in = 0, out = 0, ff = 0, ff_exp = 0;
+};
+inline Widths widths(const Geometry& g) {
+    Widths w;
+    for (int64_t l = 0; l < g.n_blocks(); ++l) {
+        w.ff_exp = std::max(w.ff_exp, (size_t) g.n_ff_exp[(size_t) l]);
+        w.ff = std::max({w.ff, (size_t) g.n_ff[(size_t) l], w.ff_exp});
+    }
+    const auto embd = (size_t) g.n_embd, q = (size_t) g.q_width();
+    w.in = std::max({g.n_mtp > 0 ? 2 * embd : embd, q, (size_t) g.ssm_inner, (size_t) g.n_latent, w.ff});
+    w.out = std::max({embd, q, (size_t) (kHouseholder * g.ssm_qk()), w.ff});
+    return w;
+}
+
 /// The MTP block's buffers with the last stage at prompt chunks of `rows` rows: its input [rows][2 n_embd] and x
 /// [rows][n_embd]; the trunk's normed output of the rows it has yet to read and of the next's, the draft chain's seed
 inline uint64_t mtp_buffer_bytes(int64_t n_embd, int rows) {

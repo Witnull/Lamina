@@ -32,20 +32,6 @@ namespace {
 /// a few in most 32), a text in another script about half
 constexpr int kDraftVocabOutside = 4;
 
-/// The widest rows a forward's buffers take, by the geometry (before the layers load too)
-struct Widths {
-    size_t in = 0, ff = 0, ff_exp = 0;   // a product's input; the MLPs' hidden rows; an expert's
-};
-Widths widths(const Geometry& g) {
-    Widths w;
-    for (int64_t l = 0; l < g.n_blocks(); ++l) {
-        w.ff_exp = std::max(w.ff_exp, (size_t) g.n_ff_exp[(size_t) l]);
-        w.ff = std::max({w.ff, (size_t) g.n_ff[(size_t) l], w.ff_exp});
-    }
-    w.in = std::max({(size_t) g.n_embd, (size_t) g.q_width(), (size_t) g.ssm_inner, (size_t) g.n_latent, w.ff});
-    return w;
-}
-
 /// MMQ takes every layer's experts, the MTP block's too, on every card (its FP4 code loads or not by the card).  Else a
 /// prompt chunk's products all run on the MMVQ, in pieces of kMaxT rows; a dense matrix that MMQ does not take falls
 /// back alone (Products::mm).
@@ -191,8 +177,8 @@ template <class Take> void Engine::row_buffers(int rows, int64_t ncells, Take& t
     if (T <= kMaxT) return;
     // a prompt chunk's: the router's and the F16 / BF16 matrices' split sums on the tensor cores, those matrices'
     // input in 16 bits, MMQ's images and the experts' rows
-    const int64_t widest = m->float_mats ? (int64_t) std::max({w.ff, (size_t) g.q_width(), H3 * g.ssm_qk()}) : 0;
-    pr.gscr.bytes = K::gemm_scratch_bytes((int64_t) T, std::max<int64_t>(g.n_expert, widest));
+    pr.gscr.bytes =
+        K::gemm_scratch_bytes((int64_t) T, std::max<int64_t>(g.n_expert, m->float_mats ? (int64_t) w.out : 0));
     take(pr.gscr.p, pr.gscr.bytes);
     if (m->float_mats) take(pr.x16, t * w.in);
     if (!use_mmq) return;

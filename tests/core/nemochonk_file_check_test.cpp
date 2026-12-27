@@ -3,9 +3,9 @@
 // DeltaProduct layer and the MTP block at the sizes the path's kernels are built for passes, with MXFP4 or Q8_0
 // experts (the unread MTP block's of any format), an F32 matrix on the products (unsloth's indexer projections);
 // refused, naming what: BF16 experts, a missing tensor, attention heads of another width (the kernels' limit), a
-// convolution of another width (llama.cpp's checks), an MTP block without attention. The geometry
-// (lamina/nemochonk/geometry.hpp) and the split's facts (lamina/nemochonk/split.hpp): a cell's bytes, a DeltaProduct
-// layer's state, the indexer's score rows.
+// convolution of another width (llama.cpp's checks), an MTP block without attention, an FFN of no whole blocks. The
+// geometry (lamina/nemochonk/geometry.hpp) and the split's facts (lamina/nemochonk/split.hpp): a cell's bytes, a
+// DeltaProduct layer's state, the indexer's score rows, the widest rows of a product.
 #include "gguf_fixture.hpp"
 
 #include "lamina/artifact/ggml_type.hpp"
@@ -168,6 +168,12 @@ int main() {
         check(nc::layer_context_bytes(g, 1, 1000, false) == 1000 * nc::cell_bytes(g, false) &&
                   nc::layer_context_bytes(g, 2, 1000, false) == nc::layer_state_bytes(g),
               "a layer's context bytes: an attention layer's cells, a DeltaProduct layer's state");
+        nc::Geometry narrow = g;   // (FFNs and heads narrower than the MTP block's input)
+        narrow.n_head = 1;
+        check(
+            nc::widths(narrow).in == 2 * (size_t) g.n_embd &&
+                nc::widths(narrow).out >= (size_t) nc::kHouseholder * 2 * 128,
+            "the widest input: the MTP block's, two rows side by side; the widest output: a DeltaProduct layer's keys");
         check(nc::held_score_rows(8) == 8 && nc::held_score_rows(1024) == nc::kScoreRowsMin &&
                   nc::held_score_rows(4096) == 4096 / nc::kScoreParts &&
                   nc::card_cell_bytes(1024) == (uint64_t) nc::kScoreRowsMin * 4,
@@ -198,6 +204,10 @@ int main() {
     conv.conv = 3;
     check(has(problem(dir.path, "conv", conv), "geometry: ") && has(problem(dir.path, "conv", conv), "llama.cpp's"),
           "a convolution of 3: llama.cpp's checks");
+    Dims odd;
+    odd.ff = 48;
+    check(has(problem(dir.path, "odd", odd), "layer 0: an FFN width that is not whole blocks of 32"),
+          "a dense layer 48 wide: refused (the products' q8_1 inputs)");
     Dims plain_mtp;
     plain_mtp.mtp_attention = false;
     check(has(problem(dir.path, "plain_mtp", plain_mtp), "the MTP block is not an attention and MoE layer"),

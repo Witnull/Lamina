@@ -156,7 +156,8 @@ inline std::string read_geometry(const GgufFile& f, Geometry& g) {
     for (int64_t l = 0; l < block_count; ++l) {
         const std::string at = "layer " + std::to_string(l) + ": ";
         if (g.n_head_kv[(size_t) l] > 1) return bad(at + "attention.head_count_kv above 1 (multi-query attention)");
-        if (g.n_ff[(size_t) l] < 0 || g.n_ff_exp[(size_t) l] < 0) return bad(at + "a negative FFN width");
+        for (const int64_t width : {g.n_ff[(size_t) l], g.n_ff_exp[(size_t) l]})
+            if (width < 0 || width % 32) return bad(at + "an FFN width that is not whole blocks of 32");
         if (l >= g.n_layers && (!g.attn(l) || !g.moe(l) || g.n_ff[(size_t) l] != 0))
             return bad(at + "the MTP block is not an attention and MoE layer");
         any_moe = any_moe || g.moe(l);
