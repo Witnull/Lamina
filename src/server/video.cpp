@@ -421,31 +421,62 @@ std::string webp_bytes(const std::string& path) {
     if (!f.good() && !f.eof()) throw std::invalid_argument("the video file " + path + " could not be read");
     return bytes;
 }
+
+VideoInfo probe_webp(const std::string& bytes) {
+    if (int w = 0, h = 0; vision::webp_size((const uint8_t*) bytes.data(), bytes.size(), w, h))
+        check_frame_size(w, h);   // (before a canvas is made for it)
+    vision::WebpFrames webp;
+    std::string err;
+    if (!webp.open((const uint8_t*) bytes.data(), bytes.size(), err))
+        throw std::invalid_argument("the video could not be read: " + err);
+    VideoInfo v;
+    v.webp = true;
+    v.stored_w = v.shown_w = webp.width();
+    v.stored_h = v.shown_h = webp.height();
+    v.frames = webp.frames();
+    for (const int ms : webp.durations()) {
+        v.starts.push_back(v.duration);
+        v.duration += ms / 1000.0;
+    }
+    v.fps = v.duration > 0 ? (double) v.frames / v.duration : 1;
+    if (v.frames < 2) v.starts.clear();   // (a still picture: one frame, as a video's)
+    return v;
+}
 }   // namespace
 #endif
 
+namespace {
+/// An animation's frames' times: each of ffprobe's packets' (a frame each), from the first one's
+void time_animation(VideoInfo& v, const json& packets) {
+    double at = 0, t0 = 0;
+    std::vector<double> starts;
+    for (size_t i = 0; packets.is_array() && i < packets.size(); ++i) {
+        const json& pts = jget(packets[i], "pts_time");
+        if (pts.is_string() && pts.get<std::string>() != "N/A") {   // (else the durations' sum)
+            if (i == 0) t0 = number(pts);
+            at = std::max(at, number(pts) - t0);
+        }
+        starts.push_back(at);
+        at += std::max(0.0, number(jget(packets[i], "duration_time")));
+    }
+    if (starts.size() < 2 || !(at > 0)) return;
+    v.duration = at;
+    v.frames = (int64_t) starts.size();
+    v.starts = std::move(starts);
+}
+
+/// The width a pixel aspect ratio ("4:3", a plausible one) shows `w` stored pixels at
+int shown_width(int w, const std::string& ratio) {
+    int num = 0, den = 0;
+    if (std::sscanf(ratio.c_str(), "%d:%d", &num, &den) != 2 || num <= 0 || den <= 0) return w;
+    const double r = (double) num / den;
+    return r >= 0.1 && r <= 10.0 ? std::max(1, (int) std::lround(w * r)) : w;
+}
+}   // namespace
+
 VideoInfo probe_video(const FfmpegTools& t, const std::string& path, Cancel* cancel) {
 #if LAMINA_VISION
-    if (const std::string bytes = webp_bytes(path); !bytes.empty()) {
-        if (int w = 0, h = 0; vision::webp_size((const uint8_t*) bytes.data(), bytes.size(), w, h))
-            check_frame_size(w, h);   // (before a canvas is made for it)
-        vision::WebpFrames webp;
-        std::string err;
-        if (!webp.open((const uint8_t*) bytes.data(), bytes.size(), err))
-            throw std::invalid_argument("the video could not be read: " + err);
-        VideoInfo v;
-        v.webp = true;
-        v.stored_w = v.shown_w = webp.width();
-        v.stored_h = v.shown_h = webp.height();
-        v.frames = webp.frames();
-        for (const int ms : webp.durations()) {
-            v.starts.push_back(v.duration);
-            v.duration += ms / 1000.0;
-        }
-        v.fps = v.duration > 0 ? (double) v.frames / v.duration : 1;
-        if (v.frames < 2) v.starts.clear();   // (a still picture: one frame, as a video's)
-        return v;
-    }
+    if (const std::string bytes = webp_bytes(path); !bytes.empty()) return probe_webp(bytes);
 #endif
     if (const std::string no = version_refusal(t.ffprobe, "ffprobe"); !no.empty())
         throw std::invalid_argument("the video could not be read: " + no);
@@ -496,38 +527,10 @@ VideoInfo probe_video(const FfmpegTools& t, const std::string& path, Cancel* can
         throw std::invalid_argument("ffprobe reports no frames, frame rate or size for the video");
     // the displayed size: the pixel aspect ratio (a plausible one) applied to the width; turned as ffmpeg turns the
     // frames by the stream's rotation
-    v.shown_w = v.stored_w;
+    v.shown_w = shown_width(v.stored_w, jstr(s, "sample_aspect_ratio"));
     v.shown_h = v.stored_h;
-    if (const std::string sar = jstr(s, "sample_aspect_ratio"); !sar.empty()) {
-        int num = 0, den = 0;
-        if (std::sscanf(sar.c_str(), "%d:%d", &num, &den) == 2 && num > 0 && den > 0) {
-            const double r = (double) num / den;
-            if (r >= 0.1 && r <= 10.0) v.shown_w = std::max(1, (int) std::lround(v.stored_w * r));
-        }
-    }
-    // an animation's frames' times: each packet's (a frame each), from the first one's
-    if ((format == "gif" || format == "apng") && v.frames > 1) {
-        const json packets = probe({"-show_entries", "packet=pts_time,duration_time"});
-        const json& ps = jget(packets, "packets");
-        double at = 0, t0 = 0;
-        for (size_t i = 0; ps.is_array() && i < ps.size(); ++i) {
-            const json& pts = jget(ps[i], "pts_time");
-            const double d = std::max(0.0, number(jget(ps[i], "duration_time")));
-            if (pts.is_string() && pts.get<std::string>() != "N/A") {   // (else the durations' sum)
-                if (i == 0) t0 = number(pts);
-                at = std::max(at, number(pts) - t0);
-            }
-            v.starts.push_back(at);
-            at += d;
-        }
-        v.duration = at;
-        if (v.starts.size() < 2 || !(v.duration > 0)) {
-            v.starts.clear();
-            v.duration = 0;
-        } else {
-            v.frames = (int64_t) v.starts.size();
-        }
-    }
+    if ((format == "gif" || format == "apng") && v.frames > 1)
+        time_animation(v, jget(probe({"-show_entries", "packet=pts_time,duration_time"}), "packets"));
     int rotation = 0;
     if (const json& sd = jget(s, "side_data_list"); sd.is_array())
         for (const auto& d : sd)
