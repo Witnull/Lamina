@@ -3,8 +3,8 @@
 // attention's preparation (q, k and v normed, RoPE, the cells' store, FP16 or q8_0), the 256-wide heads' decode
 // attention (flash-decoding over chunks, a window layer's over its ring; the 512-wide heads':
 // lamina/kernels/fa_dec.cuh) and its merge, GEGLU, the router's top-k, the experts' combine, the head's soft cap (the
-// prompt attention: gemma4_fa.cuh).  A part of gemma4_engine.cu: included there alone, inside an anonymous namespace,
-// after the headers it reads.
+// prompt attention: gemma4_fa.cuh).  A part of gemma4_engine.cu (and of its router's test): included inside an
+// anonymous namespace, after the headers it reads.
 //
 // The arithmetic is ggml's where llama.cpp has the op (src/models/gemma4.cpp): an RMS norm is x * rsqrt(mean(x^2) +
 // eps) then times its weight; RoPE is NEOX's with ggml-cuda's theta (pos * theta_scale^i / freq_factor); GELU is the
@@ -346,7 +346,8 @@ __global__ void k_attn_merge(const float* pacc, const float* pm, const float* pl
 
 /// A row's routing from its E logits in pr (shared, overwritten): softmax over the experts, the top K by probability
 /// (the lower id first on a tie), their probabilities normalized (the sum at least 2^-14, ggml's clamp), each times its
-/// expert's output scale (dscale, or 1) for the combine, into ids and wts (K each).  Warp 0 alone.
+/// expert's output scale (dscale, or 1) for the combine, into ids and wts (K each).  A NaN or infinite logit leaves no
+/// order: the first K experts, the NaN going on in their weights.  Warp 0 alone.
 __device__ __forceinline__ void route_pick(float* pr, const float* dscale, int E, int K, int32_t* ids, float* wts) {
     const int lane = (int) threadIdx.x % 32;
     float mx = -INFINITY;
@@ -355,6 +356,13 @@ __device__ __forceinline__ void route_pick(float* pr, const float* dscale, int E
     float sum = 0.f;
     for (int e = lane; e < E; e += 32) sum += expf(pr[e] - mx);
     sum = warp_sum(sum);
+    if (isnan(sum)) {
+        for (int k = lane; k < K; k += 32) {
+            ids[k] = k;
+            wts[k] = sum;
+        }
+        return;
+    }
     for (int e = lane; e < E; e += 32) pr[e] = expf(pr[e] - mx) / sum;
     __syncwarp();
     float picked[kMaxPicks];

@@ -723,6 +723,9 @@ if(LAMINA_ENABLE_CUDA)
   # NemoChonk's hyper-connection writes and reads against FP64 (synthetic rows).
   lamina_kernel_test(nemochonk_hc_parity tests/kernels/nemochonk_hc_parity.cu)
   set_tests_properties(nemochonk_hc_parity PROPERTIES SKIP_RETURN_CODE 77)
+  # Gemma 4's router: its picks and weights against FP64, rows with a NaN or infinite logit (synthetic rows).
+  lamina_kernel_test(gemma4_route_test tests/kernels/gemma4_route_test.cu)
+  set_tests_properties(gemma4_route_test PROPERTIES SKIP_RETURN_CODE 77)   # no device
   # Hy4-flash's row kernels of a window (the norms, the hyper-connections' read and write) against FP64.
   lamina_kernel_test(hy4_rows_parity tests/kernels/hy4_rows_parity.cu)
   set_tests_properties(hy4_rows_parity PROPERTIES SKIP_RETURN_CODE 77)   # no device
