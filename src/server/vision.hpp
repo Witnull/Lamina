@@ -148,8 +148,6 @@ public:
     Medium earlier_upload(const std::string& ref);
     /// "" where the encoder takes videos (Qwen's and Hy4-flash's projectors, with ffmpeg), else why not
     std::string video_refusal();
-    /// ffmpeg and ffprobe for the pictures ffmpeg converts: the encoder's, or the config's before it starts
-    FfmpegTools picture_ffmpeg();
     /// A video planned, outside the turn: its file opened (a URL's bytes downloaded), its stream probed (or its probe
     /// kept: probed()), its frames, their size and its groups settled as its model's processor settles them, or its
     /// rows found in the cache. Its
@@ -198,15 +196,18 @@ private:
     std::string readable(const std::string& source, const char* what);
     lamina::platform::SpillDir own_dir_;   ///< `dir`: this process's folder (work_dir)
     struct Loaded;                         ///< an encoder: its GPU kept from the engine's resets, or the loan it is in
-    struct Plan;                           ///< what the section asks for, settled at the start
+    struct Plan;                           ///< the encoder the section asks for, settled at its start
+    struct Inputs;                         ///< what requests' media are planned by: the projector's header, ffmpeg
+    /// the header and ffmpeg looked for (an encoder that is not started plans too)
+    void settle();
     void start();
     /// `file` held from the caches' evictions and the cache folder's pruning until the pointer goes
     std::shared_ptr<void> pinned(const std::string& file);
-    /// (mu_ taken) `job` as the cache's entry for `key`, where it has one
+    /// `job` as the cache's entry for `key`, where it has one
     bool cached_video(VideoJob& job, const std::string& key);
     /// the video `file`'s probe (probe_video), kept by its key (kProbesMax)
     VideoInfo probed(const VideoFile& file);
-    /// (mu_ taken) the cached rows of the picture `key` in `m`, held until the request is done with them and made the
+    /// the cached rows of the picture `key` in `m`, held until the request is done with them and made the
     /// most recently used; false for none
     bool held_picture(const std::string& key, Medium& m);
     /// a video's groups through the encoder into its file (mu_ held by the caller's lock)
@@ -216,6 +217,9 @@ private:
     void lease_end();
 
     json cfg_;
+    std::mutex inputs_mu_;   ///< inputs_'s pointer: no request waits for an encoding to read what it names
+    std::shared_ptr<const Inputs> inputs_;
+    std::shared_ptr<const Inputs> inputs();
     std::unique_ptr<Plan> plan_;
     std::unique_ptr<Loaded> loaded_;   ///< the resident encoder; a borrowing one's lease, for a request's pictures
     std::unique_ptr<Loaded> cpu_;      ///< borrowing: the CPU's encoder, once a picture found no VRAM
@@ -224,8 +228,8 @@ private:
     Lend lender_;
     std::function<void()> unlender_;
     std::atomic<bool> alive_{false};
-    std::mutex mu_;   ///< the encoder and the cache:
-                      ///< a picture at a time
+    std::mutex mu_;         ///< the encoder: a picture or a video at a time, held until it is encoded
+    std::mutex cache_mu_;   ///< the pictures' and videos' rows and the probes (within mu_; held for no encoding)
     /// an encoded picture: `key` the hash of the bytes a request sent it as (its file's name)
     struct Picture {
         std::string key;
@@ -282,11 +286,10 @@ private:
         uintmax_t bytes = 0;
     };
     std::vector<std::pair<std::string, VideoEntry>> video_cache_;   ///< key -> its rows, the least recently used first
-    std::deque<std::pair<std::string, VideoInfo>> probes_;          ///< (mu_) a file's key -> its probe, oldest first
-    std::mutex use_mu_;                     ///< in_use_ (beside mu_: a request's end waits for no encoding)
-    std::map<std::string, int> in_use_;     ///< hold()'s files: the requests that name each
-    bool in_use(const std::string& file);   ///< (a cache's eviction)
-    FfmpegTools ff_;
+    std::deque<std::pair<std::string, VideoInfo>> probes_;          ///< a file's key -> its probe, oldest first
+    std::mutex use_mu_;                                             ///< in_use_ (within the others)
+    std::map<std::string, int> in_use_;                             ///< hold()'s files: the requests that name each
+    bool in_use(const std::string& file);                           ///< (a cache's eviction)
 };
 
 /// whether this build has the image encoder (LAMINA_BUILD_VISION)

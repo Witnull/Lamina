@@ -184,12 +184,31 @@ struct Vision::Loaded {
 };
 struct Vision::Plan {
     vision::EncoderParams params;
-    vision::ProjectorParams proj;       // the projector's header (a video's plan)
     std::string where = "on the CPU";   // "on GPU 1, NVIDIA GeForce RTX 3090"
     uint64_t need = 0;                  // borrowing: what the encoder takes of its GPU
     bool said_free = false, said_cpu = false;
 };
+struct Vision::Inputs {
+    vision::ProjectorParams proj;
+    int max_tokens = 0;   // the section's limit a picture (0: the projector's own)
+    FfmpegTools ff;
+};
 namespace {
+/// the encoder's parameters as the vision section `cfg` names them, but for its GPU
+vision::EncoderParams encoder_params(const json& cfg) {
+    const auto number = [&](const char* key) {
+        const json& v = jget(cfg, key);
+        return v.is_number() ? (int) v.get<double>() : 0;
+    };
+    vision::EncoderParams p;
+    p.mmproj = jstr(cfg, "mmproj");
+    p.gpu = truthy(jget(cfg, "gpu"));
+    p.threads = number("threads");
+    p.max_tokens = number("max_tokens");
+    p.min_tokens = number("min_tokens");
+    p.q8_fp16 = lower(jstr(cfg, "q8")) == "fp16";
+    return p;
+}
 double seconds_since(std::chrono::steady_clock::time_point t0) {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
@@ -199,6 +218,9 @@ bool takes_video(const vision::ProjectorParams& proj) { return proj.video() && p
 #else
 struct Vision::Loaded {};
 struct Vision::Plan {};
+struct Vision::Inputs {
+    FfmpegTools ff;
+};
 #endif
 
 Vision::Vision(const json& cfg, bool lazy) : cfg_(cfg) {
@@ -262,6 +284,7 @@ Vision::Vision(const json& cfg, bool lazy) : cfg_(cfg) {
     dir = work_dir(own_dir_);
     if (!vision_built())
         throw std::runtime_error(std::string("the config has a \"vision\" section, and ") + vision_not_built());
+    settle();
     if (!lazy) start();
 }
 
@@ -277,28 +300,37 @@ void Vision::set_lender(Lend lend, std::function<void()> unlend) {
     unlender_ = std::move(unlend);
 }
 
+void Vision::settle() {
+#if LAMINA_VISION
+    const vision::EncoderParams p = encoder_params(cfg_);
+    auto in = std::make_shared<Inputs>();
+    try {
+        vision::Projector header;
+        header.open(p);
+        in->proj = header;
+    } catch (const std::exception&) {}   // (a file the encoder does not read: its start says why)
+    in->max_tokens = p.max_tokens;
+    in->ff = find_ffmpeg(jstr(cfg_, "ffmpeg"), jstr(cfg_, "ffprobe"));
+    const std::shared_ptr<const Inputs> before = inputs();
+    if (!in->ff.ok() && takes_video(in->proj) && (before == nullptr || before->ff.why != in->ff.why))
+        platform::notice("videos are off: " + in->ff.why);
+    const std::lock_guard<std::mutex> lk(inputs_mu_);
+    inputs_ = std::move(in);
+#endif
+}
+
+std::shared_ptr<const Vision::Inputs> Vision::inputs() {
+    const std::lock_guard<std::mutex> lk(inputs_mu_);
+    return inputs_;
+}
+
 void Vision::start() {
 #if LAMINA_VISION
     using Clock = std::chrono::steady_clock;
     const json& cfg = cfg_;
     auto plan = std::make_unique<Plan>();
     vision::EncoderParams& p = plan->params;
-    p.mmproj = jstr(cfg, "mmproj");
-    p.gpu = truthy(jget(cfg, "gpu"));
-    auto number = [](const json& v) { return v.is_number() ? (int) v.get<double>() : 0; };
-    p.threads = number(jget(cfg, "threads"));
-    p.max_tokens = number(jget(cfg, "max_tokens"));
-    p.min_tokens = number(jget(cfg, "min_tokens"));
-    p.q8_fp16 = lower(jstr(cfg, "q8")) == "fp16";
-    {   // the header, for a video's plan (and the file a projector the encoder reads: its load says so otherwise)
-        vision::Projector header;
-        try {
-            header.open(p);
-            plan->proj = header;
-        } catch (const std::exception&) {}
-    }
-    const FfmpegTools ff = find_ffmpeg(jstr(cfg, "ffmpeg"), jstr(cfg, "ffprobe"));
-    if (!ff.ok() && takes_video(plan->proj)) platform::notice("videos are off: " + ff.why);
+    p = encoder_params(cfg);
     const bool lend = p.gpu && truthy(jget(cfg, "lend"));
     auto loaded = std::make_unique<Loaded>();
     if (p.gpu) {
@@ -348,7 +380,6 @@ void Vision::start() {
         core::gpu_loan_ask(p.device, plan->need);
         const std::lock_guard<std::mutex> lk(mu_);
         plan_ = std::move(plan);
-        ff_ = ff;
         lend_ = true;
         alive_ = true;
         return;
@@ -379,7 +410,6 @@ void Vision::start() {
     }
     const std::lock_guard<std::mutex> lk(mu_);
     plan_ = std::move(plan);
-    ff_ = ff;
     lend_ = false;
     loaded_ = std::move(loaded);
     alive_ = true;
@@ -504,6 +534,7 @@ void Vision::unload() { close(); }
 
 void Vision::restart() {
     close();
+    settle();
     start();
 }
 
@@ -709,7 +740,7 @@ void Vision::refresh_url(const std::string& url, const HttpReply& reply) {
 }
 
 bool Vision::held_picture(const std::string& key, Medium& m) {
-    const std::lock_guard<std::mutex> lk(mu_);
+    const std::lock_guard<std::mutex> lk(cache_mu_);
     const Picture* hit = touched(cache_, [&](const Picture& p) { return p.key == key; });
     if (hit == nullptr) return false;
     m.cached = hit->enc;
@@ -814,20 +845,10 @@ Medium Vision::fetch_picture(const std::string& url, bool earlier) {
     return m;
 }
 
-FfmpegTools Vision::picture_ffmpeg() {
-    {
-        const std::lock_guard<std::mutex> lk(mu_);
-        if (!ff_.ffmpeg.empty() || !ff_.why.empty()) return ff_;
-    }
-    return find_ffmpeg(jstr(cfg_, "ffmpeg"), jstr(cfg_, "ffprobe"));   // (the encoder not started yet)
-}
-
 std::string Vision::video_refusal() {
 #if LAMINA_VISION
-    const std::lock_guard<std::mutex> lk(mu_);
-    if (plan_ == nullptr) return "the vision encoder is unloaded";
-    if (!takes_video(plan_->proj)) return "this model's projector takes no video";
-    return ff_.why;
+    const auto in = inputs();
+    return takes_video(in->proj) ? in->ff.why : "this model's projector takes no video";
 #else
     return vision_not_built();
 #endif
@@ -838,13 +859,7 @@ std::shared_ptr<VideoJob> Vision::plan_video(const std::string& source, bool is_
 #if LAMINA_VISION
     if (const std::string no = video_refusal(); !no.empty())
         throw std::invalid_argument("the video could not be read: " + no);
-    vision::ProjectorParams proj;
-    int max_tokens = 0;
-    {
-        const std::lock_guard<std::mutex> lk(mu_);
-        proj = plan_->proj;
-        max_tokens = plan_->params.max_tokens;
-    }
+    const auto in = inputs();
     const vision::VideoRange range{start, end};
     auto job = std::make_shared<VideoJob>();
     const auto key_of = [&](const std::string& file_key) {   // a part's rows are its own
@@ -858,7 +873,7 @@ std::shared_ptr<VideoJob> Vision::plan_video(const std::string& source, bool is_
         auto [known, validators, fresh] = url_file(source);
         bool rows = false;   // (only where its rows are still cached does an unchanged URL need nothing more)
         if (!known.empty()) {
-            const std::lock_guard<std::mutex> lk(mu_);
+            const std::lock_guard<std::mutex> lk(cache_mu_);
             for (const auto& [k, e] : video_cache_) rows = rows || k == key_of(known);
         }
         // else its bytes, where the cache folder has them: read from there while it is unchanged
@@ -931,7 +946,7 @@ std::shared_ptr<VideoJob> Vision::plan_video(const std::string& source, bool is_
                   : vision::VideoStream{job->info.frames, job->info.fps, job->info.shown_w, job->info.shown_h};
     vision::VideoPlan plan;
     std::string err;
-    if (!vision::plan_video(proj, s, max_tokens, plan, err, range))
+    if (!vision::plan_video(in->proj, s, in->max_tokens, plan, err, range))
         throw std::invalid_argument("the video could not be read (" + err + ")");
     if (animation) vision::animation_frames(job->info.starts, plan);
     job->first = plan.first;
@@ -953,19 +968,19 @@ std::shared_ptr<VideoJob> Vision::plan_video(const std::string& source, bool is_
 
 VideoInfo Vision::probed(const VideoFile& file) {
     {
-        const std::lock_guard<std::mutex> lk(mu_);
+        const std::lock_guard<std::mutex> lk(cache_mu_);
         for (const auto& [k, info] : probes_)
             if (k == file.key) return info;
     }
-    VideoInfo info = probe_video(ff_, file.path);   // (unlocked: a film's packets take seconds to count)
-    const std::lock_guard<std::mutex> lk(mu_);
+    VideoInfo info = probe_video(inputs()->ff, file.path);   // (unlocked: a film's packets take seconds to count)
+    const std::lock_guard<std::mutex> lk(cache_mu_);
     probes_.emplace_back(file.key, info);
     if (probes_.size() > kProbesMax) probes_.pop_front();
     return info;
 }
 
 bool Vision::cached_video(VideoJob& job, const std::string& key) {
-    const std::lock_guard<std::mutex> lk(mu_);
+    const std::lock_guard<std::mutex> lk(cache_mu_);
     for (const auto& [k, e] : video_cache_)
         if (k == key) {
             const std::shared_ptr<VideoFile> file = job.file;
@@ -1036,7 +1051,7 @@ void Vision::read_video(VideoJob& job, Cancel* cancel) {
         }
     } join{workers, qm, qcv, done};
     const size_t got = read_video_frames(
-        ff_, job.file->path, info, job.first, distinct,
+        inputs()->ff, job.file->path, info, job.first, distinct,
         [&](size_t k, std::vector<uint8_t>&& px) {
             std::unique_lock<std::mutex> lk(qm);
             qcv.wait(lk, [&] { return queue.size() < 2 * (size_t) n_workers; });
@@ -1106,7 +1121,7 @@ EncodedMedium Vision::encode_video(VideoJob& job, const std::vector<std::string>
     constexpr uintmax_t kVideoCacheBytes = (uintmax_t) 4 << 30;   // the videos' rows kept on the drive at most
     constexpr size_t kVideoCacheItems = 32;
     {
-        const std::lock_guard<std::mutex> lk(mu_);
+        const std::lock_guard<std::mutex> lk(cache_mu_);
         if (const auto* hit = touched(video_cache_, [&](const auto& v) { return v.first == job.key; }))
             return hit->second.enc;
     }
@@ -1181,6 +1196,7 @@ EncodedMedium Vision::encode_video(VideoJob& job, const std::vector<std::string>
     e.plan.cached = false;
     std::error_code ec;
     e.bytes = fs::file_size(out, ec);
+    const std::lock_guard<std::mutex> cache_lk(cache_mu_);
     video_cache_.emplace_back(job.key, std::move(e));
     // oldest first, never one this request uses
     uintmax_t total = 0;
@@ -1299,7 +1315,7 @@ bool Vision::in_use(const std::string& file) {
 std::pair<std::string, int64_t> Vision::encode(const std::string& source, bool is_bytes,
                                                const std::vector<std::string>& keep) {
     const auto cached = [&](const std::string& key) -> std::optional<std::pair<std::string, int64_t>> {
-        const std::lock_guard<std::mutex> lk(mu_);
+        const std::lock_guard<std::mutex> lk(cache_mu_);
         const Picture* hit = touched(cache_, [&](const Picture& p) { return p.key == key; });
         return hit != nullptr ? std::optional(hit->enc) : std::nullopt;
     };
@@ -1316,8 +1332,9 @@ std::pair<std::string, int64_t> Vision::encode(const std::string& source, bool i
     const std::string key = sha256_hex(bytes).substr(0, 32);
     if (const auto hit = cached(key)) return *hit;
 #if LAMINA_VISION
-    const vision::Rgb picture = decode_picture(bytes, picture_ffmpeg(), temp_files());
+    const vision::Rgb picture = decode_picture(bytes, inputs()->ff, temp_files());
     const std::lock_guard<std::mutex> lk(mu_);
+    if (const auto hit = cached(key)) return *hit;   // (encoded for another request meanwhile)
     const fs::path out = u8_path(dir) / (key + ".sve");
     vision::Rows rows;
     std::string err;
@@ -1338,6 +1355,7 @@ std::pair<std::string, int64_t> Vision::encode(const std::string& source, bool i
                                     u8_str(out));
     }
     const std::pair<std::string, int64_t> result{u8_str(out), rows.n};
+    const std::lock_guard<std::mutex> cache_lk(cache_mu_);
     cache_.push_back({key, result});
     std::vector<std::string> held = keep;
     held.push_back(u8_str(out));
