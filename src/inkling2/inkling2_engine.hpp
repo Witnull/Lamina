@@ -269,6 +269,7 @@ struct Engine : CardState, Session, lamina::core::Sessions<Engine, Session, Card
     bool kv_q8 = false;
     bool grow = true;     // the full visits' cells mapped as the context grows (CUDA virtual memory)
     size_t reserve = 0;   // VRAM left free
+    size_t loan = 0;      // of it, what the image encoder's loan takes (0 with experts in RAM, which give way to it)
     bool prof = false;    // LAMINA_INK_PROF: the steps timed (a wait after each); 2: every launch, by events; 3: the
                           // steps with their parts apart (tick_part)
     int prof_level = 0;

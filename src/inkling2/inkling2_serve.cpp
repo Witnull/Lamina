@@ -393,9 +393,11 @@ struct Serve {
 
     // The server's image encoder runs in this process and, where the server has it borrow (its "vision" section's
     // "lend"), holds no VRAM of its own between pictures: for a new picture it asks for memory of the engine's card,
-    // mapped here from the spare chunks and the VRAM free above the reserve, else from the experts (those in RAM
-    // give way, as to the cells); given back, the experts take it again.
+    // mapped here from the spare chunks and the VRAM free above the reserve - on a card that holds every expert, from
+    // the part of the reserve kept for it (Engine::loan) - else from the experts (those in RAM give way, as to the
+    // cells); given back, the experts take it again.
     std::unique_ptr<lamina::core::VmmRange> enc_vm;
+    size_t enc_kept = 0;   // what the loan has of the reserve while it is out
     void enc_back() {
         if (!enc_vm) return;
         const lamina::core::WarmUp::Pause wp(&warm);
@@ -403,8 +405,16 @@ struct Serve {
         give_back(*enc_vm);
         enc_vm.reset();
     }
+    /// The chunks of `vm` can be mapped, the reserve less by what is kept in it for the loan from here (keep_loan)
+    bool loan_room(const lamina::core::VmmRange& vm) {
+        enc_kept = std::min(E.loan, (size_t) vm.chunks() * (size_t) lamina::core::vmm_granularity());
+        E.reserve -= enc_kept;
+        return E.chunks_room(vm.chunks());
+    }
+    void keep_loan() { E.reserve += std::exchange(enc_kept, 0); }
     /// A loan's chunks to the experts (in RAM: they take what they find), the rest to the driver
     void give_back(lamina::core::VmmRange& vm) {
+        keep_loan();
         E.spare.unmap_from(vm, 0, vm.chunks());
         E.place();
         E.spare.release_all();
@@ -424,7 +434,8 @@ struct Serve {
             auto vm = std::make_unique<lamina::core::VmmRange>();
             if (!vm->reserve(bytes)) {
                 why = "no address range of " + std::to_string(bytes >> 20) + " MiB";
-            } else if (!E.chunks_room(vm->chunks())) {
+            } else if (!loan_room(*vm)) {
+                keep_loan();
                 why = "the GPU cannot spare " + std::to_string(bytes >> 20) + " MiB";
             } else if (vm->map_range(0, vm->chunks(), [&] { return E.spare.take(); })) {
                 enc_vm = std::move(vm);
@@ -1162,7 +1173,8 @@ int load_all(Args& o, Model& m, Spark& spark, Loaded& ld) {
         std::fprintf(stderr, "lamina: --expert-gpu %d is the card that runs the model: left out\n", o.expert_gpu);
         o.expert_gpu = -1;
     }
-    ld.loan = lamina::core::gpu_loan_asked(main_dev);
+    ld.loan = lamina::core::gpu_loan_asked(main_dev);   // (lent in whole chunks)
+    if (const uint64_t G = lamina::core::vmm_granularity(); G > 0) ld.loan = (ld.loan + G - 1) / G * G;
     ld.lo.reserve = (size_t) (*o.reserve + ld.loan);
     ld.lo.expert_vram = o.expert_vram;
     ld.lo.profile = o.expert_profile;
@@ -1318,10 +1330,11 @@ int configure(const Args& o, const Model& m, Spark& spark, const Loaded& ld, Eng
     E.prefill = o.prefill;
     if (o.prefill_max >= 0) E.prefill_max = o.prefill_max;
     if (o.park_vram >= 0) E.park_here = o.park_vram != 0;
-    if (ld.loan > 0 && !m.in_ram)
+    E.loan = m.in_ram ? 0 : (size_t) ld.loan;
+    if (E.loan > 0)
         std::fprintf(stderr, "lamina: %llu MiB of this GPU stay free of cells for the image encoder's loan\n",
-                     (unsigned long long) (ld.loan >> 20));
-    E.init(m, o.max_ctx, o.kv == "q8_0", o.kv_grow, (size_t) (*o.reserve + (m.in_ram ? 0 : ld.loan)));
+                     (unsigned long long) (E.loan >> 20));
+    E.init(m, o.max_ctx, o.kv == "q8_0", o.kv_grow, (size_t) *o.reserve + E.loan);
     std::vector<float>().swap(spark.w2);   // (a folded head's floats: on the card as bytes now)
     std::vector<float>().swap(spark.w2_bias);
     dr.init(E, o.lookup);
