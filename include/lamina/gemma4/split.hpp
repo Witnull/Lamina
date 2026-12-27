@@ -60,11 +60,8 @@ inline int last_card_from(const Geometry& g, bool drafter) {
     return (int) (drafter ? std::min(g.last_full(), g.last_swa()) : g.n_layers - 1);
 }
 
-using lamina::core::context_cells;
 using lamina::core::counted_stages;
-using lamina::core::fill_stages;
 using lamina::core::grown_rows;
 using lamina::core::RamSplit;
-using lamina::core::split_stages;
 
 }   // namespace lamina::gemma4

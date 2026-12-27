@@ -13,8 +13,8 @@
 #include <string>
 #include <vector>
 
-using lamina::gemma4::fill_stages;
-using lamina::gemma4::split_stages;
+using lamina::core::fill_stages;
+using lamina::core::split_stages;
 
 namespace {
 
@@ -183,13 +183,13 @@ int main() {
               "rows: 8,192 past the first card");
         check(lamina::gemma4::grown_rows(1024, 1024, {1, 1}, {0, 0}, bytes) == 1024, "rows: no doubling asked");
         int short_card = 0;
-        check(lamina::gemma4::context_cells(131072, 256, {10000, 20000}, {1000, 2000}, {100, 200}, short_card) ==
+        check(lamina::core::context_cells(131072, 256, {10000, 20000}, {1000, 2000}, {100, 200}, short_card) ==
                       90 * 256 &&
                   short_card == -1,
               "context: the smaller card's chunks");
-        check(lamina::gemma4::context_cells(4096, 256, {10000}, {1000}, {100}, short_card) == 4096 && short_card == -1,
+        check(lamina::core::context_cells(4096, 256, {10000}, {1000}, {100}, short_card) == 4096 && short_card == -1,
               "context: the trained context");
-        check(lamina::gemma4::context_cells(131072, 256, {10000, 2000}, {1000, 2000}, {100, 200}, short_card) == 0 &&
+        check(lamina::core::context_cells(131072, 256, {10000, 2000}, {1000, 2000}, {100, 200}, short_card) == 0 &&
                   short_card == 1,
               "context: a card without room");
     }

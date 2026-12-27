@@ -19,8 +19,7 @@
 
 namespace lamina::program {
 
-/// The drafts' flags beside the drafter's own: prompt lookup's shortest match (--spec-lookup, 0: none) and the
-/// drafter's floor (--spec-min-p: its chain ends where the drafts' joint probability under its head falls below it)
+/// The drafts' flags beside the drafter's: prompt lookup's shortest match (--spec-lookup, 0: none)
 struct DraftArgs {
     static constexpr int kLookupMin = 16;   // (matches of 8 tokens drafted wrongly on thinking text, of 16 never)
     int lookup = kLookupMin;

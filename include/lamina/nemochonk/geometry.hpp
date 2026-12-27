@@ -14,7 +14,9 @@
 // Header-only and GPU-free: the engine path, the tools and the tests share it.
 #pragma once
 
+#include "lamina/artifact/block_name.hpp"
 #include "lamina/artifact/gguf_reader.hpp"
+#include "lamina/nemochonk/kernel_sizes.hpp"
 
 #include <cstdint>
 #include <string>
@@ -147,9 +149,10 @@ inline std::string read_geometry(const GgufFile& f, Geometry& g) {
     if (g.n_embd <= 0 || g.n_embd % 256 || g.n_head <= 0 || kv_len <= 0 || kv_len != v_len || g.idx_heads <= 0 ||
         g.idx_dim <= 0 || g.idx_top_k <= 0 || g.n_vocab <= 0 || g.n_ctx <= 0)
         return bad("a geometry key is zero or out of range");
-    // llama.cpp's own checks (load_arch_hparams): the shapes its graph is written for
-    if (g.ssm_state != 128 || dt_rank != g.ssm_heads || g.ssm_heads <= 0 || g.ssm_heads > 256 ||
-        g.ssm_inner != 64 * g.ssm_heads || g.ssm_conv != 4 || g.hc != 3 || gating != 2 || n_shared != 1)
+    // llama.cpp's checks (load_arch_hparams): the shapes its graph is written for, and the kernels here
+    if (g.ssm_state != sizes::kSsmState || dt_rank != g.ssm_heads || g.ssm_heads <= 0 || g.ssm_heads > 256 ||
+        g.ssm_inner != sizes::kSsmV * g.ssm_heads || g.ssm_conv != 4 || g.hc != sizes::kStreams || gating != 2 ||
+        n_shared != 1)
         return bad("an unsupported NemoChonk configuration (llama.cpp's checks)");
     if (g.decay_min > 0.f) return bad("ssm.decay_min is positive");
     bool any_moe = false;
@@ -192,14 +195,15 @@ inline std::string join_mtp_head(Geometry& g, const Geometry& head) {
 
 using lamina::TensorWant;
 
-/// Every tensor of block l (a trunk layer, or the MTP block at l >= n_layers): GGUF names (blk.N.<suffix>), GGUF
-/// shapes.  `pre_exp` false: the MTP block's ffn_pre_exp_norm is optional (llama.cpp's TENSOR_NOT_REQUIRED there).
+/// Every tensor of block l (a trunk layer, or the MTP block at l >= n_layers): GGUF names, GGUF shapes.  The MTP
+/// block's ffn_pre_exp_norm is optional (llama.cpp's TENSOR_NOT_REQUIRED there).
 inline std::vector<TensorWant> layer_tensors(const Geometry& g, int64_t l) {
     const int64_t N = g.n_embd, hc = g.hc;
     const bool mtp = l >= g.n_layers;
+    const std::string p = block_prefix(l);
     std::vector<TensorWant> t;
     auto add = [&](const char* s, std::vector<int64_t> shape, bool optional = false) {
-        t.push_back({s, std::move(shape), optional});
+        t.push_back({p + s, std::move(shape), optional});
     };
     add("attn_norm.weight", {N});
     if (mtp) {
@@ -278,8 +282,7 @@ inline std::vector<TensorWant> global_tensors(const Geometry& g) {
 inline std::string check_layout(const GgufModel& m, const Geometry& g, size_t* checked = nullptr) {
     std::vector<TensorWant> want = global_tensors(g);
     for (int64_t l = 0; l < g.n_blocks(); ++l)
-        for (TensorWant& w : layer_tensors(g, l))
-            want.push_back({"blk." + std::to_string(l) + "." + w.name, w.shape, w.optional});
+        for (TensorWant& w : layer_tensors(g, l)) want.push_back(std::move(w));
     return check_tensor_table(m, want, "NemoChonk's layout", true, checked);
 }
 
@@ -289,8 +292,7 @@ inline std::string check_mtp_head_layout(const GgufModel& m, const Geometry& g) 
     std::vector<TensorWant> want;
     for (const TensorWant& w : global_tensors(g))
         if (w.name == "token_embd.weight" || w.name == "output.weight") want.push_back({w.name, w.shape, true});
-    for (TensorWant& w : layer_tensors(g, g.n_layers))
-        want.push_back({"blk." + std::to_string(g.n_layers) + "." + w.name, w.shape, w.optional});
+    for (TensorWant& w : layer_tensors(g, g.n_layers)) want.push_back(std::move(w));
     return check_tensor_table(m, want, "NemoChonk's MTP head", true);
 }
 

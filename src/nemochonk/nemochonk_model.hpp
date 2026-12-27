@@ -15,7 +15,6 @@
 #include "lamina/nemochonk/kernel_sizes.hpp"
 
 #include <algorithm>
-#include <array>
 #include <cstdint>
 #include <deque>
 #include <memory>
@@ -56,10 +55,6 @@ struct Layer {
     K::NativeExpertLayout gl;
     lamina::core::ExpertStore ex;         // their blobs, those in RAM in Model::ram_experts
     std::vector<const uint8_t*> shares;   // --expert-split: each card's of them instead (Model::expert_card)
-    /// its dense matrices (the experts aside); a missing one's d null
-    std::array<const Mat*, 14> mats() const {
-        return {&wq, &wk, &wv, &wo, &iq, &ik, &iw, &wg, &alpha, &beta, &up, &down, &latent_down, &latent_up};
-    }
 };
 
 /// The MTP block (llama.cpp's build_mtp): x = eh_proj [rms(embedding(t)) enorm | rms(h) hnorm], h the trunk's normed

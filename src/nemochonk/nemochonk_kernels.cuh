@@ -23,6 +23,7 @@
 namespace nck {
 
 using namespace lamina::nemochonk::sizes;
+using lamina::kernels::block_sum;
 using lamina::kernels::canonical_order_key;
 using lamina::kernels::h2;
 using lamina::kernels::here;
@@ -41,16 +42,6 @@ constexpr int kThreads = 256;
 constexpr unsigned kFull = 0xffffffffu;
 
 inline unsigned blocks(int64_t n, int threads = kThreads) { return (unsigned) ((n + threads - 1) / threads); }
-
-/// The sum of v over a block of up to 1024 threads (a multiple of 32), every thread's; `sh` 32 floats
-__device__ __forceinline__ float block_sum(float v, float* sh) {
-    v = warp_sum(v);
-    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nw = blockDim.x >> 5;
-    __syncthreads();   // (sh's last reads done)
-    if (lane == 0) sh[warp] = v;
-    __syncthreads();
-    return warp_sum(lane < nw ? sh[lane] : 0.f);
-}
 
 // ------------------------------------------------------------------------------------------- the residual streams
 // The streams are [rows][kStreams][n] floats.  A layer part reads them (the weights' sum of the streams, RMS-normed

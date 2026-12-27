@@ -42,12 +42,6 @@ inline uint64_t layer_state_bytes(const Geometry& g) {
     return (uint64_t) (g.ssm_recurrence() + g.ssm_conv_rows()) * sizeof(float);
 }
 
-/// Layer l's bytes beside its weights at a context of `cells`: an attention layer's cells, a DeltaProduct layer's
-/// state
-inline uint64_t layer_context_bytes(const Geometry& g, int64_t l, int64_t cells, bool q8) {
-    return g.attn(l) ? cell_bytes(g, q8) * (uint64_t) cells : layer_state_bytes(g);
-}
-
 /// A DeltaProduct layer's verify-window inputs while drafting: a window's rows of q, the steps' k and v, the conv's
 /// output, the decay's and the betas' projections (its kept rows replayed into the state from them)
 struct GdpWindow {

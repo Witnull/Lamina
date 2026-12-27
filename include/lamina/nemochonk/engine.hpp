@@ -7,7 +7,8 @@
 namespace lamina::nemochonk {
 
 /// The engine's command line (lamina-engine's flag names where they mean the same thing: --native / --model,
-/// --max-context, --tokens, --n, --force, --dump-full-logits).  Returns the process exit code.
+/// --max-context, --serve, --tokens, --n, --force, --dump-full-logits, --drafter, --drafts-per-step).  Returns the
+/// process exit code.
 int run(int argc, char** argv);
 
 /// run()'s parse of the command line alone: 0, else the exit code with the reason on stderr.

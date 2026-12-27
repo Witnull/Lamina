@@ -102,8 +102,7 @@ struct Formats {
 std::vector<fixture::Tensor> tensors_of(const nc::Geometry& g, const Formats& f) {
     std::vector<lamina::TensorWant> want = nc::global_tensors(g);
     for (int64_t l = 0; l < g.n_blocks(); ++l)
-        for (lamina::TensorWant& w : nc::layer_tensors(g, l))
-            want.push_back({"blk." + std::to_string(l) + "." + w.name, w.shape, w.optional});
+        for (lamina::TensorWant& w : nc::layer_tensors(g, l)) want.push_back(std::move(w));
     std::vector<fixture::Tensor> ts;
     uint8_t seed = 1;
     for (const lamina::TensorWant& w : want) {
@@ -165,9 +164,6 @@ int main() {
                   w.b - w.a == rows * g.ssm_heads &&
                   w.b + rows * steps * g.ssm_heads == storage.data() + storage.size(),
               "verification inputs fill one window without overlap");
-        check(nc::layer_context_bytes(g, 1, 1000, false) == 1000 * nc::cell_bytes(g, false) &&
-                  nc::layer_context_bytes(g, 2, 1000, false) == nc::layer_state_bytes(g),
-              "a layer's context bytes: an attention layer's cells, a DeltaProduct layer's state");
         nc::Geometry narrow = g;   // (FFNs and heads narrower than the MTP block's input)
         narrow.n_head = 1;
         check(

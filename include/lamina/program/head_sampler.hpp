@@ -1,9 +1,9 @@
 // include/lamina/program/head_sampler.hpp - the rows of a head's logits -> one token each by a request's chain, on the
-// GPU, for the engine paths that sample their head's rows themselves (the qwen35 path's, Hy4-flash's, Inkling 2's;
-// Flash-Next's verifier samples after its graph): each row's penalty history staged (llama.cpp's: the text before the
-// row's token, pictures left out), its draw the Philox number of the position its token takes, so a window's rows
-// draw what a row at a time would, and a row that holds a non-finite logit picks nothing; a request's logit_bias as the
-// row the sampler adds (every path's, Flash-Next's verifier's too).
+// GPU, for the engine paths that sample their head's rows themselves (all but Flash-Next's, whose verifier samples
+// after its graph): each row's penalty history staged (llama.cpp's: the text before the row's token, pictures left
+// out), its draw the Philox number of the position its token takes, so a window's rows draw what a row at a time would,
+// and a row that holds a non-finite logit picks nothing; a request's logit_bias as the row the sampler adds (every
+// path's, Flash-Next's verifier's too).
 #pragma once
 
 #include "lamina/core/cuda_owners.hpp"

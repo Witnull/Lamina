@@ -300,9 +300,9 @@ void Engine::group(Card& c, const Layer& L, const int32_t* picks, int n_ent, con
                                                                     c.grp_ptr, c.grp_start, c.n_groups, c.ent_dst,
                                                                     c.ent_tok);
         else
-            K::group_serial<1024, HY><<<1, K::kGroupScanExperts, 0, c.st>>>(picks, n_ent, Kp, E, cell, blobs,
-                                                                            L.ex.stride, c.grp_ptr, c.grp_start,
-                                                                            c.n_groups, c.ent_dst, c.ent_tok);
+            K::group_serial<sizes::kExpertMax, HY>
+                <<<1, K::kGroupScanExperts, 0, c.st>>>(picks, n_ent, Kp, E, cell, blobs, L.ex.stride, c.grp_ptr,
+                                                       c.grp_start, c.n_groups, c.ent_dst, c.ent_tok);
     };
     if (cell != nullptr) launch(std::true_type{});
     else launch(std::false_type{});

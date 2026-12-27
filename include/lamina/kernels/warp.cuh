@@ -98,6 +98,16 @@ template <int THREADS> __device__ __forceinline__ float block_reduce_sum(float v
     return warp_sum(lane < THREADS / 32 ? sh[lane] : 0.0f);
 }
 
+/// block_reduce_sum over a block of any size (whole warps, up to 1,024 threads), `sh` waited for before it is written
+__device__ __forceinline__ float block_sum(float v, float* sh) {
+    v = warp_sum(v);
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    __syncthreads();   // (sh's last reads done)
+    if (lane == 0) sh[warp] = v;
+    __syncthreads();
+    return warp_sum(lane < nw ? sh[lane] : 0.f);
+}
+
 /// The sum over a block of 128 threads: `part` 4 floats of shared memory, read after one barrier (a caller that writes
 /// them again first waits for every thread's read).
 __device__ __forceinline__ float block128_sum(float v, float* part) {
