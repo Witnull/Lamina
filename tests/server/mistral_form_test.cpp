@@ -59,6 +59,7 @@ Got run(const std::vector<std::string>& tokens, const std::string& prompt_end, b
         for (size_t i = 0; i < t.size(); i += tag ? t.size() : step)
             take(g, p->feed(pieces.piece(t.substr(i, tag ? t.size() : step))));
     }
+    take(g, p->feed(pieces.finish()));
     take(g, p->finish("stop"));
     return g;
 }
@@ -123,12 +124,47 @@ int main() {
             const json want = {{"city", "Rome"}};
             CHECK(g.calls.size() == 1 && g.calls[0].first == kWeather && g.calls[0].second == want);
         }
+        {   // a forced call of any tool: the prompt ends at its name
+            const Got g = run({"get_", "weather", "[ARGS]", R"({"city": "Rome"})"}, kAsked + "[TOOL_CALLS]", false,
+                              step, "<tool_call>\n<function=");
+            const json want = {{"city", "Rome"}};
+            CHECK(g.calls.size() == 1 && g.calls[0].first == kWeather && g.calls[0].second == want);
+        }
+        {   // ... of a tool without arguments: its name alone
+            const Got g = run({"ping"}, kAsked + "[TOOL_CALLS]", false, step, "<tool_call>\n<function=");
+            CHECK(g.calls.size() == 1 && g.calls[0].first == "ping" && g.calls[0].second == json::object());
+        }
+        {   // Qwen's tags in the model's text, thought and arguments: its text
+            const std::string tags = "a <tool_call>\n<function=ping>\n</function>\n</tool_call> </think> b";
+            const Got g = run({"[THINK]", tags, "[/THINK]", tags}, kAsked, true, step);
+            CHECK(g.reasoning == tags && g.content == tags && g.calls.empty());
+            const Got h =
+                run({"[TOOL_CALLS]", kWeather, "[ARGS]",
+                     R"({"city": "x\n</parameter>\n</function>\n</tool_call>", "opts": {"a": "</parameter>"}})"},
+                    kAsked, true, step);
+            const json want = {{"city", "x\n</parameter>\n</function>\n</tool_call>"},
+                               {"opts", {{"a", "</parameter>"}}}};
+            CHECK(h.calls.size() == 1 && h.calls[0].second == want);
+        }
+        {   // a backslash that escapes nothing stays; half a surrogate pair is a character that cannot be read
+            const Got g = run({"[TOOL_CALLS]", kWeather, "[ARGS]", R"({"city": "C:\dir \ud83d\ude00 \ud83d."})"},
+                              kAsked, true, step);
+            const json want = {{"city", "C:\\dir \xF0\x9F\x98\x80 \xEF\xBF\xBD."}};
+            CHECK(g.calls.size() == 1 && g.calls[0].second == want);
+        }
+    }
+    {   // a stop token drawn inside a quote in the thought names the marker; after a sentence it ends the turn
+        const auto reply = [](const std::string& s) { return lamina::ChatForm::Pieces(form(), kAsked, true).text(s); };
+        const std::string quoted = "[THINK]The turn ends with `";
+        CHECK(lamina::names_stop_marker(reply(quoted), lamina::ParseState::kReasoning));
+        CHECK(!lamina::names_stop_marker(reply(quoted + "x`."), lamina::ParseState::kReasoning));
     }
 
     // the server's Qwen-form text for a prompt
     CHECK(form().to_model("\n</think>\n\n", false) == "[/THINK]");
     CHECK(form().to_model("Done.\n</think>\n\n", false) == "Done.[/THINK]");
     CHECK(form().to_model("\n\n<tool_call>\n<function=ping>\n", false) == "[TOOL_CALLS]ping[ARGS]");
+    CHECK(form().to_model("\n</think>\n\n<tool_call>\n<function=", false) == "[/THINK][TOOL_CALLS]");
     // a rendered call as Qwen's form (the template's probes)
     CHECK(form().qwen_text(R"([TOOL_CALLS]f[ARGS]{"a": "b", "n": 2})") ==
           "<tool_call>\n<function=f>\n<parameter=a>\nb\n</parameter>\n<parameter=n>\n2\n</parameter>\n</function>\n"

@@ -1076,8 +1076,9 @@ std::optional<std::string> forced_call(const json& tool_choice, const json& tool
         kind = "named";
         name = *names.begin();
     }
-    if (kind == "required" && !names.empty()) return std::string(kCallStart) + "\n<function=";
-    if (kind == "named" && names.count(name)) return std::string(kCallStart) + "\n<function=" + name + ">\n";
+    const std::string opening = std::string(kCallStart) + "\n" + std::string(kFuncStart);
+    if (kind == "required" && !names.empty()) return opening;
+    if (kind == "named" && names.count(name)) return opening + name + ">\n";
     log_line("tool_choice " + head_chars(py_dumps(tool_choice), 200) +
              " is not supported here (or names no tool of the request): the model decides, as with \"auto\"");
     return std::nullopt;
@@ -1126,23 +1127,109 @@ std::shared_ptr<ToolCall> json_tool_call(std::string_view body0, const json& sch
     return call;
 }
 
-/// a parameter value not declared a string: JSON; failing that, for a boolean or null declaration, the Python
-/// spellings the model sometimes writes (True/False/None, any case), as vLLM's and llama.cpp's Qwen3-Coder parsers
-/// read them; failing that, the text
-static json param_value(const std::string& value, const json& decl) {
+namespace {
+
+// JSON's types as a schema's "type" names them, bits of the set a parameter admits
+constexpr std::pair<std::string_view, unsigned> kTypeNames[] = {
+    {"string", 1}, {"null", 2}, {"boolean", 4}, {"integer", 8}, {"number", 16 | 8}, {"object", 32}, {"array", 64}};
+constexpr unsigned kString = 1, kNull = 2, kBoolean = 4, kInteger = 8, kNumber = 16, kObject = 32, kArray = 64,
+                   kAnyType = 127;
+constexpr int kMaxSchemaDepth = 16;   // of references and unions followed: a cycle's end
+
+/// the types named by a schema's "type": one, a list, or nothing (any)
+unsigned named_types(const json& type) {
+    if (type.is_null()) return kAnyType;
+    unsigned types = 0;
+    for (const json& t : type.is_array() ? type : json::array({type}))
+        for (const auto& [name, bits] : kTypeNames)
+            if (t.is_string() && t.get_ref<const std::string&>() == name) types |= bits;
+    return types != 0 ? types : kAnyType;   // (a name of no type: read as undeclared)
+}
+
+/// a JSON value's type
+unsigned type_of_value(const json& v) {
+    if (v.is_string()) return kString;
+    if (v.is_null()) return kNull;
+    if (v.is_boolean()) return kBoolean;
+    if (v.is_number_integer()) return kInteger;
+    if (v.is_number()) return kNumber;
+    return v.is_object() ? kObject : kArray;
+}
+
+/// the types a value of `schema` may have, as far as "type", the unions, a reference within `root` and the listed
+/// values say
+unsigned admitted_types(const json& schema, const json& root, int depth = 0) {
+    if (!schema.is_object() || depth > kMaxSchemaDepth) return kAnyType;
+    unsigned types = named_types(jget(schema, "type"));
+    if (jget(schema, "nullable") == json(true)) types |= kNull;
+    for (const char* key : {"anyOf", "oneOf"})
+        if (const json& of = jget(schema, key); of.is_array() && !of.empty()) {
+            unsigned any = 0;
+            for (const json& s : of) any |= admitted_types(s, root, depth + 1);
+            types &= any;
+        }
+    if (const json& all = jget(schema, "allOf"); all.is_array())
+        for (const json& s : all) types &= admitted_types(s, root, depth + 1);
+    if (const std::string ref = jstr(schema, "$ref"); starts_with(ref, "#/")) try {
+            types &= admitted_types(root.at(json::json_pointer(ref.substr(1))), root, depth + 1);
+        } catch (const json::exception&) {}   // (no such place: any)
+    json listed = jget(schema, "enum");
+    if (schema.contains("const")) listed = json::array({schema["const"]});
+    if (listed.is_array() && !listed.empty()) {
+        unsigned any = 0;
+        for (const json& v : listed) any |= type_of_value(v);
+        types &= any;
+    }
+    return types != 0 ? types : kAnyType;
+}
+/// a tool's parameter's
+unsigned param_types(const json& schema, const std::string& name) {
+    const json& root = jget(schema, "parameters");
+    return admitted_types(jget(jget(root, "properties"), name), root);
+}
+
+/// A parameter's value from its text: the text itself where only a string is admitted, or where the model wrote a
+/// string (kPlainMark) and one is; else its JSON where that has an admitted type; failing that, for a boolean or null,
+/// the Python spellings the model sometimes writes (True/False/None, any case), as vLLM's and llama.cpp's Qwen3-Coder
+/// parsers read them; failing that, the text.  A text whose JSON is a string stays the text, its quotes with it, where
+/// a string is admitted.
+json param_value(std::string_view marked, unsigned types) {
+    const bool quoted = !marked.empty() && marked[0] == kPlainMark;
+    const std::string value = unmarked(marked.substr(quoted ? 1 : 0));
+    if (types == kString || (quoted && (types & kString) != 0)) return json(value);
+    const unsigned other = types & ~kString;
     json v;
-    if (py_loads(value, v)) return v;
-    auto declares = [&decl](std::string_view type) {
-        if (decl.is_string()) return decl.get_ref<const std::string&>() == type;
-        if (decl.is_array())
-            for (const auto& t : decl)
-                if (t.is_string() && t.get_ref<const std::string&>() == type) return true;
-        return false;
-    };
+    if (py_loads(value, v) && ((types & kString) == 0 || (type_of_value(v) & other) != 0)) return v;
     const std::string low = lower(strip(value));
-    if (declares("boolean") && (low == "true" || low == "false")) return json(low == "true");
-    if (declares("null") && (low == "none" || low == "null")) return json(nullptr);
+    if ((types & kBoolean) != 0 && (low == "true" || low == "false")) return json(low == "true");
+    if ((types & kNull) != 0 && (low == "none" || low == "null")) return json(nullptr);
     return json(value);
+}
+
+/// a parameter's text without the line breaks the form has around it
+std::string_view bare_value(std::string_view value) {
+    if (starts_with(value, "\n")) value.remove_prefix(1);
+    if (ends_with(value, "\n")) value.remove_suffix(1);
+    return value;
+}
+
+/// a call's name in "<function=NAME>" at the start of `call`
+std::string call_name(std::string_view call) {
+    if (call.size() < kFuncStart.size()) return {};
+    call.remove_prefix(kFuncStart.size());
+    return unmarked(strip(call.substr(0, std::min(call.find('>'), call.size()))));
+}
+
+}   // namespace
+
+std::string unmarked(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size(); ++i) {
+        out += s[i];
+        i += s[i] == '<' && i + 1 < s.size() && s[i + 1] == kPlainMark;
+    }
+    return out;
 }
 
 ToolCall parse_tool_call(std::string_view body0, const json& schema) {
@@ -1151,27 +1238,19 @@ ToolCall parse_tool_call(std::string_view body0, const json& schema) {
         throw std::invalid_argument("malformed tool call: " + head_chars(body, 80));
     const size_t gt = body.find('>');
     ToolCall call;
-    call.name = std::string(strip(body.substr(kFuncStart.size(), gt - kFuncStart.size())));
+    call.name = call_name(body);
     std::string_view rest = body.substr(gt + 1);
-    const json& props = jget(jget(schema, "parameters"), "properties");
     // the function's parameters, up to its </function>
     while (!starts_with(lstrip(rest), kFuncEnd) && rest.find(kParamStart) != std::string_view::npos) {
         rest = rest.substr(rest.find(kParamStart) + kParamStart.size());
         const size_t pg = rest.find('>');
         if (pg == std::string_view::npos) throw std::invalid_argument("substring not found");
-        const std::string pname(rest.substr(0, pg));
+        const std::string pname = unmarked(rest.substr(0, pg));
         rest = rest.substr(pg + 1);
         const long end = param_end(rest, true);
-        std::string value(end >= 0 ? rest.substr(0, (size_t) end) : rest);
+        const std::string_view value = end >= 0 ? rest.substr(0, (size_t) end) : rest;
         rest = end >= 0 ? rest.substr((size_t) end + kParamEnd.size()) : std::string_view();
-        if (starts_with(value, "\n")) value.erase(0, 1);
-        if (ends_with(value, "\n")) value.pop_back();
-        const json& decl = jget(jget(props, pname), "type");
-        if (decl.is_string() && decl.get_ref<const std::string&>() == "string") {
-            call.arguments[pname] = value;
-        } else {
-            call.arguments[pname] = param_value(value, decl);
-        }
+        call.arguments[pname] = param_value(bare_value(value), param_types(schema, pname));
     }
     // another function or parameter after the function's end belongs to no call of the wrapper's form
     if (const std::string_view tail = lstrip(rest); starts_with(tail, kFuncEnd)) {
@@ -1228,30 +1307,30 @@ bool QwenParser::ok_at(size_t p) {
     return ok;
 }
 
-std::string QwenParser::follower(std::string_view after) const {
-    if (starts_with(after, kFuncStart)) return "call";
+QwenParser::Follower QwenParser::follower(std::string_view after) const {
+    const Follower json_call = schemas_.empty() ? Follower::kText : Follower::kJson;
+    if (starts_with(after, kFuncStart)) return Follower::kCall;
     if (starts_with(after, kParamStart)) {
         // a line that ends before the tag does is prose, whether the tag's end has arrived or not
         const size_t gt = after.find('>');
-        if (after.find('\n') < gt) return "text";
-        if (gt == std::string_view::npos) return "wait";
+        if (after.find('\n') < gt) return Follower::kText;
+        if (gt == std::string_view::npos) return Follower::kWait;
         return schemas_.contains(std::string(strip(after.substr(kParamStart.size(), gt - kParamStart.size()))))
-                   ? "param"
-                   : "text";
+                   ? Follower::kParam
+                   : Follower::kText;
     }
-    if (starts_with(after, "{")) return schemas_.empty() ? "text" : "json";
+    if (starts_with(after, "{")) return json_call;
     if (starts_with(after, "```") || (!after.empty() && starts_with("```", after))) {
         // the JSON call inside a Markdown fence in the explicit wrapper
         const size_t f = json_fence(after);
-        if (f != std::string_view::npos) {
-            const std::string_view rest = after.substr(f);
-            if (starts_with(rest, "{")) return schemas_.empty() ? "text" : "json";
-            return rest.empty() ? "wait" : "text";
-        }
-        return after.find('\n') == std::string_view::npos ? "wait" : "text";
+        if (f == std::string_view::npos)
+            return after.find('\n') == std::string_view::npos ? Follower::kWait : Follower::kText;
+        const std::string_view rest = after.substr(f);
+        if (starts_with(rest, "{")) return json_call;
+        return rest.empty() ? Follower::kWait : Follower::kText;
     }
-    if (after.empty() || starts_with(kFuncStart, after) || starts_with(kParamStart, after)) return "wait";
-    return "text";
+    if (after.empty() || starts_with(kFuncStart, after) || starts_with(kParamStart, after)) return Follower::kWait;
+    return Follower::kText;
 }
 
 std::pair<long, bool> QwenParser::bare_opener() {
@@ -1333,12 +1412,9 @@ std::vector<Event> QwenParser::release(bool deliver) {
 void QwenParser::reset_scan() {
     call_end_checked_ = 0;
     sp_ = 0;
-    ss_ = "name";
+    ss_ = Scan::kName;
     scall_ = nullptr;
     sfirst_ = true;
-    sval_started_ = false;
-    sdeclared_ = json::object();
-    sparam_.clear();
 }
 
 long QwenParser::wrapped_call_end() {
@@ -1375,8 +1451,8 @@ size_t hold(std::string_view text, std::initializer_list<std::string_view> tags)
     return best;
 }
 
-std::string json_string_body(const std::string& s) {
-    const std::string d = py_dumps(json(s));   // ensure_ascii, as json.dumps(value)[1:-1]
+std::string json_string_body(std::string_view s) {
+    const std::string d = py_dumps(json(unmarked(s)));   // ensure_ascii, as json.dumps(value)[1:-1]
     return d.substr(1, d.size() - 2);
 }
 
@@ -1389,102 +1465,115 @@ std::vector<Event> QwenParser::scan() {
     };
     while (true) {
         std::string_view rest = std::string_view(buf_).substr(std::min(sp_, buf_.size()));
-        if (ss_ == "name") {
-            const size_t a = rest.find(kFuncStart);
-            const size_t b = a != std::string_view::npos ? rest.find('>', a + 10) : std::string_view::npos;
-            if (b == std::string_view::npos) return out;
-            scall_ = std::make_shared<ToolCall>();
-            scall_->name = std::string(strip(rest.substr(a + 10, b - a - 10)));   // as parse_tool_call reads it
-            const json& props = jget(jget(jget(schemas_, scall_->name), "parameters"), "properties");
-            sdeclared_ = json::object();
-            if (props.is_object())
-                for (auto it = props.begin(); it != props.end(); ++it) sdeclared_[it.key()] = jget(it.value(), "type");
-            out.push_back({EventKind::kToolStart, "", scall_});
-            args("{");
-            sp_ += b + 1;
-            ss_ = "between";
-        } else if (ss_ == "between") {
-            const std::string_view stripped = lstrip(rest);
-            sp_ += rest.size() - stripped.size();
-            if (starts_with(stripped, kParamStart)) {
-                const size_t b = stripped.find('>');
+        switch (ss_) {
+            case Scan::kName: {
+                const size_t a = rest.find(kFuncStart);
+                const size_t b = a != std::string_view::npos ? rest.find('>', a) : std::string_view::npos;
                 if (b == std::string_view::npos) return out;
-                const std::string pname(stripped.substr(11, b - 11));
-                sparam_ = pname;
+                scall_ = std::make_shared<ToolCall>();
+                scall_->name = call_name(rest.substr(a));
+                out.push_back({EventKind::kToolStart, "", scall_});
+                args("{");
+                sp_ += b + 1;
+                ss_ = Scan::kBetween;
+                break;
+            }
+            case Scan::kBetween: {   // (other text there is no part of the call: parse_tool_call passes it too)
+                const size_t at = std::min(rest.find(kParamStart), rest.find(kFuncEnd));
+                if (at == std::string_view::npos) {
+                    sp_ += rest.size() - hold(rest, {kParamStart, kFuncEnd});
+                    return out;
+                }
+                sp_ += at;
+                rest = rest.substr(at);
+                if (starts_with(rest, kFuncEnd)) {
+                    args("}");
+                    sp_ += kFuncEnd.size();
+                    ss_ = Scan::kDone;
+                    break;
+                }
+                const size_t b = rest.find('>');
+                if (b == std::string_view::npos) return out;
+                const std::string pname = unmarked(rest.substr(kParamStart.size(), b - kParamStart.size()));
+                stypes_ = param_types(jget(schemas_, scall_->name), pname);
                 args(std::string(sfirst_ ? "" : ",") + py_dumps(json(pname)) + ":");
                 sfirst_ = false;
                 sp_ += b + 1;
-                const json& d = jget(sdeclared_, pname);
-                if (d.is_string() && d.get_ref<const std::string&>() == "string") {
-                    args("\"");
-                    ss_ = "str";
-                    sval_started_ = false;
-                } else {
-                    ss_ = "raw";
-                }
-            } else if (starts_with(stripped, kFuncEnd)) {
-                args("}");
-                sp_ += kFuncEnd.size();
-                ss_ = "done";
-            } else {
-                return out;   // a tag still arriving (or trailing text): wait
+                ss_ = Scan::kValue;
+                break;
             }
-        } else if (ss_ == "str") {
-            if (!sval_started_) {
-                if (rest.empty()) return out;
-                if (rest[0] == '\n') {   // the value's leading newline is not part of it
-                    ++sp_;
-                    rest = rest.substr(1);
-                }
-                sval_started_ = true;
+            case Scan::kValue: {
+                const size_t nl = starts_with(rest, "\n") ? 1 : 0;   // (no part of the value)
+                if (rest.size() == nl) return out;
+                sp_ += nl;
+                const bool quoted = rest[nl] == kPlainMark;
+                const bool string = stypes_ == kString || (quoted && (stypes_ & kString) != 0);
+                if (string && quoted) ++sp_;
+                if (string) args("\"");
+                ss_ = string ? Scan::kString : Scan::kWhole;
+                break;
             }
-            const long end = param_end(rest);
-            if (end >= 0) {
-                std::string value(rest.substr(0, (size_t) end));
-                if (ends_with(value, "\n")) value.pop_back();
-                args(json_string_body(value) + "\"");
+            case Scan::kString: {
+                const long end = param_end(rest);
+                if (end >= 0) {
+                    std::string_view value = rest.substr(0, (size_t) end);
+                    if (ends_with(value, "\n")) value.remove_suffix(1);
+                    args(json_string_body(value) + "\"");
+                    sp_ += (size_t) end + kParamEnd.size();
+                    ss_ = Scan::kBetween;
+                    break;
+                }
+                // an undecided </parameter> (-2) is held from its start, like a tag still arriving
+                size_t safe = end == -2 ? rest.find(kParamEnd) : rest.size() - hold(rest, {kParamEnd});
+                if (safe > 0 && rest[safe - 1] == '\n') --safe;   // the newline before it
+                if (safe > 0) {
+                    args(json_string_body(rest.substr(0, safe)));
+                    sp_ += safe;
+                }
+                return out;
+            }
+            case Scan::kWhole: {
+                const long end = param_end(rest);
+                if (end < 0) return out;
+                std::string_view value = rest.substr(0, (size_t) end);
+                if (ends_with(value, "\n")) value.remove_suffix(1);
+                args(py_dumps(param_value(value, stypes_), false));
                 sp_ += (size_t) end + kParamEnd.size();
-                ss_ = "between";
-                continue;
+                ss_ = Scan::kBetween;
+                break;
             }
-            // an undecided </parameter> (-2) is held from its start, like a tag still arriving
-            size_t safe = end == -2 ? rest.find(kParamEnd) : rest.size() - hold(rest, {kParamEnd});
-            if (safe > 0 && safe != std::string_view::npos && rest[safe - 1] == '\n') --safe;   // the newline before it
-            if (safe > 0 && safe != std::string_view::npos) {
-                args(json_string_body(std::string(rest.substr(0, safe))));
-                sp_ += safe;
-            }
-            return out;
-        } else if (ss_ == "raw") {
-            const long end = param_end(rest);
-            if (end < 0) return out;
-            std::string value(rest.substr(0, (size_t) end));
-            if (starts_with(value, "\n")) value.erase(0, 1);
-            if (ends_with(value, "\n")) value.pop_back();
-            args(py_dumps(param_value(value, jget(sdeclared_, sparam_)), false));
-            sp_ += (size_t) end + kParamEnd.size();
-            ss_ = "between";
-        } else {
-            return out;
+            case Scan::kDone: return out;
         }
     }
 }
 
+/// the call's streamed arguments closed: the last value's, where the call ended inside it, as parse_tool_call reads it
 std::vector<Event> QwenParser::close_scan() {
     std::vector<Event> out;
-    if (scall_ == nullptr || ss_ == "done") return out;
+    if (scall_ == nullptr || ss_ == Scan::kDone) return out;
+    std::string_view rest = std::string_view(buf_).substr(std::min(sp_, buf_.size()));
+    if (ends_with(rest, "\n")) rest.remove_suffix(1);
     std::string tail;
-    if (ss_ == "str") tail += "\"";
-    else if (ss_ == "raw")
-        tail +=
-            py_dumps(json(std::string(strip_chars(std::string_view(buf_).substr(std::min(sp_, buf_.size())), "\n"))));
+    if (ss_ == Scan::kString) tail = json_string_body(rest) + "\"";
+    else if (ss_ == Scan::kValue || ss_ == Scan::kWhole) tail = py_dumps(param_value(rest, stypes_), false);
     tail += "}";
     out.push_back({EventKind::kToolArgs, tail, scall_});
-    ss_ = "done";
+    ss_ = Scan::kDone;
     return out;
 }
 
-std::vector<Event> QwenParser::feed(std::string_view delta) {
+/// the events' texts without the marks
+static std::vector<Event> plain_texts(std::vector<Event> events) {
+    for (Event& e : events)
+        if (e.kind == EventKind::kReasoning || e.kind == EventKind::kContent) e.text = unmarked(e.text);
+    return events;
+}
+
+std::vector<Event> QwenParser::feed(std::string_view delta) { return plain_texts(read(delta)); }
+
+std::vector<Event> QwenParser::finish(std::string_view reason) { return plain_texts(end(reason)); }
+
+std::vector<Event> QwenParser::read(std::string_view delta) {
     buf_ += delta;
     std::vector<Event> out;
     auto append = [&](std::vector<Event> evs) {
@@ -1500,9 +1589,7 @@ std::vector<Event> QwenParser::feed(std::string_view delta) {
             if (end >= 0 && (think == std::string::npos || think >= (size_t) end)) {
                 std::shared_ptr<ToolCall> call;
                 try {
-                    const std::string_view b = strip(std::string_view(body).substr(0, (size_t) end));
-                    std::string name(b.size() >= kFuncStart.size() ? b.substr(kFuncStart.size()) : std::string_view());
-                    name = std::string(strip(name.substr(0, std::min(name.find('>'), name.size()))));
+                    const std::string name = call_name(strip(std::string_view(body).substr(0, (size_t) end)));
                     if (schemas_.contains(name))
                         call = std::make_shared<ToolCall>(
                             parse_tool_call(std::string_view(body).substr(0, (size_t) end), schemas_[name]));
@@ -1651,21 +1738,21 @@ std::vector<Event> QwenParser::feed(std::string_view delta) {
             // a call is <tool_call> and then (after whitespace) <function=; the tag with anything else after it is
             // prose that names the format; until its follower has arrived it is held, like a partial tag
             std::string after(lstrip(std::string_view(buf_).substr(i + kCallStart.size())));
-            const std::string kind = recover_ ? follower(after) : "";
+            const Follower kind = recover_ ? follower(after) : Follower::kCall;
             // the text before a call, the newlines right before it left out
             const std::string before(rstrip_chars(std::string_view(buf_).substr(0, i), "\n"));
-            if (kind == "param" || kind == "json") {
+            if (kind == Follower::kParam || kind == Follower::kJson) {
                 if (!before.empty()) out.push_back({EventKind::kContent, track(before), nullptr});
                 std::string rest = buf_.substr(i + kCallStart.size());
-                if (kind == "param") {   // <parameter=NAME> as the opener: the call's <function=NAME>
+                if (kind == Follower::kParam) {   // <parameter=NAME> as the opener: the call's <function=NAME>
                     const size_t at = rest.size() - after.size();
                     rest = rest.substr(0, at) + std::string(kFuncStart) + after.substr(kParamStart.size());
                 }
                 buf_ = rest;
-                state_ = kind == "param" ? ParseState::kCall : ParseState::kJson;
+                state_ = kind == Follower::kParam ? ParseState::kCall : ParseState::kJson;
                 continue;
             }
-            if (kind == "wait") after.clear();
+            if (kind == Follower::kWait) after.clear();
             if (!after.empty() && !starts_with(after, kFuncStart) && !starts_with(kFuncStart, after)) {
                 out.push_back({EventKind::kContent, track(buf_.substr(0, i + kCallStart.size())), nullptr});
                 buf_ = buf_.substr(i + kCallStart.size());
@@ -1717,7 +1804,7 @@ std::vector<Event> QwenParser::feed(std::string_view delta) {
                 if (recover_) {   // a batch in one wrapper: the next call follows this one's </function>
                     const long f = function_end(buf_);
                     std::string nxt = f >= 0 ? std::string(lstrip(std::string_view(buf_).substr((size_t) f))) : "";
-                    if (starts_with(nxt, kParamStart) && follower(nxt) == "param") {
+                    if (starts_with(nxt, kParamStart) && follower(nxt) == Follower::kParam) {
                         const size_t at = buf_.size() - nxt.size();
                         buf_ = buf_.substr(0, at) + std::string(kFuncStart) + nxt.substr(kParamStart.size());
                         nxt = buf_.substr(at);
@@ -1754,7 +1841,7 @@ std::vector<Event> QwenParser::feed(std::string_view delta) {
     }
 }
 
-std::vector<Event> QwenParser::finish(std::string_view reason) {
+std::vector<Event> QwenParser::end(std::string_view reason) {
     std::vector<Event> out;
     auto append = [&](std::vector<Event> evs) {
         for (auto& e : evs) out.push_back(std::move(e));
@@ -1773,7 +1860,7 @@ std::vector<Event> QwenParser::finish(std::string_view reason) {
     }
     if (state_ == ParseState::kCall && stream_tools_ && scall_ != nullptr) {
         append(scan());   // the output ended inside a call that was already announced
-        const long i = ss_ == "done" ? function_end(buf_) : -1;
+        const long i = ss_ == Scan::kDone ? function_end(buf_) : -1;
         if (i >= 0) {   // only its </tool_call> is missing: the call parsed (the streamed view holds no arguments)
             const std::string body = buf_.substr(0, (size_t) i);
             const std::string rest(strip(std::string_view(buf_).substr((size_t) i)));
@@ -1805,9 +1892,7 @@ std::vector<Event> QwenParser::finish(std::string_view reason) {
 }
 
 std::vector<Event> QwenParser::finish_call(std::string body) {
-    const std::string_view b = strip(body);
-    std::string name(b.size() >= kFuncStart.size() ? b.substr(kFuncStart.size()) : std::string_view());
-    name = std::string(strip(name.substr(0, std::min(name.find('>'), name.size()))));
+    const std::string name = call_name(strip(body));
     const bool bare = bare_;
     bare_ = false;
     ToolCall call;
@@ -2048,8 +2133,13 @@ std::vector<Event> BlockParser::feed(std::string_view delta) {
     return out;
 }
 
-std::vector<Event> BlockParser::finish(std::string_view) {
+std::vector<Event> BlockParser::finish(std::string_view reason) {
     std::vector<Event> out;
+    json whole;
+    if (bk_ == Blk::Call && (reason.empty() || reason == "stop") && py_loads(strip(body_), whole)) {
+        block_close(out);   // the turn ended by itself, only the call's end tag missing
+        return out;
+    }
     // the output ended inside a call: one that was announced ends as it is, any other is the text it was
     if (bk_ == Blk::Call && scall_ == nullptr && !body_.empty() && !schemas_.empty())
         out.push_back({EventKind::kContent, body_, nullptr});

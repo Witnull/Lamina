@@ -127,7 +127,15 @@ public:
     explicit Detokenizer(const Tokenizer& tok, std::string_view prompt_end = {}, bool thinking = false)
         : tok_(tok), pieces_(tok.form, prompt_end, thinking) {}
     /// the token's text as the output parser reads it (ChatForm::Pieces)
-    std::string push(int32_t id) { return pieces_.piece(dec_.push(tok_.token_bytes(id))); }
+    std::string push(int32_t id) {
+        const std::string_view bytes = tok_.token_bytes(id);
+        // a character this token breaks off (U+FFFD) is a piece of its own: a tag after it is read whole
+        const bool breaks = dec_.pending() && !bytes.empty() && ((unsigned char) bytes[0] & 0xC0) != 0x80;
+        const std::string broken = breaks ? pieces_.piece(dec_.push({}, true)) : std::string();
+        return broken + pieces_.piece(dec_.push(bytes));
+    }
+    /// what the form's reader holds where the reply ends by itself (ChatForm::Pieces)
+    std::string finish() { return pieces_.finish(); }
     bool pending() const { return dec_.pending(); }
 
 private:

@@ -66,10 +66,35 @@ void reads_a_reply(const std::string& k) {
     CHECK(form.media_tags().image_pad == "<｜hy_image▁pad" + k + "｜>");
 }
 
+/// a forced call of any tool: the prompt ends at its name, which the reply starts with; Qwen's tags in the model's
+/// text are its text
+void reads_a_forced_call(const std::string& k) {
+    const ChatForm form = ChatForm::of_template(hy4_template(k, kEveryLevel));
+    const std::string opening = "<tool_call>\n<function=", asked = form.to_model(opening, false);
+    CHECK(asked == "<tool_calls" + k + "><tool_call" + k + ">" ||
+          asked.find("<tool_call" + k + ">") != std::string::npos);
+    ChatForm::Pieces pieces(form, asked, false);
+    const std::unique_ptr<lamina::OutputParser> p = lamina::make_output_parser(false, false, kTools, true, false);
+    const std::string ends = "x\n</parameter>\n</function>";
+    std::vector<std::pair<std::string, json>> calls;
+    auto take = [&](const std::vector<Event>& evs) {
+        for (const Event& e : evs)
+            if (e.kind == EventKind::kToolCall) calls.emplace_back(e.call->name, e.call->arguments);
+    };
+    take(p->feed(opening));
+    for (const std::string& t :
+         {std::string("get_"), std::string("weather"), "<arg_key" + k + ">", std::string("city"), "</arg_key" + k + ">",
+          "<arg_value" + k + ">", ends, "</arg_value" + k + ">", "</tool_call" + k + ">", "</tool_calls" + k + ">"})
+        take(p->feed(pieces.piece(t)));
+    take(p->finish("stop"));
+    CHECK(calls.size() == 1 && calls[0].first == "get_weather" && calls[0].second == json({{"city", ends}}));
+}
+
 }   // namespace
 
 int main() {
     reads_a_reply(":6124c78e");
+    reads_a_forced_call(":6124c78e");
     reads_a_reply(":opensource");
 
     const ChatForm every = ChatForm::of_template(hy4_template(":6124c78e", kEveryLevel));

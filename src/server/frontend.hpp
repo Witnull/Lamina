@@ -167,6 +167,11 @@ inline constexpr std::string_view kParamEnd = "</parameter>";
 inline constexpr std::string_view kParamStart = "<parameter=";
 inline constexpr std::string_view kFuncStart = "<function=";
 inline constexpr std::string_view kFuncEnd = "</function>";
+/// In a reply translated to this form from another (dialect.hpp): after each '<' of the model's text, which so opens
+/// none of the tags above, and at the start of a value the model wrote as a string.  The parser's events have none.
+inline constexpr char kPlainMark = '\x19';
+/// `s` without the marks after its '<'
+std::string unmarked(std::string_view s);
 // Qwen's chat markers: a turn's start and end, the text's end (special tokens of its vocabulary)
 inline constexpr std::string_view kImStart = "<|im_start|>";
 inline constexpr std::string_view kImEnd = "<|im_end|>";
@@ -231,8 +236,14 @@ public:
     bool has_pending() const override { return !pending_.empty(); }
 
 private:
+    /// what follows a <tool_call>: a call (its function's tag, a parameter's in its place, a JSON object), text, or
+    /// too little yet to tell
+    enum class Follower { kCall, kParam, kJson, kText, kWait };
+    /// feed and finish, their events' texts with the marks (kPlainMark)
+    std::vector<Event> read(std::string_view delta);
+    std::vector<Event> end(std::string_view reason);
     bool ok_at(size_t p);
-    std::string follower(std::string_view after) const;
+    Follower follower(std::string_view after) const;
     std::pair<long, bool> bare_opener();
     std::string track(std::string text);
     bool opener_ok() const;
@@ -256,14 +267,15 @@ private:
     std::vector<Pending> pending_;
     std::string fence_, line_;
     long ticks_ = 0;
-    // the streaming view of a call body (stream_tools)
+    // the streaming view of a call body (stream_tools): before the function's name, between parameters, before a
+    // value's first character, in a string sent as it comes, in a value read whole, past the function's end
+    enum class Scan { kName, kBetween, kValue, kString, kWhole, kDone };
     long call_end_checked_ = 0;
     size_t sp_ = 0;
-    std::string ss_;
+    Scan ss_ = Scan::kName;
     std::shared_ptr<ToolCall> scall_;
-    bool sfirst_ = true, sval_started_ = false;
-    json sdeclared_ = json::object();
-    std::string sparam_;   ///< the parameter being streamed
+    bool sfirst_ = true;
+    unsigned stypes_ = 0;   ///< the types the parameter being streamed admits (admitted_types)
 };
 
 /// A reply in a block form (dialect.hpp, BlockTags): the model's tags as control characters, a block of thinking, of

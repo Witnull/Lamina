@@ -604,6 +604,7 @@ private:
     const Sink& sink;
     std::optional<int64_t> budget;
     std::unique_ptr<OutputParser> parser;
+    const std::string prompt_end;   // its last tokens' text, which says where the reply starts
     Detokenizer detok;
     int64_t n = 0;
     std::string finish = "length";
@@ -652,6 +653,10 @@ private:
     double last_out = 0;
 
     std::string to_model(const std::string& text);
+    /// the reply so far, in Qwen's forms where its form is translated to them
+    std::string reply_text() const {
+        return ChatForm::Pieces(s.tok.form, prompt_end, thinking).text(s.tok.decode(raw_ids));
+    }
     std::vector<Event> cut(std::vector<Event> evs);
     void outer_finally();
     bool wait_turn();
@@ -677,8 +682,8 @@ Service::Generation::Generation(Service& svc, const Prepared& p, const json& too
       force(std::move(force_)), sink(sink_),
       parser(make_output_parser(svc.tok.form.blocks() != nullptr, p.thinking, tools_, true, svc.opt.tool_call_recovery,
                                 svc.tok.form.compact_think())),
-      detok(svc.tok, last_tokens_text(svc.tok, p.ids), p.thinking), tr(trace), waiting(mono_s()),
-      par(svc.engine->batch() > 0), st(par ? own_st : svc.status.cur), rt(par ? own_rate : svc.rate),
+      prompt_end(last_tokens_text(svc.tok, p.ids)), detok(svc.tok, prompt_end, p.thinking), tr(trace),
+      waiting(mono_s()), par(svc.engine->batch() > 0), st(par ? own_st : svc.status.cur), rt(par ? own_rate : svc.rate),
       request_id(random_hex(12)) {
     // the model card's sampling for this thinking state, then the config's block, then the Chat settings shared with
     // apps; the request's own fields win over all of them (a scored one, /v1/choose, reads the model's own logits)
@@ -966,7 +971,7 @@ bool Service::Generation::on_token(int32_t t) {
             return false;
         }
         if (s.opt.literal_markers && marker_names < kMarkerNames && parser->buf() != kThinkEnd &&
-            names_stop_marker(s.tok.form.qwen_text(s.tok.decode(raw_ids)), parser->state(), s.tok.form.blocks())) {
+            names_stop_marker(reply_text(), parser->state(), s.tok.form.blocks())) {
             --n;   // its text comes in plain tokens
             named_marker = t;
             return false;
@@ -1297,7 +1302,9 @@ void Service::Generation::end_note() {
 }
 
 void Service::Generation::reply_end() {
-    for (const Event& ev : cut(parser->finish(finish)))
+    std::vector<Event> evs = finish == "stop" ? cut(parser->feed(detok.finish())) : std::vector<Event>{};
+    for (Event& ev : cut(parser->finish(finish))) evs.push_back(std::move(ev));
+    for (const Event& ev : evs)
         if (!sink(SinkKind::kEvent, nullptr, &ev)) return;
     if (parser->rescued || parser->refused) {
         {

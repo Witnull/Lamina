@@ -4,9 +4,13 @@
 #include "frontend.hpp"
 #include "lamina/gemma4/chat_tags.hpp"
 #include "lamina/nemochonk/chat_tags.hpp"
+#include "unicode.hpp"
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
+#include <iterator>
+#include <utility>
 
 namespace lamina {
 
@@ -22,15 +26,19 @@ const std::string kQwenVisionStart = "<|vision_start|>", kQwenImagePad = "<|imag
                   kQwenVideoPad = "<|video_pad|>", kQwenVisionEnd = "<|vision_end|>";
 const std::string kQwenVideoGroup = kQwenVisionStart + kQwenVideoPad + kQwenVisionEnd;
 
-/// a named call's opening "<tool_call>\n<function=NAME>\n" in the server's Qwen-form text
+/// a call's opening in the server's Qwen-form text: "<tool_call>\n<function=NAME>\n", or, the name the model's to
+/// write, the text's end after "<tool_call>\n<function="
 struct CallOpening {
-    std::string name;
-    size_t end;   ///< where the opening ends
+    std::string name;   ///< "": the model's
+    size_t end;         ///< where the opening ends
+    /// `rest` after the name, nothing where the model writes both
+    std::string then(std::string_view rest) const { return name.empty() ? std::string() : name + std::string(rest); }
 };
-/// the named call's opening at `at` in `s`, or nullopt where none starts there
+/// the call's opening at `at` in `s`, or nullopt where none starts there
 std::optional<CallOpening> call_opening_at(std::string_view s, size_t at) {
     if (s.compare(at, kQwenCallOpen.size(), kQwenCallOpen) != 0) return std::nullopt;
     const size_t name = at + kQwenCallOpen.size(), gt = s.find(">\n", name);
+    if (name == s.size()) return CallOpening{"", name};
     if (gt != std::string_view::npos && s.find('<', name) > gt)
         return CallOpening{std::string(s.substr(name, gt - name)), gt + 2};
     return std::nullopt;
@@ -39,6 +47,56 @@ std::optional<CallOpening> call_opening_at(std::string_view s, size_t at) {
 /// the line breaks Qwen's form has before its tags, which another form's text does not
 void drop_trailing_newlines(std::string& out) {
     while (!out.empty() && out.back() == '\n') out.pop_back();
+}
+
+/// the server's Qwen-form text `s` in another form: a call's opening by `call(opening, out)`, a close of thinking by
+/// `think_end(out)`, the line breaks around both dropped
+template <class Call, class ThinkEnd> std::string rewrite(std::string_view s, Call call, ThinkEnd think_end) {
+    std::string out;
+    for (size_t i = 0; i < s.size();) {
+        if (const std::optional<CallOpening> opening = call_opening_at(s, i)) {
+            drop_trailing_newlines(out);
+            call(*opening, out);
+            i = opening->end;
+        } else if (s.compare(i, kThinkEnd.size(), kThinkEnd) == 0) {
+            drop_trailing_newlines(out);
+            think_end(out);
+            i += kThinkEnd.size();
+            while (i < s.size() && s[i] == '\n') ++i;
+        } else {
+            out += s[i++];
+        }
+    }
+    return out;
+}
+
+/// each of `tags` in `s` to `tag`, the characters between them to `ch`
+template <class Tags, class Tag, class Ch> void scan_tags(std::string_view s, const Tags& tags, Tag tag, Ch ch) {
+    for (size_t i = 0; i < s.size();) {
+        const auto hit = std::find_if(std::begin(tags), std::end(tags),
+                                      [&](std::string_view t) { return s.compare(i, t.size(), t) == 0; });
+        if (hit == std::end(tags)) {
+            ch(s[i++]);
+            continue;
+        }
+        tag(*hit);
+        i += hit->size();
+    }
+}
+
+/// the model's text in Qwen's form: a '<' of it opens none of that form's tags (kPlainMark)
+void plain(char c, std::string& out) {
+    out += c;
+    if (c == '<') out += kPlainMark;
+}
+void plain(std::string_view s, std::string& out) {
+    for (const char c : s) plain(c, out);
+}
+/// the opening of a call the model wrote, `known`: but for what the parser has of it already
+void write_call_opening(std::string_view name, bool known, std::string& out) {
+    if (!known) out += kQwenCallOpen;
+    plain(strip(name), out);
+    out += ">\n";
 }
 
 /// whether a request's template kwargs turn thinking off (enable_thinking false)
@@ -101,7 +159,9 @@ std::optional<std::string> TagTranslator::tag(std::string_view s) {
 std::string TagTranslator::piece(std::string_view s) {
     if (s.size() > 4 && s.front() == '<' && s.back() == '>')
         if (std::optional<std::string> r = tag(s)) return *r;
-    return std::string(s);
+    std::string out;
+    plain(s, out);
+    return out;
 }
 
 std::string TagTranslator::text(std::string_view s) {
@@ -112,16 +172,12 @@ std::string TagTranslator::text(std::string_view s) {
         if (lt == std::string_view::npos) break;
         const size_t gt = s.find('>', lt);
         if (gt == std::string_view::npos) break;
-        if (std::optional<std::string> r = tag(s.substr(lt, gt + 1 - lt))) {
-            out.append(s.substr(i, lt - i));
-            out += *r;
-            i = gt + 1;
-        } else {
-            out.append(s.substr(i, lt + 1 - i));
-            i = lt + 1;
-        }
+        std::optional<std::string> r = tag(s.substr(lt, gt + 1 - lt));
+        plain(s.substr(i, lt + (r ? 0 : 1) - i), out);
+        if (r) out += *r;
+        i = r ? gt + 1 : lt + 1;
     }
-    out.append(s.substr(i));
+    plain(s.substr(i), out);
     return out;
 }
 
@@ -131,7 +187,7 @@ std::string qwen_to_hy4(std::string_view s, const Hy4Tags& t) {
         for (size_t at = 0; (at = out.find(from, at)) != std::string::npos; at += to.size())
             out.replace(at, from.size(), to);
     };
-    // a call's opening: Hy4's call opening and the name (a malformed one's: Hy4's opening alone)
+    // a call's opening: Hy4's call opening and the name (none given, or a malformed one's: Hy4's opening alone)
     for (size_t at = 0; (at = out.find(kQwenCallOpen, at)) != std::string::npos;) {
         const std::optional<CallOpening> call = call_opening_at(out, at);
         const size_t end = call ? call->end : at + kQwenCallOpen.size();
@@ -208,27 +264,18 @@ std::string blocks_control(std::string_view s, const BlockTags& t) {
 }
 
 std::string qwen_to_blocks(std::string_view s, const BlockTags& t, bool in_block) {
-    std::string out;
-    const std::string_view think = kThinkEnd;
-    for (size_t i = 0; i < s.size();) {
-        if (s.compare(i, think.size(), think) == 0) {
-            drop_trailing_newlines(out);
-            if (in_block) out += t.end;
-            in_block = false;
-            i += think.size();
-            while (i < s.size() && s[i] == '\n') ++i;
-            continue;
-        }
-        if (const std::optional<CallOpening> call = call_opening_at(s, i)) {
-            drop_trailing_newlines(out);
-            if (in_block) out += t.end;
-            out += t.model + call->name + t.call;
+    const auto end_block = [&](std::string& out) {
+        if (in_block) out += t.end;
+        in_block = false;
+    };
+    std::string out = rewrite(
+        s,
+        [&](const CallOpening& call, std::string& o) {
+            end_block(o);
+            o += t.model + call.then(t.call);
             in_block = true;
-            i = call->end;
-            continue;
-        }
-        out.push_back(s[i++]);
-    }
+        },
+        end_block);
     if (!in_block) drop_trailing_newlines(out);   // text outside a block is no part of the form
     return out;
 }
@@ -260,7 +307,7 @@ const std::string kQwenCallClose = std::string(kFuncEnd) + "\n" + std::string(kC
 
 bool is_space(char c) { return c == ' ' || c == '\n' || c == '\t' || c == '\r'; }
 
-/// a character inside a JSON string
+/// a character of the model's inside a JSON string
 void json_char(char c, std::string& out) {
     switch (c) {
         case '"': out += "\\\""; return;
@@ -275,7 +322,7 @@ void json_char(char c, std::string& out) {
         std::snprintf(b, sizeof b, "\\u%04x", (unsigned) c);
         out += b;
     } else {
-        out += c;
+        plain(c, out);
     }
 }
 }   // namespace
@@ -286,6 +333,7 @@ Gemma4Translator::Start Gemma4Translator::start_of(std::string_view end, bool th
                                                       end.back() == '{' &&
                                                       end.find(g4::kCallClose, call) == std::string_view::npos)
         return Start::kCallKey;
+    if (ends_with(end, kG4CallHead)) return Start::kCallName;   // ... of any tool: at its name
     if (ends_with(end, std::string(g4::kChannelOpen) + std::string(g4::kThought) + "\n")) return Start::kThought;
     return thinking ? Start::kMayOpen : Start::kText;
 }
@@ -296,26 +344,16 @@ Gemma4Translator::Gemma4Translator(Start start) : st_(St::kText) {
         case Start::kMayOpen: st_ = St::kMayOpen; break;
         case Start::kThought: st_ = St::kThought; break;
         case Start::kCallKey: st_ = St::kKey; break;
+        case Start::kCallName:
+            st_ = St::kCallHead;
+            opened_ = true;
+            break;
     }
 }
 
 std::string Gemma4Translator::text(std::string_view s) {
     std::string out;
-    for (size_t i = 0; i < s.size();) {
-        const std::string_view* hit = nullptr;
-        if (s[i] == '<')
-            for (const std::string_view& t : kG4Tags)
-                if (s.compare(i, t.size(), t) == 0) {
-                    hit = &t;
-                    break;
-                }
-        if (hit == nullptr) {
-            ch(s[i++], out);
-            continue;
-        }
-        tag(*hit, out);
-        i += hit->size();
-    }
+    scan_tags(s, kG4Tags, [&](std::string_view t) { tag(t, out); }, [&](char c) { ch(c, out); });
     return out;
 }
 
@@ -332,8 +370,18 @@ void Gemma4Translator::open_call(std::string& out) {
     // its head "call:NAME", read up to the arguments' brace
     std::string_view name = strip(buf_);
     if (starts_with(name, g4::kCallName)) name.remove_prefix(g4::kCallName.size());
-    out += kQwenCallOpen + std::string(strip(name)) + ">\n";
+    write_call_opening(name, std::exchange(opened_, false), out);
     buf_.clear();
+}
+
+/// the reply's end: a call whose head no brace followed has no arguments
+std::string Gemma4Translator::finish() {
+    std::string out;
+    if (st_ == St::kCallHead && !strip(buf_).empty()) {
+        open_call(out);
+        end_call(out, false);
+    }
+    return out;
 }
 
 /// no thought where one may open: the reasoning is empty
@@ -392,7 +440,7 @@ void Gemma4Translator::text_tag(std::string_view t, std::string& out) {
         st_ = St::kCallHead;
         buf_.clear();
     } else if (t != g4::kChannelClose) {
-        out += t;
+        plain(t, out);
     }
 }
 
@@ -415,7 +463,7 @@ void Gemma4Translator::thought_tag(std::string_view t, std::string& out) {
         st_ = St::kText;
         if (t == g4::kCallOpen) tag(t, out);
     } else if (t != g4::kChannelOpen) {
-        out += t;
+        plain(t, out);
     }
 }
 
@@ -429,9 +477,10 @@ void Gemma4Translator::call_tag(std::string_view t, std::string& out) {
     }
     if (st_ == St::kStr) {
         if (t == g4::kQuote) st_ = St::kAfterValue;
-        else out += t;
+        else plain(t, out);
     } else if (st_ == St::kValue && t == g4::kQuote) {
         st_ = St::kStr;
+        out += kPlainMark;   // (a string, whatever it reads like)
     } else if (t == g4::kCallClose) {
         if (st_ == St::kCallHead) open_call(out);   // a head closed without its brace: a call without arguments
         end_call(out, st_ == St::kValue || st_ == St::kScalar || st_ == St::kAfterValue);
@@ -512,7 +561,7 @@ void Gemma4Translator::nested(char c, std::string& out) {
             nkey_ = stack_.back() == '{';
             return;
         default:
-            if (!is_space(c)) out += c;   // a number, a boolean or null
+            if (!is_space(c)) plain(c, out);   // a number, a boolean or null
     }
 }
 
@@ -528,7 +577,9 @@ void Gemma4Translator::key(char c, std::string& out) {
     } else if (c != ':') {
         buf_ += c;
     } else {
-        out += std::string(kParamStart) + (key_quoted_ ? buf_ : std::string(strip(buf_))) + ">\n";
+        out += kParamStart;
+        plain(key_quoted_ ? std::string_view(buf_) : strip(buf_), out);
+        out += ">\n";
         buf_.clear();
         key_quoted_ = false;
         st_ = St::kValue;
@@ -555,7 +606,7 @@ void Gemma4Translator::value_start(char c, std::string& out) {
 
 /// a number's, a boolean's or null's character, up to the value's end
 void Gemma4Translator::scalar(char c, std::string& out) {
-    if (!close_value(c, out) && !is_space(c)) out += c;
+    if (!close_value(c, out) && !is_space(c)) plain(c, out);
 }
 
 /// whether `c` ends a top-level value, its parameter closed: ',' (a key follows) or '}' (the arguments end)
@@ -570,10 +621,10 @@ void Gemma4Translator::ch(char c, std::string& out) {
     switch (st_) {
         case St::kText:
         case St::kThought:
-        case St::kStr: out += c; return;
+        case St::kStr: plain(c, out); return;
         case St::kMayOpen:
             no_thought(out);
-            out += c;
+            plain(c, out);
             return;
         case St::kChanHead: chan_head(c, out); return;
         case St::kDropChan:
@@ -595,25 +646,10 @@ void Gemma4Translator::ch(char c, std::string& out) {
 }
 
 std::string qwen_to_gemma4(std::string_view s) {
-    std::string out;
-    for (size_t i = 0; i < s.size();) {
-        if (const std::optional<CallOpening> call = call_opening_at(s, i)) {
-            drop_trailing_newlines(out);   // (the blank line Qwen's form has)
-            out += kG4CallHead + call->name + "{";
-            i = call->end;
-            continue;
-        }
-        if (s.compare(i, kThinkEnd.size(), kThinkEnd) == 0) {   // the close of thinking, "\n<channel|>" as the
-                                                                // template writes it
-            if (out.empty() || out.back() != '\n') out += '\n';
-            out += g4::kChannelClose;
-            i += kThinkEnd.size();
-            while (i < s.size() && s[i] == '\n') ++i;
-            continue;
-        }
-        out += s[i++];
-    }
-    return out;
+    // (the close of thinking "\n<channel|>", as the template writes it)
+    return rewrite(
+        s, [](const CallOpening& call, std::string& out) { out += kG4CallHead + call.then("{"); },
+        [](std::string& out) { out += "\n" + std::string(g4::kChannelClose); });
 }
 
 json gemma4_kwargs(const json& kwargs) {
@@ -634,26 +670,7 @@ const char* const kMsEfforts[] = {"low", "high", "high", "max"};
 constexpr const char* kMsOwnEfforts[] = {"low", "high", "max"};
 constexpr int kHexDigits = 4;   // a \u escape's
 
-/// code point `cp` as UTF-8
-void put_utf8(uint32_t cp, std::string& out) {
-    if (cp < 0x80) {
-        out += (char) cp;
-    } else if (cp < 0x800) {
-        out += (char) (0xC0 | (cp >> 6));
-        out += (char) (0x80 | (cp & 0x3F));
-    } else if (cp < 0x10000) {
-        out += (char) (0xE0 | (cp >> 12));
-        out += (char) (0x80 | ((cp >> 6) & 0x3F));
-        out += (char) (0x80 | (cp & 0x3F));
-    } else {
-        out += (char) (0xF0 | (cp >> 18));
-        out += (char) (0x80 | ((cp >> 12) & 0x3F));
-        out += (char) (0x80 | ((cp >> 6) & 0x3F));
-        out += (char) (0x80 | (cp & 0x3F));
-    }
-}
-
-/// a JSON escape's character (after the backslash) as its text; 'u' none (its digits follow)
+/// a JSON escape's character (after the backslash) as its text; "": no escape of JSON's
 std::string_view json_escape_text(char c) {
     switch (c) {
         case 'n': return "\n";
@@ -670,7 +687,8 @@ std::string_view json_escape_text(char c) {
 }   // namespace
 
 MistralTranslator::Start MistralTranslator::start_of(std::string_view end, bool thinking) {
-    if (ends_with(end, kMsArgs)) return Start::kArgs;   // a forced call's opening "[TOOL_CALLS]NAME[ARGS]"
+    if (ends_with(end, kMsArgs)) return Start::kArgs;    // a forced call's opening "[TOOL_CALLS]NAME[ARGS]"
+    if (ends_with(end, kMsCalls)) return Start::kName;   // ... of any tool: at its name
     if (ends_with(end, kMsThink)) return Start::kThought;
     return thinking ? Start::kMayOpen : Start::kText;
 }
@@ -681,26 +699,16 @@ MistralTranslator::MistralTranslator(Start start) : st_(St::kText) {
         case Start::kMayOpen: st_ = St::kMayOpen; break;
         case Start::kThought: st_ = St::kThought; break;
         case Start::kArgs: st_ = St::kArgs; break;
+        case Start::kName:
+            st_ = St::kName;
+            opened_ = true;
+            break;
     }
 }
 
 std::string MistralTranslator::text(std::string_view s) {
     std::string out;
-    for (size_t i = 0; i < s.size();) {
-        const std::string_view* hit = nullptr;
-        if (s[i] == '[')
-            for (const std::string_view& t : kMsTags)
-                if (s.compare(i, t.size(), t) == 0) {
-                    hit = &t;
-                    break;
-                }
-        if (hit == nullptr) {
-            ch(s[i++], out);
-            continue;
-        }
-        tag(*hit, out);
-        i += hit->size();
-    }
+    scan_tags(s, kMsTags, [&](std::string_view t) { tag(t, out); }, [&](char c) { ch(c, out); });
     return out;
 }
 
@@ -709,14 +717,28 @@ void MistralTranslator::open_call() {
     buf_.clear();
 }
 
+/// the call's name is whole: its opening
+void MistralTranslator::close_name(std::string& out) {
+    write_call_opening(buf_, std::exchange(opened_, false), out);
+    buf_.clear();
+}
+
+/// the reply's end: a name nothing followed is a call without arguments
+std::string MistralTranslator::finish() {
+    std::string out;
+    if (st_ == St::kName && !strip(buf_).empty()) close_call(out);
+    return out;
+}
+
 /// the call's end, whatever of it is open closed first (a call cut short by the next one)
 void MistralTranslator::close_call(std::string& out) {
-    if (st_ == St::kName) out += kQwenCallOpen + std::string(strip(buf_)) + ">\n";
+    if (st_ == St::kName) close_name(out);
     if (st_ == St::kValue || st_ == St::kStr || st_ == St::kRaw || st_ == St::kAfter) out += kQwenParamClose;
     out += kQwenCallClose;
     buf_.clear();
     in_key_ = esc_ = raw_str_ = false;
     hex_.clear();
+    high_ = 0;
     depth_ = 0;
     st_ = St::kText;
 }
@@ -750,14 +772,13 @@ void MistralTranslator::tag(std::string_view t, std::string& out) {
         case St::kText:
             if (t == kMsCalls) open_call();
             else if (t == kMsThink) st_ = St::kDropThought;
-            else if (t == kMsArgs) out += t;
+            else if (t == kMsArgs) plain(t, out);
             return;
         case St::kName:
             if (t == kMsArgs) {
-                out += kQwenCallOpen + std::string(strip(buf_)) + ">\n";
-                buf_.clear();
+                close_name(out);
                 st_ = St::kArgs;
-            } else if (t == kMsCalls) {   // a call without arguments, the next one after it
+            } else if (t == kMsCalls && !strip(buf_).empty()) {   // a call without arguments, the next one after it
                 close_call(out);
                 open_call();
             }
@@ -770,39 +791,58 @@ void MistralTranslator::tag(std::string_view t, std::string& out) {
     }
 }
 
+/// the first half of a surrogate pair whose second does not come
+void MistralTranslator::lone_half(std::string& to) {
+    if (std::exchange(high_, 0) != 0) to += kReplacementUtf8;
+}
+
+/// a \u escape's code unit into `to`, a pair's halves as one character
+void MistralTranslator::code_unit(uint32_t v, std::string& to) {
+    const bool low = v >= 0xDC00 && v < 0xE000;
+    if (low && high_ != 0) {
+        utf8_append(to, 0x10000 + ((std::exchange(high_, 0) - 0xD800) << 10) + (v - 0xDC00));
+        return;
+    }
+    lone_half(to);
+    if (v >= 0xD800 && v < 0xDC00) high_ = v;
+    else if (low) to += kReplacementUtf8;
+    else utf8_append(to, v);
+}
+
 /// a JSON string's character, unescaped into `to`; true: its closing quote
 bool MistralTranslator::string_char(char c, std::string& to) {
     if (!hex_.empty()) {   // "u" and the digits so far
         hex_ += c;
         if (hex_.size() < 1 + kHexDigits) return false;
-        const uint32_t v = (uint32_t) std::strtoul(hex_.c_str() + 1, nullptr, 16);
+        code_unit((uint32_t) std::strtoul(hex_.c_str() + 1, nullptr, 16), to);
         hex_.clear();
-        if (v >= 0xD800 && v < 0xDC00) {
-            high_ = v;
-        } else if (v >= 0xDC00 && v < 0xE000 && high_ != 0) {
-            put_utf8(0x10000 + ((high_ - 0xD800) << 10) + (v - 0xDC00), to);
-            high_ = 0;
-        } else {
-            put_utf8(v, to);
-            high_ = 0;
-        }
         return false;
     }
     if (esc_) {
         esc_ = false;
-        if (c == 'u') hex_ = "u";
-        else to += json_escape_text(c);
+        if (c == 'u') {
+            hex_ = "u";
+            return false;
+        }
+        lone_half(to);
+        const std::string_view text = json_escape_text(c);
+        if (text.empty()) to += {'\\', c};   // no escape (a path's or a pattern's backslash): as written
+        else to += text;
         return false;
     }
+    if (c == '\\') {
+        esc_ = true;
+        return false;
+    }
+    lone_half(to);
     if (c == '"') return true;
-    if (c == '\\') esc_ = true;
-    else to += c;
+    to += c;
     return false;
 }
 
 /// a nested value's character, its JSON as it is, up to its last bracket
 void MistralTranslator::raw(char c, std::string& out) {
-    out += c;
+    plain(c, out);
     if (raw_str_) {
         if (esc_) esc_ = false;
         else if (c == '\\') esc_ = true;
@@ -821,21 +861,28 @@ void MistralTranslator::after(char c, std::string& out) {
         st_ = St::kKey;
         if (c == '}') close_call(out);
     } else if (!is_space(c)) {
-        out += c;   // a number, a boolean or null
+        plain(c, out);   // a number, a boolean or null
     }
 }
 
 void MistralTranslator::ch(char c, std::string& out) {
     switch (st_) {
         case St::kText:
-        case St::kThought: out += c; return;
+        case St::kThought: plain(c, out); return;
         case St::kMayOpen:
             out += kQwenThinkClose;
             st_ = St::kText;
-            out += c;
+            plain(c, out);
             return;
         case St::kDropThought: return;
-        case St::kName: buf_ += c; return;
+        case St::kName:
+            if (c == '{') {   // the arguments without their tag
+                close_name(out);
+                st_ = St::kKey;
+            } else {
+                buf_ += c;
+            }
+            return;
         case St::kArgs:   // up to the arguments' brace
             if (c == '{') st_ = St::kKey;
             return;
@@ -854,7 +901,9 @@ void MistralTranslator::ch(char c, std::string& out) {
                 return;
             }
             if (c == ':') {
-                out += std::string(kParamStart) + buf_ + ">\n";
+                out += kParamStart;
+                plain(buf_, out);
+                out += ">\n";
                 buf_.clear();
                 st_ = St::kValue;
             }
@@ -863,6 +912,7 @@ void MistralTranslator::ch(char c, std::string& out) {
             if (is_space(c)) return;
             if (c == '"') {
                 st_ = St::kStr;
+                out += kPlainMark;   // (a string, whatever it reads like)
             } else if (c == '{' || c == '[') {
                 st_ = St::kRaw;
                 depth_ = 0;
@@ -872,33 +922,21 @@ void MistralTranslator::ch(char c, std::string& out) {
                 after(c, out);
             }
             return;
-        case St::kStr:
-            if (string_char(c, out)) st_ = St::kAfter;
+        case St::kStr: {
+            std::string text;
+            if (string_char(c, text)) st_ = St::kAfter;
+            plain(text, out);
             return;
+        }
         case St::kRaw: raw(c, out); return;
         case St::kAfter: after(c, out); return;
     }
 }
 
 std::string qwen_to_mistral(std::string_view s) {
-    std::string out;
-    for (size_t i = 0; i < s.size();) {
-        if (const std::optional<CallOpening> call = call_opening_at(s, i)) {
-            drop_trailing_newlines(out);   // (the blank line Qwen's form has)
-            out += std::string(kMsCalls) + call->name + std::string(kMsArgs);
-            i = call->end;
-            continue;
-        }
-        if (s.compare(i, kThinkEnd.size(), kThinkEnd) == 0) {   // the close of thinking, right after the reasoning
-            drop_trailing_newlines(out);
-            out += kMsThinkEnd;
-            i += kThinkEnd.size();
-            while (i < s.size() && s[i] == '\n') ++i;
-            continue;
-        }
-        out += s[i++];
-    }
-    return out;
+    return rewrite(
+        s, [](const CallOpening& call, std::string& out) { out += std::string(kMsCalls) + call.then(kMsArgs); },
+        [](std::string& out) { out += kMsThinkEnd; });
 }
 
 json mistral_kwargs(const json& kwargs) {
@@ -998,14 +1036,9 @@ std::string ChatForm::to_parser(std::string_view text) const {
 }
 
 std::string ChatForm::qwen_text(std::string_view text) const {
-    switch (kind_) {
-        case Kind::kHy4: return TagTranslator(hy4_).text(text);
-        case Kind::kGemma4: return Gemma4Translator().text(text);
-        case Kind::kMistral: return MistralTranslator().text(text);
-        case Kind::kBlocks:
-        case Kind::kQwen: break;
-    }
-    return std::string(text);
+    std::string out = Pieces(*this).text(text);
+    std::erase(out, kPlainMark);
+    return out;
 }
 
 json ChatForm::template_tokens() const {
@@ -1082,7 +1115,7 @@ std::optional<bool> ChatForm::thinks_after(std::string_view last_piece) const {
 
 ChatForm::Pieces::Pieces(const ChatForm& form, std::string_view prompt_end, bool thinking)
     : kind_(form.kind_), blocks_(form.blocks()) {
-    if (kind_ == Kind::kHy4) hy4_.emplace(form.hy4_);
+    if (kind_ == Kind::kHy4) hy4_.emplace(form.hy4_, ends_with(prompt_end, form.hy4_.call_open));
     if (kind_ == Kind::kGemma4) gemma4_.emplace(Gemma4Translator::start_of(prompt_end, thinking));
     if (kind_ == Kind::kMistral) mistral_.emplace(MistralTranslator::start_of(prompt_end, thinking));
 }
@@ -1096,6 +1129,23 @@ std::string ChatForm::Pieces::piece(std::string_view s) {
         case Kind::kQwen: break;
     }
     return std::string(s);
+}
+
+std::string ChatForm::Pieces::text(std::string_view s) {
+    switch (kind_) {
+        case Kind::kHy4: return hy4_->text(s);
+        case Kind::kGemma4: return gemma4_->text(s);
+        case Kind::kMistral: return mistral_->text(s);
+        case Kind::kBlocks:
+        case Kind::kQwen: break;
+    }
+    return std::string(s);
+}
+
+std::string ChatForm::Pieces::finish() {
+    if (gemma4_) return gemma4_->finish();
+    if (mistral_) return mistral_->finish();
+    return {};
 }
 
 std::vector<int32_t> expand_media_pads(const std::vector<int32_t>& ids, const MediaTokens& media,
