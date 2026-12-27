@@ -154,6 +154,37 @@ __device__ __forceinline__ int warp_history_count(const int* __restrict__ h, int
     return warp_sum(c);
 }
 
+/// The warp's best candidate in every lane: the larger value, of equals the smaller index
+__device__ __forceinline__ void warp_best(float& v, int& i) {
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_down_sync(kFullMask, v, off);
+        const int oi = __shfl_down_sync(kFullMask, i, off);
+        if (ov > v || (ov == v && oi < i)) {
+            v = ov;
+            i = oi;
+        }
+    }
+}
+
+/// The block's best candidate, in the thread that gets true (the first one): its value and index, 0 where no thread has
+/// a candidate (index n_vocab).  Each thread's in `v` and `i`; `sv` and `si`: the warps' in shared memory.
+__device__ __forceinline__ bool block_best(float& v, int& i, int n_vocab, float* sv, int* si) {
+    const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
+    warp_best(v, i);
+    if (lane == 0) {
+        sv[warp] = v;
+        si[warp] = i;
+    }
+    __syncthreads();
+    if (warp != 0) return false;
+    const int nw = (int) ((blockDim.x + 31) >> 5);
+    v = lane < nw ? sv[lane] : __int_as_float(0xff800000);
+    i = lane < nw ? si[lane] : n_vocab;
+    warp_best(v, i);
+    if (i >= n_vocab) i = 0;   // (a tie of -inf candidates: the serial scan's answer)
+    return lane == 0;
+}
+
 /// **THE GREEDY ARGMAX, ONE BLOCK PER TOKEN, COVERING THE VOCABULARY.**
 ///
 /// The grid is over tokens and the BLOCK over the vocabulary: a block reduction needs every thread of the block, so
@@ -184,37 +215,9 @@ __global__ void __launch_bounds__(kRowThreads) sampler_greedy_kernel(const float
             best = v;
         }
     }
-    for (int off = 16; off > 0; off >>= 1) {
-        const float ov = __shfl_down_sync(kFullMask, bv, off);
-        const int oi = __shfl_down_sync(kFullMask, best, off);
-        if (ov > bv || (ov == bv && oi < best)) {
-            bv = ov;
-            best = oi;
-        }
-    }
     __shared__ float sv[kRowWarps];
     __shared__ int si[kRowWarps];
-    const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
-    if (lane == 0) {
-        sv[warp] = bv;
-        si[warp] = best;
-    }
-    __syncthreads();
-    if (warp == 0) {
-        const int nw = (int) ((blockDim.x + 31) >> 5);
-        float wv = lane < nw ? sv[lane] : __int_as_float(0xff800000);
-        int wi = lane < nw ? si[lane] : n_vocab;
-        for (int off = 16; off > 0; off >>= 1) {
-            const float ov = __shfl_down_sync(kFullMask, wv, off);
-            const int oi = __shfl_down_sync(kFullMask, wi, off);
-            if (ov > wv || (ov == wv && oi < wi)) {
-                wv = ov;
-                wi = oi;
-            }
-        }
-        // A tie between two `-inf` candidates leaves `wi == n_vocab`, and the serial version answered 0.
-        if (lane == 0) out[t] = (wi < n_vocab) ? wi : 0;
-    }
+    if (block_best(bv, best, n_vocab, sv, si)) out[t] = best;
 }
 
 /// sampler_kernel's top_k: k rounds of a block argmax over the logits not taken yet, penalised by the window
@@ -243,36 +246,9 @@ __device__ __forceinline__ void taken_rounds(const float* l, int n_vocab, int k,
                 best = v;
             }
         }
-        for (int off = 16; off > 0; off >>= 1) {
-            const float ov = __shfl_down_sync(kFullMask, bv, off);
-            const int oi = __shfl_down_sync(kFullMask, best, off);
-            if (ov > bv || (ov == bv && oi < best)) {
-                bv = ov;
-                best = oi;
-            }
-        }
-        const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
-        if (lane == 0) {
-            sv[warp] = bv;
-            si[warp] = best;
-        }
-        __syncthreads();
-        if (warp == 0) {
-            const int nw = (int) ((blockDim.x + 31) >> 5);
-            float wv = lane < nw ? sv[lane] : __int_as_float(0xff800000);
-            int wi = lane < nw ? si[lane] : n_vocab;
-            for (int off = 16; off > 0; off >>= 1) {
-                const float ov = __shfl_down_sync(kFullMask, wv, off);
-                const int oi = __shfl_down_sync(kFullMask, wi, off);
-                if (ov > wv || (ov == wv && oi < wi)) {
-                    wv = ov;
-                    wi = oi;
-                }
-            }
-            if (lane == 0) {
-                sel_ids[i] = (wi < n_vocab) ? wi : 0;
-                sel_logit[i] = wv;
-            }
+        if (block_best(bv, best, n_vocab, sv, si)) {
+            sel_ids[i] = best;
+            sel_logit[i] = bv;
         }
         __syncthreads();
     }
@@ -510,7 +486,6 @@ __global__ void __launch_bounds__(kRowThreads) sampler_one_block_kernel(const fl
     __shared__ double ex[kSelMax];
     __shared__ float sv[kRowWarps];
     __shared__ int si[kRowWarps];
-    const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
     float prev_v = __int_as_float(0x7f800000);   // +inf and id -1: round 0 takes every logit
     int prev_i = -1;
     for (int i = 0; i < k; ++i) {
@@ -524,43 +499,16 @@ __global__ void __launch_bounds__(kRowThreads) sampler_one_block_kernel(const fl
                 best = v;
             }
         }
-        for (int off = 16; off > 0; off >>= 1) {
-            const float ov = __shfl_down_sync(kFullMask, bv, off);
-            const int oi = __shfl_down_sync(kFullMask, best, off);
-            if (ov > bv || (ov == bv && oi < best)) {
-                bv = ov;
-                best = oi;
-            }
-        }
-        if (lane == 0) {
-            sv[warp] = bv;
-            si[warp] = best;
-        }
-        __syncthreads();
-        if (warp == 0) {
-            const int nw = (int) ((blockDim.x + 31) >> 5);
-            float wv = lane < nw ? sv[lane] : __int_as_float(0xff800000);
-            int wi = lane < nw ? si[lane] : n_vocab;
-            for (int off = 16; off > 0; off >>= 1) {
-                const float ov = __shfl_down_sync(kFullMask, wv, off);
-                const int oi = __shfl_down_sync(kFullMask, wi, off);
-                if (ov > wv || (ov == wv && oi < wi)) {
-                    wv = ov;
-                    wi = oi;
-                }
-            }
-            if (lane == 0) {
-                sel_ids[i] = (wi < n_vocab) ? wi : 0;
-                sel_logit[i] = wv;
-            }
+        if (block_best(bv, best, n_vocab, sv, si)) {
+            sel_ids[i] = best;
+            sel_logit[i] = bv;
         }
         __syncthreads();
         // An empty round leaves (-inf, 0): nothing comes after it, as nothing was left untaken.
         prev_v = sel_logit[i];
         prev_i = sel_ids[i];
     }
-    if (warp != 0) return;
-    sampled_tail_warp(sel_ids, sel_logit, k, p, t, out, ex);
+    if (threadIdx.x < 32) sampled_tail_warp(sel_ids, sel_logit, k, p, t, out, ex);
 }
 
 // ---- THE SPLIT top_k.  `sampler_kernel` and the one-block kernel keep a row on ONE SM and walk its 248,320 logits
