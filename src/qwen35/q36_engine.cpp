@@ -84,18 +84,13 @@ void Engine::select_own(int i) {
 }
 
 void Engine::load_cur() {
-    Sess& ss = sess[(size_t) cur];
-    conv = ss.conv;
-    S = ss.S;
-    kc = ss.kc;
-    vc = ss.vc;
-    hlast = ss.hlast;
+    Sess& ss = now();
     ss.used = ++use_clock;
     set_delta_own(ss.rdelta);
 }
 
 void Engine::set_delta_own(int32_t d) {
-    sess[(size_t) cur].rdelta = d;
+    now().rdelta = d;
     if (!d_delta) return;
     hpin[60] = d;
     CK(cudaMemcpyAsync(d_delta, hpin + 60, 4, cudaMemcpyHostToDevice, st));
@@ -448,9 +443,9 @@ void Engine::make_sessions() {
 
 void Engine::make_snapshots() {
     size_t at = 0;
-    for (size_t l = 0; l < conv.size(); ++l) {
+    for (const float* const conv : now().conv) {
         snap_at.push_back(at);
-        if (conv[l]) at += m->state_floats() * 4;
+        if (conv) at += m->state_floats() * 4;
     }
     snap = dzero<uint8_t>((size_t) state_bytes_own());
     snap_end = dzero<uint8_t>((size_t) state_bytes_own());
@@ -473,14 +468,15 @@ void Engine::reset() {
 }
 
 void Engine::reset_own() {
-    for (size_t l = 0; l < conv.size(); ++l) {
-        if (conv[l]) CK(cudaMemsetAsync(conv[l], 0, m->conv_floats() * 4, st));
-        if (S[l]) CK(cudaMemsetAsync(S[l], 0, m->recurrence_floats() * 4, st));
-    }
-    CK(cudaMemsetAsync(hlast, 0, (size_t) m->g.n_embd * 4, st));
+    Sess& ss = now();
+    for (float* const conv : ss.conv)
+        if (conv) CK(cudaMemsetAsync(conv, 0, m->conv_floats() * 4, st));
+    for (float* const S : ss.S)
+        if (S) CK(cudaMemsetAsync(S, 0, m->recurrence_floats() * 4, st));
+    CK(cudaMemsetAsync(ss.hlast, 0, (size_t) m->g.n_embd * 4, st));
     CK(cudaStreamSynchronize(st));
-    sess[(size_t) cur].pos = 0;
-    sess[(size_t) cur].unread.clear();
+    ss.pos = 0;
+    ss.unread.clear();
     set_delta_own(0);
 }
 
@@ -580,7 +576,7 @@ void Engine::mmq(const Mat& w, const void* xq81, float* out, int T) {
 }
 
 void Engine::set_scales(const std::vector<float>& scales) {
-    for (Engine* e = this; e != nullptr; e = e->nxt) e->sess[(size_t) e->cur].lora = scales;
+    for (Engine* e = this; e != nullptr; e = e->nxt) e->now().lora = scales;
 }
 
 void Engine::lora_rows(const std::vector<SessionRows>& of) {
@@ -766,8 +762,8 @@ void Engine::keep_hidden(const SessionRows& k) {
 
 uint64_t Engine::state_bytes_own() const {
     uint64_t n = (uint64_t) m->g.n_embd * 4 + out_bytes();
-    for (size_t l = 0; l < conv.size(); ++l)
-        if (conv[l]) n += m->state_floats() * 4;
+    for (const float* const conv : now().conv)
+        if (conv) n += m->state_floats() * 4;
     return n;
 }
 
@@ -785,12 +781,13 @@ bool Engine::state_copy_own(uint8_t* host, bool to_host) {
                                 : cudaMemcpyAsync(d, host, n, cudaMemcpyHostToDevice, st));
         host += n;
     };
-    for (size_t l = 0; l < conv.size(); ++l)
-        if (conv[l]) {
-            part(conv[l], m->conv_floats() * 4);
-            part(S[l], m->recurrence_floats() * 4);
+    const Sess& ss = now();
+    for (size_t l = 0; l < ss.conv.size(); ++l)
+        if (ss.conv[l]) {
+            part(ss.conv[l], m->conv_floats() * 4);
+            part(ss.S[l], m->recurrence_floats() * 4);
         }
-    part(hlast, (size_t) g.n_embd * 4);
+    part(ss.hlast, (size_t) g.n_embd * 4);
     if (out_bytes() > 0) {   // the last stage: an image loaded brings its output back; a state saved here has none
         const size_t V4 = (size_t) g.n_vocab * 4;
         int32_t held = 0;
@@ -861,7 +858,7 @@ void Engine::mark_tails() {
         if (e->tail_used) CK(cudaStreamWaitEvent(e->st, e->ev_tail_free, 0));
         for (size_t k = 0; k < e->marks.size(); ++k)
             CK(cudaMemcpyAsync(e->tail + k * e->tail_slot,
-                               e == lst ? e->hmain + (size_t) (e->marks[k].row - 1) * m->g.n_embd : e->hlast, N4,
+                               e == lst ? e->hmain + (size_t) (e->marks[k].row - 1) * m->g.n_embd : e->now().hlast, N4,
                                cudaMemcpyDeviceToDevice, e->st));
         CK(cudaEventRecord(e->ev_ring_in, e->st));
         CK(cudaStreamWaitEvent(e->st_snap, e->ev_ring_in, 0));
@@ -892,12 +889,13 @@ bool Engine::snap_state(uint8_t* host, bool pinned, bool end) {
             at += n;
         };
         const auto& g = m->g;
-        for (size_t l = 0; l < e->conv.size(); ++l)
-            if (e->conv[l]) {
-                part(e->conv[l], m->conv_floats() * 4);
-                part(e->S[l], m->recurrence_floats() * 4);
+        const Sess& ss = e->now();
+        for (size_t l = 0; l < ss.conv.size(); ++l)
+            if (ss.conv[l]) {
+                part(ss.conv[l], m->conv_floats() * 4);
+                part(ss.S[l], m->recurrence_floats() * 4);
             }
-        part(e->hlast, (size_t) g.n_embd * 4);
+        part(ss.hlast, (size_t) g.n_embd * 4);
     }
     on();
     return snap_send(host, 0, pinned, end) && ok;
@@ -923,16 +921,16 @@ void Engine::snap_flush() {
 
 void Engine::set_cells(int64_t p) {
     for (Engine* e = this; e != nullptr; e = e->nxt) {
-        e->sess[(size_t) e->cur].pos = p;
-        e->sess[(size_t) e->cur].unread.clear();
+        e->now().pos = p;
+        e->now().unread.clear();
     }
 }
 
 uint64_t Engine::kv_bytes(int64_t cells) const {
     uint64_t n = 0;
     for (const Engine* e = this; e != nullptr; e = e->nxt)
-        for (size_t l = 0; l < e->kc.size(); ++l)
-            if (e->kc[l]) n += 2 * (uint64_t) m->g.n_head_kv * (uint64_t) cells * m->kv_row();
+        for (const __half* const kc : e->now().kc)
+            if (kc) n += 2 * (uint64_t) m->g.n_head_kv * (uint64_t) cells * m->kv_row();
     return n;
 }
 
@@ -945,9 +943,10 @@ std::vector<lamina::core::KvSpan> Engine::kv_spans(int64_t lo, int64_t hi, int64
     std::vector<lamina::core::KvSpan> spans;
     for (Engine* e = this; e != nullptr; e = e->nxt) {
         e->on();
-        for (size_t l = 0; l < e->kc.size(); ++l) {
-            if (!e->kc[l]) continue;
-            for (__half* d : {e->kc[l], e->vc[l]})
+        const Sess& ss = e->now();
+        for (size_t l = 0; l < ss.kc.size(); ++l) {
+            if (!ss.kc[l]) continue;
+            for (__half* d : {ss.kc[l], ss.vc[l]})
                 spans.push_back(lamina::core::kv_rows_span(d, H, (size_t) e->ctx, kr, lo, hi, held, host, e->st));
         }
     }
@@ -964,8 +963,8 @@ bool Engine::kv_range(int64_t lo, int64_t hi, int64_t held, uint8_t* host, bool 
 void Engine::kv_pack(int64_t lo, int64_t hi, const uint8_t* copy, int64_t held, uint8_t* out) const {
     size_t rows = 0;   // a KV head's cells of a layer's K or V
     for (const Engine* e = this; e != nullptr; e = e->nxt)
-        for (size_t l = 0; l < e->kc.size(); ++l)
-            if (e->kc[l]) rows += 2 * (size_t) m->g.n_head_kv;
+        for (const __half* const kc : e->now().kc)
+            if (kc) rows += 2 * (size_t) m->g.n_head_kv;
     lamina::core::kv_rows_pack(copy, rows, m->kv_row(), lo, hi, held, out);
 }
 
@@ -974,12 +973,12 @@ bool Engine::kv_from(int src, int64_t cells) {
     bool ok = true;
     for (Engine* e = this; e != nullptr; e = e->nxt) {
         e->on();
-        const Sess& a = e->sess[(size_t) src];
+        const Sess &a = e->sess[(size_t) src], &b = e->now();
         const size_t row = (size_t) e->ctx * m->kv_row();
-        for (size_t l = 0; l < e->kc.size() && src != e->cur && w > 0; ++l) {
-            if (!e->kc[l]) continue;
-            ok = ok && soft(cudaMemcpy2DAsync(e->kc[l], row, a.kc[l], row, w, H, cudaMemcpyDeviceToDevice, e->st)) &&
-                 soft(cudaMemcpy2DAsync(e->vc[l], row, a.vc[l], row, w, H, cudaMemcpyDeviceToDevice, e->st));
+        for (size_t l = 0; l < b.kc.size() && src != e->cur && w > 0; ++l) {
+            if (!b.kc[l]) continue;
+            ok = ok && soft(cudaMemcpy2DAsync(b.kc[l], row, a.kc[l], row, w, H, cudaMemcpyDeviceToDevice, e->st)) &&
+                 soft(cudaMemcpy2DAsync(b.vc[l], row, a.vc[l], row, w, H, cudaMemcpyDeviceToDevice, e->st));
         }
         ok = soft(cudaStreamSynchronize(e->st)) && ok;
     }
@@ -1130,7 +1129,7 @@ void Engine::warmup() {
     };
     // with adapters, the steps twice: without them and with them (their graphs are others; the scales --lora gave,
     // or 1 each where they start at 0)
-    const std::vector<float> keep = sess[(size_t) cur].lora;
+    const std::vector<float> keep = now().lora;
     for (int round = 0; round < (n_ad > 0 ? 2 : 1); ++round) {
         if (n_ad > 0) {
             std::vector<float> w((size_t) n_ad, 0.f);
@@ -1169,7 +1168,7 @@ void Engine::warmup() {
             window(rows, {{cur, 0, mtp_d + 1, pos()}});
             keep_rows(rows, {cur, 0, mtp_d + 1, pos()});
             commit();
-            sess[(size_t) cur].live.clear();
+            now().live.clear();
         }
     }
     set_scales(keep);

@@ -501,24 +501,25 @@ void Engine::mixer_gdn(const Layer& L, size_t li, int T) {
         float* const image = sr ? reinterpret_cast<float*>(snap + snap_at[li]) : nullptr;
         const bool mk = sr > 0 && !marks.empty();
         const size_t cb = m->conv_floats(), sb = m->recurrence_floats();
+        float *const conv = now().conv[li], *const S = now().S[li];
         const size_t ZV = (size_t) HV * g.ssm_state_size;   // a row of z / gdn_y
-        if (sr) k_conv_hist<<<C / 128, 128, 0, st>>>(conv[li], qkv_b, image, C, sr);
-        k_conv_seq<<<dim3(C / 128, tiles), 128, 0, st>>>(conv[li], qkv_b, L.conv, hc_b, C, 2 * HK, m->eps, T, true);
+        if (sr) k_conv_hist<<<C / 128, 128, 0, st>>>(conv, qkv_b, image, C, sr);
+        k_conv_seq<<<dim3(C / 128, tiles), 128, 0, st>>>(conv, qkv_b, L.conv, hc_b, C, 2 * HK, m->eps, T, true);
         // a prompt chunk: the delta rule chunkwise on the tensor cores where a compiled shape has this GDN (the prompt
         // path's recurrence, FP16 products into FP32 sums and state), else column-split; then the norm; a short one,
         // decode, verify windows and commits: the decode kernel (one launch: a window's rows are a decode step's rows)
         const bool cols = T > kGemmT;
         auto scan = [&](int a, int b) {   // rows [a, b)
             if (cols && gdn_sh >= 0)
-                lamina::prefill::gdn_scan(S[li], hc_b + (size_t) a * C, al_b + (size_t) a * HV, be_b + (size_t) a * HV,
+                lamina::prefill::gdn_scan(S, hc_b + (size_t) a * C, al_b + (size_t) a * HV, be_b + (size_t) a * HV,
                                           gdn_y + (size_t) a * ZV, b - a, st, gdn_sh);
             else if (cols)
                 k_gdn_seq_cols<<<dim3(HV, kGdnColGroups), dim3(128 / kGdnColGroups, 16), 0, st>>>(
-                    S[li], hc_b + (size_t) a * C, C, al_b + (size_t) a * HV, be_b + (size_t) a * HV,
+                    S, hc_b + (size_t) a * C, C, al_b + (size_t) a * HV, be_b + (size_t) a * HV,
                     gdn_y + (size_t) a * ZV, HK, HV, b - a);
             else {
                 const float* const ha = hc_b + (size_t) a * C;   // a row: q | k | v
-                lamina::kernels::fused_gdn_seq(S[li], ha, ha + (size_t) HK * 128, ha + (size_t) 2 * HK * 128, C,
+                lamina::kernels::fused_gdn_seq(S, ha, ha + (size_t) HK * 128, ha + (size_t) 2 * HK * 128, C,
                                                al_b + (size_t) a * HV, be_b + (size_t) a * HV, z + (size_t) a * ZV,
                                                L.ssm_norm, m->eps, gdn_y + (size_t) a * ZV, HK, HV, b - a, true, true,
                                                st);
@@ -527,15 +528,15 @@ void Engine::mixer_gdn(const Layer& L, size_t li, int T) {
         int from = 0;
         if (sr) {
             scan(0, sr);
-            CK(cudaMemcpyAsync(image + cb, S[li], sb * 4, cudaMemcpyDeviceToDevice, st));
+            CK(cudaMemcpyAsync(image + cb, S, sb * 4, cudaMemcpyDeviceToDevice, st));
             from = sr;
         }
         for (size_t k = 0; mk && k < marks.size(); ++k) {
             const int slot = ring_take(), r = marks[k].row;
             float* const part = ring_part(slot);
-            k_conv_hist<<<C / 128, 128, 0, st>>>(conv[li], qkv_b, part, C, r);
+            k_conv_hist<<<C / 128, 128, 0, st>>>(conv, qkv_b, part, C, r);
             scan(from, r);
-            CK(cudaMemcpyAsync(part + cb, S[li], sb * 4, cudaMemcpyDeviceToDevice, st));
+            CK(cudaMemcpyAsync(part + cb, S, sb * 4, cudaMemcpyDeviceToDevice, st));
             ring_out(slot, marks[k].host + snap_at[li], (cb + sb) * 4, marks[k].buf);
             from = r;
         }
@@ -556,13 +557,14 @@ void Engine::mixer_attention(const Layer& L, size_t li, int T, int64_t p0, const
               {{L.wq.lora, qg, L.wq.n_out, L.wq.n_out},
                {L.wk.lora, kx, L.wk.n_out, L.wk.n_out},
                {L.wv.lora, vx, L.wv.n_out, L.wv.n_out}});
+    __half *const kc = now().kc[li], *const vc = now().vc[li];
     RowSel rs;
     if (in_window())
         rs = {words(d_rows, kCell), words(d_rows, kSession), words(d_rows, kDelta), d_kc_tab + li * n_sess,
               d_vc_tab + li * n_sess};
-    k_attn_prep<<<dim3(H + HKV, T), kThreads, 0, st>>>(qg, kx, vx, L.q_norm, L.k_norm, q, gate, kc[li], vc[li], H, HKV,
-                                                       HD, m->n_rot, dpos, ctx, m->rope_base, m->eps, d_delta, mtab_now,
-                                                       rs, m->kv_q8);
+    k_attn_prep<<<dim3(H + HKV, T), kThreads, 0, st>>>(qg, kx, vx, L.q_norm, L.k_norm, q, gate, kc, vc, H, HKV, HD,
+                                                       m->n_rot, dpos, ctx, m->rope_base, m->eps, d_delta, mtab_now, rs,
+                                                       m->kv_q8);
     if (T > kGemmT) {
         // a prompt chunk: flash attention on the tensor cores (q36_attn.cuh), the output gated; at depth each block's
         // cells in the parts that fill the card's waves best, joined after
@@ -577,7 +579,7 @@ void Engine::mixer_attention(const Layer& L, size_t li, int T, int64_t p0, const
             parts.l = parts.m + (size_t) np * rows;
         }
         kFaPrompt[m->kv_q8][G - 1]<<<dim3(bx, HKV, np), q36a::kThreads, q36a::smem_bytes(m->kv_q8), st>>>(
-            q, kc[li], vc[li], gate, att, T, H, ctx, (int) p0, 1.0f / sqrtf((float) HD), parts);
+            q, kc, vc, gate, att, T, H, ctx, (int) p0, 1.0f / sqrtf((float) HD), parts);
         if (np > 1) q36a::k_fa_merge<<<T * H, HD, 0, st>>>(parts, np, T * H, gate, att);
     } else {
         // flash-decoding on the tensor cores over kChunkCells chunks (lamina/kernels/fa_dec.cuh): those that hold a
@@ -585,7 +587,7 @@ void Engine::mixer_attention(const Layer& L, size_t li, int T, int64_t p0, const
         const int nc =
             graph_mode ? n_chunk : (int) std::min<int64_t>(n_chunk, (p0 + T + kChunkCells - 1) / kChunkCells);
         const auto decode = [&](int first, int n, int sessions) {   // the rows of sessions with n each, a block theirs
-            const DecCells cells{kc[li], vc[li], ctx, dpos, rs.from(first)};
+            const DecCells cells{kc, vc, ctx, dpos, rs.from(first)};
             const size_t at = (size_t) first * H, part = at * n_chunk;
             const int block = n * (H / HKV);
             (m->kv_q8 ? attn_dec_for<true>(block)
@@ -787,7 +789,7 @@ int64_t Engine::process_tokens(const int32_t* toks, int64_t n, const std::functi
         }
         return c;
     };
-    sess[(size_t) cur].unread.clear();
+    now().unread.clear();
     Engine& L = *lst;   // the head, the MTP block and hlast are the last stage's
     if (n == 1) {
         sync_all();   // the pinned staging is free again
@@ -802,7 +804,7 @@ int64_t Engine::process_tokens(const int32_t* toks, int64_t n, const std::functi
         pass(!eager, 1, pos(), 1);
         pictures_off();
         L.on();
-        CK(cudaMemcpyAsync(L.hlast, L.hmain, (size_t) N * 4, cudaMemcpyDeviceToDevice, L.st));
+        CK(cudaMemcpyAsync(L.now().hlast, L.hmain, (size_t) N * 4, cudaMemcpyDeviceToDevice, L.st));
         on();
         advance(1);
         ram.kept(1);
@@ -834,7 +836,8 @@ int64_t Engine::process_tokens(const int32_t* toks, int64_t n, const std::functi
         if (m->has_mtp && mtp_d > 0) L.mtp_chunk(toks + i, T);
         pictures_off();
         if (timing) CK(cudaEventRecord(L.ev_te, L.st));
-        CK(cudaMemcpyAsync(L.hlast, L.hmain + (size_t) (T - 1) * N, (size_t) N * 4, cudaMemcpyDeviceToDevice, L.st));
+        CK(cudaMemcpyAsync(L.now().hlast, L.hmain + (size_t) (T - 1) * N, (size_t) N * 4, cudaMemcpyDeviceToDevice,
+                           L.st));
         on();
         if (ck.snap > 0 && !snap_send(ck.host, ck.snap, ck.pinned)) marks_lost.push_back(ck.host);
         if (!ck.marks.empty()) mark_tails();
@@ -851,7 +854,7 @@ int64_t Engine::process_tokens(const int32_t* toks, int64_t n, const std::functi
 void Engine::mtp_chunk(const int32_t* toks, int T) {
     const size_t N = (size_t) m->g.n_embd;
     // the seeds: h_{q-1} for each row q: hlast, then this chunk's rows 0 .. T - 2
-    CK(cudaMemcpyAsync(mtp_h, hlast, N * 4, cudaMemcpyDeviceToDevice, st));
+    CK(cudaMemcpyAsync(mtp_h, now().hlast, N * 4, cudaMemcpyDeviceToDevice, st));
     if (T > 1) CK(cudaMemcpyAsync(mtp_h + N, hmain, (size_t) (T - 1) * N * 4, cudaMemcpyDeviceToDevice, st));
     CK(cudaMemcpyAsync(tok_m, toks, (size_t) T * 4, cudaMemcpyHostToDevice, st));
     k_set_i32<<<1, 1, 0, st>>>(pos0_m, (int32_t) pos());
@@ -873,7 +876,7 @@ bool Engine::snap_send(uint8_t* host, int row, bool pinned, bool end) {
                                                                                             // output starts)
         if (row > 0)
             ok = ok && soft(cudaMemcpyAsync(image + out - N4,
-                                            e == lst ? e->hmain + (size_t) (row - 1) * m->g.n_embd : e->hlast, N4,
+                                            e == lst ? e->hmain + (size_t) (row - 1) * m->g.n_embd : e->now().hlast, N4,
                                             cudaMemcpyDeviceToDevice, e->st));
         if (e->out_bytes() > 0) {
             if (end)

@@ -124,15 +124,14 @@ struct Engine {
     const Model* m = nullptr;
     cudaStream_t st = nullptr;
     int ctx = 32768, tmax = 512;
-    /// Cells holding a processed token: the current session's (sess[cur].pos, the one copy)
-    int64_t& pos() { return sess[(size_t) cur].pos; }
-    int64_t pos() const { return sess[(size_t) cur].pos; }
+    /// Cells holding a processed token: the current session's
+    int64_t& pos() { return now().pos; }
+    int64_t pos() const { return now().pos; }
     // activations [tmax][...]
     float *x, *h, *y, *qkv, *hc, *z, *alpha, *beta, *gdn_y, *qg, *kx, *vx, *q, *gate, *att, *logits_r, *sg, *su, *shh,
         *sy, *sgate, *ewts, *logits;
     float* eparts = nullptr;   // [tmax][top_k][N] the routed experts' rows
     float* hmain = nullptr;    // [tmax][N] the main model's final normed hidden of each row: the last stage's
-    float* hlast = nullptr;   // [N] that of the last processed position (zeros before the first): the current session's
     void *q8, *xq;
     void* escr = nullptr;   // the routed experts' scratch (native_expert_grouped)
     // a window's q8_1 rows of xq and q8 interleaved (native_mmvq_il, 2-8 rows), each flag whether its copy is the
@@ -155,9 +154,7 @@ struct Engine {
     // outputs, a buffer the layer leaves free while its attention runs (the experts' rows, or the dense FFN's)
     int fa_slots = 0;
     float* fa_scratch = nullptr;
-    size_t fa_scratch_n = 0;       // floats
-    std::vector<float*> conv, S;   // per layer: the CURRENT session's (select)
-    std::vector<__half*> kc, vc;   // per layer, FP16; the MTP block's K / V at index n_layers
+    size_t fa_scratch_n = 0;   // floats
     // a window's (T <= kVerify) GDN inputs of every row per layer, kept for the commit: parts of `win_block`, of
     // `win_floats`.  On a layer split's stages but the last the next window begins before that: `win_passes` has those
     // of each one under way (put_aside)
@@ -303,12 +300,11 @@ struct Engine {
     int mtp_d = 0;   // the MTP block's drafts a window (0: none)
 
     // ---- sessions: the conversation states.  One for a single-request engine; --batch N keeps N, each with its own
-    // recurrent state and KV cache, so N requests run at once: their windows' rows share passes (window).  The
-    // members conv / S / kc / vc / hlast above are the CURRENT session's (select() swaps them); pos() is its position.
+    // recurrent state and KV cache, so N requests run at once: their windows' rows share passes (window).
     struct Sess {
-        std::vector<float*> conv, S;
-        std::vector<__half*> kc, vc;
-        float* hlast = nullptr;
+        std::vector<float*> conv, S;   // a layer's (null: an attention layer's, another stage's)
+        std::vector<__half*> kc, vc;   // an attention layer's, FP16 or q8_0 rows; the MTP block's at index n_layers
+        float* hlast = nullptr;        // [N] the last processed position's normed hidden (zeros before the first)
         int64_t pos = 0;
         int32_t rdelta = 0;                      // rotary offset of the text after the last picture (see k_attn_prep)
         std::vector<int32_t> live;               // the tokens whose state it holds (cell i = live[i])
@@ -323,6 +319,8 @@ struct Engine {
     };
     std::vector<Sess> sess;
     int n_sess = 1, cur = 0;
+    Sess& now() { return sess[(size_t) cur]; }   // the current session (select)
+    const Sess& now() const { return sess[(size_t) cur]; }
     uint64_t use_clock = 0;
     // device tables for a window's rows: per state index (layer, then the MTP block) the session pointers
     float **d_conv_tab = nullptr, **d_S_tab = nullptr;
@@ -351,8 +349,7 @@ struct Engine {
 
     void alloc_session(Sess& ss) const;
 
-    /// The current session: `i`'s state and cache become the engine's (conv / S / kc / vc / hlast), its position
-    /// pos()'s.
+    /// `i` is the current session: a forward's state, cache and position are its
     void select(int i);
     void select_own(int i);
     void load_cur();
