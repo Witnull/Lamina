@@ -36,7 +36,7 @@ static void take(Got& g, const std::vector<Event>& evs) {
 
 /// the reply's tokens through block_piece into a parser, `step` characters of plain text at a time
 static Got run(const std::vector<std::string>& tokens, bool thinking, const json& tools, bool recover, size_t step,
-               lamina::ParseState* state = nullptr) {
+               lamina::ParseState* state = nullptr, const char* reason = "stop") {
     const lamina::BlockTags t;
     lamina::BlockParser p(thinking, tools, true, recover);
     Got g;
@@ -45,7 +45,7 @@ static Got run(const std::vector<std::string>& tokens, bool thinking, const json
         for (size_t i = 0; i < piece.size(); i += step) take(g, p.feed(piece.substr(i, step)));
     }
     if (state) *state = p.state();
-    take(g, p.finish("stop"));
+    take(g, p.finish(reason));
     return g;
 }
 
@@ -112,6 +112,15 @@ int main() {
         CHECK(g.calls.size() == 1 && g.calls[0].second == json({{"path", "x"}}) && g.args == whole);
         const Got h = run({t.model, t.call, R"({"name":"write_file","args":{}})", t.end}, false, kTools, false, 2);
         CHECK(h.started.empty() && h.calls.size() == 1 && h.calls[0].first == "write_file");
+    }
+    {   // only the call's end tag missing: the call, where the turn ended by itself; not at the token limit
+        const std::vector<std::string> open = {t.model, "write_file", t.call,
+                                               R"({"name":"write_file","args":{"path":"x"}})"};
+        const Got g = run(open, false, kTools, false, 2);
+        CHECK(g.calls.size() == 1 && g.calls[0].second == json({{"path", "x"}}));
+        CHECK(run(open, false, kTools, false, 2, nullptr, "length").calls.empty());
+        CHECK(run({t.model, "write_file", t.call, R"({"name":"write_file","args":{"pa)"}, false, kTools, false, 2)
+                  .calls.empty());
     }
     {   // a call that does not parse: the server's error, or with recovery the text it was
         bool threw = false;
