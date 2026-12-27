@@ -29,9 +29,9 @@ inline constexpr std::array<double, 22> kBuckets = {0.001, 0.005, 0.01, 0.02,  0
                                                     20.0,  40.0,  80.0, 160.0, 640.0, 2560.0};
 extern const char* const kContentType;
 
-/// Prometheus asks with Accept: text/plain or application/openmetrics-text; a person can add ?format=prometheus.
-/// Anything else (the Monitor tab, curl without a header) keeps the JSON.
-bool wants_prometheus(std::string_view accept, std::string_view query);
+/// Prometheus asks with Accept: text/plain or application/openmetrics-text.  Anything else (the Monitor tab, curl
+/// without a header, a client that takes JSON too) keeps the JSON.
+bool wants_prometheus(std::string_view accept);
 
 class Histogram {
 public:

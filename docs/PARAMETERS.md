@@ -130,7 +130,7 @@ concise command reference, and return here for defaults and trade-offs.
 | `--before-load-strict` | `before_load_strict` | off | Answer 503 when that command fails. |
 | `--max-queue N` | `max_queue` | no limit | Requests allowed to wait beyond the running slots, 0-4096. At 0, a busy engine refuses new work. |
 | `--queue-timeout S` | `queue_timeout` | | The longest wait for the engine, 0.1-600 s (with `--max-queue`). |
-| `--shutdown-timeout S` | `shutdown_timeout` | | At a stop, running requests may finish for up to S seconds (0-300). |
+| `--shutdown-timeout S` | `shutdown_timeout` | | At a stop, running requests may finish for up to S seconds (0-300). One still running then ends with the error 503 `server_draining`, a stream with it as its last event. |
 | `--ready-file FILE` | `ready_file` | | A JSON record of this instance once it serves, for a supervisor (an absolute path, a new file). |
 | `--open-browser` (`--open`) | `open_browser` | off | Open the web app in the browser once the model is ready. |
 | `--prevent-sleep` | `prevent_sleep` | off | Windows: the PC stays awake while a request runs or waits. |

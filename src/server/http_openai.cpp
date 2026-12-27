@@ -67,26 +67,6 @@ json normalize_bias(const json& value, int64_t vocab) {
     return out;
 }
 
-/// well-formed UTF-8: no overlong forms, surrogates or code points past U+10FFFF
-bool valid_utf8(const std::string& s) {
-    for (size_t i = 0; i < s.size();) {
-        const unsigned char c = (unsigned char) s[i];
-        const size_t n = c < 0x80                 ? 0
-                         : c >= 0xC2 && c <= 0xDF ? 1
-                         : c >= 0xE0 && c <= 0xEF ? 2
-                         : c >= 0xF0 && c <= 0xF4 ? 3
-                                                  : 9;
-        if (n == 9 || i + n >= s.size() + (n == 0)) return false;
-        for (size_t k = 1; k <= n; ++k)
-            if (((unsigned char) s[i + k] & 0xC0) != 0x80) return false;
-        const unsigned char d = n > 0 ? (unsigned char) s[i + 1] : 0;
-        if ((c == 0xE0 && d < 0xA0) || (c == 0xED && d > 0x9F) || (c == 0xF0 && d < 0x90) || (c == 0xF4 && d > 0x8F))
-            return false;
-        i += n + 1;
-    }
-    return true;
-}
-
 }   // namespace
 
 void post_openai(std::shared_ptr<Exchange> xp, json req) {
@@ -205,7 +185,7 @@ void post_tokenize(Exchange& x, const json& req) {
         const std::string& piece = x.svc.tok.token_bytes(id);
         json bytes = json::array();
         for (const char c : piece) bytes.push_back((int) (unsigned char) c);
-        tokens.push_back({{"id", id}, {"piece", valid_utf8(piece) ? json(piece) : bytes}});
+        tokens.push_back({{"id", id}, {"piece", decode_replace(piece) == piece ? json(piece) : bytes}});
     }
     x.reply(200, {{"tokens", tokens}});
 }

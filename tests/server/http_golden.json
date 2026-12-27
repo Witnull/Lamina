@@ -514,7 +514,7 @@
   ],
   "settings-post-foreign": [
    "403 | Connection: close | Content-Type: application/json",
-   "{\"error\": {\"message\": \"settings can be changed only from Lamina's own page (or an origin in the config's trusted_origins)\"}}"
+   "{\"error\": {\"type\": \"forbidden\", \"message\": \"settings can be changed only from Lamina's own page (or an origin in the config's trusted_origins)\"}}"
   ],
   "settings-post-bad": [
    "400 | Connection: close | Content-Type: application/json",

@@ -63,9 +63,13 @@ std::unique_ptr<Tokenizer> tokenizer() {
 /// request is cancelled
 struct Scripted : MockEngine {
     using MockEngine::MockEngine;
-    std::function<void()> then;
-    std::atomic<bool> writes_on{false};
+    std::function<void()> then, on_load;
+    std::atomic<bool> writes_on{false}, down{false};
     std::atomic<int> writing{0};
+    bool alive() override { return !down; }
+    void load() override {
+        if (on_load) on_load();
+    }
     void generate(const std::vector<int32_t>&, int64_t, const json&, Cancel& cancel, const std::string&,
                   const std::function<bool(int32_t)>& on_token, const std::function<bool()>&) override {
         for (const char c : std::string_view("so</think>\n\nYes"))   // (a byte's token has its number)
@@ -208,6 +212,28 @@ void codes(const Tokenizer& tok) {
         CHECK(a.status == 400 && jstr(a.error, "message").find("out of context") != std::string::npos);
         CHECK(jstr(a.error, "code").empty());
     }
+    // a load that fails is the same answer on both of its routes
+    s.engine->down = true;
+    s.engine->on_load = [] { throw EngineDied("the engine ended"); };
+    for (const char* path : {"/load", "/v1/load"}) {
+        const Answer a = s.post(path, json::object());
+        CHECK(a.status == 503 && jstr(a.error, "message") == "the engine ended; the next request restarts it");
+    }
+}
+
+void who_may_post(const Tokenizer& tok) {
+    const Server s(tok);
+    const HttpHeaders page = {{"Origin", "https://evil.example.com"}};
+    for (const char* path : {"/v1/chat/completions", "/tokenize", "/detokenize", "/apply-template", "/settings",
+                             "/unload", "/lora-adapters"}) {
+        const Answer a = s.post(path, json::object(), page);
+        CHECK(a.status == 403 && jstr(a.error, "type") == "forbidden");
+    }
+    CHECK(s.post("/tokenize", {{"content", "a"}}).status == 200);
+    // a media type is read in any case
+    const HttpReply r = http_request("POST", "http://127.0.0.1:" + std::to_string(s.http->port()) + "/unload",
+                                     {{"Content-Type", "Application/JSON"}}, "", 30);
+    CHECK(r.status == 200);
 }
 
 }   // namespace
@@ -220,6 +246,7 @@ int main() {
     stopped(*tok, true);
     between_rounds(*tok);
     codes(*tok);
+    who_may_post(*tok);
     if (fails) return 1;
     std::printf("http_answers_test: ok\n");
     return 0;

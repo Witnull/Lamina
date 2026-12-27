@@ -99,17 +99,7 @@ void lamina_metrics(const json& m, std::string& out, const std::string& lab) {
            jget(last, "hit_rate"));
     metric("last_decode_tok_s", "gauge", "The last request's decode rate (requests[0].decode_tok_s).",
            jget(last, "decode_tok_s"));
-    json gpus = jget(hw, "gpus");
-    if (!truthy(gpus)) {   // an older telemetry: one card's figures at the top level
-        gpus = json::array();
-        if (!jget(hw, kGpuUtil).is_null())
-            gpus.push_back(json{{"index", 0},
-                                {"util", jget(hw, kGpuUtil)},
-                                {"mem_used", jget(hw, kGpuMemUsed)},
-                                {"mem_total", jget(hw, kGpuMemTotal)},
-                                {"temp", jget(hw, kGpuTemp)},
-                                {"power", jget(hw, kGpuPower)}});
-    }
+    const json& gpus = jget(hw, "gpus");
     static constexpr std::array<std::array<std::string_view, 3>, 5> families = {{
         {"gpu_util", "util", "GPU busy, percent (hardware.gpu_util)."},
         {"gpu_mem_used_bytes", "mem_used", "GPU memory in use (hardware.gpu_mem_used)."},
@@ -132,9 +122,9 @@ void put_family(std::string& out, std::string_view name, std::string_view kind, 
     put(out, "# HELP ", name, " ", help, "\n# TYPE ", name, " ", kind, "\n");
 }
 
-bool wants_prometheus(std::string_view accept, std::string_view query) {
-    return query.find("format=prometheus") != std::string_view::npos ||
-           accept.find("openmetrics") != std::string_view::npos || accept.find("text/plain") != std::string_view::npos;
+bool wants_prometheus(std::string_view accept) {
+    const auto names = [&](std::string_view type) { return accept.find(type) != std::string_view::npos; };
+    return names("openmetrics") || (names("text/plain") && !names("application/json"));
 }
 
 void Histogram::observe(std::optional<double> v, int64_t times) {

@@ -75,9 +75,6 @@ size_t body_limit() {
     return mib > 0 ? (size_t) mib << 20 : kChunkedBodyMax;
 }
 
-// ============================================================================================ one request
-namespace {}   // namespace
-
 // ============================================================================================ the server
 // the routes, by method (below)
 void do_get(Service& svc, HttpServer& server, const httplib::Request& req, httplib::Response& res);
@@ -121,14 +118,11 @@ HttpServer::HttpServer(Service& svc) : svc_(svc), http_(std::make_unique<httplib
             "set an API key)");
         res.status = 403;
         res.set_content(
-            py_dumps({{"error",
-                       {{"type", "forbidden"},
-                        {"message", "Host " + py_repr_value(json(host)) +
-                                        " is not allowed (DNS rebinding "
-                                        "protection). Reaching Lamina under this name on purpose? Add it to "
-                                        "\"allowed_hosts\" in the config or to the "
-                                        "LAMINA_ALLOWED_HOSTS environment variable, or set an API key "
-                                        "(\"api_key\"), which turns this check off"}}}},
+            py_dumps(error_json("Host " + py_repr_value(json(host)) +
+                                    " is not allowed (DNS rebinding protection). Reaching Lamina under this name on "
+                                    "purpose? Add it to \"allowed_hosts\" in the config or to the LAMINA_ALLOWED_HOSTS "
+                                    "environment variable, or set an API key (\"api_key\"), which turns this check off",
+                                "forbidden"),
                      false),
             "application/json");
         return httplib::Server::HandlerResponse::Handled;
@@ -136,10 +130,9 @@ HttpServer::HttpServer(Service& svc) : svc_(svc), http_(std::make_unique<httplib
     h.set_error_handler([](const httplib::Request&, httplib::Response& res) {
         if (res.status == 413 && res.body.empty())
             res.set_content(
-                py_dumps({{"error",
-                           {{"type", "invalid_request_error"},
-                            {"message", "the request body is larger than " + std::to_string(body_limit() >> 20) +
-                                            " MiB (LAMINA_MAX_BODY_MIB raises the limit)"}}}},
+                py_dumps(error_json("the request body is larger than " + std::to_string(body_limit() >> 20) +
+                                        " MiB (LAMINA_MAX_BODY_MIB raises the limit)",
+                                    "invalid_request_error"),
                          false),
                 "application/json");
     });
@@ -380,13 +373,11 @@ void do_get(Service& svc, HttpServer& server, const httplib::Request& req, httpl
         return;
     }
     if (path == "/metrics/prometheus") {
-        if (x.authorized()) x.raw(200, svc.prometheus(), "text/plain; version=0.0.4; charset=utf-8");
+        if (x.authorized()) x.raw(200, svc.prometheus(), prometheus::kContentType);
         return;
     }
     if (path == "/metrics") {
-        std::string query;
-        for (const auto& [k, v] : req.params) query += (query.empty() ? "" : "&") + k + "=" + v;
-        if (prometheus::wants_prometheus(x.header("Accept"), query)) {
+        if (x.param("format") == "prometheus" || prometheus::wants_prometheus(x.header("Accept"))) {
             if (x.authorized())   // a scraper: the text format, vLLM's names
                 x.raw(200, prometheus::render(svc.metrics(), server.latencies->snapshot()), prometheus::kContentType);
             return;
@@ -424,9 +415,7 @@ void do_get(Service& svc, HttpServer& server, const httplib::Request& req, httpl
             std::lock_guard<std::mutex> lk(svc.config_mu);
             view = config_view(svc);
         } catch (const std::exception& e) {
-            x.reply(500, {{"error",
-                           {{"type", "server_error"},
-                            {"message", std::string("the run config cannot be read: ") + e.what()}}}});
+            x.reply(500, error_json(std::string("the run config cannot be read: ") + e.what(), "server_error"));
             return;
         }
         x.reply(200, view);
@@ -580,30 +569,10 @@ void post_images(Exchange& x, const json& req) {
     x.reply(200, gen.response(pictures, job, figures, scheme + "://" + host));
 }
 
-void post_settings(Exchange& x) {
-    // they change what every client gets, so only the app's own page may set them
-    if (!x.own_page("settings can be changed")) return;
-    json req;
-    std::string err;
-    if (!py_loads(x.req.body.empty() ? "{}" : x.req.body, req, &err)) {
-        x.reply(400, error_json(err, "invalid_request_error"));
-        return;
-    }
-    if (!req.is_object() || !req.contains("defaults")) {
-        x.reply(400,
-                {{"error",
-                  {{"type", "invalid_request_error"},
-                   {"message",
-                    "the body must be {\"defaults\": {...}} to set them, or {\"defaults\": null} to clear them"}}}});
-        return;
-    }
-    json shared;
-    try {
-        shared = x.svc.set_shared(req["defaults"]);
-    } catch (const std::invalid_argument& e) {
-        x.reply(400, error_json(e.what(), "invalid_request_error"));
-        return;
-    }
+void post_settings(Exchange& x, const json& req) {
+    if (!req.contains("defaults"))
+        throw RequestError("the body must be {\"defaults\": {...}} to set them, or {\"defaults\": null} to clear them");
+    const json shared = x.svc.set_shared(req["defaults"]);
     if (truthy(shared)) {
         std::string list;
         for (auto it = shared.begin(); it != shared.end(); ++it)
@@ -648,25 +617,20 @@ json config_view(Service& svc) {
     return runconfig::view(svc.live_config, svc.started_config, command_line, &fs);
 }
 
-void post_config(Exchange& x) {
-    // a few documented keys, from Lamina's own page only: {"set": {...}} changes them for this session (Apply),
-    // "save": true also writes the session's values into the config file (Save configuration): the keys whose value is
-    // not the one the file gives; every other key of the file stays as it is
-    if (!x.own_page("the run config can be changed")) return;
+void post_config(Exchange& x, const json& req) {
+    // a few documented keys: {"set": {...}} changes them for this session (Apply), "save": true also writes the
+    // session's values into the config file (Save configuration): the keys whose value is not the one the file gives;
+    // every other key of the file stays as it is
     Service& svc = x.svc;
     const std::string name = u8_str(u8_path(svc.opt.config_path).filename());
     json view;
     std::vector<std::string> changed, at_start, skipped;
     std::string bak;
-    bool save = false;
-    try {
-        json req;
-        std::string err;
-        if (!py_loads(x.req.body.empty() ? "{}" : x.req.body, req, &err)) throw RequestError(err);
-        const json set = req.is_object() ? jget(req, "set") : json(nullptr);
-        save = req.is_object() && jget(req, "save") == true;
-        if (save && svc.opt.config_path.empty())
-            throw RequestError("this session runs without a config file: its changes last until the server stops");
+    const json& set = jget(req, "set");
+    const bool save = jget(req, "save") == true;
+    if (save && svc.opt.config_path.empty())
+        throw RequestError("this session runs without a config file: its changes last until the server stops");
+    {
         std::lock_guard<std::mutex> lk(svc.config_mu);
         std::optional<json> file;   // the config file as it is now, read once; a save's before anything changes
         const auto file_now = [&]() -> const json& {
@@ -709,12 +673,6 @@ void post_config(Exchange& x) {
             }
         }
         view = config_view(svc);
-    } catch (const std::invalid_argument& e) {
-        x.reply(400, error_json(e.what(), "invalid_request_error"));
-        return;
-    } catch (const std::exception& e) {
-        x.reply(500, error_json(e.what(), "server_error"));
-        return;
     }
     if (!changed.empty()) {
         std::vector<std::string> now;
@@ -784,13 +742,10 @@ ErrorAnswer server_error_answer(const Failure& f, const std::string& path) {
     return {0, nullptr, std::nullopt, "", {{"outcome", "disconnected"}}};
 }
 
-}   // namespace
-
-namespace {
-
 /// POST /v1/media: a picture's or video's bytes (the body as it is), kept so that requests name them by the answer's
 /// "url" (lamina-media:<id>) in place of sending them again every turn
-void post_media(Exchange& x, const std::string& bytes) {
+void post_media(Exchange& x) {
+    const std::string& bytes = x.req.body;
     if (x.svc.vision == nullptr) {
         x.reply(400, error_json("this server reads no pictures or videos (it was started without the vision encoder), "
                                 "so it keeps no uploads",
@@ -813,9 +768,8 @@ void post_media(Exchange& x, const std::string& bytes) {
 /// "media_unreadable" where the server does not read the file the URL names (none there, a path it may not read, an
 /// upload it no longer has): a client then tries another way (a share's path, an upload), where any other refusal
 /// (the part, the file's video) holds for every way
-void post_media_check(Exchange& x, const std::string& body) {
-    json req;
-    if (!py_loads(body.empty() ? "{}" : body, req) || !req.is_object() || !jget(req, "url").is_string()) {
+void post_media_check(Exchange& x, const json& req) {
+    if (!jget(req, "url").is_string()) {
         x.reply(400, error_json("the body must be a JSON object with the video's \"url\" (and its part's "
                                 "\"video_start\" and \"video_end\", seconds, where it names one)",
                                 "invalid_request_error"));
@@ -840,148 +794,147 @@ void post_media_check(Exchange& x, const std::string& body) {
     }
 }
 
+// ---- the controls: what they refuse, do_post answers
+std::string unload_now(Exchange& x) {   // gives the GPU back between requests; the result's name, "busy" where one runs
+    const double wait_s = unload_wait(x.param("wait"), Service::kUnloadWaitS);
+    return unload_result_name(wait_s ? x.svc.unload_waiting(wait_s) : x.svc.unload());
+}
+
+void post_unload(Exchange& x) {
+    const std::string result = unload_now(x);
+    x.reply(result == unload_result_name(UnloadResult::kBusy) ? 409 : 200, {{"status", result}});
+}
+
+void post_load(Exchange& x) {   // now, ahead of a request
+    x.svc.load();
+    x.reply(200, {{"status", "loaded"}});
+}
+
+/// POST /v1/load and /v1/unload: a control's result with the server's status, a 409 while requests run or wait
+void post_v1_control(Exchange& x, const json& req, bool load) {
+    if (const json& model = jget(req, "model"); !model.is_null() && model != x.svc.model) {
+        x.reply(404, error_json("model not found"));
+        return;
+    }
+    const std::string busy = unload_result_name(UnloadResult::kBusy);
+    const std::string result = !load ? unload_now(x) : x.svc.load_idle() ? "loaded" : busy;
+    if (result == busy) throw ModelBusy("a request is running or queued");
+    json out = {{"status", result}};
+    const json st = x.svc.v1_status();
+    for (auto it = st.begin(); it != st.end(); ++it) out[it.key()] = it.value();
+    x.reply(200, out);
+}
+
+void post_lora(Exchange& x) {   // llama.cpp's: [{"id": N, "scale": X}, ...], the adapters left out at 0
+    json scales;
+    std::string err;
+    if (!py_loads(x.req.body.empty() ? "[]" : x.req.body, scales, &err)) throw RequestError(err);
+    x.svc.set_lora(scales);
+    x.reply(200, {{"success", true}});
+}
+
+/// a POST route, and what do_post does before it
+struct PostRoute {
+    void (*run)(const std::shared_ptr<Exchange>& x, json body);   ///< `body`: the JSON object it holds (`object`)
+    const char* own = nullptr;   ///< what Lamina's own page alone may do there (own_page's words); null: any page that
+                                 ///< may use the API
+    bool object = true;          ///< the body is a JSON object (else read by the route, or not at all)
+    bool control = false;        ///< its body is small
+    bool recorded = false;       ///< the request monitor keeps it
+    bool admitted = false;       ///< it counts against the inference admission limit
+};
+
+const std::map<std::string, PostRoute>& post_routes() {
+    using X = const std::shared_ptr<Exchange>&;
+    constexpr const char* kLoads = "the model can be loaded or unloaded";
+    static const std::map<std::string, PostRoute> routes = {
+        {"/v1/chat/completions",
+         {.run = [](X x, json b) { post_openai(x, std::move(b)); }, .recorded = true, .admitted = true}},
+        {"/v1/messages",
+         {.run = [](X x, json b) { post_anthropic(x, std::move(b)); }, .recorded = true, .admitted = true}},
+        {"/v1/responses",
+         {.run = [](X x, json b) { post_responses(x, std::move(b)); }, .recorded = true, .admitted = true}},
+        {"/v1/choose", {.run = [](X x, json b) { post_choose(*x, b); }, .recorded = true}},
+        {"/v1/messages/count_tokens", {.run = [](X x, json b) { post_count_tokens(*x, std::move(b)); }}},
+        {"/tokenize", {.run = [](X x, json b) { post_tokenize(*x, b); }}},
+        {"/detokenize", {.run = [](X x, json b) { post_detokenize(*x, b); }}},
+        {"/apply-template", {.run = [](X x, json b) { post_apply_template(*x, std::move(b)); }}},
+        {"/v1/images/generations", {.run = [](X x, json b) { post_images(*x, b); }}},
+        {"/v1/media", {.run = [](X x, json) { post_media(*x); }, .object = false}},
+        {"/v1/media/check", {.run = [](X x, json b) { post_media_check(*x, b); }}},
+        // they change what every client gets
+        {"/settings", {.run = [](X x, json b) { post_settings(*x, b); }, .own = "settings can be changed"}},
+        {"/config", {.run = [](X x, json b) { post_config(*x, b); }, .own = "the run config can be changed"}},
+        {"/lora-adapters",
+         {.run = [](X x, json) { post_lora(*x); },
+          .own = "the LoRA adapters' scales can be set",
+          .object = false,
+          .control = true}},
+        // (else a plain form POST from any site unloads the model)
+        {"/load", {.run = [](X x, json) { post_load(*x); }, .own = kLoads, .object = false, .control = true}},
+        {"/unload", {.run = [](X x, json) { post_unload(*x); }, .own = kLoads, .object = false, .control = true}},
+        {"/v1/load", {.run = [](X x, json b) { post_v1_control(*x, b, true); }, .own = kLoads}},
+        {"/v1/unload", {.run = [](X x, json b) { post_v1_control(*x, b, false); }, .own = kLoads}},
+    };
+    return routes;
+}
+
+/// a place under the inference admission limit (given back by finish()); false: refused, and answered
+bool admit(Exchange& x) {
+    const std::optional<bool> free = x.svc.reserve_inference();
+    x.reserved = free.value_or(false);
+    if (!free) {
+        x.fail(server_error_answer(server_stopping(), x.path));
+    } else if (!*free) {
+        const char* const why = "the inference admission limit is full; retry later";
+        const char* const code = "admission_full";
+        x.reply(429,
+                x.path == "/v1/responses" ? responses::error_body(why, "server_error", nullptr, code)
+                                          : error_json(why, "rate_limit_error", code),
+                json::object(), 1);
+    }
+    return x.reserved;
+}
+
+void run_post(const std::shared_ptr<Exchange>& xp) {
+    Exchange& x = *xp;
+    const auto it = post_routes().find(x.path);
+    if (it == post_routes().end()) {
+        if (x.foreign_page()) return;
+        x.reply(404, starts_with(x.path, "/v1/responses/")   // retrieve/delete/cancel/compact: nothing is stored
+                         ? responses::error_body("this server keeps no responses (stateless); send the whole "
+                                                 "conversation to POST /v1/responses",
+                                                 "invalid_request_error", nullptr, "not_found")
+                         : error_json("not found"));
+        return;
+    }
+    const PostRoute& route = it->second;
+    if (route.control && !x.control_body()) return;
+    if (route.own != nullptr ? !x.own_page(route.own) : x.foreign_page(route.object)) return;
+    if (route.admitted && !admit(x)) return;
+    json body;
+    if (route.object) {
+        std::string err;
+        if (!py_loads(x.req.body.empty() ? "{}" : x.req.body, body, &err)) throw RequestError(err);
+        if (!body.is_object()) throw RequestError("send a JSON object");
+    }
+    if (route.recorded) x.record = x.svc.begin_request(x.path, body);
+    route.run(xp, std::move(body));
+}
+
 }   // namespace
 
 void do_post(Service& svc, HttpServer& server, const httplib::Request& req, httplib::Response& res) {
-    auto xp = std::make_shared<Exchange>(svc, server, req, res);
-    Exchange& x = *xp;
-    if (!x.authorized()) return;
-    std::string path = x.path;   // Claude Code posts /v1/messages?beta=true
-    if (kV1V1.count(path)) path = kV1V1.at(path);
-    x.path = path;
-    if (starts_with(path, "/v1/") && x.foreign_page(path != "/v1/media")) return;
-    if (path == "/v1/media") {
-        post_media(x, req.body);
-        x.finish();
-        return;
-    }
-    if (path == "/v1/media/check") {
-        post_media_check(x, req.body);
-        x.finish();
-        return;
-    }
-    if (path == "/settings") {
-        post_settings(x);
-        return;
-    }
-    if (path == "/config") {
-        post_config(x);
-        return;
-    }
-    if (path == "/unload" || path == "/load") {
-        if (!x.control_body()) return;
-        // JSON from Lamina's own page only, as /settings: else a plain form POST from any site unloads the model
-        if (!x.own_page("the model can be loaded or unloaded")) return;
-        if (path == "/unload") {   // give the GPU back now (between requests)
-            try {
-                const double wait_s = unload_wait(x.param("wait"), Service::kUnloadWaitS);
-                const UnloadResult r = wait_s ? svc.unload_waiting(wait_s) : svc.unload();
-                x.reply(r == UnloadResult::kBusy ? 409 : 200, {{"status", unload_result_name(r)}});
-            } catch (const EngineStuck& e) {
-                x.reply(503, error_json(e.what(), "server_error"));
-            }
-        } else {   // load now, e.g. ahead of a request
-            try {
-                svc.load();
-                x.reply(200, {{"status", "loaded"}});
-            } catch (const GpuBusy& e) {
-                x.reply(503, error_json(e.what(), "server_error"),
-                        e.retry_after ? json{{"Retry-After", e.retry_after}} : json::object());
-            }
-        }
-        return;
-    }
-    if (path == "/lora-adapters") {   // llama.cpp's: [{"id": N, "scale": X}, ...], the adapters left out at 0
-        if (!x.control_body() || !x.own_page("the LoRA adapters' scales can be set")) return;
-        try {
-            json body;
-            std::string err;
-            if (!py_loads(req.body.empty() ? "[]" : req.body, body, &err)) throw RequestError(err);
-            svc.set_lora(body);
-            x.reply(200, {{"success", true}});
-        } catch (const std::invalid_argument& e) {
-            x.reply(400, error_json(e.what(), "invalid_request_error"));
-        }
-        return;
-    }
+    const auto x = std::make_shared<Exchange>(svc, server, req, res);
+    if (!x->authorized()) return;
+    if (const auto at = kV1V1.find(x->path); at != kV1V1.end()) x->path = at->second;
     try {
-        if (path == "/v1/chat/completions" || path == "/v1/messages" || path == "/v1/responses") {
-            const auto r = svc.reserve_inference();
-            if (!r) {
-                x.fail(server_error_answer(server_stopping(), path));
-                return;
-            }
-            if (!*r) {
-                x.reply(429,
-                        path == "/v1/responses"
-                            ? responses::error_body("the inference admission limit is full; retry later",
-                                                    "server_error", nullptr, "admission_full")
-                            : json{{"error",
-                                    {{"type", "rate_limit_error"},
-                                     {"code", "admission_full"},
-                                     {"message", "the inference admission limit is full; retry later"}}}},
-                        json::object(), 1);
-                return;
-            }
-            x.reserved = true;
-        }
-        json body;
-        std::string err;
-        if (!py_loads(req.body.empty() ? "{}" : req.body, body, &err)) throw RequestError(err);
-        if (!body.is_object()) throw RequestError("send a JSON object");
-        if (starts_with(path, "/v1/responses/")) {   // retrieve/delete/cancel/compact: nothing is stored
-            x.reply(404,
-                    responses::error_body("this server keeps no responses (stateless); send the whole conversation to "
-                                          "POST /v1/responses",
-                                          "invalid_request_error", nullptr, "not_found"));
-            x.finish();
-            return;
-        }
-        if (path == "/v1/load" || path == "/v1/unload") {
-            if (!x.own_page("the model can be loaded or unloaded")) {
-                x.finish();
-                return;
-            }
-            if (!body["model"].is_null() && body["model"] != svc.model) {
-                x.reply(404, error_json("model not found"));
-                x.finish();
-                return;
-            }
-            std::string result;
-            if (path == "/v1/unload") {
-                const double wait_s = unload_wait(x.param("wait"), Service::kUnloadWaitS);
-                const UnloadResult r = wait_s ? svc.unload_waiting(wait_s) : svc.unload();
-                if (r == UnloadResult::kBusy) throw ModelBusy("a request is running or queued");
-                result = unload_result_name(r);
-            } else {
-                if (!svc.load_idle()) throw ModelBusy("a request is running or queued");
-                result = "loaded";
-            }
-            json out = {{"status", result}};
-            const json st = svc.v1_status();
-            for (auto it = st.begin(); it != st.end(); ++it) out[it.key()] = it.value();
-            x.reply(200, out);
-            x.finish();
-            return;
-        }
-        if (path == "/v1/chat/completions" || path == "/v1/messages" || path == "/v1/responses" || path == "/v1/choose")
-            x.record = svc.begin_request(path, body);
-        if (path == "/v1/responses") post_responses(xp, std::move(body));
-        else if (path == "/v1/chat/completions") post_openai(xp, std::move(body));
-        else if (path == "/v1/messages") post_anthropic(xp, std::move(body));
-        else if (path == "/v1/messages/count_tokens") post_count_tokens(x, std::move(body));
-        else if (path == "/tokenize") post_tokenize(x, body);
-        else if (path == "/detokenize") post_detokenize(x, body);
-        else if (path == "/apply-template") post_apply_template(x, std::move(body));
-        else if (path == "/v1/choose") post_choose(x, body);
-        else if (path == "/v1/images/generations") post_images(x, body);
-        else x.reply(404, error_json("not found"));
+        run_post(x);
     } catch (...) {
-        const Failure f = x.failure();
-        if (f.kind == Failure::Kind::kOther || (f.kind == Failure::Kind::kMalformed && x.streaming)) throw;
-        x.fail(server_error_answer(f, path));
+        const Failure f = x->failure();
+        if (f.kind == Failure::Kind::kOther || (f.kind == Failure::Kind::kMalformed && x->streaming)) throw;
+        x->fail(server_error_answer(f, x->path));
     }
-    if (!x.streaming) x.finish();
 }
 
 }   // namespace lamina

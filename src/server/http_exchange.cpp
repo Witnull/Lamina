@@ -29,8 +29,6 @@ struct Watch {
     }
 };
 
-/// llama-server's error answer, {"error": {"type": type, "code": code, "message": message}}: the type and the
-/// code where given
 json error_json(const std::string& message, std::string_view type, std::string_view code) {
     json e = json::object();
     if (!type.empty()) e["type"] = type;
@@ -38,7 +36,7 @@ json error_json(const std::string& message, std::string_view type, std::string_v
     e["message"] = message;
     return {{"error", e}};
 }
-/// `or` of request fields as Python reads them: the first truthy one
+
 const json& first_truthy(std::initializer_list<const json*> vs) {
     static const json zero = 0;
     for (const json* v : vs)
@@ -46,7 +44,6 @@ const json& first_truthy(std::initializer_list<const json*> vs) {
     return zero;
 }
 
-/// the API key a request sends: "Authorization: Bearer KEY", else x-api-key (Anthropic's)
 namespace {
 /// a check's failure as a FieldError naming `field` (nullptr: its message's start, up to the colon)
 void named(const char* field, const std::function<void()>& check) {
@@ -222,6 +219,8 @@ bool Exchange::foreign_origin() {
                                                origin) == svc.opt.trusted_origins.end();
 }
 
+bool Exchange::sends_json() const { return starts_with(lower(header("Content-Type")), "application/json"); }
+
 bool Exchange::foreign_page(bool json_body) {
     const std::string origin = header("Origin");
     if (truthy(svc.opt.api_key) || origin.empty()) return false;
@@ -231,16 +230,14 @@ bool Exchange::foreign_page(bool json_body) {
         log_line("refused an API request from the web page " + py_repr_value(json(origin)) +
                  " (no API key; add its "
                  "host to \"allowed_hosts\" or its origin to \"cors_origins\" in the config)");
-        reply(403, {{"error",
-                     {{"type", "forbidden"},
-                      {"message", "web pages of " + origin +
-                                      " may not use this server without an API key; set "
-                                      "\"api_key\", or add the page's host to \"allowed_hosts\" (or its origin to "
-                                      "\"cors_origins\") in the config"}}}});
+        reply(403, error_json("web pages of " + origin +
+                                  " may not use this server without an API key; set \"api_key\", or add the page's "
+                                  "host to \"allowed_hosts\" (or its origin to \"cors_origins\") in the config",
+                              "forbidden"));
         return true;
     }
     const std::string type = lower(header("Content-Type"));
-    if (json_body && !starts_with(type, "application/json")) {
+    if (json_body && !sends_json()) {
         reply(415, error_json("send application/json"));
         return true;
     }
@@ -254,14 +251,13 @@ bool Exchange::foreign_page(bool json_body) {
 }
 
 bool Exchange::own_page(const std::string& what) {
-    if (!starts_with(header("Content-Type"), "application/json")) {
+    if (!sends_json()) {
         reply(415, error_json("send application/json"));
         return false;
     }
     if (foreign_origin()) {
-        reply(403, {{"error",
-                     {{"message", what + " only from Lamina's own page (or an origin in the config's "
-                                         "trusted_origins)"}}}});
+        reply(403, error_json(what + " only from Lamina's own page (or an origin in the config's trusted_origins)",
+                              "forbidden"));
         return false;
     }
     return true;
@@ -350,14 +346,16 @@ void Exchange::capture(const std::string& api, const json& item) {
     }
     std::lock_guard<std::mutex> lk(svc.status_mu);
     json& r = *record;
-    for (const auto& [name, value] :
-         {std::pair<const char*, const std::string&>{"output", content}, {"reasoning", reasoning}}) {
-        if (value.empty()) continue;
-        const std::string combined = r[name].get<std::string>() + value;
-        r[name] = head_chars(combined, kRecordMax);
-        const std::string t = std::string(name) + "_truncated";
-        r[t] = r[t].get<bool>() || utf8_len(combined) > kRecordMax;
-    }
+    const auto keep = [&r](const char* name, const std::string& text, size_t& chars) {
+        json& truncated = r[std::string(name) + "_truncated"];
+        if (text.empty() || truncated == true) return;
+        const std::string head = head_chars(text, kRecordMax - chars);
+        r[name].get_ref<std::string&>() += head;
+        chars += utf8_len(head);
+        truncated = head.size() < text.size();
+    };
+    keep("output", content, output_chars_);
+    keep("reasoning", reasoning, reasoning_chars_);
     if (truthy(usage)) r["usage"] = usage;
     if (truthy(timings)) r["timings"] = timings;
 }

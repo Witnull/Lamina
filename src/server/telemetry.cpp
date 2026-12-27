@@ -27,15 +27,6 @@
 #include <thread>
 #include <utility>
 
-// The Linux readers use standard C++ only (the files under /proc and /sys), so the check driver can also build them
-// on Windows (LAMINA_TELEMETRY_LINUX) and point them at a made-up /proc and /sys.
-#if !defined(_WIN32) || defined(LAMINA_TELEMETRY_LINUX)
-#define LAMINA_TELEMETRY_PROCFS 1
-#include <filesystem>
-#include <fstream>
-#include <iterator>
-#endif
-
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -45,6 +36,10 @@
 #include <winioctl.h>
 #else
 #include <unistd.h>
+
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #endif
 
 namespace lamina {
@@ -121,15 +116,6 @@ std::optional<std::wstring> env_w(const wchar_t* name) {
     if (got >= n) return std::nullopt;
     v.resize(got);
     return v;
-}
-
-std::string utf8_of(std::wstring_view w) {
-    if (w.empty()) return {};
-    const int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), (int) w.size(), nullptr, 0, nullptr, nullptr);
-    if (n <= 0) return {};
-    std::string out((size_t) n, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.data(), (int) w.size(), out.data(), n, nullptr, nullptr);
-    return out;
 }
 
 #endif
@@ -391,7 +377,7 @@ json cpu_name() {
         if (RegGetValueW(HKEY_LOCAL_MACHINE, key, L"ProcessorNameString", RRF_RT_REG_SZ, nullptr, v.data(), &size) ==
             ERROR_SUCCESS) {
             v.resize(wcsnlen(v.c_str(), v.size()));
-            return std::string(strip(utf8_of(v)));
+            return std::string(strip(narrow(v)));
         }
     }
     // platform.processor(): the CPU's description (Python asks WMI for it first, whose text is this variable's)
@@ -400,14 +386,14 @@ json cpu_name() {
         p = env_w(L"PROCESSOR_ARCHITEW6432");
         if (!p || p->empty()) p = env_w(L"PROCESSOR_ARCHITECTURE");
     }
-    const std::string s = p ? utf8_of(*p) : "";
+    const std::string s = p ? narrow(*p) : "";
     return s.empty() || s == "unknown" ? json(nullptr) : json(s);
 }
 
 }   // namespace win
 #endif
 
-#ifdef LAMINA_TELEMETRY_PROCFS
+#ifndef _WIN32
 // ---------------------------------------------------------------------------------------------- Linux
 namespace procfs {
 
@@ -934,16 +920,10 @@ json machine_facts(const std::vector<std::pair<int, GpuReader>>& gpus) {
     const json threads = online >= 1 ? json((int64_t) online) : json(nullptr);
 #endif
     // "psutil": the CPU, RAM and disk figures are psutil's (the web app's disk card asks for them)
-    return {{"gpu_name", gpu_name},
-            {"gpu_vram_total_mib", nullptr},
-            {"gpu_count", (int64_t) gpus.size()},
-            {"gpu_note", nullptr},
-            {"cpu_name", cpu},
-            {"cores", cores},
-            {"threads", threads},
-            {"sockets", sockets},
-            {"numa_nodes", numa},
-            {"psutil", true}};
+    return {{"gpu_name", gpu_name}, {"gpu_count", (int64_t) gpus.size()},
+            {"cpu_name", cpu},      {"cores", cores},
+            {"threads", threads},   {"sockets", sockets},
+            {"numa_nodes", numa},   {"psutil", true}};
 }
 
 }   // namespace
