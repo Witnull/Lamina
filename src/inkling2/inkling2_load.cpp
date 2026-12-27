@@ -847,88 +847,128 @@ struct SparkFile {
     }
 };
 
-}   // namespace
+/// A drafter's load: its sizes from either form of file, held against the kernels' and the target's, then its weights
+class SparkLoad {
+public:
+    SparkLoad(const std::string& path, const Model& m, Spark& s, std::string& err)
+        : path(path), g(m.g), s(s), err(err), mtp(lamina::inkling2::mtp_file(path)) {}
 
-bool load_spark(const std::string& path, const Model& m, Spark& s, std::string& err) {
-    const auto t0 = Clock::now();
-    const Geometry& g = m.g;
-    auto no = [&](const std::string& what) {
+    bool run() {
+        if (!(mtp ? sizes_of_checkpoint() : sizes_of_gguf())) return false;
+        L = {loader.get(), mtp ? &st : nullptr, &s.weights};
+        if (!fits_kernels() || !take_taps() || !read_mix() || !read_head()) return false;
+        s.layers.resize((size_t) s.n_layer);
+        for (int i = 0; i < s.n_layer; ++i)
+            if (!read_layer(i)) return false;
+        return wrong.empty() || no(wrong + " of another length");
+    }
+
+private:
+    bool no(const std::string& what) {
         err = "the drafter " + path + ": " + what;
         return false;
-    };
-    const bool mtp = lamina::inkling2::mtp_file(path);
+    }
+    /// The settings the checkpoint's config.json has; the sizes its tensors' shapes say
+    bool sizes_of_checkpoint();
+    bool sizes_of_gguf();
+    bool fits_kernels();
+    bool take_taps();
+    bool read_mix();
+    bool read_head();
+    bool read_layer(int i);
+    /// A vector of n floats on the device; null, and `wrong` its name, where the file's has another length
+    const float* vec(const std::string& name, size_t n) {
+        const std::vector<float> h = L.floats(name);
+        if (h.size() != n && wrong.empty()) wrong = name;
+        return h.size() == n ? s.weights.floats(h) : nullptr;
+    }
+
+    const std::string& path;
+    const Geometry& g;
+    Spark& s;
+    std::string& err;
+    const bool mtp;   ///< the checkpoint's mtp.safetensors, else a GGUF
     std::unique_ptr<lamina::GgufModel> gm;
     std::unique_ptr<Loader> loader;
     lamina::SafeTensors st;
-    bool folded = false;   // mainline llama.cpp's layout
-    int Vp = 0;
-    std::vector<uint64_t> tl, pat;
-    if (mtp) {   // the settings the checkpoint's config.json has; the sizes its tensors' shapes say
-        if (!st.open(path, err)) return false;
-        const SparkFile F{nullptr, &st};
-        const lamina::inkling2::MtpSettings& c = lamina::inkling2::mtp_settings();
-        while (F.has(block_name(s.n_layer, "attn_q.weight"))) ++s.n_layer;
-        const std::vector<int64_t> q = F.shape("blk.0.attn_q.weight"), k = F.shape("blk.0.attn_k.weight"),
-                                   qn = F.shape("blk.0.attn_q_norm.weight"), gt = F.shape("blk.0.ffn_gate.weight"),
-                                   w1 = F.shape("markov_w1.weight");
-        if (q.size() != 2 || k.size() != 2 || qn.size() != 1 || gt.size() != 2 || w1.size() != 2)
-            return no("not the model's own DSpark in the checkpoint's form (its tensors are not there)");
-        s.N = (int) q[0];
-        s.D = (int) qn[0];
-        s.H = s.D > 0 ? (int) (q[1] / s.D) : 0;
-        s.HK = s.D > 0 ? (int) (k[1] / s.D) : 0;
-        s.F = (int) gt[1];
-        s.R = (int) w1[0];
-        Vp = (int) w1[1];
-        s.V = (int) g.n_vocab;
-        s.block = (int) c.block;
-        s.n_swa = (int) c.window;
-        s.eps = c.eps;
-        s.cap = g.softcap;
-        s.rope_base = c.rope_base;
-        tl = c.taps;
-        pat = c.pattern;
-        if (s.D != c.D || s.HK != c.HK || (int) pat.size() != s.n_layer)
-            return no("heads or layers other than the checkpoint's settings say (Inkling 2 Mini's own DSpark)");
-    } else {
-        gm = std::make_unique<lamina::GgufModel>(lamina::gguf_split_paths(path));
-        const auto& f = gm->meta();
-        if (const lamina::MetaValue* a = f.get("general.architecture"); a == nullptr || a->s != "dflash") {
-            err = path + " is not a block drafter (general.architecture dflash, or the checkpoint's mtp.safetensors)";
-            return false;
-        }
-        folded = lamina::inkling2::drafter_folded(f);
-        auto num = [&](const char* k, double def) {
-            const lamina::MetaValue* v = f.get(std::string("dflash.") + k);
-            return v && v->is_num() ? v->num() : def;
-        };
-        s.n_layer = (int) num("block_count", 0);
-        s.N = (int) num("embedding_length", 0);
-        s.F = (int) num("feed_forward_length", 0);
-        s.H = (int) num("attention.head_count", 0);
-        s.HK = (int) num("attention.head_count_kv", 0);
-        s.D = (int) num("attention.key_length", 0);
-        s.R = (int) num("dspark.markov_rank", 0);
-        s.block = (int) num("block_size", 0);
-        s.n_swa = (int) lamina::inkling2::drafter_window(f);
-        s.V = (int) num("vocab_size_unpadded", 0);
-        s.eps = (float) num("attention.layer_norm_rms_epsilon", 1e-6);
-        s.cap = (float) num("final_logit_softcapping", 0);
-        s.rope_base = num("rope.freq_base", 10000.0);
-        Vp = (int) num("vocab_size", 0);
-        // (a file without the rank and the vocabulary's keys: markov_w1 [rank, its vocabulary] says them)
-        if (const lamina::TensorInfo* t = gm->find("markov_w1.weight"); t != nullptr && t->shape.size() == 2) {
-            if (s.R == 0) s.R = (int) t->shape[0];
-            if (Vp == 0) Vp = (int) t->shape[1];
-            if (s.V == 0) s.V = Vp;
-        }
-        f.numbers("dflash.target_layers", &tl);
-        f.numbers("dflash.attention.sliding_window_pattern", &pat);
-        for (const char* k : {"dflash.attention.causal", "dflash.sample_from_anchor"})
-            if (const lamina::MetaValue* v = f.get(k); v && v->u != 0) return no(std::string(k) + " set");
-        loader.reset(new Loader(*gm, s.weights));
+    SparkFile L{};
+    bool folded = false;             ///< mainline llama.cpp's layout
+    int Vp = 0;                      ///< the Markov table's vocabulary
+    std::vector<uint64_t> tl, pat;   ///< the target's states it reads; its layers with a window
+    std::string wrong;               ///< the first vector of another length
+};
+
+bool SparkLoad::sizes_of_checkpoint() {
+    if (!st.open(path, err)) return false;
+    const SparkFile F{nullptr, &st};
+    const lamina::inkling2::MtpSettings& c = lamina::inkling2::mtp_settings();
+    while (F.has(block_name(s.n_layer, "attn_q.weight"))) ++s.n_layer;
+    const std::vector<int64_t> q = F.shape("blk.0.attn_q.weight"), k = F.shape("blk.0.attn_k.weight"),
+                               qn = F.shape("blk.0.attn_q_norm.weight"), gt = F.shape("blk.0.ffn_gate.weight"),
+                               w1 = F.shape("markov_w1.weight");
+    if (q.size() != 2 || k.size() != 2 || qn.size() != 1 || gt.size() != 2 || w1.size() != 2)
+        return no("not the model's own DSpark in the checkpoint's form (its tensors are not there)");
+    s.N = (int) q[0];
+    s.D = (int) qn[0];
+    s.H = s.D > 0 ? (int) (q[1] / s.D) : 0;
+    s.HK = s.D > 0 ? (int) (k[1] / s.D) : 0;
+    s.F = (int) gt[1];
+    s.R = (int) w1[0];
+    Vp = (int) w1[1];
+    s.V = (int) g.n_vocab;
+    s.block = (int) c.block;
+    s.n_swa = (int) c.window;
+    s.eps = c.eps;
+    s.cap = g.softcap;
+    s.rope_base = c.rope_base;
+    tl = c.taps;
+    pat = c.pattern;
+    if (s.D != c.D || s.HK != c.HK || (int) pat.size() != s.n_layer)
+        return no("heads or layers other than the checkpoint's settings say (Inkling 2 Mini's own DSpark)");
+    return true;
+}
+
+bool SparkLoad::sizes_of_gguf() {
+    gm = std::make_unique<lamina::GgufModel>(lamina::gguf_split_paths(path));
+    const auto& f = gm->meta();
+    if (const lamina::MetaValue* a = f.get("general.architecture"); a == nullptr || a->s != "dflash") {
+        err = path + " is not a block drafter (general.architecture dflash, or the checkpoint's mtp.safetensors)";
+        return false;
     }
-    SparkFile L{loader.get(), mtp ? &st : nullptr, &s.weights};
+    folded = lamina::inkling2::drafter_folded(f);
+    auto num = [&](const char* k, double def) {
+        const lamina::MetaValue* v = f.get(std::string("dflash.") + k);
+        return v && v->is_num() ? v->num() : def;
+    };
+    s.n_layer = (int) num("block_count", 0);
+    s.N = (int) num("embedding_length", 0);
+    s.F = (int) num("feed_forward_length", 0);
+    s.H = (int) num("attention.head_count", 0);
+    s.HK = (int) num("attention.head_count_kv", 0);
+    s.D = (int) num("attention.key_length", 0);
+    s.R = (int) num("dspark.markov_rank", 0);
+    s.block = (int) num("block_size", 0);
+    s.n_swa = (int) lamina::inkling2::drafter_window(f);
+    s.V = (int) num("vocab_size_unpadded", 0);
+    s.eps = (float) num("attention.layer_norm_rms_epsilon", 1e-6);
+    s.cap = (float) num("final_logit_softcapping", 0);
+    s.rope_base = num("rope.freq_base", 10000.0);
+    Vp = (int) num("vocab_size", 0);
+    // (a file without the rank and the vocabulary's keys: markov_w1 [rank, its vocabulary] says them)
+    if (const lamina::TensorInfo* t = gm->find("markov_w1.weight"); t != nullptr && t->shape.size() == 2) {
+        if (s.R == 0) s.R = (int) t->shape[0];
+        if (Vp == 0) Vp = (int) t->shape[1];
+        if (s.V == 0) s.V = Vp;
+    }
+    f.numbers("dflash.target_layers", &tl);
+    f.numbers("dflash.attention.sliding_window_pattern", &pat);
+    for (const char* k : {"dflash.attention.causal", "dflash.sample_from_anchor"})
+        if (const lamina::MetaValue* v = f.get(k); v && v->u != 0) return no(std::string(k) + " set");
+    loader.reset(new Loader(*gm, s.weights));
+    return true;
+}
+
+bool SparkLoad::fits_kernels() {
     if (s.R != ik::kMarkovRank || !L.has("markov_w1.weight"))
         return no("no Markov head of rank 256 (the model's own DSpark has one)");
     if (s.block != kMaxT)
@@ -940,13 +980,22 @@ bool load_spark(const std::string& path, const Model& m, Spark& s, std::string& 
     if (s.n_layer < 1 || s.n_layer > 3 || (int) pat.size() != s.n_layer || s.n_swa <= 0 || s.F % 32 != 0 ||
         !(s.cap > 0))
         return no("layers the kernels do not take");
+    return true;
+}
+
+/// The target's states it reads, in order
+bool SparkLoad::take_taps() {
     if (tl.size() < 2 || tl.size() > 4 || (int64_t) tl.back() != g.n_visits())
         return no("states of the target this path does not tap");
     for (size_t i = 0; i < tl.size(); ++i) {
         if (i > 0 && tl[i] <= tl[i - 1]) return no("states of the target out of order");
         s.taps.push_back((int) tl[i]);
     }
-    const uint64_t before = free_vram();
+    return true;
+}
+
+/// The mix of the target's states, a row a layer, then the head's
+bool SparkLoad::read_mix() {
     const size_t nt = s.taps.size();
     s.fuse.resize(nt * (size_t) (s.n_layer + 1));
     if (folded) {   // each row of the mix (a layer's, then the head's) softmaxed, a tensor each
@@ -967,12 +1016,11 @@ bool load_spark(const std::string& path, const Model& m, Spark& s, std::string& 
                 s.fuse[(size_t) r * nt + k] = (float) (std::exp((double) w[(size_t) r * nt + k] - mx) / sum);
         }
     }
-    std::string wrong;   // (the first vector of another length)
-    auto vec = [&](const std::string& name, size_t n) -> const float* {
-        const std::vector<float> h = L.floats(name);
-        if (h.size() != n && wrong.empty()) wrong = name;
-        return h.size() == n ? s.weights.floats(h) : nullptr;
-    };
+    return true;
+}
+
+/// What stands outside its layers: the mask rows, the norms, the head
+bool SparkLoad::read_head() {
     s.out_norm = vec("output_norm.weight", (size_t) s.N);
     {   // a masked row's input: one row for all, or a row each [block - 1][N]
         const std::vector<float> w = L.floats("mask_embd.weight");
@@ -1011,38 +1059,47 @@ bool load_spark(const std::string& path, const Model& m, Spark& s, std::string& 
         if (t.size() != 2 || t[0] != s.R || t[1] != Vp || (s.w1 = L.bf16("markov_w1.weight")) == nullptr)
             return no("a Markov table that is not [rank, vocabulary] bfloat16");
     }
-    s.layers.resize((size_t) s.n_layer);
-    for (int i = 0; i < s.n_layer; ++i) {
-        SparkLayer& y = s.layers[(size_t) i];
-        const std::string b = block_prefix(i);
-        y.window = pat[(size_t) i] != 0;
-        y.wq = L.mat(b + "attn_q.weight");
-        y.wk = L.mat(b + "attn_k.weight");
-        y.wv = L.mat(b + "attn_v.weight");
-        y.wo = L.mat(b + "attn_output.weight");
-        y.wk_ctx = L.mat(b + "attn_k_ctx.weight");
-        y.wv_ctx = L.mat(b + "attn_v_ctx.weight");
-        y.gate = L.mat(b + "ffn_gate.weight");
-        y.up = L.mat(b + "ffn_up.weight");
-        y.down = L.mat(b + "ffn_down.weight");
-        const int Q = s.H * s.D, KV = s.HK * s.D;
-        for (const Mat* W : {&y.wq, &y.wk, &y.wv, &y.wk_ctx, &y.wv_ctx, &y.gate, &y.up})
-            if (W->n_in != s.N) return no("a layer's matrices of another shape");
-        if (y.wq.n_out != Q || y.wk.n_out != KV || y.wv.n_out != KV || y.wo.n_in != Q || y.wo.n_out != s.N ||
-            y.wk_ctx.n_out != KV || y.wv_ctx.n_out != KV || y.gate.n_out != s.F || y.up.n_out != s.F ||
-            y.down.n_in != s.F || y.down.n_out != s.N)
-            return no("a layer's matrices of another shape");
-        for (const Mat* W : {&y.wk_ctx, &y.wv_ctx})
-            if (W->type != GgmlType::BF16 && !(MMQ::built() && MMQ::dense_fits(W->type, W->n_out)))
-                return no("context projections in a format a prompt chunk's kernels do not read");
-        y.attn_norm = vec(b + "attn_norm.weight", (size_t) s.N);
-        y.ffn_norm = vec(b + "ffn_norm.weight", (size_t) s.N);
-        y.ctx_norm = vec(b + (folded ? "ctx_norm.weight" : "dflare_norm.weight"), (size_t) s.N);
-        y.q_norm = vec(b + "attn_q_norm.weight", (size_t) s.D);
-        y.k_norm = vec(b + "attn_k_norm.weight", (size_t) s.D);
-        y.k_ctx_norm = vec(b + "attn_k_ctx_norm.weight", (size_t) s.D);
-    }
-    if (!wrong.empty()) return no(wrong + " of another length");
+    return true;
+}
+
+bool SparkLoad::read_layer(int i) {
+    SparkLayer& y = s.layers[(size_t) i];
+    const std::string b = block_prefix(i);
+    y.window = pat[(size_t) i] != 0;
+    y.wq = L.mat(b + "attn_q.weight");
+    y.wk = L.mat(b + "attn_k.weight");
+    y.wv = L.mat(b + "attn_v.weight");
+    y.wo = L.mat(b + "attn_output.weight");
+    y.wk_ctx = L.mat(b + "attn_k_ctx.weight");
+    y.wv_ctx = L.mat(b + "attn_v_ctx.weight");
+    y.gate = L.mat(b + "ffn_gate.weight");
+    y.up = L.mat(b + "ffn_up.weight");
+    y.down = L.mat(b + "ffn_down.weight");
+    const int Q = s.H * s.D, KV = s.HK * s.D;
+    for (const Mat* W : {&y.wq, &y.wk, &y.wv, &y.wk_ctx, &y.wv_ctx, &y.gate, &y.up})
+        if (W->n_in != s.N) return no("a layer's matrices of another shape");
+    if (y.wq.n_out != Q || y.wk.n_out != KV || y.wv.n_out != KV || y.wo.n_in != Q || y.wo.n_out != s.N ||
+        y.wk_ctx.n_out != KV || y.wv_ctx.n_out != KV || y.gate.n_out != s.F || y.up.n_out != s.F ||
+        y.down.n_in != s.F || y.down.n_out != s.N)
+        return no("a layer's matrices of another shape");
+    for (const Mat* W : {&y.wk_ctx, &y.wv_ctx})
+        if (W->type != GgmlType::BF16 && !(MMQ::built() && MMQ::dense_fits(W->type, W->n_out)))
+            return no("context projections in a format a prompt chunk's kernels do not read");
+    y.attn_norm = vec(b + "attn_norm.weight", (size_t) s.N);
+    y.ffn_norm = vec(b + "ffn_norm.weight", (size_t) s.N);
+    y.ctx_norm = vec(b + (folded ? "ctx_norm.weight" : "dflare_norm.weight"), (size_t) s.N);
+    y.q_norm = vec(b + "attn_q_norm.weight", (size_t) s.D);
+    y.k_norm = vec(b + "attn_k_norm.weight", (size_t) s.D);
+    y.k_ctx_norm = vec(b + "attn_k_ctx_norm.weight", (size_t) s.D);
+    return true;
+}
+
+}   // namespace
+
+bool load_spark(const std::string& path, const Model& m, Spark& s, std::string& err) {
+    const auto t0 = Clock::now();
+    const uint64_t before = free_vram();
+    if (!SparkLoad(path, m, s, err).run()) return false;
     s.gib = gib(before - free_vram());
     s.load_s = ms_since(t0) / 1000.0;
     return true;
