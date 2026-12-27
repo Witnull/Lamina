@@ -67,18 +67,13 @@ void Engine::f32mm(const float* W, const float* xin, float* out, int n_in, int n
         return;
     }
     if (n_in % 4 == 0) {
-        // K split so that about 128 blocks run (the partials summed in a fixed order: deterministic); TM = 4 rows
-        // per thread for the 256-wide router, 1 for the narrow ones (alpha / beta 32, the gate 1)
-        const int tm = n_out > 64 ? 4 : 1;
-        const int gx = (n_out + 63) / 64, gy = (T + 16 * tm - 1) / (16 * tm);
-        const int want = std::max(1, std::min(kSplitK, 128 / std::max(1, gx * gy)));
-        const int kz = (n_in / want + 15) / 16 * 16;
-        const int splits = (n_in + kz - 1) / kz;
-        float* dst = splits > 1 ? sk_part : out;
-        if (tm == 4) k_sgemm_nt<4><<<dim3(gx, gy, splits), 256, 0, st>>>(W, xin, dst, n_in, n_out, T, n_out, kz);
-        else k_sgemm_nt<1><<<dim3(gx, gy, splits), 256, 0, st>>>(W, xin, dst, n_in, n_out, T, n_out, kz);
-        if (splits > 1)
-            k_sum_splits<<<grid1((int64_t) T * n_out), kThreads, 0, st>>>(sk_part, out, (int64_t) T * n_out, splits);
+        const KSplit s = split_inputs(n_in, n_out, T);
+        const dim3 grid((n_out + 63) / 64, (T + 16 * s.rows - 1) / (16 * s.rows), s.n);
+        float* dst = s.n > 1 ? sk_part : out;
+        if (s.rows == 4) k_sgemm_nt<4><<<grid, 256, 0, st>>>(W, xin, dst, n_in, n_out, T, n_out, s.width);
+        else k_sgemm_nt<1><<<grid, 256, 0, st>>>(W, xin, dst, n_in, n_out, T, n_out, s.width);
+        if (s.n > 1)   // (the partials summed in a fixed order: deterministic)
+            k_sum_splits<<<grid1((int64_t) T * n_out), kThreads, 0, st>>>(sk_part, out, (int64_t) T * n_out, s.n);
         return;
     }
     lamina::kernels::Gemm32 g;   // (an input that is no multiple of four values wide)
@@ -99,7 +94,7 @@ void Engine::apply(const Mat& w, const float* xin, const void* xq81, float* out,
     } else if (floats) {
         if (w.type != GgmlType::F32) image16(w.type == GgmlType::BF16, T);
         lamina::prefill::float_chunk(w, px, reinterpret_cast<const uint16_t*>(x16), out, T, gscratch, st);
-    } else if (mq_dx != nullptr && MMQ::fits(w.type, w.n_out)) {
+    } else if (!on_gemm(w)) {
         if (pq != w.type) {
             MMQ::quantize(px, nullptr, mq_dx, w.type, pn, pn, T, st);
             pq = w.type;
@@ -505,7 +500,7 @@ void Engine::mixer_gdn(const Layer& L, size_t li, int T) {
         const int sr = snap_row > 0 && snap_row < T ? snap_row : 0;
         float* const image = sr ? reinterpret_cast<float*>(snap + snap_at[li]) : nullptr;
         const bool mk = sr > 0 && !marks.empty();
-        const size_t cb = (size_t) C * (g.ssm_d_conv - 1), sb = (size_t) HV * g.ssm_state_size * g.ssm_state_size;
+        const size_t cb = m->conv_floats(), sb = m->recurrence_floats();
         const size_t ZV = (size_t) HV * g.ssm_state_size;   // a row of z / gdn_y
         if (sr) k_conv_hist<<<C / 128, 128, 0, st>>>(conv[li], qkv_b, image, C, sr);
         k_conv_seq<<<dim3(C / 128, tiles), 128, 0, st>>>(conv[li], qkv_b, L.conv, hc_b, C, 2 * HK, m->eps, T, true);
@@ -854,11 +849,11 @@ int64_t Engine::process_tokens(const int32_t* toks, int64_t n, const std::functi
 void Engine::mtp_chunk(const int32_t* toks, int T) {
     const size_t N = (size_t) m->g.n_embd;
     // the seeds: h_{q-1} for each row q: hlast, then this chunk's rows 0 .. T - 2
-    CK(cudaMemcpyAsync(mtp_seed(), hlast, N * 4, cudaMemcpyDeviceToDevice, st));
-    if (T > 1) CK(cudaMemcpyAsync(mtp_seed() + N, hmain, (size_t) (T - 1) * N * 4, cudaMemcpyDeviceToDevice, st));
+    CK(cudaMemcpyAsync(mtp_h, hlast, N * 4, cudaMemcpyDeviceToDevice, st));
+    if (T > 1) CK(cudaMemcpyAsync(mtp_h + N, hmain, (size_t) (T - 1) * N * 4, cudaMemcpyDeviceToDevice, st));
     CK(cudaMemcpyAsync(tok_m, toks, (size_t) T * 4, cudaMemcpyHostToDevice, st));
     k_set_i32<<<1, 1, 0, st>>>(pos0_m, (int32_t) pos());
-    forward_mtp(T, pos(), mtp_seed(), false);
+    forward_mtp(T, pos(), mtp_h, false);
 }
 
 bool Engine::snap_send(uint8_t* host, int row, bool pinned, bool end) {

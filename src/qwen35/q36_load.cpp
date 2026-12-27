@@ -76,8 +76,7 @@ using lamina::core::tensor_floats;   // a tensor's values as f32 on the host (F3
 uint64_t buffer_bytes_per_row(const Model& m) {
     const auto& g = m.g;
     const uint64_t N = g.n_embd, C = g.ssm_conv_channels, VD = g.ssm_value_dim, HQ = g.n_head * g.head_dim;
-    const uint64_t FW = m.moe ? g.n_ff_shexp : g.n_ff, Kp = m.moe ? m.top_k : 1;
-    const uint64_t max_in = std::max<uint64_t>({2 * N, VD, HQ, FW});
+    const uint64_t FW = m.ffn_width(), Kp = m.moe ? m.top_k : 1, max_in = m.widest_input();
     const uint64_t floats =
         6 * N + 2 * C + 2 * VD + 2 * g.n_head_kv * g.head_dim + 5 * HQ + 3 * FW + (Kp + 2) * N + (g.n_expert + 1);
     uint64_t bytes = 4 * floats + 2 * max_in + 3 * max_in;                    // + the FP16 and q8_1 images
@@ -157,8 +156,7 @@ bool plan_stages(Model& m, const lamina::GgufModel& gm, const std::vector<int>& 
         }
     // (a session's state is in kBesideRows, the others' beside their layers)
     const uint64_t kv_cell = (uint64_t) sessions * (uint64_t) g.n_head_kv * m.kv_row() * 2;
-    const uint64_t states =
-        (uint64_t) (sessions - 1) * (uint64_t) g.ssm_v_heads * g.ssm_state_size * g.ssm_state_size * 4;
+    const uint64_t states = (uint64_t) (sessions - 1) * m.recurrence_floats() * 4;
     for (size_t l = 0; l <= nl; ++l)
         if (l == nl ? g.n_mtp_layers > 0 : lamina::core::is_qsa_layer(g, (int64_t) l)) kv[l] = kv_cell;
         else if (l < nl) cost[l] += states;

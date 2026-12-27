@@ -16,6 +16,8 @@
 
 #include <cuda_fp16.h>
 
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -97,6 +99,11 @@ struct Layer {
     // the GGUF's expert tensors in the mapped file, until place_experts has built the blobs from them
     const uint8_t *src_g = nullptr, *src_u = nullptr, *src_d = nullptr;
     size_t src_gsz = 0, src_dsz = 0;
+
+    /// Its matrices in the file's blocks (those it lacks without data), the dense FFN's last
+    std::array<const Mat*, 13> mats() const {
+        return {&qkv, &zg, &ssm_out, &wq, &wk, &wv, &wo, &sh_gate, &sh_up, &sh_down, &ffn_gate, &ffn_up, &ffn_down};
+    }
 };
 
 struct Model {
@@ -110,6 +117,16 @@ struct Model {
     bool kv_q8 = false;                                      // --kv q8_0: K and V in q8_0 rows (kKvQ8Row), else FP16
     /// A KV head's cell of K or V, in bytes
     size_t kv_row() const { return kv_q8 ? (size_t) kKvQ8Row : (size_t) g.head_dim * sizeof(__half); }
+    /// The shared expert's hidden width, or the dense FFN's
+    int64_t ffn_width() const { return moe ? g.n_ff_shexp : g.n_ff; }
+    /// The widest input of its matrices (2 n_embd: eh_proj's)
+    int64_t widest_input() const {
+        return std::max<int64_t>({2 * g.n_embd, g.ssm_value_dim, g.n_head * g.head_dim, ffn_width()});
+    }
+    /// A GDN layer's state: its conv history's floats and its recurrence's
+    size_t conv_floats() const { return (size_t) g.ssm_conv_channels * (size_t) (g.ssm_d_conv - 1); }
+    size_t recurrence_floats() const { return (size_t) (g.ssm_v_heads * g.ssm_state_size * g.ssm_state_size); }
+    size_t state_floats() const { return conv_floats() + recurrence_floats(); }
     // the GGUF-native MTP block (blk.<n_layers>, drafting with --drafts-per-step): eh_proj over [enorm(e) | hnorm(h)],
     // then an attention + MoE layer, shared_head_norm, the main head
     bool has_mtp = false;

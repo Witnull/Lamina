@@ -128,11 +128,13 @@ struct Engine {
     int64_t& pos() { return sess[(size_t) cur].pos; }
     int64_t pos() const { return sess[(size_t) cur].pos; }
     // activations [tmax][...]
-    float *x, *h, *y, *qkv, *hc, *z, *alpha, *beta, *gdn_y, *qg, *kx, *vx, *q, *gate, *att, *logits_r, *eparts,
-        *moe_out, *sg, *su, *shh, *sy, *sgate, *ewts, *logits;
-    float* hmain = nullptr;   // [tmax][N] the main model's final normed hidden of each row (the MTP seeds)
+    float *x, *h, *y, *qkv, *hc, *z, *alpha, *beta, *gdn_y, *qg, *kx, *vx, *q, *gate, *att, *logits_r, *sg, *su, *shh,
+        *sy, *sgate, *ewts, *logits;
+    float* eparts = nullptr;   // [tmax][top_k][N] the routed experts' rows
+    float* hmain = nullptr;    // [tmax][N] the main model's final normed hidden of each row: the last stage's
     float* hlast = nullptr;   // [N] that of the last processed position (zeros before the first): the current session's
-    void *q8, *xq, *escr;
+    void *q8, *xq;
+    void* escr = nullptr;   // the routed experts' scratch (native_expert_grouped)
     // a window's q8_1 rows of xq and q8 interleaved (native_mmvq_il, 2-8 rows), each flag whether its copy is the
     // buffer's rows; il_mode (LAMINA_Q36_IL): 0 native_mmvq, 1 the interleaved kernels (bitwise native_mmvq), 2 and
     // the tensor-core ones where their table takes the matrix (to float rounding); il_quant: quant() writes the copy
@@ -165,8 +167,8 @@ struct Engine {
     size_t win_floats = 0;
     lamina::program::HeadSampler sampler{kVerify};   // a sampled request's picks from the head's rows (the last
                                                      // stage's)
-    // the MTP block (when loaded)
-    float *mtp_cat = nullptr, *hmtp = nullptr, *logits_m = nullptr;
+    // the MTP block (when loaded, on the last stage); mtp_h: [tmax][N] the hidden state before each of its rows
+    float *mtp_cat = nullptr, *mtp_h = nullptr, *hmtp = nullptr, *logits_m = nullptr;
     int32_t *tok_m = nullptr, *pos0_m = nullptr, *pick_m = nullptr;
     int32_t* hpick = nullptr;   // [kVerify] a step's drafts of its sessions, pinned, and their probabilities
     float* hprob = nullptr;
@@ -190,7 +192,7 @@ struct Engine {
     lamina::prefill::Gemm gemm;
     lamina::kernels::GemmScratch gscratch;   // the prompt products' scratch (a K split's partial sums)
     static constexpr int kSplitK = 16;
-    float* sk_part = nullptr;   // the split-K partials of the F32 projections: [kSplitK][tmax][the widest]
+    float* sk_part = nullptr;   // the partials of an F32 projection's K split: [parts][rows][outputs]
     // the prompt's MMQ experts
     bool use_mmq = false;
     std::unique_ptr<MMQ::Context> mctx;
@@ -208,7 +210,7 @@ struct Engine {
     bool bf16_experts = false;
     uint16_t* ex16 = nullptr;
     int32_t* h_bounds = nullptr;
-    __half* x16 = nullptr;
+    __half* x16 = nullptr;   // (null: no product of the stage reads halves)
     bool use_graph = true;
     // ---- the layer split (--second-gpu): this stage runs layers [l0, l1) on GPU `dev`; nxt is the next stage (null:
     // this one ends the model - the head, the MTP block, the logits), lst the last; stage 0 drives them all
@@ -398,6 +400,16 @@ struct Engine {
     /// y [T][n_out] = W [n_out][n_in] (f32) x [T][n_in]: a decode batch on the warp-per-row kernel, a prompt chunk on
     /// an FP32 GEMM (the router and the GDN alpha / beta stay in FP32, as llama.cpp keeps them).
     void f32mm(const float* W, const float* xin, float* out, int n_in, int n_out, int T);
+    /// ... a prompt chunk's split over its inputs so that about 128 blocks run: `n` parts of `width` inputs, a thread
+    /// computing `rows` rows (4 for the 256-wide router, 1 for the narrow ones)
+    struct KSplit {
+        int n = 1, width = 0, rows = 1;
+    };
+    static KSplit split_inputs(int n_in, int n_out, int T);
+    /// The most floats f32mm's partials take at a prompt chunk
+    size_t split_floats() const;
+    /// A prompt chunk's product of w runs on the tensor cores over halves (MMQ does not take it)
+    bool on_gemm(const Mat& w) const;
 
     /// A batch above kGemmT tokens (a prompt chunk) runs its projections on llama.cpp's MMQ where it has the weight
     /// type (int8 tensor cores, the activations rounded to q8_1, as llama.cpp's prompt path does: the Q8_0 matrices of
@@ -748,9 +760,6 @@ struct Engine {
     /// conversation lends another one in a session of its own (the cells below a position do not change while the
     /// lender decodes on).
     bool kv_from(int src, int64_t cells);
-    /// the MTP seed rows of a prompt chunk: a buffer the block's own forward does not use (`moe_out`, [tmax][N])
-    float* mtp_seed() { return moe_out; }
-
     /// The first prompt after load ran at about half speed (pp4096 rep 0: ~1770 tok/s against ~3290): the GPU's code
     /// objects and the decode graph are made on first use.  A throw-away prompt of one
     /// chunk, a decode step and (with drafts) a speculative step at load do that before the first request; then the

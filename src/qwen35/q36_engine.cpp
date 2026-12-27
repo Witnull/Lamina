@@ -47,7 +47,6 @@ void Engine::advance(int64_t n) {
 
 void Engine::alloc_session(Sess& ss) const {
     const auto& g = m->g;
-    const size_t C = (size_t) g.ssm_conv_channels;
     for (size_t l = 0; l < m->layers.size(); ++l) {
         const Layer& L = m->layers[l];
         const bool here = l >= l0 && l < l1;   // another stage's layer: nothing here
@@ -57,8 +56,8 @@ void Engine::alloc_session(Sess& ss) const {
             ss.kc.push_back(here ? dzero<__half>((size_t) g.n_head_kv * ctx * m->kv_row() / 2) : nullptr);
             ss.vc.push_back(here ? dzero<__half>((size_t) g.n_head_kv * ctx * m->kv_row() / 2) : nullptr);
         } else {
-            ss.conv.push_back(here ? dzero<float>(C * (g.ssm_d_conv - 1)) : nullptr);
-            ss.S.push_back(here ? dzero<float>((size_t) g.ssm_v_heads * g.ssm_state_size * g.ssm_state_size) : nullptr);
+            ss.conv.push_back(here ? dzero<float>(m->conv_floats()) : nullptr);
+            ss.S.push_back(here ? dzero<float>(m->recurrence_floats()) : nullptr);
             ss.kc.push_back(nullptr);
             ss.vc.push_back(nullptr);
         }
@@ -121,7 +120,7 @@ void Engine::init(const Model& model, int ctx_, int tmax_, int n_sessions, bool 
     make_grouping();
     make_attention();
     make_window_gdn();
-    if (m->has_mtp) make_mtp();
+    if (m->has_mtp && lst == this) make_mtp();
     make_sessions();
     if (vision) d_mtab = dzero<int32_t>((size_t) ctx * 3);
     d_delta = dzero<int32_t>(1);
@@ -151,12 +150,12 @@ void Engine::init(const Model& model, int ctx_, int tmax_, int n_sessions, bool 
 void Engine::make_activations() {
     const auto& g = m->g;
     const size_t T = (size_t) tmax, N = (size_t) g.n_embd, Kp = (size_t) std::max<int64_t>(1, m->top_k);
-    const int64_t FW = m->moe ? g.n_ff_shexp : g.n_ff;   // the shared expert's width, or the dense FFN's
+    const int64_t FW = m->ffn_width();
     const size_t C = (size_t) g.ssm_conv_channels;
     x = dzero<float>(T * N);
     h = dzero<float>(T * N);
     y = dzero<float>(T * N);
-    hmain = dzero<float>(T * N);
+    if (lst == this) hmain = dzero<float>(T * N);
     qkv = dzero<float>(T * C);
     hc = dzero<float>(T * C);
     z = dzero<float>(T * g.ssm_value_dim);
@@ -170,40 +169,55 @@ void Engine::make_activations() {
     gate = dzero<float>(T * g.n_head * g.head_dim);
     att = dzero<float>(T * g.n_head * g.head_dim);
     logits_r = dzero<float>(T * (g.n_expert + 1));
-    eparts = dzero<float>(T * Kp * N);
-    moe_out = dzero<float>(T * N);
+    const size_t experts_n = m->moe ? T * Kp * N : 0;
+    if (m->moe) eparts = dzero<float>(experts_n);
     sg = dzero<float>(T * FW);
     // the prompt attention's parts (q36a::Parts) in the larger of the two, which the layer fills after its attention
-    fa_scratch_n = std::max(T * Kp * N, T * (size_t) FW);
-    fa_scratch = T * Kp * N >= T * (size_t) FW ? eparts : sg;
+    fa_scratch_n = std::max(experts_n, T * (size_t) FW);
+    fa_scratch = experts_n >= T * (size_t) FW ? eparts : sg;
     su = dzero<float>(T * FW);
     shh = dzero<float>(T * FW);
     sy = dzero<float>(T * N);
     sgate = dzero<float>(T);
     ewts = dzero<float>(T * Kp);
     logits = dzero<float>((size_t) kVerify * g.n_vocab);
-    const int max_in = (int) std::max<int64_t>({2 * g.n_embd, g.ssm_value_dim, g.n_head * g.head_dim, FW});
+    const int max_in = (int) m->widest_input();
     CK(dmalloc(&q8, K::native_q8_1_bytes(max_in, 1) * T));
     CK(dmalloc(&xq, K::native_q8_1_bytes((int) N, 1) * T));
     if (il_mode) {
         CK(dmalloc(&q8_il, K::native_q8_1_il_bytes(max_in, 8)));
         CK(dmalloc(&xq_il, K::native_q8_1_il_bytes((int) N, 8)));
         for (const Layer& L : m->layers)
-            for (const Mat* w : {&L.qkv, &L.zg, &L.ssm_out, &L.wq, &L.wk, &L.wv, &L.wo, &L.sh_gate, &L.sh_up,
-                                 &L.sh_down, &L.ffn_gate, &L.ffn_up, &L.ffn_down})
+            for (const Mat* w : L.mats())
                 il_quant = il_quant || (w->d != nullptr && w->type != GgmlType::Q8_0 && il_pays(*w, 4));
     }
-    x16 = dzero<__half>(T * (size_t) max_in);
-    // the F32 projections' widest output: the router with the
-    // shared expert's gate (n_expert + 1), or GDN alpha / beta
-    sk_part = dzero<float>((size_t) kSplitK * T * (size_t) std::max<int64_t>(g.n_expert + 1, g.ssm_v_heads));
+    if (const size_t n = split_floats(); n > 0) sk_part = dzero<float>(n);
+}
+
+Engine::KSplit Engine::split_inputs(int n_in, int n_out, int T) {
+    KSplit s;
+    s.rows = n_out > 64 ? 4 : 1;
+    const int gx = (n_out + 63) / 64, gy = (T + 16 * s.rows - 1) / (16 * s.rows);
+    const int want = std::max(1, std::min(kSplitK, 128 / std::max(1, gx * gy)));
+    s.width = (n_in / want + 15) / 16 * 16;
+    s.n = (n_in + s.width - 1) / s.width;
+    return s;
+}
+
+size_t Engine::split_floats() const {
+    const auto& g = m->g;
+    size_t most = 0;
+    for (const int64_t out : {(int64_t) 1, g.ssm_v_heads, g.n_expert})   // (the shared expert's gate; the router)
+        for (int t = kGemmT + 1; t <= tmax && out > 0; ++t)
+            if (const KSplit s = split_inputs((int) g.n_embd, (int) out, t); s.n > 1)
+                most = std::max(most, (size_t) s.n * t * out);
+    return most;
 }
 
 void Engine::setup_mmq() {
     const auto& g = m->g;
     const size_t T = (size_t) tmax, Kp = (size_t) std::max<int64_t>(1, m->top_k), FF = (size_t) g.n_ff;
-    const int64_t FW = m->moe ? g.n_ff_shexp : g.n_ff;   // the shared expert's width, or the dense FFN's
-    const int max_in = (int) std::max<int64_t>({2 * g.n_embd, g.ssm_value_dim, g.n_head * g.head_dim, FW});
+    const int max_in = (int) m->widest_input();
     const bool mmq_built = MMQ::built() && std::getenv("LAMINA_Q36_NO_MMQ") == nullptr;
     use_mmq = mmq_built && m->moe;                    // the prompt's experts on MMQ
     const auto takes = [](int type, int64_t rows) {   // (BF16: a product an expert on the tensor cores)
@@ -248,33 +262,59 @@ void Engine::setup_mmq() {
                                     : "MMQ (int8)");
 }
 
+bool Engine::on_gemm(const Mat& w) const {
+    return !lamina::prefill::float_matrix(w) && (mq_dx == nullptr || !MMQ::fits(w.type, w.n_out));
+}
+
 void Engine::make_gemm() {
-    int64_t big = 0;
-    auto take = [&](const Layer& L) {
-        for (const Mat* w : {&L.qkv, &L.zg, &L.ssm_out, &L.wq, &L.wk, &L.wv, &L.wo, &L.sh_gate, &L.sh_up, &L.sh_down})
-            big = std::max<int64_t>(big, (int64_t) w->n_in * w->n_out);
-    };
-    for (const Layer& L : m->layers) take(L);
-    if (m->has_mtp) {
-        take(m->mtp);
-        big = std::max<int64_t>(big, (int64_t) m->eh_proj.n_in * m->eh_proj.n_out);
-    }
-    gemm.init(st);
     constexpr size_t kGemmWs = 32u << 20;   // the products' scratch, as the Flash-Next prompt path's
-    uint16_t* gscr = dzero<uint16_t>((size_t) big);
     void* gws = nullptr;
     CK(dmalloc(&gws, kGemmWs));
-    gemm.set_buffers(gscr, big, gws, kGemmWs);
     gscratch = {gws, kGemmWs};
+    // what of the stage's products read halves: a matrix on the tensor cores, F16 and BF16 ones, F16 adapter pairs
+    bool dequantized = false, halves = false;
+    const auto pairs = [&](const LoraMat* p) {
+        halves =
+            halves || (p != nullptr && std::any_of(p->segs.begin(), p->segs.end(), [](auto& s) { return !s.f32; }));
+    };
+    const auto matrix = [&](const Mat& w) {
+        dequantized = dequantized || on_gemm(w);
+        halves = halves || on_gemm(w) || w.type == GgmlType::F16 || w.type == GgmlType::BF16;
+        pairs(w.lora);
+    };
+    const auto layer = [&](const Layer& L) {
+        for (const Mat* w : L.mats())
+            if (w->d != nullptr) matrix(*w);
+        pairs(L.lora_alpha);
+        pairs(L.lora_beta);
+    };
+    for (size_t l = l0; l < l1; ++l) layer(m->layers[l]);
+    if (m->has_mtp && lst == this) {
+        layer(m->mtp);
+        matrix(m->eh_proj);
+    }
+    if (halves) x16 = dzero<__half>((size_t) tmax * (size_t) m->widest_input());
+    if (!dequantized) return;
+    int64_t big = m->has_mtp ? (int64_t) m->eh_proj.n_in * m->eh_proj.n_out : 0;
+    const auto whole = [&](const Layer& L) {   // (the dense FFN's matrices go in slices)
+        for (const Mat* w : L.mats())
+            if (w != &L.ffn_gate && w != &L.ffn_up && w != &L.ffn_down)
+                big = std::max<int64_t>(big, (int64_t) w->n_in * w->n_out);
+    };
+    for (const Layer& L : m->layers) whole(L);
+    if (m->has_mtp) whole(m->mtp);
+    gemm.init(st);
+    gemm.set_buffers(dzero<uint16_t>((size_t) big), big, gws, kGemmWs);
 }
 
 void Engine::make_grouping() {
     const auto& g = m->g;
     const size_t T = (size_t) tmax, Kp = (size_t) std::max<int64_t>(1, m->top_k), FF = (size_t) g.n_ff;
     const auto floats = [](const Layer& L) { return L.L.d_act == GgmlType::F32; };
-    CK(dmalloc(&escr, K::native_expert_scratch_bytes((int64_t) (T * Kp), (int64_t) FF,
-                                                     std::any_of(m->layers.begin(), m->layers.end(), floats) ||
-                                                         (m->has_mtp && floats(m->mtp)))));
+    if (m->moe)
+        CK(dmalloc(&escr, K::native_expert_scratch_bytes((int64_t) (T * Kp), (int64_t) FF,
+                                                         std::any_of(m->layers.begin(), m->layers.end(), floats) ||
+                                                             (m->has_mtp && floats(m->mtp)))));
     ids = dzero<int32_t>(T * Kp);
     grp_ptr = dzero<unsigned long long>(std::min<size_t>(T * Kp, (size_t) g.n_expert) + 1);
     grp_start = dzero<int32_t>(std::min<size_t>(T * Kp, (size_t) g.n_expert) + 1);
@@ -313,6 +353,7 @@ void Engine::make_mtp() {
     const auto& g = m->g;
     const size_t T = (size_t) tmax, N = (size_t) g.n_embd;
     mtp_cat = dzero<float>(T * 2 * N);
+    mtp_h = dzero<float>(T * N);
     hmtp = dzero<float>(T * N);
     logits_m = dzero<float>((size_t) g.n_vocab);
     tok_m = dzero<int32_t>(T);
@@ -345,8 +386,7 @@ void Engine::draft_subset() {
 void Engine::make_sessions() {
     const auto& g = m->g;
     const size_t T = (size_t) tmax;
-    const int64_t FW = m->moe ? g.n_ff_shexp : g.n_ff;   // the shared expert's width, or the dense FFN's
-    const int max_in = (int) std::max<int64_t>({2 * g.n_embd, g.ssm_value_dim, g.n_head * g.head_dim, FW});
+    const int max_in = (int) m->widest_input();
     sess.resize((size_t) n_sess);
     n_ad = (int) m->loras.size();
     if (n_ad > 0) {
@@ -361,8 +401,8 @@ void Engine::make_sessions() {
         // stage's attention layers and the MTP block, and its recurrent state)
         size_t n_attn = m->has_mtp && lst == this ? 1 : 0, n_gdn = 0;
         for (size_t l = l0; l < l1; ++l) (m->layers[l].attn ? n_attn : n_gdn) += 1;
-        const size_t per = (size_t) g.n_head_kv * m->kv_row() * 2 * (size_t) ctx * n_attn +
-                           (size_t) g.ssm_v_heads * g.ssm_state_size * g.ssm_state_size * 4 * n_gdn;
+        const size_t per =
+            (size_t) g.n_head_kv * m->kv_row() * 2 * (size_t) ctx * n_attn + m->recurrence_floats() * 4 * n_gdn;
         size_t fr0 = 0, tot0 = 0;
         CK(lamina::core::device_mem_info(&fr0, &tot0));
         if (n_sess > 1)
@@ -407,13 +447,10 @@ void Engine::make_sessions() {
 }
 
 void Engine::make_snapshots() {
-    const auto& g = m->g;
-    const size_t C = (size_t) g.ssm_conv_channels;
     size_t at = 0;
     for (size_t l = 0; l < conv.size(); ++l) {
         snap_at.push_back(at);
-        if (conv[l])
-            at += C * (g.ssm_d_conv - 1) * 4 + (size_t) g.ssm_v_heads * g.ssm_state_size * g.ssm_state_size * 4;
+        if (conv[l]) at += m->state_floats() * 4;
     }
     snap = dzero<uint8_t>((size_t) state_bytes_own());
     snap_end = dzero<uint8_t>((size_t) state_bytes_own());
@@ -422,9 +459,8 @@ void Engine::make_snapshots() {
     ev_landed = event_new();
     ev_landed_end = event_new();
     // (a GDN layer's part: its conv history and state; a tail: hlast's part and the word)
-    ring_slot = ((C * (g.ssm_d_conv - 1) + (size_t) g.ssm_v_heads * g.ssm_state_size * g.ssm_state_size) * 4 + 255) &
-                ~(size_t) 255;
-    tail_slot = ((size_t) g.n_embd * 4 + 4 + 255) & ~(size_t) 255;
+    ring_slot = (m->state_floats() * 4 + 255) & ~(size_t) 255;
+    tail_slot = ((size_t) m->g.n_embd * 4 + 4 + 255) & ~(size_t) 255;
     ring = dzero<uint8_t>(kRingSlots * ring_slot);
     tail = dzero<uint8_t>(kMaxMarks * tail_slot);
     ev_ring_in = event_new();
@@ -437,12 +473,11 @@ void Engine::reset() {
 }
 
 void Engine::reset_own() {
-    const auto& g = m->g;
     for (size_t l = 0; l < conv.size(); ++l) {
-        if (conv[l]) CK(cudaMemsetAsync(conv[l], 0, (size_t) g.ssm_conv_channels * (g.ssm_d_conv - 1) * 4, st));
-        if (S[l]) CK(cudaMemsetAsync(S[l], 0, (size_t) g.ssm_v_heads * g.ssm_state_size * g.ssm_state_size * 4, st));
+        if (conv[l]) CK(cudaMemsetAsync(conv[l], 0, m->conv_floats() * 4, st));
+        if (S[l]) CK(cudaMemsetAsync(S[l], 0, m->recurrence_floats() * 4, st));
     }
-    CK(cudaMemsetAsync(hlast, 0, (size_t) g.n_embd * 4, st));
+    CK(cudaMemsetAsync(hlast, 0, (size_t) m->g.n_embd * 4, st));
     CK(cudaStreamSynchronize(st));
     sess[(size_t) cur].pos = 0;
     sess[(size_t) cur].unread.clear();
@@ -730,12 +765,9 @@ void Engine::keep_hidden(const SessionRows& k) {
 }
 
 uint64_t Engine::state_bytes_own() const {
-    const auto& g = m->g;
-    uint64_t n = (uint64_t) g.n_embd * 4 + out_bytes();
+    uint64_t n = (uint64_t) m->g.n_embd * 4 + out_bytes();
     for (size_t l = 0; l < conv.size(); ++l)
-        if (conv[l])
-            n += (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1) * 4 +
-                 (uint64_t) g.ssm_v_heads * g.ssm_state_size * g.ssm_state_size * 4;
+        if (conv[l]) n += m->state_floats() * 4;
     return n;
 }
 
@@ -755,8 +787,8 @@ bool Engine::state_copy_own(uint8_t* host, bool to_host) {
     };
     for (size_t l = 0; l < conv.size(); ++l)
         if (conv[l]) {
-            part(conv[l], (size_t) g.ssm_conv_channels * (g.ssm_d_conv - 1) * 4);
-            part(S[l], (size_t) g.ssm_v_heads * g.ssm_state_size * g.ssm_state_size * 4);
+            part(conv[l], m->conv_floats() * 4);
+            part(S[l], m->recurrence_floats() * 4);
         }
     part(hlast, (size_t) g.n_embd * 4);
     if (out_bytes() > 0) {   // the last stage: an image loaded brings its output back; a state saved here has none
@@ -862,8 +894,8 @@ bool Engine::snap_state(uint8_t* host, bool pinned, bool end) {
         const auto& g = m->g;
         for (size_t l = 0; l < e->conv.size(); ++l)
             if (e->conv[l]) {
-                part(e->conv[l], (size_t) g.ssm_conv_channels * (g.ssm_d_conv - 1) * 4);
-                part(e->S[l], (size_t) g.ssm_v_heads * g.ssm_state_size * g.ssm_state_size * 4);
+                part(e->conv[l], m->conv_floats() * 4);
+                part(e->S[l], m->recurrence_floats() * 4);
             }
         part(e->hlast, (size_t) g.n_embd * 4);
     }
@@ -974,7 +1006,7 @@ void Engine::draft_together(Chain* chains, size_t n) {
     Engine& L = *lst;   // the block, its picks and the hidden states are the last stage's
     L.on();
     const auto seed = [&](int row, const float* from, size_t rows) {
-        CK(cudaMemcpyAsync(L.mtp_seed() + (size_t) row * N, from, rows * N * 4, cudaMemcpyDeviceToDevice, L.st));
+        CK(cudaMemcpyAsync(L.mtp_h + (size_t) row * N, from, rows * N * 4, cudaMemcpyDeviceToDevice, L.st));
     };
     struct Going {
         Chain* chain;
@@ -1035,7 +1067,7 @@ void Engine::draft_step(const std::vector<int32_t>& rows, const std::vector<Sess
     std::vector<int> shape = groups;
     shape.insert(shape.end(), heads.begin(), heads.end());
     graph_run(graph_of(Graph::draft, shape), mtp_layer(T), [&] {
-        forward_mtp(T, cells_of(of) - T, mtp_seed(), use_graph);
+        forward_mtp(T, cells_of(of) - T, mtp_h, use_graph);
         for (int g = 0; g < G; ++g)
             if (heads[(size_t) g] != kNone)
                 head_draft(hmtp + (size_t) (of[(size_t) g].first + of[(size_t) g].rows - 1) * m->g.n_embd, g,
