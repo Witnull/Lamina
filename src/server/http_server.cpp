@@ -303,7 +303,6 @@ void get_slots(Exchange& x) {
 
 void get_status(Exchange& x) {
     Service& svc = x.svc;
-    if (!x.authorized()) return;   // it shows the end of the last answer
     json s = svc.live_view().to_json();
     if (truthy(jget(s, "busy")) && jget(s, "started").is_number()) {
         s["elapsed_s"] = py_round(now_s() - s["started"].get<double>(), 1);
@@ -335,141 +334,151 @@ void get_media(Exchange& x, const std::string& id) {
     x.reply(200, media_json(id, *bytes));
 }
 
+void not_found(Exchange& x) { x.reply(404, error_json("not found")); }
+
 void serve_asset(Exchange& x, const std::string& name, const char* type, const char* cache) {
-    const EmbeddedFile* a = web_asset(name);
-    if (a == nullptr) {
-        x.reply(404, error_json("not found"));
+    const EmbeddedFile* a = type != nullptr ? web_asset(name) : nullptr;
+    if (a == nullptr) return not_found(x);
+    x.raw(200, std::string(a->data), type, cache);
+}
+
+/// A page of the web app: never in another site's frame, as it acts with this server's rights (its MCP tools)
+void serve_page(Exchange& x, const char* name) {
+    x.res.set_header("Content-Security-Policy", "frame-ancestors 'none'");
+    x.res.set_header("X-Frame-Options", "DENY");
+    serve_asset(x, name, "text/html; charset=utf-8", nullptr);
+}
+
+/// A file name of the web app's in a URL: no folder in it
+bool plain_name(std::string_view name) { return name.find_first_of("/\\") == std::string_view::npos; }
+
+/// The web app's font (Outfit, OFL); else the system's
+void get_font(Exchange& x, const std::string& name) {
+    const bool font = plain_name(name) && ends_with(name, ".woff2");
+    serve_asset(x, "fonts/" + name, font ? "font/woff2" : nullptr, kAssetMaxAge);
+}
+
+/// The web app's own files: same origin, no CDN
+void get_web_file(Exchange& x, const std::string& name) {
+    const char* type = !plain_name(name)         ? nullptr
+                       : ends_with(name, ".css") ? "text/css; charset=utf-8"
+                       : ends_with(name, ".js")  ? "text/javascript; charset=utf-8"
+                       : ends_with(name, ".svg") ? "image/svg+xml"
+                                                 : nullptr;
+    serve_asset(x, name, type, "no-cache");
+}
+
+/// response_format url: the name (32 random hex digits) is the access, as an OpenAI image URL is
+void get_image(Exchange& x, const std::string& name) {
+    const auto f = x.svc.images != nullptr ? x.svc.images->file(name) : std::nullopt;
+    std::string body;
+    if (f) lamina::platform::read_whole_file(*f, body);
+    if (body.empty()) return x.reply(404, error_json("not found (the server keeps the newest images only)"));
+    x.raw(200, std::move(body), "image/png", kImageMaxAge.c_str());
+}
+
+/// The last 12 requests, or with ?requests=all every one kept (the Monitor's "Show all"); for a scraper the text
+/// format, vLLM's names
+void get_metrics(Exchange& x) {
+    if (x.param("format") == "prometheus" || prometheus::wants_prometheus(x.header("Accept")))
+        x.raw(200, prometheus::render(x.svc.metrics(), x.server.latencies->snapshot()), prometheus::kContentType);
+    else x.reply(200, x.svc.metrics(x.param("requests") == "all"));
+}
+
+void get_requests(Exchange& x) {
+    const std::optional<std::string> id = x.param("id");
+    const json records = x.svc.request_records(id.value_or(""));
+    if (records.is_null()) return x.reply(404, error_json("request no longer retained"));
+    if (id) return x.reply(200, records);
+    x.reply(200, {{"requests", records},
+                  {"retention", kApiMonitorKeep},
+                  {"persistent", false},
+                  {"loaded", x.svc.loaded()},
+                  {"auto_load", x.svc.engine->auto_load()}});
+}
+
+void get_settings(Exchange& x) {
+    const json shared = x.svc.shared();
+    x.reply(200, {{"shared", truthy(shared)}, {"defaults", shared}});
+}
+
+/// The Settings view's keys, as this session runs them
+void get_config(Exchange& x) {
+    json view;
+    try {
+        std::lock_guard<std::mutex> lk(x.svc.config_mu);
+        view = config_view(x.svc);
+    } catch (const std::exception& e) {
+        x.reply(500, error_json(std::string("the run config cannot be read: ") + e.what(), "server_error"));
         return;
     }
-    x.raw(200, std::string(a->data), type, cache);
+    x.reply(200, view);
+}
+
+void get_health(Exchange& x) {
+    Service& svc = x.svc;
+    x.reply(200, {{"status", "ok"},
+                  {"max_context", svc.reported_ctx()},
+                  {"model", svc.model},
+                  {"images", svc.vision != nullptr},
+                  {"videos", svc.vision != nullptr && svc.vision->video_refusal().empty()},
+                  {"api_key", truthy(svc.opt.api_key)},
+                  {"image_generation", svc.images != nullptr},
+                  {"loaded", svc.loaded()},
+                  {"service", "lamina"}});
+}
+
+struct GetRoute {
+    void (*run)(Exchange& x);
+    bool open = false;      ///< no API key is asked
+    bool monitor = false;   ///< there with the API request monitor on (--api-monitor)
+};
+
+const std::map<std::string, GetRoute>& get_routes() {
+    using X = Exchange&;
+    static const std::map<std::string, GetRoute> routes = {
+        {"", {.run = [](X x) { serve_page(x, "index.html"); }, .open = true}},
+        {"/api-monitor", {.run = [](X x) { serve_page(x, "monitor.html"); }, .open = true, .monitor = true}},
+        {"/api/requests", {.run = get_requests, .monitor = true}},
+        {"/health", {.run = get_health, .open = true}},
+        {"/api/health", {.run = get_health, .open = true}},
+        {"/metrics", {.run = get_metrics}},
+        {"/metrics/prometheus", {.run = [](X x) { x.raw(200, x.svc.prometheus(), prometheus::kContentType); }}},
+        {"/status", {.run = get_status}},   // (with the end of the last answer)
+        {"/v1/status", {.run = [](X x) { x.reply(200, x.svc.v1_status()); }}},
+        {"/v1/models", {.run = get_models}},
+        {"/models", {.run = get_models}},
+        {"/props", {.run = get_props}},
+        {"/slots", {.run = get_slots}},
+        {"/settings", {.run = get_settings}},
+        {"/config", {.run = get_config}},
+        // the MCP servers, their state and tools (the web app's switch and Monitor card)
+        {"/mcp",
+         {.run =
+              [](X x) {
+                  const auto& hub = x.svc.mcp;
+                  x.reply(200, hub != nullptr ? hub->status() : json{{"servers", json::array()}, {"tools", 0}});
+              }}},
+        // llama.cpp's: the adapters and the scales a request that names none takes
+        {"/lora-adapters", {.run = [](X x) { x.reply(200, x.svc.lora_adapters()); }}},
+    };
+    return routes;
 }
 
 }   // namespace
 
 void do_get(Service& svc, HttpServer& server, const httplib::Request& req, httplib::Response& res) {
     Exchange x(svc, server, req, res);
-    const std::string& path = x.path;
-    if (const auto font = after_prefix(path, "/fonts/")) {   // the web app's font (Outfit, OFL); else the system's
-        const std::string name(*font);
-        if (name.find_first_of("/\\") != std::string::npos || !ends_with(name, ".woff2")) {
-            x.reply(404, error_json("not found"));
-            return;
-        }
-        serve_asset(x, "fonts/" + name, "font/woff2", kAssetMaxAge);
-        return;
-    }
-    if (const auto file = after_prefix(path, "/web/")) {   // the web app's own files: same origin, no CDN
-        const std::string name(*file);
-        const std::string ext = name.find('.') == std::string::npos ? "" : name.substr(name.rfind('.'));
-        const char* type = ext == ".css"   ? "text/css; charset=utf-8"
-                           : ext == ".js"  ? "text/javascript; charset=utf-8"
-                           : ext == ".svg" ? "image/svg+xml"
-                                           : nullptr;
-        if (name.find_first_of("/\\") != std::string::npos || type == nullptr) {
-            x.reply(404, error_json("not found"));
-            return;
-        }
-        serve_asset(x, name, type, "no-cache");
-        return;
-    }
-    if (path == "/metrics/prometheus") {
-        if (x.authorized()) x.raw(200, svc.prometheus(), prometheus::kContentType);
-        return;
-    }
-    if (path == "/metrics") {
-        if (x.param("format") == "prometheus" || prometheus::wants_prometheus(x.header("Accept"))) {
-            if (x.authorized())   // a scraper: the text format, vLLM's names
-                x.raw(200, prometheus::render(svc.metrics(), server.latencies->snapshot()), prometheus::kContentType);
-            return;
-        }
-        // the last 12 requests; ?requests=all every one kept (the Monitor's "Show all")
-        const bool all = x.param("requests") == "all";
-        if (x.authorized()) x.reply(200, svc.metrics(all));
-        return;
-    }
-    if (path == "/api/requests" && svc.api_monitor) {
-        if (!x.authorized()) return;
-        const std::optional<std::string> id = x.param("id");
-        const json records = svc.request_records(id.value_or(""));
-        if (records.is_null()) x.reply(404, error_json("request no longer retained"));
-        else if (id) x.reply(200, records);
-        else
-            x.reply(200, {{"requests", records},
-                          {"retention", kApiMonitorKeep},
-                          {"persistent", false},
-                          {"loaded", svc.loaded()},
-                          {"auto_load", svc.engine->auto_load()}});
-        return;
-    }
-    if (path == "/settings") {
-        if (x.authorized()) {
-            const json shared = svc.shared();
-            x.reply(200, {{"shared", truthy(shared)}, {"defaults", shared}});
-        }
-        return;
-    }
-    if (path == "/config") {   // the Settings view's keys, as this session runs them
-        if (!x.authorized()) return;
-        json view;
-        try {
-            std::lock_guard<std::mutex> lk(svc.config_mu);
-            view = config_view(svc);
-        } catch (const std::exception& e) {
-            x.reply(500, error_json(std::string("the run config cannot be read: ") + e.what(), "server_error"));
-            return;
-        }
-        x.reply(200, view);
-        return;
-    }
-    if (path == "/mcp") {   // the MCP servers, their state and tools (the web app's switch and Monitor card)
-        if (x.authorized())
-            x.reply(200, svc.mcp != nullptr ? svc.mcp->status() : json{{"servers", json::array()}, {"tools", 0}});
-        return;
-    }
-    if (path.empty() || (path == "/api-monitor" && svc.api_monitor)) {
-        // never in another site's frame: the pages act with this server's rights (its MCP tools)
-        res.set_header("Content-Security-Policy", "frame-ancestors 'none'");
-        res.set_header("X-Frame-Options", "DENY");
-        serve_asset(x, path.empty() ? "index.html" : "monitor.html", "text/html; charset=utf-8", nullptr);
-        return;
-    }
-    if (path == "/health" || path == "/api/health") {
-        x.reply(200, {{"status", "ok"},
-                      {"max_context", svc.reported_ctx()},
-                      {"model", svc.model},
-                      {"images", svc.vision != nullptr},
-                      {"videos", svc.vision != nullptr && svc.vision->video_refusal().empty()},
-                      {"api_key", truthy(svc.opt.api_key)},
-                      {"image_generation", svc.images != nullptr},
-                      {"loaded", svc.loaded()},
-                      {"service", "lamina"}});
-    } else if (const auto image = after_prefix(path, images::kImageFilesPath)) {
-        // response_format url: the name (32 random hex digits) is the access, as an OpenAI image URL is
-        const auto f = svc.images != nullptr ? svc.images->file(std::string(*image)) : std::nullopt;
-        std::string body;
-        if (f) lamina::platform::read_whole_file(*f, body);
-        if (!f || body.empty()) {
-            x.reply(404, error_json("not found (the server keeps the newest images only)"));
-            return;
-        }
-        x.raw(200, std::move(body), "image/png", kImageMaxAge.c_str());
-    } else if (const auto media = after_prefix(path, "/v1/media/")) {
+    if (const auto font = after_prefix(x.path, "/fonts/")) return get_font(x, std::string(*font));
+    if (const auto file = after_prefix(x.path, "/web/")) return get_web_file(x, std::string(*file));
+    if (const auto image = after_prefix(x.path, images::kImageFilesPath)) return get_image(x, std::string(*image));
+    if (const auto media = after_prefix(x.path, "/v1/media/")) {
         if (x.authorized()) get_media(x, std::string(*media));
-    } else if (path == "/status") {
-        get_status(x);
-    } else if (path == "/v1/models" || path == "/models") {
-        if (x.authorized()) get_models(x);
-    } else if (path == "/props") {
-        if (x.authorized()) get_props(x);
-    } else if (path == "/slots") {
-        if (x.authorized()) get_slots(x);
-    } else if (path == "/lora-adapters") {   // llama.cpp's: the adapters and the scales a request that names none takes
-        if (x.authorized()) x.reply(200, svc.lora_adapters());
-    } else if (path == "/v1/status") {
-        if (x.authorized()) x.reply(200, svc.v1_status());
-    } else {
-        x.reply(404, error_json("not found"));
+        return;
     }
+    const auto route = get_routes().find(x.path);
+    if (route == get_routes().end() || (route->second.monitor && !svc.api_monitor)) return not_found(x);
+    if (route->second.open || x.authorized()) route->second.run(x);
 }
 
 void do_options(Service& svc, HttpServer& server, const httplib::Request& req, httplib::Response& res) {
