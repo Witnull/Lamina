@@ -1276,7 +1276,8 @@ void Engine::spark_init() {
     b.out_h = hzero<int32_t>(2 * T);
     // a block's rows before its layers: the token's row comes into the first, the others are the mask's
     for (size_t t = 1; t < T; ++t)
-        CK(cudaMemcpy(b.x0 + t * N, s.mask + (s.mask_rows > 1 ? (t - 1) * N : 0), N * 4, cudaMemcpyDeviceToDevice));
+        CK(cudaMemcpyAsync(b.x0 + t * N, s.mask + (s.mask_rows > 1 ? (t - 1) * N : 0), N * 4, cudaMemcpyDeviceToDevice,
+                           st));
     __half* M = nullptr;
     CK(cudaMalloc(&M, V * R_ * 2));
     if (!s.w2.empty()) {   // the head's product as the file folds it, its
@@ -1296,7 +1297,7 @@ void Engine::spark_init() {
     } else {   // the target's head over hidden_out's columns, 8 a pass; over its bias
         float* cols = nullptr;
         CK(cudaMalloc(&cols, s.hidden_cols.size() * 4));
-        CK(cudaMemcpy(cols, s.hidden_cols.data(), s.hidden_cols.size() * 4, cudaMemcpyHostToDevice));
+        CK(cudaMemcpyAsync(cols, s.hidden_cols.data(), s.hidden_cols.size() * 4, cudaMemcpyHostToDevice, st));
         for (size_t c = 0; c <= R_; c += T) {
             const int n = (int) std::min(T, R_ + 1 - c);
             K::native_quantize_q8_1(cols + c * N, b.img, (int) N, n, st);
