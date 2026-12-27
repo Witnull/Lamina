@@ -38,6 +38,29 @@ struct Piece {
 
 constexpr uint64_t kSector = 4096;   // unbuffered reads: offset, length and buffer in whole sectors
 
+#if defined(_WIN32)
+// `path` opened to read synchronously (`flags`: FILE_FLAG_NO_BUFFERING past the file cache)
+HANDLE open_read(const std::string& path, DWORD flags) {
+    return CreateFileW(widen(path).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                       flags, nullptr);
+}
+
+std::string open_error(const std::string& path) {
+    return "cannot open " + path + " (error " + std::to_string(GetLastError()) + ")";
+}
+
+// `n` bytes at `at` into `buf` through the synchronous handle `h`: the bytes read (fewer at the file's end), or -1
+// where the read failed
+int64_t read_at(HANDLE h, uint64_t at, uint8_t* buf, DWORD n) {
+    OVERLAPPED ov{};   // (the offset alone: the call returns once the bytes are read)
+    ov.Offset = (DWORD) at;
+    ov.OffsetHigh = (DWORD) (at >> 32);
+    DWORD got = 0;
+    if (!ReadFile(h, buf, n, &got, &ov)) return GetLastError() == ERROR_HANDLE_EOF ? 0 : -1;
+    return (int64_t) got;
+}
+#endif
+
 /// A reading thread's open files (and on Windows its read buffer), closed when it ends, on an exception too.
 struct ReaderFiles {
     ReaderFiles() = default;
@@ -137,21 +160,16 @@ bool read_slices(const std::vector<SliceRun>& runs, int threads, bool uncached, 
             if (uncached) {
                 HANDLE& h = handles[s.path];
                 if (h == nullptr) {
-                    h = CreateFileW(widen(s.path).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                                    FILE_FLAG_NO_BUFFERING | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+                    h = open_read(s.path, FILE_FLAG_NO_BUFFERING | FILE_FLAG_SEQUENTIAL_SCAN);
                     if (h == INVALID_HANDLE_VALUE) {
-                        fail("cannot open " + s.path);
+                        fail(open_error(s.path));
                         h = nullptr;
                         break;
                     }
                 }
                 const uint64_t at0 = at / kSector * kSector, head = at - at0;
                 const uint64_t len = (head + n + kSector - 1) / kSector * kSector;
-                OVERLAPPED ov{};
-                ov.Offset = (DWORD) at0;
-                ov.OffsetHigh = (DWORD) (at0 >> 32);
-                DWORD got = 0;
-                if (!ReadFile(h, buf, (DWORD) len, &got, &ov) || got < head + n) {
+                if (read_at(h, at0, buf, (DWORD) len) < (int64_t) (head + n)) {
                     fail("a read of " + s.path + " failed");
                     break;
                 }
@@ -261,30 +279,13 @@ uint8_t* thread_buffer(size_t bytes) {
     return b.p;
 }
 
-// `path` opened to read synchronously (unbuffered where `uncached`)
-HANDLE open_read(const std::string& path, bool uncached) {
-    return CreateFileW(widen(path).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
-                       uncached ? FILE_FLAG_NO_BUFFERING : 0, nullptr);
-}
-
-// `n` bytes at `at` into `buf` through the synchronous handle `h`: the bytes read (fewer at the file's end), or -1
-// where the read failed
-int64_t read_at(HANDLE h, uint64_t at, uint8_t* buf, DWORD n) {
-    OVERLAPPED ov{};   // (the offset alone: the call returns once the bytes are read)
-    ov.Offset = (DWORD) at;
-    ov.OffsetHigh = (DWORD) (at >> 32);
-    DWORD got = 0;
-    if (!ReadFile(h, buf, n, &got, &ov)) return GetLastError() == ERROR_HANDLE_EOF ? 0 : -1;
-    return (int64_t) got;
-}
-
 }   // namespace
 
 bool FileAt::open(const std::string& path, bool uncached, std::string& err) {
     close();
-    HANDLE h = open_read(path, uncached);
+    HANDLE h = open_read(path, uncached ? FILE_FLAG_NO_BUFFERING : 0);
     if (h == INVALID_HANDLE_VALUE) {
-        err = "cannot open " + path + " (error " + std::to_string(GetLastError()) + ")";
+        err = open_error(path);
         return false;
     }
     CloseHandle(h);   // (none held until a read)
@@ -308,9 +309,9 @@ bool FileAt::read(uint64_t offset, void* dst, uint64_t n, std::string& err) cons
             free_.pop_back();
         }
     }
-    if (h == INVALID_HANDLE_VALUE) h = open_read(path_, uncached_);
+    if (h == INVALID_HANDLE_VALUE) h = open_read(path_, uncached_ ? FILE_FLAG_NO_BUFFERING : 0);
     if (h == INVALID_HANDLE_VALUE) {
-        err = "cannot open " + path_ + " (error " + std::to_string(GetLastError()) + ")";
+        err = open_error(path_);
         return false;
     }
     uint8_t* out = (uint8_t*) dst;
