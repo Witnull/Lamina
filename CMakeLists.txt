@@ -530,6 +530,9 @@ if(LAMINA_ENABLE_CUDA)
   target_link_libraries(inkling2_file_check_test PRIVATE lamina_engine)
   add_executable(qwen35_file_check_test tests/core/qwen35_file_check_test.cpp)
   target_link_libraries(qwen35_file_check_test PRIVATE lamina_engine)
+  # what the Qwen3.6 path plans from plain numbers: its prompt chunks, a read's checkpoints (CPU only)
+  add_executable(qwen35_plan_test tests/core/qwen35_plan_test.cpp)
+  target_include_directories(qwen35_plan_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   add_executable(gemma4_file_check_test tests/core/gemma4_file_check_test.cpp)
   target_link_libraries(gemma4_file_check_test PRIVATE lamina_engine)
   add_executable(nemochonk_file_check_test tests/core/nemochonk_file_check_test.cpp)
@@ -598,6 +601,7 @@ if(LAMINA_ENABLE_CUDA)
     add_test(NAME hy4_slot_moves_test COMMAND hy4_slot_moves_test)
     add_test(NAME inkling2_file_check_test COMMAND inkling2_file_check_test)
     add_test(NAME qwen35_file_check_test COMMAND qwen35_file_check_test)
+    add_test(NAME qwen35_plan_test COMMAND qwen35_plan_test)
     add_test(NAME gemma4_file_check_test COMMAND gemma4_file_check_test)
     add_test(NAME nemochonk_file_check_test COMMAND nemochonk_file_check_test)
     add_test(NAME mtp_tensors_test COMMAND mtp_tensors_test)
@@ -1564,7 +1568,7 @@ if(LAMINA_BUILD_TESTS)
              adaptive_policy_test adaptive_guard_test transfer_policy_test split_stages_test gemma4_split_test state_ring_test expert_places_test expert_split_test gemma4_pictures_test gemm_plan_test expert_profile_save_test prompt_cache_spread_test prompt_cache_poison_test prompt_cache_room_test prompt_cache_ahead_test conversation_cache_test disk_tier_test
              layout_test gguf_loader_test gpu_select_test boot_cache_test native_dense_test
              control_vector_test hy4_file_check_test hy4_dfly_file_test hy4_entry_plan_test hy4_snap_places_test hy4_slot_moves_test engram_reads_test inkling2_file_check_test qwen35_file_check_test gemma4_file_check_test nemochonk_file_check_test mtp_tensors_test inkling2_marks_test model_family_test gguf_reader_test pack_embed_test pack_hadamard_test
-             arena_read_test tokens_file_test serve_input_test read_share_test sessions_test vision_records_test deterministic_adapt_help platform_memory_test
+             qwen35_plan_test arena_read_test tokens_file_test serve_input_test read_share_test sessions_test vision_records_test deterministic_adapt_help platform_memory_test
              platform_cgroup_test platform_spill_test platform_workers_test safetensors_test pretokenize_parity tokenizer_test
              sha256_base64_test
              ple_reader_selftest model_config_test params_test fifo_gate_test queue_restart_test queue_slot_test bench_test remote_model_test media_path_test media_cache_test mcp_result_test ffmpeg_version_test ffmpeg_files_test pictures_test media_formats_test projector_test http_fresh_test

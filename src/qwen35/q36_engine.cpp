@@ -1078,18 +1078,6 @@ void Engine::draft_step(const std::vector<int32_t>& rows, const std::vector<Sess
     CK(cudaStreamSynchronize(st));
 }
 
-void Engine::plan_ramp(const std::vector<float>& ms) {
-    ramp.clear();
-    const auto slow = std::max_element(ms.begin(), ms.end());
-    const double g =
-        slow == ms.begin() ? 1.0 : std::round(*slow / *std::max_element(ms.begin(), slow) * kRampSteps) / kRampSteps;
-    const double least = kRampTile / (g - 1);   // a chunk under it grows by less than a tile (g 1: none grows)
-    if (least < tmax)
-        for (int r = std::max(kRampFirst, (int) std::ceil(least / kRampTile) * kRampTile); r < tmax;
-             r = (int) (r * g) / kRampTile * kRampTile)
-            ramp.push_back(r);
-}
-
 void Engine::time_stages(std::vector<float>& ms) {
     size_t i = 0;
     for_each([&](Engine& e) {
@@ -1147,14 +1135,14 @@ void Engine::warmup() {
         if (timing) {
             std::vector<float> ms;
             time_stages(ms);
-            plan_ramp(ms);
+            ramp = ramp_rows(ms, tmax);
             // (now and then a chunk takes half as long again: a slow stage counts when it is slow twice)
             if (!ramp.empty()) {
                 ramp.clear();
                 reset();
                 chunk();
                 time_stages(ms);
-                plan_ramp(ms);
+                ramp = ramp_rows(ms, tmax);
             }
             say_ramp(ms);
             timing = false;

@@ -16,6 +16,7 @@
 #include "lamina/program/ram_flags.hpp"
 #include "lamina/program/read_share.hpp"
 #include "q36_engine.hpp"
+#include "q36_marks.hpp"
 
 using lamina::program::serve_print;   // the --serve protocol's replies (serve_io.hpp)
 
@@ -33,7 +34,6 @@ using lamina::program::Sampling;
 /// request replaced, parked in RAM with its K / V cells.  With batch slots every session holds a conversation, each
 /// with checkpoints of its own, and the park takes the ones the sessions do not hold.
 using CacheOpts = lamina::core::CacheOptions;
-using Pictures = std::vector<ImageCells::Picture>;
 // (a session a batch row: each a bit of cache_begin's busy mask)
 static_assert(Engine::kVerify <= lamina::core::kMaxSessions);
 
@@ -198,9 +198,8 @@ struct Serve {
     // the conversation cache (null: off)
     CacheOpts copt;
     std::unique_ptr<Cache> cache;
-    std::vector<int32_t> prev_prompt;              // the last request's prompt: where the next one leaves it
-    std::vector<lamina::core::ImgKey> prev_keys;   // and its pictures (cache_keys)
-    std::vector<std::vector<float>> scale_sets;    // the adapters' scales requests came with: a conversation's tag
+    LastPrompt last_prompt;                       // the last request's: where the next one leaves it
+    std::vector<std::vector<float>> scale_sets;   // the adapters' scales requests came with: a conversation's tag
     // LAMINA_Q36_CKPT_CUT=1 (A/B): every checkpoint at a chunk's end, as where the cache has no buffer to give - a
     // turn's read is then two chunks - and none of a prompt's end: the same request again reads its last tokens
     const bool ckpt_cut =
@@ -273,76 +272,6 @@ struct Serve {
         return cache->begin(std::vector<int64_t>(ids.begin(), ids.end()), cache_keys(imgs), (uint64_t) tag,
                             slots.sessions(), &session);
     }
-
-    /// The pictures as the conversation cache compares them: a picture is its rows' hash and their count.
-    static std::vector<lamina::core::ImgKey> cache_keys(const Pictures& imgs) {
-        std::vector<lamina::core::ImgKey> keys;
-        for (const ImageCells::Picture& k : imgs) keys.push_back({k.cell, lamina::core::picture_key(k.key, k.n)});
-        return keys;
-    }
-
-    /// Where a prompt's read takes a checkpoint besides its chunks' ends, ascending, each in (reuse, n) with two cells
-    /// or more to its neighbours and the ends (a read of one token goes through the decode graph, past the MTP block's
-    /// K / V), none inside a picture.  The recurrent state cannot step back, so the places a later prompt may part from
-    /// this one are saved as the read passes them: before the prompt's last <|im_start|> (the next turn's prompt
-    /// re-renders what follows: the answer without its reasoning, or without the empty block a request with thinking
-    /// off ends its prompt with), where this prompt leaves the one before (agents send one long start again with
-    /// another tail; their pictures compared too), a few cells before the end of a last message that grows between
-    /// requests (the request before held 256 tokens or more of it), behind the prompt's last picture or video (its
-    /// <|vision_end|>: another question about it starts there).  And `optional`, before its last message 256 cells or
-    /// more past the reuse (a client that sends that message again after each new turn leaves the prompt there, a
-    /// sibling with another first message after one system prompt too), which the read drops where the cache has no
-    /// buffer for it, where another one would end the chunk (0: none); a place where this prompt leaves the one before
-    /// up to kNearStart cells into that message (the sibling's: its role, and the words the two share) is taken at the
-    /// message's start instead, which serves both.  A long prompt's checkpoints every --prompt-cache-every cells are
-    /// the read's own, at its chunks' ends, and the prompt's end is one with the engine's output (request): the same
-    /// prompt again reads nothing.  (LAMINA_Q36_CKPT_CUT: none of the end, and one two cells before it where the turn's
-    /// is not near.)  A message starts at an <|im_start|> right after the one before ends (its <|im_end|> and a
-    /// newline), or at the prompt's first token: that token inside a message's text (code that quotes a chat template,
-    /// which the server's tokenizer reads as the token) starts none.
-    std::vector<int64_t> checkpoint_marks(const std::vector<int32_t>& ids, int64_t reuse, const Pictures& imgs,
-                                          int64_t& optional) {
-        const int64_t n = (int64_t) ids.size();
-        const lamina::ChatTokens& tk = E.m->chat;
-        const auto opens = [&](int64_t i) {
-            return ids[(size_t) i] == tk.im_start && (i == 0 || (i >= 2 && ids[(size_t) i - 2] == tk.im_end));
-        };
-        // (a trailing effort turn stays out of the checkpoint)
-        const int64_t q = lamina::core::turn_mark(ids, reuse, opens, copt.tail_role);
-        int64_t fork = 0, msg_end = 0, last_msg = 0;
-        const std::vector<lamina::core::ImgKey> keys = cache_keys(imgs);
-        {
-            const int64_t d = lamina::core::shared_start(prev_prompt, prev_keys, ids, keys, n - 1);
-            fork = lamina::core::fork_mark(d, reuse, n, q);
-            const lamina::core::LastMessage lm = lamina::core::last_message(
-                q > 0 ? q : n - 1, reuse, [&](int64_t i) { return ids[(size_t) i] == tk.im_end; },
-                [&](int64_t i) {
-                    int64_t start = i;   // the message's <|im_start|>; then its role and a newline
-                    while (start > 0 && !opens(start)) --start;
-                    return std::pair<int64_t, int64_t>(start, start + 3);
-                });
-            const lamina::core::MessageMarks mm = lamina::core::message_marks(lm, d, reuse, fork, q > 0);
-            msg_end = mm.msg_end;
-            last_msg = mm.last_msg;
-        }
-        prev_prompt = ids;
-        prev_keys = keys;
-        lamina::core::near_start(fork, last_msg);
-        int64_t pic = 0;
-        for (const ImageCells::Picture& k : imgs) pic = std::max(pic, k.cell + k.n + 1);
-        std::vector<int64_t> want{q, fork, msg_end, pic};
-        if (ckpt_cut && n - 2 - std::max(q, reuse) > kEndNear) want.push_back(n - 2);
-        auto fits = [&](int64_t p) {
-            if (p < reuse + 2 || p > n - 2) return false;
-            for (const ImageCells::Picture& k : imgs)
-                if (k.cell < p && p < k.cell + k.n) return false;
-            return true;
-        };
-        std::vector<int64_t> marks = lamina::core::fit_marks(std::move(want), last_msg, fits, optional);
-        if (ckpt_cut) optional = 0;   // (LAMINA_Q36_CKPT_CUT: at a chunk's end, as the others)
-        return marks;
-    }
-    static constexpr int64_t kEndNear = 64;   // a turn's checkpoint this near the prompt's end serves as its end's too
 
     /// The answers' windows.  The rows of an answer's next one, `most` at most, `chain` of them the drafter's
     int propose(Request& r, int most, int chain) {
@@ -645,7 +574,9 @@ struct Serve {
         // one, checkpoint_marks, is dropped instead).
         std::vector<int64_t> marks;
         int64_t optional = 0;
-        if (cache) marks = checkpoint_marks(ids, (int64_t) r.reuse, r.ir.pictures, optional);
+        if (cache)
+            marks = checkpoint_marks(E.m->chat, copt.tail_role, last_prompt, ids, (int64_t) r.reuse, r.ir.pictures,
+                                     ckpt_cut, optional);
         const int64_t every = std::max<int64_t>(1, copt.every / E.tmax) * E.tmax;
         int64_t noted = (int64_t) r.reuse, saved = (int64_t) r.reuse;   // the cache has the tokens up to `noted`
         auto note = [&](int64_t upto) {
@@ -1150,52 +1081,22 @@ int setup(Args& o, Model& m, std::vector<std::unique_ptr<Engine>>& stages) {
                      m.has_mtp ? " and the MTP block" : "");
     }
     if (o.chunk == 0) {
-        // auto: the largest chunk (4096 .. 1024) that fits beside every expert in VRAM; 2048 when they will not all fit
-        // (a prompt chunk brings a layer's experts in RAM over PCIe once, so a bigger chunk pays that once for more
-        // tokens)
         size_t fr = 0, tot = 0, experts = 0;
         CK(lamina::core::device_mem_info(&fr, &tot));
         for (const Layer& L : m.layers) experts += L.ex.stride * (size_t) L.ex.n;
-        // the engine's buffers at 512 (~1.1 GiB on gfx1201 at 8K, less the scores buffer's shrink) + the small reserve,
-        // and what the sessions' K / V take past 8K cells: per cell
-        // a session's K / V and the decode attention's partials
-        const double GiB = (double) (1ull << 30);
-        const int ns = o.sessions;
         int kv_layers = m.has_mtp ? 1 : 0;   // the attention layers' K / V and the MTP block's
         for (const Layer& L : m.layers) kv_layers += L.attn ? 1 : 0;
-        const double kv_one = (double) kv_layers * (double) m.g.n_head_kv * (double) m.kv_row() * 2.0,
-                     kv_shared = 512.0;
-        const double sess_extra =
-            std::max(0.0, (double) o.ctx * (kv_one * ns + kv_shared) - 8192.0 * (kv_one + kv_shared));
-        // (the main card's reserve past kVramReserve: the desktop's share, or its reserve=)
-        const double past = (double) reserve_past(E.dev);
-        const double want = std::max(0.0, (double) experts + 1.1 * GiB + sess_extra + past);
-        const bool fits = o.experts.slots <= 0 &&
-                          (o.experts.vram_gib < 0 ? want <= (double) fr : (double) experts <= o.experts.vram_gib * GiB);
-        o.chunk = fits ? 512 : 2048;
-        if (fits && o.experts.vram_gib < 0) {
-            // a bigger prompt chunk feeds the MMQ expert kernels more rows per expert (R9700, UD-Q4_K_XL, pp4096: 512
-            // 3390, 1024 4495, 2048 5353, 4096 5750 tok/s): the largest that fits beside the experts.  Its buffers grow
-            // by about 0.5 MiB per token (measured 0.47: 1.66 GiB more at 4096 than at 512), the sessions' K / V caches
-            // by 50 KB per cell and session.  With several slots a long prompt would hold the other slots' windows for
-            // a whole chunk: 1024 at most there. (measured on a 32 GB R9700 at 8192 cells, 512 chunk: 1.77 GiB of
-            // buffers + K / V; the free room after init must still hold every expert and the 0.77 GiB reserve, or
-            // place_experts leaves some in RAM) (what a loan asked of the card takes stays free as well)
-            const int cap = ns > 1 ? 1024 : 4096;
-            const double loan_room = (double) lamina::core::loan_keep(E.dev);
-            for (int c : {4096, 2048, 1024})
-                if (c <= cap &&
-                    (double) experts + 2.75 * GiB + (double) (c - 512) * 0.5 * kMiB + sess_extra + loan_room + past <=
-                        (double) fr) {
-                    o.chunk = c;
-                    break;
-                }
-        } else if (!fits) {
-            // experts in RAM: 2048; a small card, where the chunk's buffers would take the experts' room, falls back to
-            // less
-            const double fr_gib = (double) fr / GiB;
-            o.chunk = fr_gib >= 7.5 ? 2048 : fr_gib >= 5.5 ? 1024 : 512;
-        }
+        ChunkRoom room;
+        room.free = (double) fr;
+        room.experts = (double) experts;
+        room.kv_cell = (double) kv_layers * (double) m.g.n_head_kv * (double) m.kv_row() * 2.0;
+        room.ctx = o.ctx;
+        room.sessions = o.sessions;
+        room.reserve = (double) reserve_past(E.dev);
+        room.loan = (double) lamina::core::loan_keep(E.dev);
+        if (o.experts.vram_gib >= 0) room.expert_vram = o.experts.vram_gib * kGiB;
+        room.placed_by_slots = o.experts.slots > 0;
+        o.chunk = prompt_chunk(room);
         if (std::getenv("LAMINA_Q36_PLACE_DEBUG"))
             std::fprintf(stderr, "lamina: chunk rule: free %.2f GiB, main experts %.2f GiB, chunk %d\n", fr / kGiB,
                          experts / kGiB, o.chunk);

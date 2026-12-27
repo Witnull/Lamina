@@ -24,6 +24,7 @@
 #pragma once
 
 #include "q36_model.hpp"
+#include "q36_plan.hpp"
 #include "q36_types.hpp"
 
 #include "lamina/artifact/dequant.hpp"
@@ -225,21 +226,12 @@ struct Engine {
     // other; the stage before's ev_out: filled, this one's ev_free: copied into x (each recorded on its own GPU)
     float* x_in[2] = {nullptr, nullptr};
     cudaEvent_t ev_out[2] = {nullptr, nullptr}, ev_free[2] = {nullptr, nullptr};
-    // A prompt's first chunk runs on the stages before the slowest one alone; where that one comes later, the first
-    // chunks are small and grow, so it starts sooner and never waits: each chunk at most g times the one before (g: the
-    // slowest stage's time over the slowest's before it, in steps of 1 / kRampSteps, so that starts whose times differ
-    // a little read a prompt in the same chunks and write the same text), in whole tiles, up to tmax, from the smallest
-    // chunk that grows by a tile (kRampFirst at least: a smaller first chunk was no faster).  ramp[i]: chunk i's rows
-    // (past its end, and when empty: tmax) - plan_ramp, from the stages' times of the warm-up's second chunk (ev_tb,
-    // ev_te: recorded while `timing`).
-    static constexpr int kRampTile = 128;   // the prompt GEMMs' widest tile
-    static constexpr int kRampFirst = 2 * kRampTile;
-    static constexpr double kRampSteps = 4;
+    // A prompt's first chunks' rows (past their end, and when empty: tmax): ramp_rows, from the stages' times of the
+    // warm-up's second chunk (ev_tb, ev_te: recorded while `timing`)
     std::vector<int> ramp;   // stage 0's
     cudaEvent_t ev_tb = nullptr, ev_te = nullptr;
-    bool timing = false;                            // stage 0's
-    void plan_ramp(const std::vector<float>& ms);   // from each stage's ms of one chunk
-    void time_stages(std::vector<float>& ms);       // the last chunk's, where they are less than ms has
+    bool timing = false;                        // stage 0's
+    void time_stages(std::vector<float>& ms);   // the last chunk's, where they are less than ms has
     void say_ramp(const std::vector<float>& ms) const;
     // ---- the conversation cache's checkpoints: the state's image and the marks inside a chunk
     // The conversation cache's checkpoints leave through an image of the recurrent state on this stage's GPU (`snap`,
