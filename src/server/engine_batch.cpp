@@ -23,8 +23,6 @@ namespace {
 
 namespace proto = program::proto;
 
-double wall() { return std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count(); }
-
 constexpr int kBgenRefusalsMax = 6;   // tries of other slots after the engine refused a BGEN
 constexpr double kSlotParkS = 2.0;
 constexpr double kDrainWaitS = 300.0;                         // a stopped admission's BADM
@@ -110,7 +108,7 @@ void LaminaEngine::pump(Run& run) {
 json LaminaEngine::slots_view() {
     const bool up = alive();   // (an engine that is not running holds nothing)
     const std::shared_ptr<Run> r = run();
-    const double now = wall();
+    const double now = now_s();
     const auto pp = progress().read;   // the slot's whose prompt is read (one at a time)
     const std::lock_guard<std::mutex> lk(slot_mu_);
     const int n = batch_;
@@ -507,14 +505,13 @@ bool LaminaEngine::BatchRequest::admit() {
     eng.begin_lines(*run, ids.size());
     {
         const std::lock_guard<std::mutex> lk(eng.slot_mu_);
-        at().live = SlotLive{ids.size(), 0, wall(), std::nullopt};
+        at().live = SlotLive{ids.size(), 0, now_s(), std::nullopt};
         at().held.clear();   // the admission overwrites what the slot held
     }
     holds = std::vector<int32_t>{};
     eng.send(*run, pictures ? proto::kBGenI : proto::kBGen, std::to_string(*slot) + " " + fields);
     phase = Phase::kAdmit;
     cancel.queue_deadline.reset();
-    if (cancel.queue_started) cancel.queue_started();
     try {
         const bool goes_on = eng.control(*run, cancel, [this](int32_t t) { emit(t); }, [this] { beat(); });
         phase = goes_on ? Phase::kSlot : Phase::kNone;
@@ -539,7 +536,7 @@ bool LaminaEngine::BatchRequest::admit() {
 void LaminaEngine::BatchRequest::decode() {
     {
         const std::lock_guard<std::mutex> lk(eng.slot_mu_);
-        at().live->first_token = wall();
+        at().live->first_token = now_s();
         at().live->generated = out.size();
     }
     for (bool stopped = false;;) {

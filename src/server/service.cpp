@@ -15,15 +15,11 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
-#include <fstream>
+#include <filesystem>
 #include <map>
 #include <unordered_map>
 
 namespace lamina {
-
-double now_s() { return std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count(); }
-
-double mono_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
 namespace {
 
@@ -556,7 +552,22 @@ Service::~Service() {
     if (idle_thread_.joinable()) idle_thread_.join();
 }
 
-bool Service::loaded() { return engine->alive(); }
+bool Service::ready() { return loaded() && (vision == nullptr || vision->alive()); }
+
+Queued::Queued(Service& s) : s_(s) {
+    const std::lock_guard<std::mutex> lk(s_.status_mu);
+    ++s_.status.queued;
+}
+
+void Queued::leave() {
+    if (!in_) return;
+    const std::lock_guard<std::mutex> lk(s_.status_mu);
+    leave_locked();
+}
+
+void Queued::leave_locked() {
+    if (std::exchange(in_, false)) --s_.status.queued;
+}
 
 std::optional<int64_t> Service::admission_limit() {
     if (!opt.max_queue) return std::nullopt;
@@ -593,9 +604,21 @@ int64_t Service::wait_for_drain(double timeout_s) {
     return admission_reserved;
 }
 
+void Service::own_cancel(Cancel& cancel) {
+    const std::lock_guard<std::mutex> lk(status_mu);
+    active_cancels.insert(&cancel);
+    if (stopped_) cancel.stop();   // (a request that was loading the model when the server was stopped)
+}
+
+void Service::disown_cancel(Cancel& cancel) {
+    const std::lock_guard<std::mutex> lk(status_mu);
+    active_cancels.erase(&cancel);
+}
+
 int64_t Service::cancel_owned_requests() {
     // only the requests this server admitted, never other GPU work; under the lock, so that none ends meanwhile
     std::lock_guard<std::mutex> lk(status_mu);
+    stopped_ = true;
     for (Cancel* c : active_cancels) c->stop();
     return (int64_t) active_cancels.size();
 }
@@ -736,6 +759,13 @@ json Service::sampling_defaults_now() const {
     return sampling_defaults_;
 }
 
+json Service::sampling_base(bool thinking) const {
+    json base = model_card_sampling(opt.model_arch, thinking);
+    for (const json& over : {sampling_defaults_now(), shared()})
+        for (auto it = over.begin(); it != over.end(); ++it) base[it.key()] = it.value();
+    return base;
+}
+
 void Service::apply_setting(const std::string& key, const json& v) {
     if (const auto field = after_prefix(key, "sampling.")) {
         std::lock_guard<std::mutex> lk(live_mu_);
@@ -817,8 +847,8 @@ std::string Service::say_died(const std::exception& e) {
         return "[lamina] " + why;
     }
     const std::string note = engine->death_note();
-    const std::string line =
-        "[lamina] " + std::string(e.what()) + ". " + note + " The next request starts the engine again.";
+    const std::string line = "[lamina] " + std::string(e.what()) + ". " + (note == e.what() ? "" : note + " ") +
+                             "The next request starts the engine again.";
     say(line);
     return line;
 }
@@ -826,8 +856,8 @@ std::string Service::say_died(const std::exception& e) {
 void Service::ensure_loaded() {
     // start the engine if it is not running (unloaded, or it died), after the before_load hook and the free-VRAM check;
     // the caller holds the turn
-    const bool vision_down = vision != nullptr && !vision->alive();
-    if (loaded() && !vision_down) return;
+    if (ready()) return;
+    const double began = mono();
     std::string hook_failed;
     if (truthy(opt.before_load)) {
         std::string cmd;
@@ -899,7 +929,12 @@ void Service::ensure_loaded() {
         }
         vision_started = true;
     }
-    if (loaded()) return;
+    const auto note_time = [&] {   // the request monitor's
+        if (trace == nullptr) return;
+        const std::lock_guard<std::mutex> lk(status_mu);
+        (*trace)["load_s"] = py_round((*trace)["load_s"].get<double>() + mono() - began, 3);
+    };
+    if (loaded()) return note_time();
     if (const std::string why = engine->given_up(); !why.empty()) throw EngineGivenUp(why);
     if (engine->unloaded()) {
         log_line("loading the model again (it was unloaded) ...");
@@ -912,6 +947,7 @@ void Service::ensure_loaded() {
         if (vision_started) vision->unload();
         throw;
     }
+    note_time();
     log_line("the engine is running again");
 }
 
@@ -921,43 +957,26 @@ void Service::load() {
         std::lock_guard<std::mutex> lk(status_mu);
         last_request_at = now_s();   // the idle thread must not unload between this and the request's own start
     }
-    if (loaded() && !(vision != nullptr && !vision->alive())) return;
-    {
-        std::lock_guard<std::mutex> lk(status_mu);
-        ++status.queued;
-    }
-    bool counted = true;
-    try {
-        const Hold held = turn();   // (in the requests' line)
-        {
-            std::lock_guard<std::mutex> lk(status_mu);
-            --status.queued;
-        }
-        counted = false;
-        ensure_loaded();
-    } catch (...) {
-        if (counted) {
-            std::lock_guard<std::mutex> lk(status_mu);
-            --status.queued;
-        }
-        throw;
-    }
+    if (ready()) return;
+    Queued queued(*this);
+    const Hold held = turn();   // (in the requests' line)
+    queued.leave();
+    ensure_loaded();
 }
 
 UnloadResult Service::unload(std::optional<double> idle_for) {
     // stop the engine between requests
     const Hold held = try_turn();   // (busy while a request waits for the turn, too)
     if (!held) return UnloadResult::kBusy;
-    return unload_held(idle_for, true);
+    const Alone alone(*this);
+    return unload_alone(idle_for, true);
 }
 
-// the turn held: the engine stopped unless a request still runs (a batch slot's), is queued (where `queued_busy`), or
-// the idle time asked for has not passed
-UnloadResult Service::unload_held(std::optional<double> idle_for, bool queued_busy) {
+UnloadResult Service::unload_alone(std::optional<double> idle_for, bool queued_busy) {
     if (!engine->alive()) return UnloadResult::kNotLoaded;
     {
         std::lock_guard<std::mutex> lk(status_mu);
-        if (status.cur.busy || (queued_busy && status.queued)) return UnloadResult::kBusy;
+        if (busy_locked() || (queued_busy && status.queued)) return UnloadResult::kBusy;
         if (idle_for && now_s() - last_request_at.value_or(started_at) < *idle_for) return UnloadResult::kBusy;
     }
     engine->unload();
@@ -973,11 +992,12 @@ UnloadResult Service::unload_waiting(double wait_s) {
     // it.  (A poll of a free turn lost it to every later request under a steady load, try_turn stepping over no one
     // waiting: busy at the deadline.)
     const double deadline = mono() + std::max(0.0, wait_s);
-    Ticket place{engine_turn_, deadline, 0, true, turn_tickets.fetch_add(1), mono_s()};
+    Ticket place{engine_turn_, deadline, 0, true, turn_tickets.fetch_add(1), mono()};
     const Hold held = engine_turn_.acquire(place).first;
     if (!held) return UnloadResult::kBusy;
-    while (true) {   // the turn held: a batch slot's request still running is waited for
-        const UnloadResult r = unload_held(std::nullopt, false);
+    const Alone alone(*this);
+    while (true) {   // a batch slot's request still running is waited for
+        const UnloadResult r = unload_alone(std::nullopt, false);
         if (r != UnloadResult::kBusy || mono() >= deadline) return r;
         std::this_thread::sleep_for(std::chrono::milliseconds(kUnloadPollMs));
     }
@@ -1019,13 +1039,10 @@ json Service::set_shared(const json& defaults, bool save) {
         shared_ = shared;
     }
     if (save && !opt.shared_path.empty()) {
+        const std::filesystem::path file = u8_path(opt.shared_path);
         try {
-            if (!shared.empty()) {
-                std::ofstream f(opt.shared_path, std::ios::binary);
-                f << py_dumps(shared, true, false, 1);
-            } else {
-                std::remove(opt.shared_path.c_str());
-            }
+            if (!shared.empty()) write_file(file, py_dumps(shared, true, false, 1));
+            else std::filesystem::remove(file);
         } catch (const std::exception& e) {
             log_line(std::string("could not save the shared settings: ") + e.what());
         }
@@ -1063,7 +1080,7 @@ json Service::with_shared(const json& req0, const std::string& api) const {
     return req;
 }
 
-double Service::rate_of(const RequestLive& s, const std::deque<std::pair<double, int64_t>>& rt) {
+double Service::rate_of(const RequestLive& s, const TokenTimes& rt) {
     if (!s.busy || !s.req || !s.req->first_token) return 0.0;
     const double now = now_s();
     if (!rt.empty()) {
@@ -1080,7 +1097,7 @@ double Service::rate_of(const RequestLive& s, const std::deque<std::pair<double,
 
 LiveStatus Service::live_view_locked() const {
     LiveStatus s = status;
-    if (!live_reqs_.empty()) s.cur = *live_reqs_.rbegin()->second.first;
+    if (!running_.empty()) s.cur = *running_.back().live;
     return s;
 }
 
@@ -1091,12 +1108,10 @@ LiveStatus Service::live_view() {
 
 double Service::tok_s() {
     std::lock_guard<std::mutex> lk(status_mu);
-    if (!live_reqs_.empty()) {
-        double sum = 0;
-        for (const auto& [k, v] : live_reqs_) sum += rate_of(*v.first, *v.second);
-        return sum;
-    }
-    return rate_of(status.cur, rate);
+    if (running_.empty()) return rate_of(status.cur, rate);
+    double sum = 0;
+    for (const Running& r : running_) sum += rate_of(*r.live, *r.rate);
+    return sum;
 }
 
 double Service::tok_s_mean() {
@@ -1106,9 +1121,8 @@ double Service::tok_s_mean() {
         if (s.busy && s.req && s.req->first_token)
             sum += (double) s.req->generated.value_or(0) / std::max(kRateFloorS, now_s() - *s.req->first_token);
     };
-    if (!live_reqs_.empty())
-        for (const auto& [k, v] : live_reqs_) one(*v.first);
-    else one(status.cur);
+    if (running_.empty()) one(status.cur);
+    for (const Running& r : running_) one(*r.live);
     return sum;
 }
 
@@ -1116,7 +1130,7 @@ json Service::prefill_tok_s_mean() {
     bool reading;
     {
         std::lock_guard<std::mutex> lk(status_mu);
-        reading = status.cur.reading();
+        reading = live_view_locked().cur.reading();
     }
     if (!reading) return 0.0;
     const double mean = engine->progress().tok_s_mean;
@@ -1144,7 +1158,7 @@ std::shared_ptr<json> Service::begin_request(const std::string& path, const json
                    {"queue_s", 0.0},
                    {"load_s", 0.0},
                    {"first_token_s", nullptr},
-                   {"_clock", mono_s()}};
+                   {"_clock", mono()}};
     auto kept = std::make_shared<json>(std::move(record));
     std::lock_guard<std::mutex> lk(status_mu);
     api_requests.push_back(kept);
@@ -1178,7 +1192,7 @@ json Service::request_records(const std::string& request_id) {
         const json& r = **it;
         json v = visible(r, false);
         v["wallclock_s"] =
-            r.contains("wallclock_s") ? r["wallclock_s"] : json(py_round(mono_s() - r["_clock"].get<double>(), 3));
+            r.contains("wallclock_s") ? r["wallclock_s"] : json(py_round(mono() - r["_clock"].get<double>(), 3));
         out.push_back(v);
     }
     return out;
@@ -1190,7 +1204,6 @@ json Service::metrics(bool all_requests) {
     json hist = json::array(), tot;
     {
         std::lock_guard<std::mutex> lk(status_mu);
-        s = status;
         s = live_view_locked();
         for (auto it = history.rbegin(); it != history.rend(); ++it) {
             if (!all_requests && hist.size() >= kRecentRequests) break;
@@ -1228,7 +1241,7 @@ json Service::metrics(bool all_requests) {
         size_t running;
         {
             std::lock_guard<std::mutex> lk(status_mu);
-            running = live_reqs_.size();
+            running = running_.size();
         }
         // the requests running together, slot by slot; the ones not in a slot wait their turn
         json slots = engine->slots_view();
@@ -1278,7 +1291,7 @@ std::string Service::prometheus() {
         std::lock_guard<std::mutex> lk(status_mu);
         s = status;
         t = totals;
-        running = live_reqs_.size() ? live_reqs_.size() : (size_t) s.cur.busy;
+        running = running_locked();
         prompt_n = t.prompt_tokens - t.reused;
         prompt_s = t.prompt_ms / 1000;
         decode_s = t.decode_ms / 1000;
@@ -1333,7 +1346,7 @@ json Service::v1_status() {
         tot = totals.to_json();
         last_t = last_timings;
         last_at = last_request_at;
-        running = live_reqs_.size() ? live_reqs_.size() : (size_t) s.cur.busy;
+        running = running_locked();
     }
     const json tel =
         telemetry != nullptr ? telemetry->snapshot() : json{{"now", json::object()}, {"static", json::object()}};
@@ -1479,14 +1492,14 @@ std::vector<int32_t> Service::encode_prompt(const json& messages, const json& to
 
 void Service::forget_prompt(const std::vector<int32_t>& ids) { prompts->forget(ids); }
 
-Media::~Media() {
-    // the list of image files prepare() wrote when no run() took it over, and its files' hold
+void Media::release() {
     if (!path.empty()) std::remove(path.c_str());
     if (!parts.empty() && vision) vision->release(parts);
+    path.clear();
+    parts.clear();
 }
 
-void Service::note(int64_t n, const std::vector<Event>& evs, RequestLive& st,
-                   std::deque<std::pair<double, int64_t>>& rt) {
+void Service::note(int64_t n, const std::vector<Event>& evs, RequestLive& st, TokenTimes& rt) {
     std::lock_guard<std::mutex> lk(status_mu);
     RequestStatus& r = st.req ? *st.req : st.req.emplace();
     r.generated = n;

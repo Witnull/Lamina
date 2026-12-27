@@ -207,16 +207,16 @@ void post_responses(std::shared_ptr<Exchange> xp, json req) {
     stream(
         xp,
         [produce, asm_](httplib::DataSink& sink) {
-            double last = mono_s();
+            double last = mono();
             bool there = true;
             produce([&](const json* e) {
                 // Codex's idle timeout counts events, not SSE comments: while a long prompt is read, a
                 // response.in_progress every kCodexBeatS tells it the server is still working
-                const bool beat = e == nullptr && mono_s() - last >= kCodexBeatS;
+                const bool beat = e == nullptr && mono() - last >= kCodexBeatS;
                 there = e != nullptr ? send_event(sink, *e)
                         : beat       ? send_event(sink, asm_->in_progress())
                                      : write(sink, ": keep-alive\n\n");
-                if (e != nullptr || beat) last = mono_s();
+                if (e != nullptr || beat) last = mono();
                 return there;
             });
             return there;

@@ -40,17 +40,13 @@ class McpHub;
 class Telemetry;
 class KeepAwake;
 
-/// the request's events: kind "event" (ev set), "ping" (a keep-alive), "mcp" (value), "done" (value); false: the
-/// client is gone
-/// what a request's sink is given: a keep-alive, an answer's event, the end (its figures), an MCP round's note
+/// what a request's sink is given: a keep-alive, an answer's event (`ev`), the end (`value`: its figures), an MCP
+/// round's note (`value`); false: the client is gone
 enum class SinkKind { kPing, kEvent, kDone, kMcp };
 using Sink = std::function<bool(SinkKind kind, const json& value, const Event* ev)>;
 
-class Vision;
-struct Medium;
 /// a request's pictures and videos for GENI, as prepare() leaves them for run(): the list of the encoder's files
-/// (vision.hpp, write_media_list), the records' keys, the files it holds in the encoder's caches. run() takes
-/// them over; what it did not take is given back with the holder
+/// (vision.hpp, write_media_list), the records' keys, the files it holds in the encoder's caches until release()
 struct Media {
     std::string path;
     std::vector<std::string> keys;
@@ -59,7 +55,8 @@ struct Media {
     Media() = default;
     Media(const Media&) = delete;
     Media& operator=(const Media&) = delete;
-    ~Media();
+    ~Media() { release(); }
+    void release();   ///< the list removed, the files let go (again: nothing)
 };
 
 /// a prepared request: its prompt's ids, thinking or not, its max_new, its pictures (shared: a streamed answer's
@@ -88,6 +85,8 @@ struct AnswerLive {
     std::optional<std::string> tool;
     std::string tail;
 };
+/// (time, tokens generated) of a request, the newest last: its live tok/s
+using TokenTimes = std::deque<std::pair<double, int64_t>>;
 /// a request's live status: the server's, or with batch slots each request's own (the server shows the newest)
 struct RequestLive {
     bool busy = false;
@@ -145,6 +144,22 @@ struct ServiceOptions {
     std::optional<double> queue_timeout_s;
 };
 
+class Service;
+/// a request or a job counted as waiting for the engine (LiveStatus::queued) until it leaves, or ends
+class Queued {
+public:
+    explicit Queued(Service& s);
+    ~Queued() { leave(); }
+    Queued(const Queued&) = delete;
+    Queued& operator=(const Queued&) = delete;
+    void leave();
+    void leave_locked();   ///< with status_mu held
+
+private:
+    Service& s_;
+    bool in_ = true;
+};
+
 class Service {
 public:
     Service(std::shared_ptr<Engine> engine, const Tokenizer& tok, std::shared_ptr<ChatTemplate> tpl, std::string model,
@@ -186,23 +201,24 @@ public:
     /// any other wait's as it starts
     std::atomic<uint64_t> turn_tickets{1};
     LiveStatus status;
-    std::deque<std::pair<double, int64_t>> rate;   ///< (time, generated) for the live tok/s window
-    std::deque<json> history;                      ///< the last finished requests, newest last
+    TokenTimes rate;
+    std::deque<json> history;   ///< the last finished requests, newest last
     Totals totals;
     json last_timings;
     std::optional<double> last_request_at;
     double started_at;
     std::string instance_id;
-    std::map<std::string, json> terminal_requests;   ///< queued or running requests, by id
     int64_t admission_reserved = 0;
     bool draining = false;
-    std::set<Cancel*> active_cancels;
+    std::set<Cancel*> active_cancels;                 ///< the requests' whose routes run (own_cancel)
     std::deque<std::shared_ptr<json>> api_requests;   ///< the request monitor (/api-monitor), when on
     std::tuple<int64_t, double, int64_t, double> scrape_bucket{0, 0, 0, 0};
     /// a finished request's latencies for the Prometheus histograms (time to first token, tokens, decode s, total s)
     std::function<void(std::optional<double>, int64_t, double, double)> observe_latencies;
 
-    bool loaded();
+    bool loaded() { return engine->alive(); }
+    /// the engine and the image encoder are up
+    bool ready();
     std::optional<int64_t> admission_limit();
     /// one bounded inference call, before response headers: true, false (the queue is full), nullopt (draining)
     std::optional<bool> reserve_inference();
@@ -212,6 +228,10 @@ public:
     int64_t begin_drain();
     /// waits for the admitted calls; -> those still in flight
     int64_t wait_for_drain(double timeout_s);
+    /// a route's cancel, for the server's stop to reach until disown_cancel(); stopped at once where that has come
+    void own_cancel(Cancel& cancel);
+    void disown_cancel(Cancel& cancel);
+    /// the server's stop: every request ended, the later ones too; -> those there are
     int64_t cancel_owned_requests();
     void set_aliases(const json& value);
     std::vector<std::string> aliases_now() const;
@@ -223,6 +243,9 @@ public:
     void set_reasoning_budget_tokens(json v);
     /// the config's "sampling" block, a copy
     json sampling_defaults_now() const;
+    /// the sampling a request starts from: the model card's for its thinking state, the config's block over it, the
+    /// Chat settings shared with apps over both
+    json sampling_base(bool thinking) const;
     // ---- LoRA adapters (the engine's --lora, llama.cpp's server API)
     /// GET /lora-adapters: [{id, path, scale, task_name, prompt_prefix}] with the scales a request that names none
     /// takes (empty until the engine has started with adapters)
@@ -300,7 +323,8 @@ public:
     /// a request is running in the engine's batch slots
     bool slots_busy();
     /// a job that has the GPU to itself (an image job): counted as waiting until it has the turn and the batch
-    /// slots' requests have finished, then the live status busy with `phase` while `work` runs (the turn held)
+    /// slots' requests have finished (those that come meanwhile wait for the turn behind it), then the live status busy
+    /// with `phase` while `work` runs
     void exclusive_job(Cancel* cancel, const std::string& phase, const std::function<void()>& work);
     /// POST /v1/load: the engine started now, when no request runs or waits; false (nothing done) when one does
     bool load_idle();
@@ -309,36 +333,62 @@ public:
     static thread_local json* trace;
 
 private:
+    friend class Queued;
     class Generation;   ///< one request's generation (service_run.cpp)
-    void run_inner(const Prepared& p, const json& tools, json sampling, Cancel& cancel,
-                   std::optional<std::string> force, const Sink& sink);
-    void note(int64_t n, const std::vector<Event>& evs, RequestLive& st, std::deque<std::pair<double, int64_t>>& rt);
+    void note(int64_t n, const std::vector<Event>& evs, RequestLive& st, TokenTimes& rt);
     double progress_line(double last_print, const RequestLive& st, double every = 1.0);
-    /// an earlier turn's pictures by URL: their held rows into `fetched` ("earlier " and the URL), its URL as text in
-    /// place of one this server no longer holds (never fetched again)
-    void hold_earlier_pictures(json& messages, std::map<std::string, Medium>& fetched);
-    /// `fetched`: a tool's picture URLs as fetched for the check ("earlier " or "last " and the URL: an earlier turn's
-    /// taken as unchanged), for the prompt's own pictures
-    void note_unreadable_tool_images(json& messages, Cancel* cancel, std::map<std::string, Medium>& fetched);
+    /// a request's pictures by URL as this server has them: whether the picture is an earlier turn's (taken as
+    /// unchanged), and its URL
+    using Fetched = std::map<std::pair<bool, std::string>, Medium>;
+    /// an earlier turn's pictures by URL: their held rows into `fetched`, its URL as text in place of one this server
+    /// no longer holds (never fetched again)
+    void hold_earlier_pictures(json& messages, Fetched& fetched);
+    /// `fetched`: a tool's pictures as fetched for the check, for the prompt's own pictures
+    void note_unreadable_tool_images(json& messages, Cancel* cancel, Fetched& fetched);
     /// the request's videos planned, in prompt order (a tool's video that cannot be read becomes a note, as its
     /// picture does); RequestError for a user's
     std::vector<std::shared_ptr<VideoJob>> plan_videos(json& messages, Cancel* cancel);
-    /// what a video's template marker becomes in the prompt's text: each group's time and one pad between the
-    /// group's tags (Qwen's <|vision_start|> <|vision_end|>; Hy4's picture tags inside its video tags), the pad then
-    /// a row a cell as a picture's
-    double rate_of(const RequestLive& s, const std::deque<std::pair<double, int64_t>>& rt);
-    LiveStatus live_view_locked() const;                                          ///< live_view() under status_mu
-    UnloadResult unload_held(std::optional<double> idle_for, bool queued_busy);   ///< unload()'s rest, the turn held
+    double rate_of(const RequestLive& s, const TokenTimes& rt);
+    // ---- under status_mu
+    LiveStatus live_view_locked() const;   ///< live_view()
+    bool busy_locked() const { return status.cur.busy || !running_.empty(); }
+    size_t running_locked() const { return running_.empty() ? (size_t) status.cur.busy : running_.size(); }
+    /// The engine for the turn's holder alone while this lives (an unload, an image job): a batch slot's request that
+    /// comes now waits for the turn too; those that run finish
+    class Alone {
+    public:
+        explicit Alone(Service& s) : s_(s) { set(true); }
+        ~Alone() { set(false); }
+        Alone(const Alone&) = delete;
+        Alone& operator=(const Alone&) = delete;
+
+    private:
+        void set(bool on) {
+            const std::lock_guard<std::mutex> lk(s_.status_mu);
+            s_.alone_ = on;
+        }
+        Service& s_;
+    };
+    bool alone_ = false;
+    /// unload()'s rest, the engine this thread's alone: unless a request still runs (a batch slot's), is queued (where
+    /// `queued_busy`), or the idle time asked for has not passed
+    UnloadResult unload_alone(std::optional<double> idle_for, bool queued_busy);
 
     std::mutex turn_mu_;
     std::condition_variable turn_cv_;
     FifoGate engine_turn_{turn_mu_, turn_cv_};   ///< the engine's single turn
-    std::map<const RequestLive*, std::pair<RequestLive*, std::deque<std::pair<double, int64_t>>*>> live_reqs_;
+    /// the requests in the engine's batch slots or waiting for one, the newest last
+    struct Running {
+        const RequestLive* live;
+        const TokenTimes* rate;
+    };
+    std::vector<Running> running_;
+    bool stopped_ = false;   ///< cancel_owned_requests() has run
     std::thread idle_thread_;
     std::atomic<bool> stopping_{false};
     mutable std::mutex shared_mu_;
     json shared_ = json::object();
-    mutable std::mutex live_mu_;   ///< the three below: the Settings view changes them while requests read them
+    mutable std::mutex live_mu_;   ///< the four below: the Settings view changes them while requests read them
     std::vector<std::string> aliases_;
     json lora_models_ = json::object();
     json reasoning_budget_tokens_ = 0;
@@ -403,9 +453,6 @@ json hit_rate_of(const DoneFigures& last);     ///< the expert cache's hits a lo
 json pcie_share_of(const DoneFigures& last);   ///< the lookups the GPU read over PCIe (null: none)
 /// the request's row of /v1/history (`last`: request_stats of its DONEs)
 json history_row(const RequestOutcome& o, const DoneFigures& last);
-double now_s();    ///< time.time()
-double mono_s();   ///< time.perf_counter(): the request records' clock
-
 inline constexpr size_t kApiMonitorKeep = 100;   // the API monitor's requests (/api-monitor), the newest
 inline constexpr size_t kRecordMax = 262144;     // the API monitor keeps this many characters of a request's text
 inline constexpr int64_t kCtxSlack = 8;          // `lamina-engine --serve` rejects prompt + max_new + 8 > context

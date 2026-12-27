@@ -225,6 +225,30 @@ void progress() {
     eng.close();
 }
 
+/// an engine that cannot take its loan back ends: the loan is over, and the next run's lines are its own
+void failed_unlend() {
+    setup(2, [](const std::string& line) -> std::optional<int> {
+        if (line.rfind("LEND ", 0) == 0) say("LENT 4096 100 1 1\n");
+        if (line != "UNLEND") return std::nullopt;
+        say("ERR refilling a lent slot failed\n");
+        return 1;
+    });
+    LaminaEngine eng({"--max-context", "4096"}, "", false, peer::run);
+    std::string why;
+    CHECK(eng.lend(0, 100, why) != nullptr);
+    eng.unlend();
+    CHECK(!eng.alive());
+    eng.load();
+    Run r;
+    r.start(eng, {1, 2, 3}, 8);
+    admit(0, 12);
+    say("BDONE 0 1 stop 1.0\n");
+    ENDS(r);
+    CHECK(r.error.empty() && r.tokens == std::vector<int32_t>{12});
+    CHECK(eng.lend(0, 100, why) != nullptr);
+    eng.close();
+}
+
 /// an unloaded engine's slots hold nothing, and one that starts again nothing of the run before
 void unloaded() {
     setup(2);
@@ -265,6 +289,7 @@ int main(int argc, char** argv) {
         {"outlived_slot", [] { outlived_run(true); }},
         {"outlived_admission", [] { outlived_run(false); }},
         {"progress", progress},
+        {"failed_unlend", failed_unlend},
         {"unloaded", unloaded},
     };
     for (const auto& [name, test] : tests)

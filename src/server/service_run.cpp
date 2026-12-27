@@ -49,8 +49,8 @@ std::string last_tokens_text(const Tokenizer& tok, const std::vector<int32_t>& i
 
 Hold Service::turn(Cancel* cancel) {
     // a request's picture encoded before its generation waits from when the request came, as its generation does
-    const auto [seq, at] = cancel != nullptr ? cancel->turn_place(turn_tickets, mono_s(), false)
-                                             : std::pair<uint64_t, double>(turn_tickets.fetch_add(1), mono_s());
+    const auto [seq, at] = cancel != nullptr ? cancel->turn_place(turn_tickets, mono(), false)
+                                             : std::pair<uint64_t, double>(turn_tickets.fetch_add(1), mono());
     Ticket place{engine_turn_, std::nullopt, 0, true, seq, at};
     if (cancel == nullptr) return engine_turn_.acquire(place).first;
     // (.beat named: GCC 11 warns of a member left out past the last one named)
@@ -62,55 +62,36 @@ Hold Service::turn(Cancel* cancel) {
 
 bool Service::slots_busy() {
     std::lock_guard<std::mutex> lk(status_mu);
-    return !live_reqs_.empty();
+    return !running_.empty();
 }
 
 void Service::exclusive_job(Cancel* cancel, const std::string& phase, const std::function<void()>& work) {
-    {
-        std::lock_guard<std::mutex> lk(status_mu);
-        ++status.queued;
+    Queued queued(*this);
+    const Hold held = turn(cancel);
+    const Alone alone(*this);
+    while (slots_busy()) {   // running parallel requests finish first
+        if (cancel != nullptr && cancel->is_set()) throw ClientGone();
+        std::this_thread::sleep_for(std::chrono::milliseconds(kJobSlotsPollMs));
     }
-    bool queued = true;
-    auto unqueue = [&] {
-        if (!queued) return;
-        queued = false;
-        std::lock_guard<std::mutex> lk(status_mu);
-        --status.queued;
-    };
-    try {
-        const auto held = turn(cancel);
-        unqueue();
-        while (slots_busy()) {   // running parallel requests finish first
-            if (cancel != nullptr && cancel->is_set()) throw ClientGone();
-            std::this_thread::sleep_for(std::chrono::milliseconds(kJobSlotsPollMs));
-        }
-        {
-            std::lock_guard<std::mutex> lk(status_mu);
-            status.cur.busy = true;
-            RequestStatus& job = status.cur.req ? *status.cur.req : status.cur.req.emplace();
+    struct Busy {
+        Service& s;
+        Busy(Service& service, Queued& queued, const std::string& phase) : s(service) {
+            const std::lock_guard<std::mutex> lk(s.status_mu);
+            queued.leave_locked();
+            RequestStatus job;
             job.phase = phase;
             job.started = now_s();
-            job.first_token.reset();
-            job.prompt_tokens.reset();
-            job.generated.reset();
-            job.max_tokens.reset();
+            job.reasoning_recoveries = s.status.cur.req ? s.status.cur.req->reasoning_recoveries : 0;
+            s.status.cur.req = std::move(job);
+            s.status.cur.busy = true;
         }
-        auto idle = [&] {
-            std::lock_guard<std::mutex> lk(status_mu);
-            status.cur.busy = false;
-            last_request_at = now_s();
-        };
-        try {
-            work();
-        } catch (...) {
-            idle();
-            throw;
+        ~Busy() {
+            const std::lock_guard<std::mutex> lk(s.status_mu);
+            s.status.cur.busy = false;
+            s.last_request_at = now_s();
         }
-        idle();
-    } catch (...) {
-        unqueue();
-        throw;
-    }
+    } const busy(*this, queued, phase);
+    work();
 }
 
 bool Service::load_idle() {
@@ -118,7 +99,7 @@ bool Service::load_idle() {
     if (!held) return false;
     {
         std::lock_guard<std::mutex> lk(status_mu);
-        if (status.cur.busy || status.queued) return false;
+        if (busy_locked() || status.queued) return false;
     }
     ensure_loaded();
     std::lock_guard<std::mutex> lk(status_mu);
@@ -126,7 +107,7 @@ bool Service::load_idle() {
     return true;
 }
 
-void Service::hold_earlier_pictures(json& messages, std::map<std::string, Medium>& fetched) {
+void Service::hold_earlier_pictures(json& messages, Fetched& fetched) {
     // an earlier turn's picture by URL is never fetched again (the model answered it; the history holds that): its
     // rows where this server holds them, held for the request, else its URL as text in its place; an upload's
     // reference the same, where this server has neither its rows nor the upload (a chat app's saved chat names it
@@ -141,7 +122,7 @@ void Service::hold_earlier_pictures(json& messages, std::map<std::string, Medium
             const bool upload = starts_with(src, kMediaScheme);
             if (!is_url(src) && !upload) continue;
             try {
-                fetched["earlier " + src] = upload ? vision->earlier_upload(src) : vision->fetch_picture(src, true);
+                fetched[{true, src}] = upload ? vision->earlier_upload(src) : vision->fetch_picture(src, true);
             } catch (const MediaNotHeld& e) {
                 log_line(std::string("a picture of an earlier turn was left out of the prompt: ") + e.what());
                 item = {{"type", "text"}, {"text", src}};   // (its URL or reference: what it was)
@@ -150,7 +131,7 @@ void Service::hold_earlier_pictures(json& messages, std::map<std::string, Medium
     }
 }
 
-void Service::note_unreadable_tool_images(json& messages, Cancel* cancel, std::map<std::string, Medium>& fetched) {
+void Service::note_unreadable_tool_images(json& messages, Cancel* cancel, Fetched& fetched) {
     // a picture a tool returned that this server cannot read becomes a short note in its place instead of a 400:
     // clients resend the whole history every turn, so one unreadable tool picture would fail every later request.
     // A picture that encodes stays in the encoder's cache, so the prompt's own encode below finds it.
@@ -167,7 +148,7 @@ void Service::note_unreadable_tool_images(json& messages, Cancel* cancel, std::m
                 const std::string src = jstr(item, "source");
                 try {
                     if (cancel != nullptr && cancel->is_set()) throw ClientGone();
-                    if (fetched.count((i < last ? "earlier " : "last ") + src)) continue;   // (held: it reads)
+                    if (fetched.count({i < last, src})) continue;   // (held: it reads)
                     if (opt.offline && is_url(src))
                         throw std::invalid_argument("offline mode cannot download an image URL");
                     if (is_url(src)) {
@@ -176,7 +157,7 @@ void Service::note_unreadable_tool_images(json& messages, Cancel* cancel, std::m
                             const auto held = turn(cancel);
                             vision->encode(f.source, true);
                         }
-                        fetched[(i < last ? "earlier " : "last ") + src] = std::move(f);
+                        fetched[{i < last, src}] = std::move(f);
                     } else {
                         const auto held = turn(cancel);
                         vision->encode(src);
@@ -253,7 +234,7 @@ Prepared Service::prepare(json& messages, const json& tools, const json& kwargs,
                           const std::optional<std::string>& force, json* req, Cancel* cancel) {
     // -> (ids, thinking, max_new); an unset or non-positive max_new means the rest of the context. `force`: without
     // thinking the reply starts with the forced call's opening, so it ends the prompt
-    std::map<std::string, Medium> fetched;
+    Fetched fetched;
     hold_earlier_pictures(messages, fetched);
     note_unreadable_tool_images(messages, cancel, fetched);
     // the videos, planned before the prompt is written: each one's groups and their times are text of it
@@ -307,7 +288,7 @@ Prepared Service::prepare(json& messages, const json& tools, const json& kwargs,
             if (m.video) {
                 if (v == videos.size()) throw RequestError("the prompt and its videos do not match");
                 it.video = videos[v++];
-            } else if (const auto f = fetched.find((m.earlier ? "earlier " : "last ") + m.source); f != fetched.end()) {
+            } else if (const auto f = fetched.find({m.earlier, m.source}); f != fetched.end()) {
                 it = f->second;
             } else if (is_url(m.source)) {   // its bytes, or its rows where its server says it is unchanged
                 it = vision->fetch_picture(m.source, m.earlier);
@@ -568,22 +549,9 @@ json Service::choose(const json& req, Cancel& cancel) {
             {"seconds", py_round(now_s() - t0, 3)}};
 }
 
-void Service::run(const Prepared& p, const json& tools, json sampling, Cancel& cancel, std::optional<std::string> force,
-                  const Sink& sink) {
-    // the request's events; with "prevent_sleep" the PC stays awake while it runs or waits
-    if (keep_awake != nullptr) keep_awake->acquire();
-    struct Release {
-        std::shared_ptr<KeepAwake> k;
-        ~Release() {
-            if (k != nullptr) k->release();
-        }
-    } release{keep_awake};
-    run_inner(p, tools, std::move(sampling), cancel, std::move(force), sink);
-}
-
 // ---------------------------------------------------------------------------------------------- one generation
-/// One request's generation (run_inner): its state, and its steps - the wait for the turn, the live status's start,
-/// the engine's passes and what follows each (a non-finite retry, the loop recovery, a marker the reply named, the
+/// One request's generation: its state, and its steps - the wait for the engine, the live status's start, the
+/// engine's passes and what follows each (a non-finite retry, the loop recovery, a marker the reply named, the
 /// thinking closed once, a thinking budget's wrap-up or a forced call's opening), the records, the reply's end
 class Service::Generation {
 public:
@@ -622,22 +590,20 @@ private:
     bool looped = false;
     int64_t next_loop_check = kLoopCheckEvery;
     std::vector<int32_t> raw_ids;
-    std::string emb;
-    std::vector<std::string> img_keys, emb_parts;
-    std::vector<DoneFigures> segments;   // each pass's own DONE (a reasoning-budget continuation is another pass)
+    const std::shared_ptr<Media> media;   // its pictures' files, held until the engine is done with it (null: none)
+    const std::string emb;                // their list's (GENI's; empty: GEN)
+    std::vector<DoneFigures> segments;    // each pass's own DONE (a reasoning-budget continuation is another pass)
     json* tr;
     const double waiting;
     std::optional<double> first_engine_token_s;
     bool first_token_noted = false;   // the record's first_token_s: read and written under status_mu, once
-    const bool par;
+    bool par = false;   // it runs in a batch slot, beside others, with a live status of its own (own_st): begin()
     RequestLive own_st;
-    std::deque<std::pair<double, int64_t>> own_rate;
-    RequestLive& st;
-    std::deque<std::pair<double, int64_t>>& rt;
+    TokenTimes own_rate;
+    RequestLive* st = nullptr;   // its live status and rate: the server's, or its own
+    TokenTimes* rt = nullptr;
     const std::string request_id;
     std::optional<double> deadline;
-    bool queued_counted = true;
-    Hold turn;   // the engine's single turn (solo): given back once the request's records are written (run())
     double last_print = 0;
     std::vector<int32_t> prompt;
     int64_t thought = 0;   // the reasoning tokens so far (the budget's count)
@@ -657,10 +623,18 @@ private:
         return ChatForm::Pieces(s.tok.form, prompt_end, thinking).text(s.tok.decode(raw_ids));
     }
     std::vector<Event> cut(std::vector<Event> evs);
-    void outer_finally();
-    bool wait_turn();
+    /// a token joins the reply: its events, the text cut at a stop string. `own`: the model's, else the server's
+    std::vector<Event> take(int32_t t, bool own);
+    bool in_thinking() const {
+        return parser->state() == ParseState::kReasoning || parser->state() == ParseState::kRcall;
+    }
+    bool enter(Queued& queued, Hold& turn);
+    bool wait_turn(Hold& turn);
+    void queue_over_locked();
+    void begin_locked(Queued& queued);
+    void answer();
     void bookkeeping();
-    void start();
+    void end_locked();
     bool on_token(int32_t t);
     bool on_beat();
     void after_pass();
@@ -681,18 +655,10 @@ Service::Generation::Generation(Service& svc, const Prepared& p, const json& too
       force(std::move(force_)), sink(sink_),
       parser(make_output_parser(svc.tok.form.blocks() != nullptr, p.thinking, tools_, true, svc.opt.tool_call_recovery,
                                 svc.tok.form.compact_think())),
-      prompt_end(last_tokens_text(svc.tok, p.ids)), detok(svc.tok, prompt_end, p.thinking), tr(trace),
-      waiting(mono_s()), par(svc.engine->batch() > 0), st(par ? own_st : svc.status.cur), rt(par ? own_rate : svc.rate),
-      request_id(random_hex(12)) {
-    // the model card's sampling for this thinking state, then the config's block, then the Chat settings shared with
-    // apps; the request's own fields win over all of them (a scored one, /v1/choose, reads the model's own logits)
-    json defaults = model_card_sampling(s.opt.model_arch, thinking);
-    const json config_defaults = s.sampling_defaults_now();
-    for (auto it = config_defaults.begin(); it != config_defaults.end(); ++it) defaults[it.key()] = it.value();
-    const json shared = s.shared();
-    for (auto it = shared.begin(); it != shared.end(); ++it) defaults[it.key()] = it.value();
-    if (!defaults.empty() && !truthy(jget(sampling, "score"))) {
-        json merged = defaults;
+      prompt_end(last_tokens_text(svc.tok, p.ids)), detok(svc.tok, prompt_end, p.thinking), media(p.media),
+      emb(p.media ? p.media->path : ""), tr(trace), waiting(mono()), request_id(random_hex(12)) {
+    // the request's own fields over the defaults (a scored one, /v1/choose, reads the model's own logits)
+    if (json merged = s.sampling_base(thinking); !merged.empty() && !truthy(jget(sampling, "score"))) {
         if (sampling.is_object())
             for (auto it = sampling.begin(); it != sampling.end(); ++it)
                 if (!it.value().is_null()) merged[it.key()] = it.value();
@@ -731,36 +697,17 @@ Service::Generation::Generation(Service& svc, const Prepared& p, const json& too
         opening = parser->feed(s.tok.form.to_parser(*force));
         force.reset();
     }
-    if (p.media) {   // the request's pictures, taken over (outer_finally gives them back)
-        emb = std::exchange(p.media->path, {});
-        img_keys = std::exchange(p.media->keys, {});
-        emb_parts = std::exchange(p.media->parts, {});
-    }
-    if (!emb.empty() && !img_keys.empty()) {
+    if (!emb.empty() && !media->keys.empty()) {
         if (!sampling.is_object()) sampling = json::object();
-        sampling[LaminaEngine::kImgKeysKey] = img_keys;   // sent beside the embeddings file
+        sampling[LaminaEngine::kImgKeysKey] = media->keys;   // sent beside the embeddings file
     }
     // the LoRA adapters' scales: the request's "lora", else the server's (every adapter's, in their order)
     if (const std::vector<double> ls = s.lora_for(sampling.is_object() ? sampling : json::object()); !ls.empty()) {
         if (!sampling.is_object()) sampling = json::object();
         sampling[LaminaEngine::kLoraKey] = ls;
     }
-    deadline = s.opt.queue_timeout_s ? std::optional<double>(mono_s() + *s.opt.queue_timeout_s) : std::nullopt;
+    if (s.opt.queue_timeout_s) deadline = mono() + *s.opt.queue_timeout_s;
     cancel.queue_deadline = deadline;   // with batch slots the engine waits for its turn, and keeps the deadline
-    cancel.queue_started = [svc_ = &s, id = request_id] {
-        std::lock_guard<std::mutex> lk(svc_->status_mu);
-        const auto it = svc_->terminal_requests.find(id);
-        if (it != svc_->terminal_requests.end() && jstr(it->second, "state") != "reading")
-            it->second["state"] = "reading";
-    };
-    std::lock_guard<std::mutex> lk(s.status_mu);
-    ++s.status.queued;
-    cancel.request_id = request_id;   // (the client watch reads it under the lock)
-    s.terminal_requests[request_id] = {{"id", request_id},
-                                       {"state", "queued"},
-                                       {"queued_at", now_s()},
-                                       {"admitted_at", nullptr},
-                                       {"prompt_tokens", ids.size()}};
 }
 
 std::string Service::Generation::to_model(const std::string& text) {
@@ -786,52 +733,92 @@ std::vector<Event> Service::Generation::cut(std::vector<Event> evs) {
     return out;
 }
 
-void Service::Generation::outer_finally() {
-    std::lock_guard<std::mutex> lk(s.status_mu);
-    if (queued_counted) --s.status.queued;
-    s.terminal_requests.erase(request_id);
-    if (!emb.empty()) std::remove(emb.c_str());
-    if (!emb_parts.empty()) s.vision->release(emb_parts);
-    emb_parts.clear();
+bool Service::Generation::enter(Queued& queued, Hold& turn) {
+    // beside the batch slots' requests where the engine is up and nothing has it alone; else through its turn, which
+    // starts it again where it died in an earlier request or was unloaded. False: the client left
+    {
+        const std::lock_guard<std::mutex> lk(s.status_mu);
+        if (s.engine->batch() > 0 && !s.alone_ && s.ready()) {
+            queue_over_locked();
+            begin_locked(queued);
+            return true;
+        }
+    }
+    if (!wait_turn(turn)) return false;
+    {
+        const std::lock_guard<std::mutex> lk(s.status_mu);
+        queue_over_locked();
+    }
+    s.ensure_loaded();
+    {
+        const std::lock_guard<std::mutex> lk(s.status_mu);
+        begin_locked(queued);
+    }
+    if (par) turn.release();
+    return true;
 }
 
-bool Service::Generation::wait_turn() {
-    if (par) return true;
+bool Service::Generation::wait_turn(Hold& turn) {
     // the single turn, in the order the requests came (the route's stamp: its first round; a later round of a tool
     // loop at the line's back). A keep-alive every kQueueBeatS meanwhile; a client that left while queued
     // gives its place up
-    const auto [seq, at] = cancel.turn_place(s.turn_tickets, mono_s(), true);
+    const auto [seq, at] = cancel.turn_place(s.turn_tickets, mono(), true);
     Ticket place{s.engine_turn_, deadline, 0, true, seq, at};
     auto [held, why] =
-        s.engine_turn_.acquire(place, FifoGate::Hooks{.tick_s = kQueueBeatS,
+        s.engine_turn_.acquire(place, FifoGate::Hooks{.tick_s = kTurnPollS,
                                                       .beat_s = kQueueBeatS,
                                                       .tick = [&] { return !cancel.is_set(); },
                                                       .beat = [&] { return sink(SinkKind::kPing, nullptr, nullptr); }});
-    turn = std::move(held);
-    if (why == Abort::kNone) return true;
-    outer_finally();
     if (why == Abort::kExpired) throw QueueWaitExpired();
-    if (!cancel.is_set()) {   // the keep-alive found the client gone
-        leaving = true;
-        return false;
-    }
-    sink(SinkKind::kDone,
-         json{{"finish", "cancel"},
-              {"completion_tokens", 0},
-              {"reused", 0},
-              {"timings", nullptr},
-              {"reasoning_tokens", 0},
-              {"reasoning_recoveries", 0}},
-         nullptr);
-    return false;
+    leaving = why == Abort::kGone && !cancel.is_set();   // (the keep-alive found the client gone)
+    turn = std::move(held);
+    return why == Abort::kNone;
+}
+
+void Service::Generation::queue_over_locked() {
+    if (tr == nullptr) return;
+    (*tr)["queue_s"] = py_round(jget(*tr, "queue_s").get<double>() + mono() - waiting, 3);
+    (*tr)["state"] = "generating";
+}
+
+void Service::Generation::begin_locked(Queued& queued) {
+    par = s.engine->batch() > 0;
+    st = par ? &own_st : &s.status.cur;
+    rt = par ? &own_rate : &s.rate;
+    queued.leave_locked();
+    st->busy = true;
+    RequestStatus& req = st->req.emplace();
+    req.phase = "reading the prompt";
+    req.prompt_tokens = (int64_t) ids.size();
+    req.generated = 0;
+    req.started = now_s();
+    req.max_tokens = max_new;
+    req.thinking_budget = budget;
+    st->answer.emplace();
+    rt->clear();   // the previous request's samples must not leak into this one
+    if (par) s.running_.push_back({st, rt});
+    s.last_request_at = req.started;
+    last_print = req.started;
+}
+
+void Service::Generation::end_locked() {
+    st->busy = false;
+    st->answer.reset();   // the answer's end is not kept once it is done
+    if (!par) return;
+    std::erase_if(s.running_, [this](const Running& r) { return r.live == st; });
+    s.status.cur = *st;   // (shown once none runs: the last one, as it ended)
 }
 
 void Service::Generation::bookkeeping() {
     // this request's status, history and totals while still holding the turn
     std::lock_guard<std::mutex> lk(s.status_mu);
-    if (st.busy && !timed_out) {
+    struct End {   // (a record that throws leaves no request behind that is gone)
+        Generation& g;
+        ~End() { g.end_locked(); }
+    } const end{*this};
+    if (!timed_out) {
         const DoneFigures last = request_stats(segments);   // only this request's own DONEs count
-        const double started = st.req ? st.req->started : now_s();
+        const double started = st->req->started;
         const json hit_rate = hit_rate_of(last), pcie_share = pcie_share_of(last);
         const int64_t seen = prompt_tokens_seen((int64_t) ids.size(), last);
         RequestOutcome o;
@@ -850,8 +837,8 @@ void Service::Generation::bookkeeping() {
         s.totals.add(seen, n, last);
         // the first token's time as a flag and a value: GCC 14 takes an optional's value read under its own check for
         // "maybe uninitialized"
-        const bool has_ft0 = st.req && st.req->first_token.has_value();
-        const double ft0 = has_ft0 ? *st.req->first_token : 0.0;
+        const bool has_ft0 = st->req->first_token.has_value();
+        const double ft0 = has_ft0 ? *st->req->first_token : 0.0;
         if (s.observe_latencies)
             s.observe_latencies(has_ft0 ? std::optional<double>(ft0 - started) : std::nullopt, n,
                                 last.decode_ms.value_or(0.0) / 1000, now_s() - started);
@@ -883,128 +870,80 @@ void Service::Generation::bookkeeping() {
         std::snprintf(buf, sizeof buf, LAMINA_DONE_LINE " %lld tokens in %.0f s (%.1f tok/s) (%s, cancel=%s)",
                       (long long) n, el, r, finish.c_str(), cancel.is_set() ? "True" : "False");
         say(std::string(buf) + hit_msg);
-        if (finish == "length" && (parser->state() == ParseState::kReasoning || parser->state() == ParseState::kRcall))
+        if (finish == "length" && in_thinking())
             log_line(
                 "the reply reached max tokens while still thinking, so it has no answer: a thinking budget "
                 "(reasoning_budget_tokens, in the request or in the config for every request) leaves room to answer");
         if (std::getenv("LAMINA_DEBUG") != nullptr && !raw_ids.empty())
             log_line("raw: " + py_repr_value(json(s.tok.decode(raw_ids))));
     }
-    st.busy = false;
-    st.answer.reset();   // the answer's end is not kept once it is done
-    if (par) {
-        s.live_reqs_.erase(&st);
-        s.status.cur = s.live_reqs_.empty() ? st : *s.live_reqs_.rbegin()->second.first;   // (st: as it ended)
-    }
 }
 
-void Service::Generation::start() {
-    {
-        std::lock_guard<std::mutex> lk(s.status_mu);
-        if (tr != nullptr) {
-            (*tr)["queue_s"] = py_round(jget(*tr, "queue_s").get<double>() + mono_s() - waiting, 3);
-            (*tr)["state"] = "generating";
-        }
-        if (!par) {
-            --s.status.queued;
-            queued_counted = false;
-            s.terminal_requests[request_id]["state"] = "admitted";
-            s.terminal_requests[request_id]["admitted_at"] = now_s();
-        }
+std::vector<Event> Service::Generation::take(int32_t t, bool own) {
+    ++n;
+    raw_ids.push_back(t);
+    if (own) seg.push_back(t);
+    thinking_n += in_thinking();
+    const std::string piece = detok.push(t);
+    if (own) {
+        tail += piece;
+        if (tail.size() > 2) tail = tail.substr(tail.size() - 2);
     }
-    // it died in an earlier request (or was unloaded): start it again instead of failing
-    if (!par) {
-        s.ensure_loaded();
-    } else if (!(s.loaded() && !(s.vision != nullptr && !s.vision->alive()))) {
-        const Hold load_turn = s.turn();
-        s.ensure_loaded();
+    std::vector<Event> evs = cut(parser->feed(piece));
+    s.note(n, evs, *st, *rt);
+    for (const Event& ev : evs) {
+        if (!own) break;
+        if (!s.opt.reasoning_loop_recovery.empty() && ev.kind == EventKind::kReasoning) reasoning_text += ev.text;
+        answered |=
+            ev.kind == EventKind::kContent || ev.kind == EventKind::kToolStart || ev.kind == EventKind::kToolCall;
     }
-    {
-        std::lock_guard<std::mutex> lk(s.status_mu);
-        if (par) {
-            --s.status.queued;
-            queued_counted = false;
-            s.terminal_requests[request_id]["state"] = "waiting";
-            s.terminal_requests[request_id]["admitted_at"] = now_s();
-        }
-        st.busy = true;
-        RequestStatus& started_req = st.req.emplace();
-        started_req.phase = "reading the prompt";
-        started_req.prompt_tokens = (int64_t) ids.size();
-        started_req.generated = 0;
-        started_req.started = now_s();
-        started_req.max_tokens = max_new;
-        started_req.thinking_budget = budget;
-        st.answer.emplace();
-        if (par) {
-            s.live_reqs_[&st] = {&st, &rt};
-            s.status.cur = st;
-        }
-        s.last_request_at = now_s();
-        rt.clear();   // the previous request's samples must not leak into this one
-    }
-    last_print = now_s();
-    prompt = ids;
-    held_before = par || !emb.empty() ? std::nullopt : s.engine->held;
+    return evs;
 }
 
 bool Service::Generation::on_token(int32_t t) {
-    ++n;
-    if (!first_engine_token_s) {
-        first_engine_token_s = py_round(mono_s() - waiting, 3);
-        std::lock_guard<std::mutex> lk(s.status_mu);
-        const auto it = s.terminal_requests.find(request_id);
-        if (it != s.terminal_requests.end()) it->second["first_engine_token_s"] = *first_engine_token_s;
-    }
+    if (!first_engine_token_s) first_engine_token_s = py_round(mono() - waiting, 3);
     if (tr != nullptr && !first_token_noted) {   // (the client watch writes the record meanwhile)
         first_token_noted = true;
         std::lock_guard<std::mutex> lk(s.status_mu);
         if (jget(*tr, "first_token_s").is_null())
-            (*tr)["first_token_s"] = py_round(mono_s() - (*tr)["_clock"].get<double>(), 3);
+            (*tr)["first_token_s"] = py_round(mono() - (*tr)["_clock"].get<double>(), 3);
     }
     if (s.stop_ids.count(t)) {
         if (force && parser->state() == ParseState::kReasoning && parser->buf() == kThinkEnd) {
+            ++n;
             opens = true;   // the held </think> was the end: the call opens there
             return false;
         }
         if (s.opt.literal_markers && marker_names < kMarkerNames && parser->buf() != kThinkEnd &&
             names_stop_marker(reply_text(), parser->state(), s.tok.form.blocks())) {
-            --n;   // its text comes in plain tokens
-            named_marker = t;
+            named_marker = t;   // (its text comes in plain tokens)
             return false;
         }
+        ++n;
         finish = "stop";
         raw_ids.push_back(t);
         return false;
     }
-    raw_ids.push_back(t);
-    seg.push_back(t);
-    thinking_n += parser->state() == ParseState::kReasoning || parser->state() == ParseState::kRcall;
     run_len = t == run_tok ? run_len + 1 : 1;
     run_tok = t;
     if (s.opt.repeat_stop_tokens && run_len >= s.opt.repeat_stop_tokens) {
+        ++n;
+        raw_ids.push_back(t);
+        thinking_n += in_thinking();
         repeated = true;   // a degenerate output, not an answer: end it here
         return false;
     }
-    const std::string piece = detok.push(t);
-    tail = (tail + piece);
-    if (tail.size() > 2) tail = tail.substr(tail.size() - 2);
-    std::vector<Event> evs = cut(parser->feed(piece));
-    s.note(n, evs, st, rt);
-    last_print = s.progress_line(last_print, st);
-    for (const Event& ev : evs) {
-        if (!s.opt.reasoning_loop_recovery.empty() && ev.kind == EventKind::kReasoning) reasoning_text += ev.text;
-        if (ev.kind == EventKind::kContent || ev.kind == EventKind::kToolStart || ev.kind == EventKind::kToolCall)
-            answered = true;
+    const std::vector<Event> evs = take(t, true);
+    last_print = s.progress_line(last_print, *st);
+    for (const Event& ev : evs)
         if (!sink(SinkKind::kEvent, nullptr, &ev)) {
             leaving = true;
             return false;
         }
-    }
     if (!evs.empty()) {
-        last_out = mono_s();
-    } else if (mono_s() - last_out >= kKeepaliveS) {
-        last_out = mono_s();
+        last_out = mono();
+    } else if (mono() - last_out >= kKeepaliveS) {
+        last_out = mono();
         if (!sink(SinkKind::kPing, nullptr, nullptr)) {
             leaving = true;
             return false;
@@ -1051,8 +990,8 @@ bool Service::Generation::on_token(int32_t t) {
 }
 
 bool Service::Generation::on_beat() {
-    last_print = s.progress_line(last_print, st);
-    last_out = mono_s();
+    last_print = s.progress_line(last_print, *st);
+    last_out = mono();
     if (!sink(SinkKind::kPing, nullptr, nullptr)) {
         leaving = true;
         return false;
@@ -1073,29 +1012,9 @@ void Service::Generation::feed(const std::vector<int32_t>& tokens, bool own) {
     // tokens the engine did not draw this pass join the reply: `own` the model's (a marker's text in plain tokens, a
     // budget's spill: the next pass's prompt takes them), else the server's (a close of thinking, a wrap-up, a call's
     // opening: the prompt takes them apart)
-    for (const int32_t t : tokens) {
-        ++n;
-        raw_ids.push_back(t);
-        if (own) seg.push_back(t);
-        thinking_n += parser->state() == ParseState::kReasoning || parser->state() == ParseState::kRcall;
-        const std::string piece = detok.push(t);
-        if (own) {
-            tail = tail + piece;
-            if (tail.size() > 2) tail = tail.substr(tail.size() - 2);
-        }
-        std::vector<Event> evs = cut(parser->feed(piece));
-        s.note(n, evs, st, rt);
-        for (const Event& ev : evs) {
-            if (own) {
-                if (!s.opt.reasoning_loop_recovery.empty() && ev.kind == EventKind::kReasoning)
-                    reasoning_text += ev.text;
-                if (ev.kind == EventKind::kContent || ev.kind == EventKind::kToolStart ||
-                    ev.kind == EventKind::kToolCall)
-                    answered = true;
-            }
+    for (const int32_t t : tokens)
+        for (const Event& ev : take(t, own))
             if (!sink(SinkKind::kEvent, nullptr, &ev)) leaving = true;
-        }
-    }
 }
 
 void Service::Generation::pass() {
@@ -1105,7 +1024,7 @@ void Service::Generation::pass() {
     named_marker.reset();
     seg.clear();
     wrap = nonfinite = opens = false;
-    last_out = mono_s();
+    last_out = mono();
     try {
         s.engine->generate(
             prompt, max_new - n, sampling, cancel, emb, [this](int32_t t) { return on_token(t); },
@@ -1116,18 +1035,13 @@ void Service::Generation::pass() {
         finish = "error";
         timed_out = true;   // not a request of the history and totals
         throw;
-    } catch (const EngineSilent& e) {   // the STOP was never acknowledged: the engine was given up
-        finish = "error";
-        s.say_died(e);
-        if (!leaving && !cancel.is_set()) {
-            after_pass();
-            throw;
-        }
     } catch (const EngineDied& e) {
         finish = "error";
         s.say_died(e);
-        after_pass();
-        throw;
+        if (!leaving && !cancel.is_set()) {   // (else nobody is told)
+            after_pass();
+            throw;
+        }
     } catch (const EngineError& e) {   // the engine's ERR line
         finish = "error";
         log_line(std::string("the engine reported an error: ") + e.what());
@@ -1176,7 +1090,7 @@ Service::Generation::Next Service::Generation::after_loop() {
     prompt = *recover_prompt;
     {
         std::lock_guard<std::mutex> lk(s.status_mu);
-        if (st.req) st.req->reasoning_recoveries = recovery_count;
+        st->req->reasoning_recoveries = recovery_count;
         if (tr != nullptr) {
             (*tr)["reasoning_recoveries"] = recovery_count;
             (*tr)["reasoning_repeat_coverage"] = py_round(repeat_coverage, 3);
@@ -1247,7 +1161,7 @@ Service::Generation::Next Service::Generation::after_wrap() {
         budget.reset();
         {
             std::lock_guard<std::mutex> lk(s.status_mu);
-            if (st.req) st.req->thinking_budget.reset();
+            st->req->thinking_budget.reset();
         }
         text = std::string(kReasoningWrapUp) + force.value_or("");
     } else {
@@ -1322,11 +1236,8 @@ void Service::Generation::reply_end() {
     sink(SinkKind::kDone, done, nullptr);
 }
 
-void Service::Generation::run() {
-    if (!wait_turn()) return;
-    // ---- the turn is held (one at a time), or not needed (batch slots)
+void Service::Generation::answer() {
     try {
-        start();
         for (const Event& ev : opening)
             if (!sink(SinkKind::kEvent, nullptr, &ev)) {
                 leaving = true;
@@ -1346,21 +1257,54 @@ void Service::Generation::run() {
     } catch (...) {
         if (finish == "length") finish = "error";
         bookkeeping();
-        turn.release();
-        outer_finally();
         throw;
     }
-    // the turn given back where the engine is done with the request: after its records (solo, `st` is the shared
-    // status the next request rewrites), before the reply's end goes to the client (a slow reader holds no one up)
     bookkeeping();
-    turn.release();
-    outer_finally();
-    if (leaving) return;   // nothing more is sent to a client that left
-    reply_end();
 }
 
-void Service::run_inner(const Prepared& p, const json& tools, json sampling, Cancel& cancel,
-                        std::optional<std::string> force, const Sink& sink) {
+void Service::Generation::run() {
+    // the engine is given back where it is done with the request: after its records (one at a time its live status is
+    // the server's, which the next request rewrites), before the reply's end goes to the client (a slow reader holds no
+    // one up)
+    bool entered = false;
+    {
+        struct Files {   // its pictures' files, until then
+            const std::shared_ptr<Media>& media;
+            ~Files() {
+                if (media) media->release();
+            }
+        } const files{media};
+        Hold turn;   // the engine's turn, where the request has it to itself
+        Queued queued(s);
+        entered = enter(queued, turn);
+        if (entered) {
+            prompt = ids;
+            held_before = par || !emb.empty() ? std::nullopt : s.engine->held;
+            answer();
+        }
+    }
+    if (leaving) return;   // nothing more is sent to a client that left
+    if (entered) return reply_end();
+    sink(SinkKind::kDone,
+         json{{"finish", "cancel"},
+              {"completion_tokens", 0},
+              {"reused", 0},
+              {"timings", nullptr},
+              {"reasoning_tokens", 0},
+              {"reasoning_recoveries", 0}},
+         nullptr);
+}
+
+void Service::run(const Prepared& p, const json& tools, json sampling, Cancel& cancel, std::optional<std::string> force,
+                  const Sink& sink) {
+    // the request's events; with "prevent_sleep" the PC stays awake while it runs or waits
+    if (keep_awake != nullptr) keep_awake->acquire();
+    struct Release {
+        std::shared_ptr<KeepAwake> k;
+        ~Release() {
+            if (k != nullptr) k->release();
+        }
+    } release{keep_awake};
     Generation(*this, p, tools, std::move(sampling), cancel, std::move(force), sink).run();
 }
 

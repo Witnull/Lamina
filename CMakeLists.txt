@@ -1547,6 +1547,10 @@ if(TARGET cpp-httplib AND TARGET ggml-base)
     add_executable(engine_end_test tests/server/engine_end_test.cpp)
     target_link_libraries(engine_end_test PRIVATE lamina_server_core)
     add_test(NAME engine_end_test COMMAND engine_end_test)
+    # the service's requests in batch slots beside an unload, an image job and the server's stop (CPU only)
+    add_executable(service_slots_test tests/server/service_slots_test.cpp)
+    target_link_libraries(service_slots_test PRIVATE lamina_server_core lamina_artifact)
+    add_test(NAME service_slots_test COMMAND service_slots_test)
     # GET /metrics' Prometheus text from the server's record: the batch slots by state (CPU only)
     add_executable(prometheus_test tests/server/prometheus_test.cpp)
     target_link_libraries(prometheus_test PRIVATE lamina_server_core)
@@ -1594,7 +1598,7 @@ if(LAMINA_BUILD_TESTS)
              sha256_base64_test
              ple_reader_selftest model_config_test params_test fifo_gate_test queue_restart_test queue_slot_test bench_test remote_model_test media_path_test media_cache_test mcp_result_test ffmpeg_version_test ffmpeg_files_test pictures_test vision_test media_formats_test projector_test http_fresh_test
              http_answers_test mcp_server_test net_test
-             engine_peer_test engine_end_test prometheus_test
+             engine_peer_test engine_end_test service_slots_test prometheus_test
              cpu_floor_test q8_0_rows_test f16_bits_test peer_pick_test prefill_budget_test rope_scaling_test
              launch_spans_test ngram_rows_test vram_budget_test)
     if(TEST ${_t})

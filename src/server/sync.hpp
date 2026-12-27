@@ -7,7 +7,6 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
-#include <functional>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -18,6 +17,11 @@ namespace lamina {
 /// seconds on the steady clock (time.monotonic())
 inline double mono() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+/// seconds since 1970 (time.time())
+inline double now_s() {
+    return std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
 }
 
 /// the seconds since t0 on the steady clock
@@ -46,11 +50,9 @@ public:
         cv_.wait_for(lk, std::chrono::duration<double>(seconds), [&] { return flag_.load(); });
         return flag_.load();
     }
-    std::string request_id;
     /// with batch slots (no turn to wait for): when the wait for the engine ends (a steady-clock second), set by
     /// Service::run and cleared once the request is sent
     std::optional<double> queue_deadline;
-    std::function<void()> queue_started;   ///< the request is sent: its row reads "reading"
     /// the engine turn's line: the request's number and its start (mono()) as its route accepted it (0: none), and
     /// whether a generation round has taken them
     uint64_t ticket = 0;

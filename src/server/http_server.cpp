@@ -203,11 +203,7 @@ void get_props(Exchange& x) {
         x.reply(503, error_json("the engine is not running"));
         return;
     }
-    json defaults = model_card_sampling(svc.opt.model_arch, true);
-    const json config_defaults = svc.sampling_defaults_now();
-    for (auto it = config_defaults.begin(); it != config_defaults.end(); ++it) defaults[it.key()] = it.value();
-    const json shared = svc.shared();
-    for (auto it = shared.begin(); it != shared.end(); ++it) defaults[it.key()] = it.value();
+    const json defaults = svc.sampling_base(true), shared = svc.shared();
     json params = json::object();
     for (auto it = defaults.begin(); it != defaults.end(); ++it) {
         static const std::set<std::string> keep = {

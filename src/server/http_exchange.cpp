@@ -288,10 +288,7 @@ Cancel& Exchange::watch_client() {
     cancel = std::make_shared<Cancel>();
     cancel->ticket = ticket;   // the request waits for the engine from when it came, not from when its prompt was read
     cancel->queued_at = queued_at;
-    {
-        std::lock_guard<std::mutex> lk(svc.status_mu);
-        svc.active_cancels.insert(cancel.get());
-    }
+    svc.own_cancel(*cancel);
     watch = std::make_shared<Watch>();
     Watch* w = watch.get();
     Cancel* c = cancel.get();
@@ -317,14 +314,11 @@ void Exchange::finish() {
     finished = true;
     if (reserved) svc.release_inference();
     watch.reset();
-    if (cancel != nullptr) {
-        std::lock_guard<std::mutex> lk(svc.status_mu);
-        svc.active_cancels.erase(cancel.get());
-    }
+    if (cancel != nullptr) svc.disown_cancel(*cancel);
     if (record != nullptr) {
         std::lock_guard<std::mutex> lk(svc.status_mu);
         json& r = *record;
-        r["wallclock_s"] = py_round(mono_s() - r["_clock"].get<double>(), 3);
+        r["wallclock_s"] = py_round(mono() - r["_clock"].get<double>(), 3);
         r["finished_at"] = now_s();
         r["state"] = truthy(jget(r, "error")) ? json("error")
                      : r.contains("outcome")  ? r["outcome"]

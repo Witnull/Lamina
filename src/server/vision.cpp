@@ -627,8 +627,6 @@ std::string joined_header(const HttpReply& r, std::string_view name) {
     return out;
 }
 
-double unix_now() { return std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count(); }
-
 /// `seconds` from now
 std::chrono::steady_clock::time_point steady_in(double seconds) {
     return std::chrono::steady_clock::now() + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
@@ -642,13 +640,13 @@ double fresh_for(const std::string& cache_control, const std::string& expires, c
     if (!expires.empty()) h.emplace_back("expires", expires);
     for (const char* k : {"date", "age"})
         if (const std::string v = r.header(k); !v.empty()) h.emplace_back(k, v);
-    return std::min(http_fresh_seconds(h, unix_now()), 1.0e9);
+    return std::min(http_fresh_seconds(h, now_s()), 1.0e9);
 }
 
 /// a URL's download as the cache folder records it
 MediaCache::UrlRecord url_record(const std::string& key, const std::string& etag, const std::string& modified,
                                  const std::string& cache_control, const std::string& expires, double fresh) {
-    return {key, etag, modified, cache_control, expires, unix_now() + std::max(fresh, 0.0)};
+    return {key, etag, modified, cache_control, expires, now_s() + std::max(fresh, 0.0)};
 }
 
 }   // namespace
@@ -661,7 +659,7 @@ Vision::UrlCheck Vision::url_file(const std::string& url) {
     if (u == nullptr && media_cache_ != nullptr) {   // downloaded before this start, or by another server of the folder
         if (const auto r = media_cache_->url(url)) {
             UrlFile x{url, r->key, r->etag, r->modified, r->cache_control, r->expires};
-            x.fresh_until = steady_in(r->fresh_until - unix_now());
+            x.fresh_until = steady_in(r->fresh_until - now_s());
             url_files_.push_back(std::move(x));
             if (url_files_.size() > kUrlFilesMax) url_files_.erase(url_files_.begin());
             u = &url_files_.back();
