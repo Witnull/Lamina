@@ -23,6 +23,7 @@
 #include <fstream>
 #include <functional>
 #include <iterator>
+#include <optional>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -715,100 +716,90 @@ std::string gguf_kind(const std::string& local, RemoteFound& found) {
     return role.kind;
 }
 
-}   // namespace
+/// The URL's folder has no GGUF file
+[[noreturn]] void no_models(const std::string& url, const RemoteListing& l) {
+    const auto safetensors = std::count_if(
+        l.files.begin(), l.files.end(), [](const RemoteFile& f) { return ends_with(lower(f.path), ".safetensors"); });
+    throw RemoteError(url + ": no GGUF file there" +
+                      (safetensors > 0 ? " (" + std::to_string(safetensors) +
+                                             " safetensors files: a checkpoint, "
+                                             "which Lamina does not run; its GGUF quants are in other repositories)"
+                                       : ""));
+}
 
-RemoteModels read_remote_models(const std::string& url) {
-    RemoteModels r;
-    const auto t0 = std::chrono::steady_clock::now();
-    const std::string token = hf_token();
-    const char* endpoint = std::getenv("HF_ENDPOINT");
-    r.listing = list_remote(url, token, endpoint != nullptr ? endpoint : "");
-    r.copies = std::make_unique<RemoteCopies>(r.listing, r.listing.hub ? token : "");
-    const std::vector<RemoteModel> sets = remote_models(r.listing);
-    if (sets.empty()) {
-        size_t safetensors = 0;
-        for (const RemoteFile& f : r.listing.files) safetensors += ends_with(lower(f.path), ".safetensors");
-        throw RemoteError(url + ": no GGUF file there" +
-                          (safetensors > 0 ? " (" + std::to_string(safetensors) +
-                                                 " safetensors files: a checkpoint, "
-                                                 "which Lamina does not run; its GGUF quants are in other repositories)"
-                                           : ""));
+/// What the first shard of `m` is
+RemoteFound found_file(const RemoteCopies& copies, const RemoteModel& m) {
+    RemoteFound f;
+    f.model = m;
+    f.kind = "model";
+    if (m.missing == m.path) return f;
+    if (const std::string e = copies.error(m.path); !e.empty()) f.error = m.path + ": " + e;
+    else f.kind = gguf_kind(copies.local(m.path), f);
+    return f;
+}
+
+/// A shard as a split model's names and keys tell it: its number, their count, the whole model's tensors
+struct ShardKeys {
+    uint64_t number = 0, count = 0, tensors = 0;
+    bool operator==(const ShardKeys&) const = default;
+};
+
+/// The shard `f` lacks; nothing where its name or its first shard does not say
+std::optional<ShardKeys> missing_shard(const RemoteCopies& copies, const RemoteFound& f) {
+    const SplitName split = gguf_split_name(name_of(f.model.missing));
+    try {
+        const GgufFile first(copies.local(f.model.path));
+        const MetaValue* t = first.get("split.tensors.count");
+        const ShardKeys k{(uint64_t) split.no, (uint64_t) split.count, t != nullptr && t->is_num() ? t->u : 0};
+        if (k.tensors > 0 && k.count > 0) return k;
+    } catch (const std::exception&) {}
+    return std::nullopt;
+}
+
+/// The keys of a file that is a shard alone (no architecture of its own); nothing for another
+std::optional<ShardKeys> shard_alone(const RemoteCopies& copies, const RemoteFound& o) {
+    const std::string local = o.kind == "model" || o.model.shards.size() != 1 ? "" : copies.local(o.model.path);
+    if (local.empty()) return std::nullopt;
+    try {
+        const GgufFile g(local);
+        const MetaValue *no = g.get("split.no"), *count = g.get("split.count"), *t = g.get("split.tensors.count");
+        if (no != nullptr && count != nullptr && t != nullptr && g.get("general.architecture") == nullptr)
+            return ShardKeys{no->u + 1, count->u, t->u};
+    } catch (const std::exception&) {}
+    return std::nullopt;
+}
+
+/// A split model's shards the listing holds under another name - one table shard for several builds (DeepSeek V4.1's
+/// Engram) - by their split keys.  A shard's copy goes under its own name, as a download renames it.
+void find_renamed_shards(RemoteModels& r, RemoteFound& f) {
+    while (f.kind == "model" && f.error.empty() && !f.model.missing.empty() && f.model.missing != f.model.path) {
+        const std::optional<ShardKeys> want = missing_shard(*r.copies, f);
+        if (!want) return;
+        const auto match = std::find_if(r.found.begin(), r.found.end(),
+                                        [&](const RemoteFound& o) { return shard_alone(*r.copies, o) == want; });
+        if (match == r.found.end() || !r.copies->alias(f.model.missing, match->model.path)) return;
+        const std::string shard = "shard " + std::to_string(want->number) + " of " + std::to_string(want->count);
+        f.notes.push_back("its " + shard + " is " + match->model.path +
+                          " (its split keys): a download keeps it under the "
+                          "shard's name");
+        match->notes.push_back(shard + " of " + f.model.path);
+        if (const RemoteFile* src = r.listing.find(match->model.path)) f.model.bytes += src->size;
+        const auto missing = std::find_if(f.model.shards.begin(), f.model.shards.end(), [&](const std::string& s) {
+            return r.listing.find(s) == nullptr && r.copies->local(s).empty();
+        });
+        f.model.missing = missing == f.model.shards.end() ? "" : *missing;
     }
-    // every first shard, then what each is
-    std::vector<std::string> firsts;
-    for (const RemoteModel& m : sets)
-        if (m.missing != m.path) firsts.push_back(m.path);
-    r.copies->fetch(firsts);
-    for (const RemoteModel& m : sets) {
-        RemoteFound f;
-        f.model = m;
-        if (m.missing == m.path) {
-            f.kind = "model";
-        } else if (const std::string e = r.copies->error(m.path); !e.empty()) {
-            f.kind = "model";
-            f.error = m.path + ": " + e;
-        } else {
-            f.kind = gguf_kind(r.copies->local(m.path), f);
-        }
-        r.found.push_back(std::move(f));
-    }
-    // A split model's shard the listing holds under another name - one table shard for several builds (DeepSeek
-    // V4.1's Engram) - by its split keys: its number and count, the model's tensor count, no architecture of its own.
-    // Its copy goes under the shard's own name, as a download renames it.
-    for (RemoteFound& f : r.found) {
-        while (f.kind == "model" && f.error.empty() && !f.model.missing.empty() && f.model.missing != f.model.path) {
-            uint64_t total = 0;
-            try {
-                const GgufFile first(r.copies->local(f.model.path));
-                const MetaValue* t = first.get("split.tensors.count");
-                total = t != nullptr && t->is_num() ? t->u : 0;
-            } catch (const std::exception&) {
-                break;
-            }
-            const SplitName split = gguf_split_name(name_of(f.model.missing));
-            if (total == 0 || split.count == 0) break;
-            const RemoteFound* match = nullptr;
-            for (const RemoteFound& o : r.found) {
-                const std::string local =
-                    o.kind == "model" || o.model.shards.size() != 1 ? "" : r.copies->local(o.model.path);
-                if (local.empty()) continue;
-                try {
-                    const GgufFile g(local);
-                    const MetaValue *sno = g.get("split.no"), *scount = g.get("split.count"),
-                                    *stc = g.get("split.tensors.count");
-                    if (sno != nullptr && scount != nullptr && stc != nullptr &&
-                        g.get("general.architecture") == nullptr && sno->u + 1 == (uint64_t) split.no &&
-                        scount->u == (uint64_t) split.count && stc->u == total)
-                        match = &o;
-                } catch (const std::exception&) {}
-                if (match != nullptr) break;
-            }
-            if (match == nullptr || !r.copies->alias(f.model.missing, match->model.path)) break;
-            const std::string shard = "shard " + std::to_string(split.no) + " of " + std::to_string(split.count);
-            f.notes.push_back("its " + shard + " is " + match->model.path +
-                              " (its split keys): a download keeps it under the "
-                              "shard's name");
-            if (const RemoteFile* src = r.listing.find(match->model.path)) f.model.bytes += src->size;
-            for (RemoteFound& o : r.found)
-                if (&o == match) o.notes.push_back(shard + " of " + f.model.path);
-            f.model.missing.clear();
-            for (const std::string& s : f.model.shards)
-                if (r.listing.find(s) == nullptr && r.copies->local(s).empty()) {
-                    f.model.missing = s;
-                    break;
-                }
-        }
-    }
-    // each model's other shards and the files beside it (a folder's config.json first: DFly2's shards are named by it)
+}
+
+/// Each model's other shards and the files beside it (a folder's config.json first: DFly2's shards are named by it)
+void fetch_rest(RemoteModels& r) {
     std::vector<std::string> more, configs;
     for (const RemoteFound& f : r.found) {
         if (f.kind != "model" || !f.error.empty()) continue;
         for (size_t i = 1; i < f.model.shards.size(); ++i)
             if (r.listing.find(f.model.shards[i]) != nullptr) more.push_back(f.model.shards[i]);
-        for (const std::string& p : files_beside(r.listing, f.model.path, {})) {
-            if (ends_with(lower(p), "config.json")) configs.push_back(p);
-            else more.push_back(p);
-        }
+        for (const std::string& p : files_beside(r.listing, f.model.path, {}))
+            (ends_with(lower(p), "config.json") ? configs : more).push_back(p);
     }
     r.copies->fetch(configs);
     std::map<std::string, std::string> config_json;
@@ -820,20 +811,40 @@ RemoteModels read_remote_models(const std::string& url) {
             for (const std::string& p : files_beside(r.listing, f.model.path, config_json))
                 if (ends_with(lower(p), ".safetensors")) more.push_back(p);
     r.copies->fetch(more);
-    for (RemoteFound& f : r.found) {
-        if (f.kind != "model" || !f.error.empty()) continue;
-        if (!f.model.missing.empty()) {
-            const SplitName split = gguf_split_name(name_of(f.model.missing));
-            f.error = "missing model shard " + f.model.missing + " (shard " + std::to_string(split.no) + " of " +
-                      std::to_string(split.count) + "; is the upload complete?)";
-            continue;
-        }
-        for (const std::string& s : f.model.shards)
-            if (const std::string e = r.copies->error(s); !e.empty()) {
-                f.error = s + ": " + e;
-                break;
-            }
+}
+
+/// Why a model's files are not all there, or were not read; "": they are
+std::string shards_problem(const RemoteCopies& copies, const RemoteModel& m) {
+    if (!m.missing.empty()) {
+        const SplitName split = gguf_split_name(name_of(m.missing));
+        return "missing model shard " + m.missing + " (shard " + std::to_string(split.no) + " of " +
+               std::to_string(split.count) + "; is the upload complete?)";
     }
+    for (const std::string& s : m.shards)
+        if (const std::string e = copies.error(s); !e.empty()) return s + ": " + e;
+    return "";
+}
+
+}   // namespace
+
+RemoteModels read_remote_models(const std::string& url) {
+    RemoteModels r;
+    const auto t0 = std::chrono::steady_clock::now();
+    const std::string token = hf_token();
+    const char* endpoint = std::getenv("HF_ENDPOINT");
+    r.listing = list_remote(url, token, endpoint != nullptr ? endpoint : "");
+    r.copies = std::make_unique<RemoteCopies>(r.listing, r.listing.hub ? token : "");
+    const std::vector<RemoteModel> sets = remote_models(r.listing);
+    if (sets.empty()) no_models(url, r.listing);
+    std::vector<std::string> firsts;
+    for (const RemoteModel& m : sets)
+        if (m.missing != m.path) firsts.push_back(m.path);
+    r.copies->fetch(firsts);
+    for (const RemoteModel& m : sets) r.found.push_back(found_file(*r.copies, m));
+    for (RemoteFound& f : r.found) find_renamed_shards(r, f);
+    fetch_rest(r);
+    for (RemoteFound& f : r.found)
+        if (f.kind == "model" && f.error.empty()) f.error = shards_problem(*r.copies, f.model);
     r.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     return r;
 }
