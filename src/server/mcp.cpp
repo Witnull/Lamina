@@ -177,9 +177,10 @@ struct EventReader {
 
     /// true once the answer is in
     bool feed(std::string_view chunk) {
+        size_t start = 0, from = part.size();   // (what is here already ends no line: a long one is not looked through
+                                                // again with every piece)
         part.append(chunk);
-        size_t start = 0;
-        for (size_t nl; (nl = part.find('\n', start)) != std::string::npos; start = nl + 1)
+        for (size_t nl; (nl = part.find('\n', from)) != std::string::npos; from = start = nl + 1)
             if (line(std::string_view(part).substr(start, nl - start))) return true;
         part.erase(0, start);
         return false;
@@ -661,7 +662,11 @@ std::shared_ptr<McpTransport> McpServer::transport() const {
 
 bool McpServer::start() {
     std::lock_guard<std::mutex> lk(lock_);
-    return start_locked();
+    try {
+        return !closing_.is_set() && start_locked(&closing_);
+    } catch (const McpCancelled&) {   // closed meanwhile
+        return false;
+    }
 }
 
 bool McpServer::start_locked(Cancel* cancel) {
@@ -728,7 +733,7 @@ bool McpServer::start_locked(Cancel* cancel) {
         log_line("MCP server " + py_repr_str(name) + ": " + std::to_string(listed.size()) + " tool" +
                  (listed.size() != 1 ? "s" : "") + (listed.empty() ? "" : " (" + names + ")"));
         return true;
-    } catch (const McpCancelled&) {   // the requester left: not a failed start, the next call starts it again
+    } catch (const McpCancelled&) {   // the requester left, or the server is closing: not a failed start
         {
             std::lock_guard<std::mutex> lk(state_mu);
             status = "stopped";   // (its last tool list kept: routes() sends the next call here)
@@ -756,7 +761,7 @@ json McpServer::call(const std::string& tool, const json& arguments, double time
     std::shared_ptr<McpTransport> t;
     {
         std::lock_guard<std::mutex> lk(lock_);   // (another call's start may hold it a while)
-        if (cancel != nullptr && cancel->is_set()) throw McpCancelled("stopped");
+        if (closing_.is_set() || (cancel != nullptr && cancel->is_set())) throw McpCancelled("stopped");
         t = transport();
         if (!t || !t->alive()) {
             // it stopped since its last call (a crash, an expired session): start it again; one that failed to start
@@ -794,7 +799,10 @@ json McpServer::call(const std::string& tool, const json& arguments, double time
     }
 }
 
+void McpServer::end_starts() { closing_.set(); }
+
 void McpServer::close() {
+    end_starts();   // (a start holds the lock)
     std::lock_guard<std::mutex> lk(lock_);
     if (const auto t = transport()) t->close();
     std::lock_guard<std::mutex> st(state_mu);
@@ -1005,7 +1013,7 @@ McpHub::~McpHub() {
         if (t.joinable()) t.join();
 }
 
-void McpHub::start(bool wait_all) {
+void McpHub::start() {
     {
         std::lock_guard<std::mutex> lk(mu_);
         for (const auto& s : servers) {
@@ -1022,14 +1030,11 @@ void McpHub::start(bool wait_all) {
             });
         }
     }
-    if (wait_all) wait(-1);
 }
 
 void McpHub::wait(double timeout_s) {
     std::unique_lock<std::mutex> lk(mu_);
-    const auto done = [&] { return starting_ == 0; };
-    if (timeout_s < 0) cv_.wait(lk, done);
-    else cv_.wait_for(lk, std::chrono::duration<double>(timeout_s), done);
+    cv_.wait_for(lk, std::chrono::duration<double>(timeout_s), [&] { return starting_ == 0; });
 }
 
 McpRoutes McpHub::routes() {
@@ -1079,12 +1084,6 @@ json McpHub::template_tools(const std::set<std::string>& exclude) {
                                           ? schema
                                           : json{{"type", "object"}, {"properties", json::object()}}}});
     }
-    return out;
-}
-
-json McpHub::openai_tools() {
-    json out = json::array();
-    for (const auto& t : template_tools()) out.push_back({{"type", "function"}, {"function", t}});
     return out;
 }
 
@@ -1187,6 +1186,7 @@ void McpHub::close() {
         std::lock_guard<std::mutex> lk(mu_);
         closed_ = true;
     }
+    for (const auto& s : servers) s->end_starts();   // (all at once: each start then ends while another is waited for)
     for (const auto& s : servers) {
         try {   // closing is best effort
             s->close();

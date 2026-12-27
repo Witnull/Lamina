@@ -145,18 +145,23 @@ public:
     json info = json::object();   ///< name, title and version of its serverInfo, and the protocol
     mutable std::mutex state_mu;
 
-    /// initialize, then every page of tools/list; false (said in one log line) when it did not start
+    /// initialize, then every page of tools/list; false when it did not start (said in one log line) or is closed
     bool start();
     /// tools/call -> the MCP result; a server that stopped is started again first (one that failed to start: at most
     /// every 10 s)
     json call(const std::string& tool, const json& arguments, double timeout, Cancel* cancel = nullptr);
+    /// a start() under way is given up, and none begins any more
+    void end_starts();
+    /// for good: a call after it is refused (McpCancelled)
     void close();
     /// the transport of its last start (null before the first)
     std::shared_ptr<McpTransport> transport() const;
 
 private:
-    /// `cancel`: a call's start again, given up (McpCancelled, the server left stopped) when its requester leaves
-    bool start_locked(Cancel* cancel = nullptr);
+    /// given up (McpCancelled, the server left stopped) when `cancel` is set: closing_, or the requester of the call
+    /// that starts it again
+    bool start_locked(Cancel* cancel);
+    Cancel closing_;
     std::mutex lock_;                           ///< a start, and a call's look at the transport
     std::shared_ptr<McpTransport> transport_;   ///< changed under lock_ and state_mu
     double last_start_ = 0;
@@ -179,15 +184,14 @@ public:
     std::vector<std::unique_ptr<McpServer>> servers;   ///< in the config's order
 
     /// every server started on a thread of its own (npx may download a package first: that must not delay the chat)
-    void start(bool wait = false);
-    /// waits (up to timeout_s in all; < 0: no limit) for servers that are still starting
+    void start();
+    /// waits (up to timeout_s in all) for servers that are still starting
     void wait(double timeout_s);
     /// a server that stopped after it was ready keeps its tools here: a call starts it again
     McpRoutes routes();
     /// the tools in the chat template's form ({name, description, parameters}); `exclude`: names the request brought
     /// itself (those win)
     json template_tools(const std::set<std::string>& exclude = {});
-    json openai_tools();
     /// one tool -> {server, tool, ok, text (what the model reads as text, capped), chars (its full length),
     /// truncated, ms}, and "content" (the content parts the model reads: the text and the pictures and videos `media`
     /// gives) where the result has a picture or video the server reads. Errors become text starting with "error:"
