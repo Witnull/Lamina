@@ -257,7 +257,7 @@ static HttpReply request_once(const std::string& method, const UrlParts& url, co
         if (got == 0) break;
         total += got;
         if (max_bytes > 0 && total > max_bytes)
-            throw HttpError("the reply is larger than " + std::to_string(max_bytes) + " bytes");
+            throw HttpTooLarge("the reply is larger than " + std::to_string(max_bytes) + " bytes");
         if (on_data) {
             if (!on_data(std::string_view(buf.data(), got))) break;
         } else {
@@ -319,7 +319,7 @@ static HttpReply request_once(const std::string& method, const UrlParts& url, co
         return true;
     };
     httplib::Result res = cli.send(req);
-    if (too_big) throw HttpError("the reply is larger than " + std::to_string(max_bytes) + " bytes");
+    if (too_big) throw HttpTooLarge("the reply is larger than " + std::to_string(max_bytes) + " bytes");
     // (following redirects, httplib takes a 304 for one and fails it for its missing Location: its status and headers
     // are the reply, a conditional request's "not modified")
     if (!res && !stopped && !redirected && reply.status != 304)

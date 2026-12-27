@@ -35,6 +35,10 @@ struct HttpError : std::runtime_error {
 struct HttpNotPublic : HttpError {
     using HttpError::HttpError;
 };
+/// a reply larger than the request takes (http_request's `max_bytes`)
+struct HttpTooLarge : HttpError {
+    using HttpError::HttpError;
+};
 
 /// an http(s) URL's parts, as a request for it uses them
 struct UrlParts {

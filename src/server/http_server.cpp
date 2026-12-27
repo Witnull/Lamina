@@ -831,10 +831,11 @@ void post_media_check(Exchange& x, const std::string& body) {
     copy_video_range(req, item);
     try {
         x.no_local_images(json::array({{{"role", "user"}, {"content", json::array({item})}}}));
-        const std::shared_ptr<VideoJob> job = x.svc.plan_video_part(item, false);
+        const std::shared_ptr<VideoJob> job = x.svc.plan_video_part(item, false, &x.watch_client());
         json out = {{"object", "media"}, {"url", req["url"]}};
         if (job->file != nullptr && job->file->bytes > 0) out["bytes"] = job->file->bytes;
         x.reply(200, out);
+    } catch (const ClientGone&) {   // (nobody to answer)
     } catch (const MediaUnreadable& e) {
         x.reply(400, error_json(e.what(), "invalid_request_error", "media_unreadable"));
     } catch (const std::invalid_argument& e) {

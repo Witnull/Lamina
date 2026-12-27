@@ -138,8 +138,8 @@ public:
     /// it was downloaded before and its rows are cached, those rows (Medium::cached): with no request while its
     /// server's freshness holds, else when its server answers its validators (ETag, Last-Modified) with 304.  An
     /// `earlier` turn's is never asked for: its cached rows, else MediaNotHeld.  std::invalid_argument when it cannot
-    /// be read.
-    Medium fetch_picture(const std::string& url, bool earlier = false);
+    /// be read, ClientGone when `cancel` is set.
+    Medium fetch_picture(const std::string& url, bool earlier = false, Cancel* cancel = nullptr);
     /// An earlier turn's upload (its lamina-media: reference) as a request's Medium: its cached rows (held as
     /// fetch_picture's), else the reference, for encode() to read the upload; MediaNotHeld where this server has
     /// neither (a restart, an eviction): the model answered it, the history holds that
@@ -148,14 +148,13 @@ public:
     std::string video_refusal();
     /// A video planned, outside the turn: its file opened (a URL's bytes downloaded), its stream probed (or its probe
     /// kept: probed()), its frames, their size and its groups settled as its model's processor settles them, or its
-    /// rows found in the cache. Its
-    /// part from `start` to `end` seconds alone where either is 0 or more (vision::VideoRange).
-    /// std::invalid_argument when it cannot be read.
+    /// rows found in the cache.  Its part from `start` to `end` seconds alone where either is 0 or more
+    /// (vision::VideoRange).  std::invalid_argument when it cannot be read, ClientGone when `cancel` is set.
     /// An http(s) URL in an `earlier` turn is never asked for: its cached rows, else MediaNotHeld; an upload's rows
     /// are found by its id before its file is, and one in an `earlier` turn that this server no longer has is
     /// MediaNotHeld too.
-    std::shared_ptr<VideoJob> plan_video(const std::string& source, bool is_bytes, double start = -1, double end = -1,
-                                         bool earlier = false);
+    std::shared_ptr<VideoJob> plan_video(const std::string& source, double start, double end, bool earlier,
+                                         Cancel* cancel);
     /// its frames decoded and resized (bicubic, a thread each of half the CPU's), outside the turn; nothing for a
     /// video the cache holds
     void read_video(VideoJob& job, Cancel* cancel);
@@ -204,9 +203,9 @@ private:
     /// `job` as the cache's entry for `key`, where it has one
     bool cached_video(VideoJob& job, const std::string& key);
     /// the video `file`'s probe (probe_video), kept by its key (kProbesMax)
-    VideoInfo probed(const VideoFile& file);
-    /// the cached rows of the picture `key` in `m`, held until the request is done with them and made the
-    /// most recently used; false for none
+    VideoInfo probed(const VideoFile& file, Cancel* cancel);
+    /// the cached rows of the picture `key` in `m`, held until the request is done with them and made the most
+    /// recently used; false for none
     bool held_picture(const std::string& key, Medium& m);
     /// a video's groups through the encoder into its file, ended between two of them by `cancel` (ClientGone)
     EncodedMedium encode_video(VideoJob& job, const std::vector<std::string>& keep, Cancel* cancel);

@@ -48,12 +48,6 @@ constexpr const char* kFormats =
     "pgx_pipe,phm_pipe,photocd_pipe,pictor_pipe,png_pipe,ppm_pipe,psd_pipe,qdraw_pipe,qoi_pipe,sgi_pipe,sunrast_pipe,"
     "svg_pipe,tiff_pipe,vbn_pipe,webp_pipe,xbm_pipe,xpm_pipe,xwd_pipe";
 
-void write_video(const fs::path& p, std::string_view data) {
-    std::ofstream f(p, std::ios::binary | std::ios::trunc);
-    if (f) f.write(data.data(), (std::streamsize) data.size());
-    if (!f) throw std::runtime_error("the video could not be written to " + u8_str(p));
-}
-
 /// "24000/1001" (or "25") as a number; 0 for "0/0", "N/A" and the like
 double rational(const json& v) {
     if (!v.is_string()) return 0;
@@ -84,6 +78,31 @@ double number(const json& v) {
     return 0;
 }
 
+/// how often a program's reader looks whether its request was cancelled
+constexpr double kCancelPollS = 0.2;
+
+/// `p` killed once `cancel` is set, while this lasts: a read of its output then ends
+class KillOnCancel {
+public:
+    KillOnCancel(Process& p, Cancel* cancel) {
+        if (cancel != nullptr)
+            watcher_ = std::thread([this, &p, cancel] {
+                while (!over_.wait(kCancelPollS))
+                    if (cancel->is_set()) return p.kill();
+            });
+    }
+    ~KillOnCancel() {
+        over_.set();
+        if (watcher_.joinable()) watcher_.join();
+    }
+    KillOnCancel(const KillOnCancel&) = delete;
+    KillOnCancel& operator=(const KillOnCancel&) = delete;
+
+private:
+    Cancel over_;
+    std::thread watcher_;
+};
+
 /// the reason `p` (ffmpeg, ffprobe) gave on its error output, for a message's end (its own words for a format not on
 /// kFormats repeat that list whole)
 std::string reason(Process& p) {
@@ -93,8 +112,10 @@ std::string reason(Process& p) {
     return tail.empty() ? tail : ": " + tail;
 }
 
-/// a program's standard output whole (its lines joined by \n), or std::invalid_argument with its error output
-std::string run_output(const std::vector<std::string>& args, const char* what, const char* file = "the video") {
+/// a program's standard output whole (its lines joined by \n), or std::invalid_argument with its error output;
+/// ClientGone, the program ended, once `cancel` is set
+std::string run_output(const std::vector<std::string>& args, const char* what, const char* file = "the video",
+                       Cancel* cancel = nullptr) {
     SpawnOptions o;
     o.args = args;
     o.in = SpawnOptions::null;
@@ -108,7 +129,10 @@ std::string run_output(const std::vector<std::string>& args, const char* what, c
         throw std::invalid_argument(std::string(what) + " could not start (" + e.what() + ")");
     }
     std::string out, line;
-    while (p->read_line(line, -1) == 1) out += line + "\n";
+    for (int got = 0; (got = p->read_line(line, cancel != nullptr ? kCancelPollS : -1)) >= 0;) {
+        if (got == 1) out += line + "\n";
+        else if (cancel->is_set()) throw ClientGone();
+    }
     const std::optional<int> code = p->wait();
     if (!code || *code != 0) throw std::invalid_argument(std::string(what) + " could not read " + file + reason(*p));
     return out;
@@ -248,15 +272,45 @@ FfmpegTools find_ffmpeg(const std::string& ffmpeg, const std::string& ffprobe) {
     return t;
 }
 
-VideoDownload download_video(const std::string& url, const HttpHeaders& validators, uint64_t max_bytes,
-                             const std::string& dir, const std::string& stream_dir, bool public_only) {
+HttpReply fetch_url(const std::string& url, const UrlFetch& f, const std::function<bool(std::string_view)>& sink) {
     HttpHeaders headers = {{"User-Agent", kUserAgent}};
-    headers.insert(headers.end(), validators.begin(), validators.end());
+    headers.insert(headers.end(), f.validators.begin(), f.validators.end());
+    const std::string the_url = std::string("the ") + f.what + " URL";
+    const auto refusal = [&](const std::string& why) { return std::invalid_argument(the_url + why); };
+    std::string body;
+    bool left = false;
+    HttpReply r;
+    try {
+        r = http_request(
+            "GET", url, headers, "", f.timeout_s, (size_t) f.max_bytes,
+            [&](std::string_view bytes) {
+                left = f.cancel != nullptr && f.cancel->is_set();
+                if (left) return false;
+                if (sink) return sink(bytes);
+                body.append(bytes);
+                return true;
+            },
+            true, f.public_only);
+    } catch (const HttpNotPublic& e) {
+        throw refusal(std::string(" is not fetched: ") + e.what() + kPrivateUrlsHint);
+    } catch (const HttpTooLarge&) {
+        throw refusal("'s file is over " + f.over);
+    } catch (const HttpError& e) {
+        throw refusal(std::string(" could not be read: ") + e.what());
+    }
+    if (left) throw ClientGone();
+    if (r.status >= 400 || (r.status == 304 && f.validators.empty()))
+        throw refusal(" could not be read: HTTP Error " + std::to_string(r.status) + ": " + r.reason);
+    r.body = std::move(body);
+    return r;
+}
+
+VideoDownload download_video(const std::string& url, const HttpHeaders& validators, uint64_t max_bytes,
+                             const std::string& dir, const std::string& stream_dir, bool public_only, Cancel* cancel) {
     VideoDownload d;
     std::shared_ptr<VideoFile> f;
     std::ofstream out;
     Sha256 hash;
-    uint64_t bytes = 0;
     bool unwritten = false;
     std::function<bool(std::string_view)> sink;   // none: the body in RAM
     if (!stream_dir.empty()) {
@@ -273,35 +327,29 @@ VideoDownload download_video(const std::string& url, const HttpHeaders& validato
                 return false;
             }
             hash.update(b);
-            bytes += b.size();
+            f->bytes += b.size();
             return true;
         };
     }
-    try {
-        d.reply =
-            http_request("GET", url, headers, "", kVideoFetchTimeoutS, (size_t) max_bytes, sink, true, public_only);
-    } catch (const HttpNotPublic& e) {
-        throw std::invalid_argument(std::string("the video URL is not fetched: ") + e.what() + kPrivateUrlsHint);
-    } catch (const HttpError& e) {
-        if (std::string(e.what()).find("larger than") != std::string::npos)
-            throw std::invalid_argument("the video URL's file is over " + program::size_text(max_bytes) +
-                                        " (the vision \"video_max\", --vision-video-max, raises the limit)");
-        throw std::invalid_argument(std::string("the video URL could not be read: ") + e.what());
-    }
+    UrlFetch ask;
+    ask.timeout_s = kVideoFetchTimeoutS;
+    ask.max_bytes = max_bytes;
+    ask.over = program::size_text(max_bytes) + " (the vision \"video_max\", --vision-video-max, raises the limit)";
+    ask.validators = validators;
+    ask.public_only = public_only;
+    ask.cancel = cancel;
+    d.reply = fetch_url(url, ask, sink);
     if (out.is_open()) out.close();
     if (unwritten || (f != nullptr && !out))
         throw std::invalid_argument("the video URL could not be downloaded: writing to " + stream_dir +
                                     " failed (is its drive full?)");
     if (d.reply.status == 304) return d;
-    if (d.reply.status >= 400)
-        throw std::invalid_argument("the video URL could not be read: HTTP Error " + std::to_string(d.reply.status) +
-                                    ": " + d.reply.reason);
     if (f == nullptr) {   // in RAM: written for ffmpeg as a data: URL's bytes are
         d.file = open_video(d.reply.body, true, dir);
         std::string().swap(d.reply.body);
         return d;
     }
-    if (bytes == 0) throw std::invalid_argument("the video is empty");
+    if (f->bytes == 0) throw std::invalid_argument("the video is empty");
     f->key = hash.hex().substr(0, 32);   // (the key the same bytes get in RAM)
     d.file = std::move(f);
     return d;
@@ -320,7 +368,7 @@ std::shared_ptr<VideoFile> open_video(const std::string& source, bool is_bytes, 
         const fs::path p = u8_path(dir) / ("video-" + random_hex(12) + ".bin");
         f->path = u8_str(p);
         f->temporary = true;   // (removed with f, also when the write fails)
-        write_video(p, bytes);
+        write_file(p, bytes);
         f->key = sha256_hex(bytes).substr(0, 32);
         f->bytes = bytes.size();
     };
@@ -376,7 +424,7 @@ std::string webp_bytes(const std::string& path) {
 }   // namespace
 #endif
 
-VideoInfo probe_video(const FfmpegTools& t, const std::string& path) {
+VideoInfo probe_video(const FfmpegTools& t, const std::string& path, Cancel* cancel) {
 #if LAMINA_VISION
     if (const std::string bytes = webp_bytes(path); !bytes.empty()) {
         if (int w = 0, h = 0; vision::webp_size((const uint8_t*) bytes.data(), bytes.size(), w, h))
@@ -407,7 +455,7 @@ VideoInfo probe_video(const FfmpegTools& t, const std::string& path) {
         args.insert(args.end(), more.begin(), more.end());
         args.insert(args.end(), {"-of", "json", path});
         json j;
-        if (!py_loads(run_output(args, "ffprobe"), j) || !j.is_object())
+        if (!py_loads(run_output(args, "ffprobe", "the video", cancel), j) || !j.is_object())
             throw std::invalid_argument("ffprobe's report on the video could not be read");
         return j;
     };
@@ -655,12 +703,16 @@ size_t read_video_frames(const FfmpegTools& t, const std::string& path, const Vi
     } catch (const std::exception& e) {
         throw std::invalid_argument(std::string("ffmpeg could not start (") + e.what() + ")");
     }
+    const KillOnCancel watch(*p, cancel);   // (a film's first frame can be minutes away)
     const size_t pixels = (size_t) info.stored_w * (size_t) info.stored_h, bytes = pixels * (info.alpha ? 4 : 3);
     size_t k = 0;
     for (; k < frames.size(); ++k) {
         if (cancel != nullptr && cancel->is_set()) throw ClientGone();
         std::vector<uint8_t> px(bytes);
-        if (p->read_raw(px.data(), bytes) != bytes) break;
+        if (p->read_raw(px.data(), bytes) != bytes) {
+            if (cancel != nullptr && cancel->is_set()) throw ClientGone();
+            break;
+        }
         if (info.alpha) {   // (in place: RGB on white)
             vision::on_white(px.data(), pixels, px.data());
             px.resize(pixels * 3);

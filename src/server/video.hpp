@@ -94,6 +94,21 @@ struct VideoFile {
 /// std::invalid_argument when it cannot be read (MediaUnreadable: no file there)
 std::shared_ptr<VideoFile> open_video(const std::string& source, bool is_bytes, const std::string& dir);
 
+/// what a picture's or a video's URL is asked with
+struct UrlFetch {
+    const char* what = "video";    ///< for the messages: "the image URL ..."
+    double timeout_s = 0;          ///< the connection's and each read's
+    uint64_t max_bytes = 0;        ///< the file's largest size
+    std::string over;              ///< that limit as a message ends: "20 MiB"
+    HttpHeaders validators = {};   ///< a conditional request's If-None-Match and If-Modified-Since
+    bool public_only = true;       ///< its host (and each redirect's) a public address (http_request)
+    Cancel* cancel = nullptr;      ///< its request's: ClientGone once it is set
+};
+/// An http(s) URL's reply: its body (or, with `sink`, that given to it as it arrives: false ends the download), a 304
+/// where `f` has validators.  std::invalid_argument when it is not fetched, larger, or an HTTP error.
+HttpReply fetch_url(const std::string& url, const UrlFetch& f,
+                    const std::function<bool(std::string_view)>& sink = nullptr);
+
 /// a video URL's download: its server's reply (status and headers; a 304's has no file) and the file
 struct VideoDownload {
     HttpReply reply;
@@ -102,10 +117,11 @@ struct VideoDownload {
 /// An http(s) URL's video, its GET carrying `validators` (a conditional request's If-None-Match and If-Modified-Since),
 /// at most `max_bytes`: held in RAM until it is whole, then a temporary file of `dir` as a data: URL's bytes are
 /// (`stream_dir` empty), or streamed into a temporary file of `stream_dir` and hashed as it arrives.  Its key: the
-/// bytes' hash, either way.  `public_only`: its host (and each redirect's) a public address (http_request).
-/// std::invalid_argument when it cannot be read, is larger, or its host is refused.
+/// bytes' hash, either way.  `public_only`, `cancel`: UrlFetch's.  std::invalid_argument when it cannot be read, is
+/// larger, or its host is refused.
 VideoDownload download_video(const std::string& url, const HttpHeaders& validators, uint64_t max_bytes,
-                             const std::string& dir, const std::string& stream_dir, bool public_only = true);
+                             const std::string& dir, const std::string& stream_dir, bool public_only = true,
+                             Cancel* cancel = nullptr);
 
 /// what ffprobe reports of the first video stream
 struct VideoInfo {
@@ -128,10 +144,10 @@ struct VideoInfo {
 /// whether ffmpeg's pixel format `pix_fmt` ("rgba", "bgra", "pal8", "yuva420p", "gbrap", "ya8", ...) has alpha
 bool pixel_format_alpha(const std::string& pix_fmt);
 /// std::invalid_argument when ffprobe cannot read it as a video, its frames have over kImagePixelsMax pixels, or it is
-/// older than 5.1.  A WebP file is libwebp's: its
-/// canvas and its frames' times as browsers show them (WebpFrames); a GIF's or APNG's frames' times are ffprobe's
-/// packets' (ffmpeg's GIF reader shows a delay under 0.02 s as 0.1 s, as browsers do).
-VideoInfo probe_video(const FfmpegTools& t, const std::string& path);
+/// older than 5.1; ClientGone when `cancel` is set (a Matroska film's packets take a while to count).  A WebP file is
+/// libwebp's: its canvas and its frames' times as browsers show them (WebpFrames); a GIF's or APNG's frames' times are
+/// ffprobe's packets' (ffmpeg's GIF reader shows a delay under 0.02 s as 0.1 s, as browsers do).
+VideoInfo probe_video(const FfmpegTools& t, const std::string& path, Cancel* cancel = nullptr);
 
 /// The frames `frames` (ascending, distinct indices, none before `first`) decoded, each to `on_frame(k, rgb)` in
 /// order (k: its place in `frames`; rgb: stored_w x stored_h x 3 bytes) -> how many there were: fewer where the stream

@@ -309,7 +309,7 @@ public:
     /// a request's video ({"type": "video", "source", "video_start"?, "video_end"?}, as parts_of gives it) planned as a
     /// request plans it, in an `earlier` turn or its last (POST /v1/media/check: the last); std::invalid_argument with
     /// why it is not read (MediaUnreadable: the file its source names is not one this server reads; MediaNotHeld)
-    std::shared_ptr<VideoJob> plan_video_part(const json& item, bool earlier);
+    std::shared_ptr<VideoJob> plan_video_part(const json& item, bool earlier, Cancel* cancel);
     /// the request's events (its pictures taken from p.media)
     void run(const Prepared& p, const json& tools, json sampling, Cancel& cancel, std::optional<std::string> force,
              const Sink& sink);

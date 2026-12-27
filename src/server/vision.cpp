@@ -801,7 +801,7 @@ Medium Vision::earlier_upload(const std::string& ref) {
     throw MediaNotHeld("this server no longer has its upload (it was restarted, or later uploads took its room)");
 }
 
-Medium Vision::fetch_picture(const std::string& url, bool earlier) {
+Medium Vision::fetch_picture(const std::string& url, bool earlier, Cancel* cancel) {
     // downloaded before and its rows still cached: those rows held for the request, the server asked whether it
     // changed (a chat app names the URL every turn); its rows gone and its bytes in the cache folder: those bytes
     Medium m;
@@ -822,31 +822,21 @@ Medium Vision::fetch_picture(const std::string& url, bool earlier) {
     if (have && (earlier || fresh)) return from_kept();
     if (earlier) throw MediaNotHeld("this server no longer holds it, and an earlier turn's URLs are not fetched again");
     if (!have) validators.clear();
-    HttpHeaders headers = {{"User-Agent", kUserAgent}};
-    headers.insert(headers.end(), validators.begin(), validators.end());
-    // at most kImageBytesMax: a huge or endless response is not read whole; one that cannot be read is a 400 that
-    // says so
-    HttpReply r;
-    try {
-        r = http_request("GET", url, headers, "", kImageFetchTimeoutS, kImageBytesMax, nullptr, true, !private_urls_);
-    } catch (const HttpNotPublic& e) {
-        throw std::invalid_argument(std::string("the image URL is not fetched: ") + e.what() + kPrivateUrlsHint);
-    } catch (const HttpError& e) {
-        if (std::string(e.what()).find("larger than") != std::string::npos)
-            throw std::invalid_argument("the image URL's file is over " + std::to_string(kImageBytesMax >> 20) +
-                                        " MiB");
-        throw std::invalid_argument(std::string("the image URL could not be read: ") + e.what());
-    }
-    if (have && !validators.empty() && r.status == 304) {
+    UrlFetch ask;
+    ask.what = "image";
+    ask.timeout_s = kImageFetchTimeoutS;
+    ask.max_bytes = kImageBytesMax;
+    ask.over = std::to_string(kImageBytesMax >> 20) + " MiB";
+    ask.validators = validators;
+    ask.public_only = !private_urls_;
+    ask.cancel = cancel;
+    HttpReply r = fetch_url(url, ask);
+    if (r.status == 304) {
         refresh_url(url, r);
         return from_kept();
     }
     m.cached.reset();
     m.pin.reset();
-    if (r.status >= 400)
-        throw std::invalid_argument("the image URL could not be read: HTTP Error " + std::to_string(r.status) + ": " +
-                                    r.reason);
-    if (r.status == 304) throw std::invalid_argument("the image URL could not be read: HTTP Error 304: " + r.reason);
     const std::string key = sha256_hex(r.body).substr(0, 32);   // (the hash encode() looks it up by first)
     remember_url(url, key, r);
     keep_download(key, r.body);
@@ -864,8 +854,8 @@ std::string Vision::video_refusal() {
 #endif
 }
 
-std::shared_ptr<VideoJob> Vision::plan_video(const std::string& source, bool is_bytes, double start, double end,
-                                             bool earlier) {
+std::shared_ptr<VideoJob> Vision::plan_video(const std::string& source, double start, double end, bool earlier,
+                                             Cancel* cancel) {
 #if LAMINA_VISION
     if (const std::string no = video_refusal(); !no.empty())
         throw std::invalid_argument("the video could not be read: " + no);
@@ -877,7 +867,7 @@ std::shared_ptr<VideoJob> Vision::plan_video(const std::string& source, bool is_
                    ? sha256_hex(file_key + "@" + std::to_string(start) + "-" + std::to_string(end)).substr(0, 32)
                    : file_key;
     };
-    if (!is_bytes && (starts_with(source, "http://") || starts_with(source, "https://"))) {
+    if (starts_with(source, "http://") || starts_with(source, "https://")) {
         // a URL downloaded before whose rows are cached: asked for with its server's validators, and one it says is
         // unchanged (304) is not downloaded again (a chat app names it every turn)
         auto [known, validators, fresh] = url_file(source);
@@ -897,9 +887,13 @@ std::shared_ptr<VideoJob> Vision::plan_video(const std::string& source, bool is_
         };
         const auto from_kept = [&] {
             if (media_cache_ == nullptr || media_cache_->find(known).empty()) return false;   // (pruned meanwhile)
+            std::error_code ec;
+            const uintmax_t kept_bytes = fs::file_size(u8_path(kept), ec);
+            if (ec) return false;
             job->file = std::make_shared<VideoFile>();
             job->file->path = kept;
             job->file->key = known;
+            job->file->bytes = kept_bytes;
             job->file->pin = pinned(kept);
             return true;
         };
@@ -910,12 +904,15 @@ std::shared_ptr<VideoJob> Vision::plan_video(const std::string& source, bool is_
             if (earlier)
                 throw MediaNotHeld("this server no longer holds it, and an earlier turn's URLs are not fetched again");
             if (!rows && kept.empty()) validators.clear();
-            VideoDownload d = download_video(source, validators, video_max_, temp_files(), temp_dir_, !private_urls_);
+            const auto download = [&](const HttpHeaders& conditions) {
+                return download_video(source, conditions, video_max_, temp_files(), temp_dir_, !private_urls_, cancel);
+            };
+            VideoDownload d = download(validators);
             if (d.reply.status == 304 && !validators.empty()) {
                 refresh_url(source, d.reply);
                 if (rows && from_rows()) return job;
                 if (kept.empty() || !from_kept())   // (its rows or bytes left the caches meanwhile)
-                    d = download_video(source, {}, video_max_, temp_files(), temp_dir_, !private_urls_);
+                    d = download({});
             }
             if (job->file == nullptr) {
                 if (d.file == nullptr) throw std::invalid_argument("the video URL could not be read: no file came");
@@ -927,8 +924,7 @@ std::shared_ptr<VideoJob> Vision::plan_video(const std::string& source, bool is_
     } else {
         // an upload's key is its id, its bytes' hash: the same as those bytes sent in a data: URL.  Its rows are found
         // by it before its file is looked for, and an earlier turn's this server no longer has is left out
-        std::optional<std::string_view> id;
-        if (!is_bytes) id = after_prefix(source, kMediaScheme);
+        const std::optional<std::string_view> id = after_prefix(source, kMediaScheme);
         if (id) {
             job->file = std::make_shared<VideoFile>();   // (no file: the rows are the cache's)
             job->file->key = std::string(*id);
@@ -940,7 +936,7 @@ std::shared_ptr<VideoJob> Vision::plan_video(const std::string& source, bool is_
                 throw MediaNotHeld("this server no longer has its upload (it was restarted, or later uploads took its "
                                    "room)");
         }
-        job->file = open_video(is_bytes ? source : readable(source, "a video"), is_bytes, temp_files());
+        job->file = open_video(readable(source, "a video"), false, temp_files());
         if (id) {
             job->file->key = std::string(*id);
             job->file->pin = pinned(job->file->path);   // (no later upload's room takes it before it is read)
@@ -948,7 +944,7 @@ std::shared_ptr<VideoJob> Vision::plan_video(const std::string& source, bool is_
     }
     job->key = key_of(job->file->key);
     if (cached_video(*job, job->key)) return job;
-    job->info = probed(*job->file);
+    job->info = probed(*job->file, cancel);
     // an animation by time (its frames' own times), a video by its frames' positions at its average rate
     const bool animation = !job->info.starts.empty();
     const vision::VideoStream s =
@@ -969,20 +965,21 @@ std::shared_ptr<VideoJob> Vision::plan_video(const std::string& source, bool is_
     return job;
 #else
     (void) source;
-    (void) is_bytes;
     (void) start;
     (void) end;
+    (void) earlier;
+    (void) cancel;
     throw std::invalid_argument(std::string("the video could not be read: ") + vision_not_built());
 #endif
 }
 
-VideoInfo Vision::probed(const VideoFile& file) {
+VideoInfo Vision::probed(const VideoFile& file, Cancel* cancel) {
     {
         const std::lock_guard<std::mutex> lk(cache_mu_);
         for (const auto& [k, info] : probes_)
             if (k == file.key) return info;
     }
-    VideoInfo info = probe_video(inputs()->ff, file.path);   // (unlocked: a film's packets take seconds to count)
+    VideoInfo info = probe_video(inputs()->ff, file.path, cancel);   // (unlocked: it may count a film's packets)
     const std::lock_guard<std::mutex> lk(cache_mu_);
     probes_.emplace_back(file.key, info);
     if (probes_.size() > kProbesMax) probes_.pop_front();

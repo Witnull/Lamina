@@ -152,8 +152,8 @@ void Service::note_unreadable_tool_images(json& messages, Cancel* cancel, Fetche
                     if (opt.offline && is_url(src))
                         throw std::invalid_argument("offline mode cannot download an image URL");
                     if (is_url(src)) {
-                        Medium f = vision->fetch_picture(src, i < last);   // outside the turn, as in prepare()
-                        if (!f.cached) {                                   // (one whose rows are cached reads)
+                        Medium f = vision->fetch_picture(src, i < last, cancel);   // outside the turn, as in prepare()
+                        if (!f.cached) {                                           // (one whose rows are cached reads)
                             const auto held = turn(cancel);
                             vision->encode(f.source, true);
                         }
@@ -176,7 +176,7 @@ void Service::note_unreadable_tool_images(json& messages, Cancel* cancel, Fetche
     }
 }
 
-std::shared_ptr<VideoJob> Service::plan_video_part(const json& item, bool earlier) {
+std::shared_ptr<VideoJob> Service::plan_video_part(const json& item, bool earlier, Cancel* cancel) {
     const std::string src = jstr(item, "source");
     // a part of it: qwen-vl-utils' video_start and video_end, seconds
     double range[2] = {-1, -1};
@@ -199,7 +199,7 @@ std::shared_ptr<VideoJob> Service::plan_video_part(const json& item, bool earlie
         throw std::invalid_argument("offline mode cannot download a video URL; send a data: video or a local file "
                                     "instead");
     // (a URL downloaded outside the turn; an earlier turn's never)
-    return vision->plan_video(src, false, range[0], range[1], earlier);
+    return vision->plan_video(src, range[0], range[1], earlier, cancel);
 }
 
 std::vector<std::shared_ptr<VideoJob>> Service::plan_videos(json& messages, Cancel* cancel) {
@@ -213,7 +213,7 @@ std::vector<std::shared_ptr<VideoJob>> Service::plan_videos(json& messages, Canc
             if (cancel != nullptr && cancel->is_set()) throw ClientGone();
             std::string why;
             try {
-                out.push_back(plan_video_part(item, i < last));
+                out.push_back(plan_video_part(item, i < last, cancel));
                 continue;
             } catch (const MediaNotHeld& e) {
                 log_line(std::string("a video of an earlier turn was left out of the prompt: ") + e.what());
@@ -291,7 +291,7 @@ Prepared Service::prepare(json& messages, const json& tools, const json& kwargs,
             } else if (const auto f = fetched.find({m.earlier, m.source}); f != fetched.end()) {
                 it = f->second;
             } else if (is_url(m.source)) {   // its bytes, or its rows where its server says it is unchanged
-                it = vision->fetch_picture(m.source, m.earlier);
+                it = vision->fetch_picture(m.source, m.earlier, cancel);
             } else {
                 it.source = m.source;
             }
