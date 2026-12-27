@@ -833,6 +833,7 @@ int configure(Engine& E, Model& m, const Args& o) {
     E.make_sessions(o.serve ? o.sessions : 1);
     E.init(m, o.max_ctx, o.threads);
     E.snap_every = o.copt.every;
+    E.snaps_kept = o.serve ? std::max(0, o.copt.chain) : 0;
     return 0;
 }
 

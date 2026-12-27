@@ -19,6 +19,7 @@
 #include "entry_plan.hpp"
 #include "hy4_model.hpp"
 #include "hy4_types.hpp"
+#include "snap_places.hpp"
 
 #include "lamina/artifact/drafter.hpp"
 #include "lamina/artifact/ggml_type.hpp"
@@ -437,10 +438,10 @@ struct Engine : CardSession, Session, lamina::core::Sessions<Engine, Session, Ca
     // --prefill-pass: a part of two chunks or more in chunks of up to pass_cap rows while the prompt path has their
     // buffers (Prompt::pass_begin; pass_end after the part gives them back)
     int64_t pass_cap = 0;
-    /// A read's checkpoints (the conversation cache's, Serve): at each multiple of snap_every it passes and at the
-    /// places in `wanted` (ascending); take(p, filled) hands one over - `filled` the buffer a snapshot inside a chunk
-    /// went to (Mark), null: the state now, at p == pos(); buffer() a pinned checkpoint buffer for a snapshot inside a
-    /// chunk (null: none)
+    /// A read's checkpoints (the conversation cache's, Serve): at the multiples of snap_every it passes (of those
+    /// inside a chunk the last snaps_kept) and at the places in `wanted` (ascending); take(p, filled) hands one over -
+    /// `filled` the buffer a snapshot inside a chunk went to (Mark), null: the state now, at p == pos(); buffer() a
+    /// pinned checkpoint buffer for a snapshot inside a chunk (null: none)
     struct Snaps {
         std::vector<int64_t> wanted;
         std::function<void(int64_t, void*)> take;
@@ -448,6 +449,7 @@ struct Engine : CardSession, Session, lamina::core::Sessions<Engine, Session, Ca
         bool wants(int64_t p) const { return std::find(wanted.begin(), wanted.end(), p) != wanted.end(); }
     };
     int64_t snap_every = 8192;   // --prompt-cache-every (this path's default)
+    int64_t snaps_kept = 0;      // --prompt-cache: a conversation's checkpoints at most (0: a read takes none)
     /// A checkpoint of `s`'s belongs at the state's end (feed takes those inside its tokens, none at their end)
     bool snap_due(const Snaps& s) const { return pos() % snap_every == 0 || s.wants(pos()); }
     /// n tokens into the state; `on(done)` after each piece (false: stop there); `snaps`: the read's checkpoints
@@ -1037,7 +1039,7 @@ struct Prompt {
     void make_buffers();
 
     /// init's snapshot of the state inside a chunk: its parts' places (the engine's checkpoint's layout; false,
-    /// said, where it differs) and a buffer for each multiple of snap_every a chunk can hold
+    /// said, where it differs) and a buffer for each multiple of snap_every a chunk takes a snapshot at
     bool snapshot_layout();
 
     /// init's GPUs' shares of the routed experts: the main GPU's, then each tier's (streams, events, MMQ, buffers)

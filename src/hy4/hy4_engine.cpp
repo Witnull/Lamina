@@ -1157,15 +1157,16 @@ struct CutShort {
 }   // namespace
 
 int Engine::feed(const int32_t* toks, int64_t n, const std::function<bool(int64_t)>& on, const Snaps* snaps) {
+    static const std::vector<int64_t> none;
     int64_t done = 0;
     int last = 0;
     while (done < n) {
-        // the prompt path: the rest in pieces as even as chunk_cap allows, a piece that crosses a multiple of
-        // snap_every taking its checkpoint there; the decode's forwards: a segment up to the next multiple (a
-        // checkpoint there) or the end
+        // the prompt path: the rest in pieces as even as chunk_cap allows, the checkpoints inside a piece taken as it
+        // runs; the decode's forwards: a segment up to the next checkpoint's place or the end
         const int64_t p = pos();
         const bool chunks = prompt != nullptr && n - done >= chunk_min && prompt->base_take();
-        const int64_t seg = chunks ? n - done : std::min<int64_t>(n - done, (p / snap_every + 1) * snap_every - p);
+        const int64_t seg =
+            chunks ? n - done : std::min(n - done, next_snap(p, snap_every, snaps ? snaps->wanted : none) - p);
         const bool staged = chunks && stage != nullptr && stage->begin(seg);
         const CutShort cut_short{staged ? stage : nullptr};
         const bool passes = chunks && pass_cap > chunk_cap && seg >= 2 * chunk_cap && prompt->pass_begin();
@@ -1185,21 +1186,13 @@ int Engine::feed(const int32_t* toks, int64_t n, const std::function<bool(int64_
             const bool more = done + sd + T < n;
             if (chunks) {
                 std::vector<int64_t> at;
-                if (snaps) {
-                    // (in two stages a chunk's end is a snapshot too: the state there is never on one GPU)
-                    const int64_t past = p0 + T + (staged && more ? 1 : 0);
-                    for (int64_t mk = (p0 / snap_every + 1) * snap_every; mk < past; mk += snap_every) at.push_back(mk);
-                    for (const int64_t w : snaps->wanted)
-                        if (w > p0 && w < past && w % snap_every != 0) at.push_back(w);
-                    std::sort(at.begin(), at.end());
-                }
+                if (snaps)   // (in two stages a chunk's end is a snapshot too: the state there is never on one GPU)
+                    at = snaps_between(p0, p0 + T + (staged && more ? 1 : 0), snap_every, snaps_kept, snaps->wanted);
                 std::vector<Mark> marks = prompt->marks_for(std::move(at), snaps);
                 prompt->run(toks + done + sd, T, (int) std::min<int64_t>(size, seg - sd - T), marks);
                 if (staged) marks = stage->landed(false);
                 for (const Mark& k : marks) snaps->take(k.at, k.host);   // (in order)
-                // the piece ends at a multiple, or where a wanted one is
-                if (snaps && !staged && (pos() % snap_every == 0 || snaps->wants(pos())) && more)
-                    snaps->take(pos(), nullptr);
+                if (snaps && !staged && more && snap_due(*snaps)) snaps->take(pos(), nullptr);
             } else {
                 forward(toks + done + sd, T);
                 if (drafts_on && m->has_mtp) mtp_catch_up(toks + done + sd, T, p0);
@@ -1216,7 +1209,7 @@ int Engine::feed(const int32_t* toks, int64_t n, const std::function<bool(int64_
         if (passes) prompt->pass_end();
         if (stopped) return -1;
         done += seg;
-        if (snaps && !chunks && pos() % snap_every == 0 && done < n) snaps->take(pos(), nullptr);
+        if (snaps && !chunks && done < n && snap_due(*snaps)) snaps->take(pos(), nullptr);
     }
     return last;
 }
@@ -1559,7 +1552,6 @@ void Prompt::make_buffers() {
 
 bool Prompt::snapshot_layout() {
     const auto& g = m->g;
-    const size_t PR = (size_t) pass;
     ring_off.assign((size_t) g.n_layers + 1, 0);
     tail_off.assign((size_t) g.n_layers + 1, 0);
     size_t at = 0;
@@ -1581,8 +1573,7 @@ bool Prompt::snapshot_layout() {
         std::fprintf(stderr, "lamina: the snapshot's layout differs from the engine's\n");
         return false;
     }
-    // the multiples of snap_every a chunk can hold inside it
-    const size_t n = (size_t) (((int64_t) PR - 1) / E.snap_every + 1);
+    const size_t n = (size_t) std::min(multiples_in(pass, E.snap_every), E.snaps_kept);
     if (!later()) {
         for (size_t k = 0; k < n; ++k) snap_devs.push_back(dalloc<uint8_t>(snap_size));
         return true;
@@ -1594,7 +1585,7 @@ bool Prompt::snapshot_layout() {
         snap0 = std::min(snap0, l->swa ? ring_off[(size_t) l->il] : tail_off[(size_t) l->il]);
     }
     snap1 = hring_off;
-    snap_devs.resize(n + 2);
+    snap_devs.resize(n > 0 ? n + 2 : 0);
     for (uint8_t*& s : snap_devs) ranges[(size_t) own].add(s, snap1 - snap0);
     return true;
 }
