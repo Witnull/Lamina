@@ -10,6 +10,8 @@
 
 namespace lamina::hy4 {
 
+using lamina::core::vmm_chunks;
+
 CopyQueue::CopyQueue(int d, cudaStream_t s, size_t blob) : dev(d), st(s), stage_bytes(blob) {
     th = std::thread([this] { run(); });
 }
@@ -415,13 +417,16 @@ int64_t Engine::kv_steps(int64_t cells) const {
     return std::min<int64_t>(ctx, (cells + kKvStep - 1) / kKvStep * kKvStep);
 }
 
+std::pair<int64_t, int64_t> Engine::cell_chunks(const Layer& l, int64_t cells) const {
+    const uint64_t groups = (uint64_t) (cells / m->g.idx_pool);
+    return {vmm_chunks((uint64_t) cells * l.kv_row()), vmm_chunks(groups * (uint64_t) m->g.idx_dim * sizeof(float))};
+}
+
 int64_t Engine::kv_need(int64_t cells) const {
-    const uint64_t G = lamina::core::vmm_granularity();
     int64_t n = 0;
     for (const Layer& l : cl) {
         if (!l.kv_vm) continue;
-        const int64_t kc = (int64_t) (((uint64_t) cells * l.kv_row() + G - 1) / G);
-        const int64_t pc = (int64_t) (((uint64_t) (cells / m->g.idx_pool) * (uint64_t) m->g.idx_dim * 4 + G - 1) / G);
+        const auto [kc, pc] = cell_chunks(l, cells);
         for (int64_t c = 0; c < std::min(kc, l.kv_vm->chunks()); ++c) n += l.kv_vm->mapped(c) ? 0 : 1;
         for (int64_t c = 0; c < std::min(pc, l.pooled_vm->chunks()); ++c) n += l.pooled_vm->mapped(c) ? 0 : 1;
     }
@@ -435,8 +440,7 @@ bool Engine::room(int64_t cells) const {
     CK(lamina::core::device_mem_info(&fr, &tot));
     int64_t have = spare.room(fr, kReserve);
     for (const Layer& l : m->layers)
-        if (const auto* vm = slot_vm(l, 0))
-            for (int64_t c = 0; c < vm->chunks(); ++c) have += vm->mapped(c) ? 1 : 0;
+        if (const auto* vm = slot_vm(l, 0)) have += vm->mapped_count();
     return kv_need(kv_steps(cells)) <= have;
 }
 
@@ -445,19 +449,16 @@ void Engine::ensure(int64_t cells) {
     const int64_t target = kv_steps(cells);
     const int64_t need = kv_need(target);
     CK(cudaStreamSynchronize(st));
-    const uint64_t G = lamina::core::vmm_granularity();
     size_t fr = 0, tot = 0;
     CK(lamina::core::device_mem_info(&fr, &tot));
-    const int64_t free_chunks = fr > kReserve ? (int64_t) ((fr - kReserve) / G) : 0;
-    if ((int64_t) spare.size() + free_chunks < need) {
+    if (const int64_t have = spare.room(fr, kReserve); have < need) {
         settle(true);   // no copy in flight into a slot that moves or goes
-        shrink_slots(0, need - (int64_t) spare.size() - free_chunks);
+        shrink_slots(0, need - have);
     }
     auto take = [&] { return spare.take(); };
     for (Layer& l : cl) {
         if (!l.kv_vm) continue;
-        const int64_t kc = (int64_t) (((uint64_t) target * l.kv_row() + G - 1) / G);
-        const int64_t pc = (int64_t) (((uint64_t) (target / m->g.idx_pool) * (uint64_t) m->g.idx_dim * 4 + G - 1) / G);
+        const auto [kc, pc] = cell_chunks(l, target);
         if (!l.kv_vm->map_range(0, kc, take) || !l.pooled_vm->map_range(0, pc, take)) {
             std::fprintf(stderr, "lamina: no VRAM for %lld cells of context\n", (long long) target);
             throw Fatal{1};
@@ -471,21 +472,12 @@ void Engine::shrink_slots(int gi, int64_t chunks) {
         std::fprintf(stderr, "lamina: no VRAM left for the context\n");
         throw Fatal{1};
     }
-    const uint64_t G = lamina::core::vmm_granularity();
     Gpu& gp = gpus[(size_t) gi];
     const lamina::core::OnDevice ds(gp.dev, gi > 0);
     int S = gp.S;
-    auto freed = [&](int s2) {   // chunks past s2 slots in every layer
-        int64_t n = 0;
-        for (const Layer& l : m->layers)
-            if (const auto* vm = slot_vm(l, gi))
-                for (int64_t c = (int64_t) (((uint64_t) s2 * l.stride + G - 1) / G); c < vm->chunks(); ++c)
-                    n += vm->mapped(c) ? 1 : 0;
-        return n;
-    };
     int s2 = S;
-    while (s2 > 0 && freed(s2) < chunks) --s2;
-    if (freed(s2) < chunks) {
+    while (s2 > 0 && slot_chunks_past(gi, s2) < chunks) --s2;
+    if (slot_chunks_past(gi, s2) < chunks) {
         std::fprintf(stderr, "lamina: no VRAM left for the context\n");
         throw Fatal{1};
     }
@@ -532,8 +524,7 @@ void Engine::shrink_slots(int gi, int64_t chunks) {
     }
     CK(cudaStreamSynchronize(gp.st));
     for (Layer& l : m->layers)
-        if (auto* vm = slot_vm(l, gi))
-            spare_of(gi).unmap_from(*vm, (int64_t) (((uint64_t) s2 * l.stride + G - 1) / G), vm->chunks());
+        if (auto* vm = slot_vm(l, gi)) spare_of(gi).unmap_from(*vm, vmm_chunks((uint64_t) s2 * l.stride), vm->chunks());
     gp.S = s2;
     std::fprintf(stderr,
                  "lamina: the context takes %s expert slots %d -> %d a layer (%d experts moved "
@@ -552,23 +543,13 @@ bool Engine::lend_chunks(int gi, int64_t n) {
     Gpu& gp = gpus[(size_t) gi];
     const lamina::core::OnDevice ds(gp.dev, gi > 0);
     const lamina::core::VmmPool& pool_ = spare_of(gi);
-    if ((int64_t) pool_.size() >= n) return true;
-    const uint64_t G = lamina::core::vmm_granularity();
+    if (pool_.size() >= n) return true;
     size_t fr = 0, tot = 0;
     CK(lamina::core::device_mem_info(&fr, &tot));
-    const size_t keep = reserve_of(gi);
-    const int64_t free_chunks = fr > keep ? (int64_t) ((fr - keep) / G) : 0;
-    const int64_t short_by = n - (int64_t) pool_.size() - free_chunks;
+    const int64_t short_by = n - pool_.room(fr, reserve_of(gi));
     if (short_by <= 0) return true;
-    if (gp.S <= 0) return false;
-    {   // the slots' chunks past their first quarter at most (a smaller card keeps some of its slots, or declines)
-        int64_t can = 0;
-        for (const Layer& l : m->layers)
-            if (const auto* vm = slot_vm(l, gi))
-                for (int64_t c = (int64_t) (((uint64_t) (gp.S / 4) * l.stride + G - 1) / G); c < vm->chunks(); ++c)
-                    can += vm->mapped(c) ? 1 : 0;
-        if (short_by > can) return false;
-    }
+    // the slots' chunks past their first quarter at most (a smaller card keeps some of its slots, or declines)
+    if (gp.S <= 0 || short_by > slot_chunks_past(gi, gp.S / 4)) return false;
     CK(cudaStreamSynchronize(gp.st));
     settle(true);                                // no copy in flight into a slot that moves or goes
     gp.lent_from.assign(m->layers.size(), {});   // the residents, for queue_restore
@@ -607,12 +588,19 @@ int Engine::queue_restore(int gi) {
     return n;
 }
 
+int64_t Engine::slot_chunks_past(int gi, int n) const {
+    int64_t k = 0;
+    for (const Layer& l : m->layers)
+        if (const auto* vm = slot_vm(l, gi))
+            for (int64_t c = vmm_chunks((uint64_t) n * l.stride); c < vm->chunks(); ++c) k += vm->mapped(c) ? 1 : 0;
+    return k;
+}
+
 int64_t Engine::slot_chunks_lacking(int gi, int n) const {
-    const uint64_t G = lamina::core::vmm_granularity();
     int64_t k = 0;
     for (const Layer& l : m->layers)
         if (const auto* vm = slot_vm(l, gi)) {
-            const int64_t hi = (int64_t) (((uint64_t) n * l.stride + G - 1) / G);
+            const int64_t hi = vmm_chunks((uint64_t) n * l.stride);
             for (int64_t c = 0; c < std::min(hi, vm->chunks()); ++c) k += vm->mapped(c) ? 0 : 1;
         }
     return k;
@@ -622,13 +610,11 @@ void Engine::grow_slots(int gi, int s2) {
     Gpu& gp = gpus[(size_t) gi];
     const lamina::core::OnDevice ds(gp.dev, gi > 0);
     const int S = gp.S;
-    const uint64_t G = lamina::core::vmm_granularity();
     auto take = [&] { return spare_of(gi).take(); };
     for (Layer& l : m->layers) {
         auto* vm = slot_vm(l, gi);
         if (vm == nullptr) continue;
-        const int64_t hi = (int64_t) (((uint64_t) s2 * l.stride + G - 1) / G);
-        if (!vm->map_range(0, hi, take)) {
+        if (!vm->map_range(0, vmm_chunks((uint64_t) s2 * l.stride), take)) {
             std::fprintf(stderr, "lamina: %s slots could not grow back past %d\n", whose(gi).c_str(), S);
             return;
         }
@@ -662,11 +648,9 @@ void Engine::unmap_cells(int64_t cells) {
         const lamina::core::WarmUp::Pause wp(&warm);
         CK(cudaDeviceSynchronize());
     }
-    const uint64_t G = lamina::core::vmm_granularity();
     for (Layer& l : cl) {
         if (!l.kv_vm) continue;
-        const int64_t kc = (int64_t) (((uint64_t) cells * l.kv_row() + G - 1) / G);
-        const int64_t pc = (int64_t) (((uint64_t) (cells / m->g.idx_pool) * (uint64_t) m->g.idx_dim * 4 + G - 1) / G);
+        const auto [kc, pc] = cell_chunks(l, cells);
         spare.unmap_from(*l.kv_vm, kc, l.kv_vm->chunks());
         spare.unmap_from(*l.pooled_vm, pc, l.pooled_vm->chunks());
     }
@@ -1217,10 +1201,7 @@ size_t LentRange::bytes() const {
     return total;
 }
 
-int64_t LentRange::chunks() const {
-    const uint64_t G = lamina::core::vmm_granularity();
-    return (int64_t) ((bytes() + G - 1) / G);
-}
+int64_t LentRange::chunks() const { return vmm_chunks(bytes()); }
 
 bool LentRange::make() {
     vm = std::make_unique<lamina::core::VmmRange>();

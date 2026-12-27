@@ -159,8 +159,7 @@ void Engine::place_slots(double main_gib, const std::vector<int>& tier_devs) {
             s.n = gpus[gi].S;
             if (gi == 0 ? elastic : gpus[gi].spare != nullptr) {   // a range that lends the last slots' chunks
                 s.vm = std::make_shared<lamina::core::VmmRange>();
-                const uint64_t G = lamina::core::vmm_granularity();
-                const int64_t mapped = (int64_t) (((uint64_t) s.n * l.stride + kWeightPad + G - 1) / G);
+                const int64_t mapped = lamina::core::vmm_chunks((uint64_t) s.n * l.stride + kWeightPad);
                 if (!s.vm->reserve((uint64_t) (s.n + (gi == 0 ? lend_slots : 0)) * l.stride + kWeightPad) ||
                     !s.vm->map_range(0, mapped, [] { return (lamina::core::VmmChunk) 0; })) {
                     std::fprintf(stderr, "lamina: %s expert slots could not be mapped\n", whose((int) gi).c_str());

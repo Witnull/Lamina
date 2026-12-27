@@ -382,6 +382,8 @@ struct Engine : CardSession, Session, lamina::core::Sessions<Engine, Session, Ca
     // ---- the K/V's growth: the chunks the sparse layers' ranges need, from free VRAM or the main GPU's slots
     /// `cells` in whole steps, the context at most
     int64_t kv_steps(int64_t cells) const;
+    /// The chunks `cells` cells of a sparse layer take: its K/V's, its pooled keys'
+    std::pair<int64_t, int64_t> cell_chunks(const Layer& l, int64_t cells) const;
     /// Chunks the sparse layers' ranges need mapped for `cells` cells that they do not have
     int64_t kv_need(int64_t cells) const;
     /// Room for `cells` cells (a step at a time): chunks from the free VRAM above the reserve, then the main GPU's
@@ -414,7 +416,8 @@ struct Engine : CardSession, Session, lamina::core::Sessions<Engine, Session, Ca
     /// The residents a lend displaced, queued back into its empty slots (the most used first): the state the answer had
     /// before the prompt, not the prompt's routing's
     int queue_restore(int gi);
-    /// The chunks its slots of every layer lack for n slots a layer
+    /// The mapped chunks GPU gi's slots of every layer have past n slots a layer; those they lack for n
+    int64_t slot_chunks_past(int gi, int n) const;
     int64_t slot_chunks_lacking(int gi, int n) const;
     /// Its slots up to s2 a layer, their chunks the spare ones first, else new: they come back empty, the mover's next
     /// plan fills them.  A map that fails leaves every layer at the count it had (what it mapped stays, for a later

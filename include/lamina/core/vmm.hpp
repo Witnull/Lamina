@@ -24,6 +24,11 @@ void vmm_peer(int owner, int reader, bool on);
 bool vmm_available();
 /// The chunk size (0 when not available): the first call's card's (the cards of one PC have had one size).
 uint64_t vmm_granularity();
+/// The chunks that hold `bytes`
+inline int64_t vmm_chunks(uint64_t bytes) {
+    const uint64_t g = vmm_granularity();
+    return (int64_t) ((bytes + g - 1) / g);
+}
 /// A new physical chunk on card `device` (-1: the current one; 0: out of memory), and its release (none once a fault
 /// lost the contexts: the process's end frees them).
 VmmChunk vmm_chunk_new(int device = -1);
