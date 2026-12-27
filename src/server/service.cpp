@@ -67,6 +67,13 @@ const std::map<std::string, std::string> kEffortText = {
               "consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final "
               "answer."}};
 
+/// Of `running` requests the engine has, those `slots` (Engine::slots_view) have no place for yet: they wait their turn
+size_t outside_slots(size_t running, const json& slots) {
+    const auto in =
+        (size_t) std::count_if(slots.begin(), slots.end(), [](const json& x) { return jstr(x, "state") != kSlotIdle; });
+    return running > in ? running - in : 0;
+}
+
 }   // namespace
 
 // ---------------------------------------------------------------------------------------------- helpers
@@ -1230,13 +1237,11 @@ json Service::metrics(bool all_requests) {
         // #465: the requests running together, slot by slot; the ones not in a slot wait their turn
         json slots = engine->slots_view();
         if (!slots.is_array()) slots = json::array();
-        const size_t in_slots = (size_t) std::count_if(slots.begin(), slots.end(),
-                                                       [](const json& x) { return jstr(x, "state") != kSlotIdle; });
         const auto [waiting, admitting] = engine->admission();
         live["parallel"] = par;
         live["running"] = running;
         live["slots"] = slots;
-        live["outside_slots"] = running > in_slots ? running - in_slots : 0;
+        live["outside_slots"] = outside_slots(running, slots);
         live["waiting"] = waiting;
         live["admitting"] = admitting;
         if (running && state == LiveState::kIdle) live["state"] = live_state_name(LiveState::kGenerating);
@@ -1288,6 +1293,7 @@ std::string Service::prometheus() {
         d_pred_n = (double) (t.output_tokens - wpred);
         d_decode_s = decode_s - wds;
     }
+    const size_t waiting = engine->batch() ? outside_slots(running, engine->slots_view()) : 0;
     auto num = [](double v) { return py_repr(v); };
     const std::vector<std::tuple<std::string, std::string, std::string, std::string>> rows = {
         {"llamacpp:prompt_tokens_total", "counter", "Prompt tokens read", std::to_string(prompt_n)},
@@ -1301,8 +1307,9 @@ std::string Service::prometheus() {
         {"llamacpp:predicted_tokens_seconds", "gauge",
          "Average generation throughput in tokens/s, since the last scrape",
          d_decode_s > 0 ? num(d_pred_n / d_decode_s) : "0"},
-        {"llamacpp:requests_processing", "gauge", "Requests running", std::to_string(running)},
-        {"llamacpp:requests_deferred", "gauge", "Requests waiting their turn", std::to_string(s.queued)},
+        {"llamacpp:requests_processing", "gauge", "Requests running", std::to_string(running - waiting)},
+        {"llamacpp:requests_deferred", "gauge", "Requests waiting their turn",
+         std::to_string((size_t) s.queued + waiting)},
         {"lamina:requests_total", "counter", "Requests finished", std::to_string(t.requests)},
         {"lamina:drafts_offered_total", "counter", "Speculative draft tokens offered",
          std::to_string(t.drafts_offered)},

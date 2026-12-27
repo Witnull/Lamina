@@ -180,12 +180,12 @@ std::string render(const json& m, const json& lat) {
         is_str(state, live_state_name(LiveState::kReading)) || is_str(state, live_state_name(LiveState::kGenerating));
     const json ctx = num(jget(eng, "max_context"), 0);
     const json used = busy ? add(num(jget(live, "prompt_tokens")), num(jget(live, "generated"))) : json(0);
-    // "parallel": live.running counts the requests together; live.waiting and live.admitting are the lines for the
-    // control lines and for a free slot
-    metric("vllm:num_requests_running", "gauge", "Requests reading their prompt or generating.",
-           num(jget(live, "running"), (int) busy));
+    // "parallel": live.running counts the requests the engine has, those without a slot yet (live.outside_slots) too
+    const int64_t running = num(jget(live, "running"), (int) busy).get<int64_t>();
+    const int64_t outside = num(jget(live, "outside_slots")).get<int64_t>();
+    metric("vllm:num_requests_running", "gauge", "Requests reading their prompt or generating.", running - outside);
     metric("vllm:num_requests_waiting", "gauge", "Requests waiting for their turn.",
-           add(add(num(jget(live, "queued")), num(jget(live, "waiting"))), num(jget(live, "admitting"))));
+           num(jget(live, "queued")).get<int64_t>() + outside);
     const double share = truthy(ctx) ? used.get<double>() / ctx.get<double>() : 0.0;
     metric("vllm:kv_cache_usage_perc", "gauge", "The running request's share of the context (1 = full).",
            truthy(ctx) ? json(py_round(share < 1.0 ? share : 1.0, 4)) : json(0));

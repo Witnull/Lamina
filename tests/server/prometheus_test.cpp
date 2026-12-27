@@ -38,8 +38,8 @@ int main() {
                     {"live",
                      {{"state", "generating"},
                       {"queued", 1},
-                      {"waiting", 2},
-                      {"admitting", 3},
+                      {"running", 6},
+                      {"outside_slots", 3},
                       {"slots",
                        {{{"slot", 0}, {"state", "idle"}},
                         {{"slot", 1}, {"state", "reading"}},
@@ -50,7 +50,8 @@ int main() {
     CHECK(sample(text, "live_slots", "reading") == "1");
     CHECK(sample(text, "live_slots", "decoding") == "2");
     CHECK(sample(text, "live_state", "generating") == "1");
-    CHECK(vllm_sample(text, "vllm:num_requests_waiting") == "6");   // before the engine, its lines, a slot's line
+    CHECK(vllm_sample(text, "vllm:num_requests_running") == "3");
+    CHECK(vllm_sample(text, "vllm:num_requests_waiting") == "4");   // before the engine, for a slot
 
     std::printf(fails ? "prometheus_test: %d failed\n" : "prometheus_test: all passed\n", fails);
     return fails ? 1 : 0;
