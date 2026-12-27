@@ -96,6 +96,7 @@ struct Model {
     const float* hc_head = nullptr;    // hc_head_read: the head's read of the streams
     std::vector<int32_t> end_ids;      // the tokens an answer ends with
     double gib = 0;                    // the weights' GiB on the GPUs
+    bool vision = false;               // --vision: requests may hold pictures (set before load)
     int32_t image_pad = -1;            // [IMG]: a picture's cells in a prompt (the server writes one a row)
     lamina::core::ChatGrammar chat;    // the chat's messages, where a read takes the prompt cache's checkpoints
     bool kv_q8 = false;        // --kv q8_0 (set before load): the attention blocks' K and V in q8_0 rows, else FP16

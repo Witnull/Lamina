@@ -5,7 +5,6 @@
 
 #include "lamina/artifact/drafter.hpp"
 #include "lamina/core/peer_link.hpp"
-#include "lamina/gemma4/chat_tags.hpp"
 #include "lamina/program/split_serve.hpp"
 
 #include <algorithm>
@@ -65,6 +64,10 @@ int parse_args(int argc, char** argv, Args& o) {
         std::fprintf(stderr, "lamina: --native MODEL is required\n");
         return 2;
     }
+    if (!o.serve && o.gen.tokens.empty()) {
+        std::fprintf(stderr, "lamina: --serve or --tokens is required\n");
+        return 2;
+    }
     if (o.kv != "fp16" && o.kv != "q8_0") {
         std::fprintf(stderr, "lamina: --kv takes fp16 or q8_0 on this path\n");
         return 2;
@@ -92,6 +95,7 @@ int run_engine(int argc, char** argv, bool check_only) {
     std::string err;
     Model m;
     m.kv_q8 = o.kv == "q8_0";
+    m.vision = o.vision || !o.gen.emb.empty();
     if (!load(o.model, m, where, o.drafts > 0 ? o.drafter : std::string(), err)) {
         std::fprintf(stderr, "lamina: %s\n", err.c_str());
         return 1;
@@ -100,32 +104,10 @@ int run_engine(int argc, char** argv, bool check_only) {
     for (int s = 0; s < m.stages.count(); ++s) reserve.push_back(where.reserve[(size_t) s]);
     Engine E;
     E.use_graphs = o.graphs;
-    E.vision = o.vision || !o.gen.emb.empty();
-    if (E.vision && m.image_pad < 0) {
-        std::fprintf(stderr, "lamina: the model's vocabulary has no %.*s token, so --vision has no cells to fill\n",
-                     (int) kImagePad.size(), kImagePad.data());
-        return 2;
-    }
     E.ram_opt = o.split.ram;
     E.init(m, std::min<int64_t>(o.split.max_ctx, m.g.n_ctx), m.chunk, o.prefill_max, reserve, o.split.sessions);
     E.drafts = m.drafter.on ? o.drafts : 0;
-    lamina::core::GpuClocks clocks;
-    o.split.add_clocks(clocks, m.stages.dev);
-    if (o.serve) {
-        lamina::core::WarmUp warm;
-        o.split.add_warm_up(warm, m.stages.dev, clocks);
-        lamina::program::SplitServe<Engine> sv(E, o.copt, o.draft, &warm);
-        if (o.split.park_vram) sv.park_vram(reserve);
-        sv.clocks = &clocks;
-        sv.clocks_hold = o.split.clocks_hold;
-        return sv.run();
-    }
-    clocks.hold();   // (generate mode: the run is one request)
-    if (o.gen.tokens.empty()) {
-        std::fprintf(stderr, "lamina: --tokens is required\n");
-        return 2;
-    }
-    return lamina::program::generate(E, o.gen, o.draft);
+    return lamina::program::run_split(E, o, m.stages.dev, reserve);
 }
 
 }   // namespace lamina::gemma4

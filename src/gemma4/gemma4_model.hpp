@@ -93,6 +93,7 @@ struct Model {
     bool bf16_experts = false;      // the experts are BF16 (float activations: their scratch, experts_gemm)
     bool kv_q8 = false;             // --kv q8_0 (set before load): the full layers' K and V in q8_0 rows, else FP16
     std::vector<int32_t> end_ids;   // the tokens an answer ends with (eos, <turn|>, the file's end ids)
+    bool vision = false;            // --vision: requests may hold pictures (set before load)
     int32_t image_pad = -1;         // <|image|>: a picture's cells in a prompt (the server writes one a row)
     lamina::core::ChatGrammar chat;   // the chat's messages, where a read takes the prompt cache's checkpoints
     double gib = 0;                   // the weights' GiB on the GPUs

@@ -325,7 +325,7 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, int prefill_max, c
     // most chunks
     const size_t parts = (size_t) kMaxT * g.n_head * std::max(chunks_full, chunks_swa);
     each_card([&](int) {
-        if (vision) {
+        if (m->vision) {
             d_map = dalloc<int32_t>((size_t) 2 * tmax + 1);
             map_stage.alloc(2 * tmax);
         }

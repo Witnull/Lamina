@@ -6,8 +6,8 @@
 //   kDrafts (it verifies windows of drafts: window(), whose rows' logits stay, and keep_rows(); its drafter's chain
 //   draft(), none without one), kShares (a window's rows can be several sessions': window() of their SessionRows),
 //   kOverlaps (such windows in two parts, window_ahead() and window_end(), where overlaps()), kPictures (it reads
-//   pictures: vision, img), kWholePictures (a picture's rows in one forward: they see each other); m (its Model:
-//   g.n_vocab, end_ids, image_pad), ctx, tmax, ram, pos, seq, st, logits, pick, sampler, drafts, logits_held,
+//   pictures: img), kWholePictures (a picture's rows in one forward: they see each other); m (its Model: g.n_vocab,
+//   end_ids, vision, image_pad), ctx, tmax, ram, pos, seq, st, logits, pick, sampler, drafts, logits_held,
 //   held_logits, end_logits; reset(), feed(), step(), state_bytes(), states_copy() (the state's copy queued on the
 //   cards' streams, not waited for: the end of it), kv_bytes() and kv_spans() (a card's share too: SplitCache's park in
 //   VRAM), kv_pack(), mtp_settle() where a drafter may have rows of the state yet to read; n_cards(), use_card(),
@@ -570,7 +570,7 @@ template <class E> struct SplitServe {
     /// "" where the request's pictures go into the prompt, else why not
     std::string pictures(Request& r) {
         if constexpr (E::kPictures) {
-            if (!e.vision) return "this engine was started without --vision";
+            if (!e.m->vision) return "this engine was started without --vision";
             return prompt_pictures(e, r.rq.emb, r.rq.ids, r.rq.img_keys, r.ir);
         } else {
             return std::string(lamina::model_family_title(E::kFamily)) + "'s engine reads no pictures";
@@ -948,5 +948,25 @@ template <class E> struct SplitServe {
         return serve_lines(input, lines);
     }
 };
+
+// ------------------------------------------------------------------------------------------------ the run
+/// A started engine's run by its command line `o` (split, gen, draft, copt, serve), its cards `devs` with `reserve` by
+/// stage: their clocks and warm-up, then the requests of --serve or generate mode.  The exit code.
+template <class E, class Args>
+int run_split(E& e, const Args& o, const std::vector<int>& devs, const std::vector<uint64_t>& reserve) {
+    lamina::core::GpuClocks clocks;
+    o.split.add_clocks(clocks, devs);
+    if (!o.serve) {
+        clocks.hold();   // (the run is one request)
+        return generate(e, o.gen, o.draft);
+    }
+    lamina::core::WarmUp warm;
+    o.split.add_warm_up(warm, devs, clocks);
+    SplitServe<E> sv(e, o.copt, o.draft, &warm);
+    if (o.split.park_vram) sv.park_vram(reserve);
+    sv.clocks = &clocks;
+    sv.clocks_hold = o.split.clocks_hold;
+    return sv.run();
+}
 
 }   // namespace lamina::program

@@ -219,7 +219,6 @@ struct Engine : Card,
     // (pictures: a picture's rows read in as many chunks as the text's, the attention causal over them, as mtmd
     // decodes Pixtral's)
     static constexpr bool kDrafts = true, kPictures = true, kWholePictures = false, kShares = true, kOverlaps = true;
-    bool vision = false;                                // --vision: GENI requests' pictures
     const lamina::program::ImageCells* img = nullptr;   // the request's pictures (null: none)
     int drafts = 0;                                     // drafts a step (the MTP block's: 0 without it)
     float spec_min_p = 0.f;                             // --spec-min-p: a sampled request's draft_min_p

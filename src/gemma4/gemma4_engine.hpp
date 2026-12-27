@@ -61,7 +61,6 @@
 namespace lamina::gemma4 {
 
 namespace MMQ = lamina::prefill::mmq;
-namespace proto = lamina::program::proto;
 using Clock = std::chrono::steady_clock;
 using lamina::core::ms_since;
 #define CK(x) LAMINA_CK(x)
@@ -183,7 +182,6 @@ struct Engine : Card,
     int chunks_full = 0, chunks_swa = 0;   // a full layer's chunks over the context, a window layer's
     // pictures (--vision): a forward's rows that take a picture's rows in place of the embedding's; in the window
     // layers a picture's rows see the whole picture, as mtmd decodes it (non-causal, its window kept)
-    bool vision = false;
     const lamina::program::ImageCells* img = nullptr;   // the request's pictures (null: none)
 
     // ---- a layer split (SplitCards): the current card's x rows [T][n_embd] to card `to`'s

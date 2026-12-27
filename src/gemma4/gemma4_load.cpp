@@ -244,6 +244,11 @@ bool load(const std::string& path, Model& m, const Placement& where, const std::
     const lamina::GgufModel& gm = *m.file;
     if (err = lamina::core::gemma4_file_problem(gm); !err.empty()) return false;
     if (err = read_geometry(gm.meta(), m.g); !err.empty()) return false;
+    m.image_pad = (int32_t) gm.meta().token_id(std::string(kImagePad));
+    if (m.vision && m.image_pad < 0) {
+        err = "the model's vocabulary has no " + std::string(kImagePad) + " token, so --vision has no cells to fill";
+        return false;
+    }
     std::unique_ptr<lamina::GgufModel> draft;
     if (!drafter.empty() && (draft = open_drafter(drafter, m, err)) == nullptr) return false;
     uint64_t draft_bytes = 0;
@@ -319,7 +324,6 @@ bool load(const std::string& path, Model& m, const Placement& where, const std::
     }
     CK(cudaSetDevice(m.stages.dev.back()));
     m.end_ids = end_ids(gm.meta());
-    m.image_pad = (int32_t) gm.meta().token_id(std::string(kImagePad));
     const auto tag = [&](std::string_view t) { return (int32_t) gm.meta().token_id(std::string(t)); };
     m.chat.starts = {tag(kTurnOpen)};   // a message: kTurnOpen, its role and a newline, its text, kTurnClose
     m.chat.ends = {tag(kTurnClose)};
