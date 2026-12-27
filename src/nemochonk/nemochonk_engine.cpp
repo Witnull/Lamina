@@ -46,12 +46,17 @@ Widths widths(const Geometry& g) {
     return w;
 }
 
-/// MMQ takes every layer's experts.  Else a prompt chunk's products all run on the MMVQ, in pieces of kMaxT rows; a
-/// dense matrix that MMQ does not take falls back alone (Products::mm).
+/// MMQ takes every layer's experts, the MTP block's too, on every card (its FP4 code loads or not by the card).  Else a
+/// prompt chunk's products all run on the MMVQ, in pieces of kMaxT rows; a dense matrix that MMQ does not take falls
+/// back alone (Products::mm).
 bool mmq_takes_experts(const Model& m) {
     if (!MMQ::built()) return false;
-    return std::all_of(m.layers.begin(), m.layers.end(), [&](const Layer& L) {
+    const auto taken = [&](const Layer& L) {
         return L.router == nullptr || (MMQ::fits(L.gl.gu_type, L.gl.n_ff) && MMQ::fits(L.gl.d_type, m.g.n_latent));
+    };
+    return std::all_of(m.devs().begin(), m.devs().end(), [&](int dev) {
+        const lamina::core::OnDevice on(dev);
+        return std::all_of(m.layers.begin(), m.layers.end(), taken) && (!m.mtp.on() || taken(m.mtp.L));
     });
 }
 
@@ -398,7 +403,7 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, const std::vector<
         keep[(size_t) s] = c.bytes;
         above[(size_t) s] += kCardSlack;
     });
-    const size_t slots = window_slots(g, pass);
+    const size_t slots = use_mmq ? window_slots(g, pass) : 0;   // (else no such buffer)
     const auto pass_blocks = [&](int s) { return n_sessions() > 1 && overlaps() && s + 1 < S; };
     if (mtp()) keep.back() += mtp_buffer_bytes(g.n_embd, tmax);
     for (size_t li = 0; li < m->layers.size(); ++li) {
