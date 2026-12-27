@@ -263,12 +263,6 @@ struct Engine : Card,
     /// each forward, false: the read ends there (the tokens read are returned).  A split's forwards are queued, not
     /// waited for one by one: its cards run a prompt's chunks at once, each the one after the next card's.
     int64_t feed(const int32_t* toks, int64_t n, const std::function<bool(int64_t)>& on_chunk = nullptr);
-    /// Logits row r (host)
-    void host_logits(int r, std::vector<float>& out);
-    /// The greedy picks of the last forward's head rows (host)
-    void host_picks(int n, int32_t* out);
-    /// The next token by a request's chain from logits row r
-    int32_t pick_next(const lamina::kernels::SamplerParams& sp, int r, const std::vector<int32_t>& hist);
     /// One token at the position through the model: its logits in row 0
     void step(int32_t t);
 
@@ -310,17 +304,13 @@ struct Engine : Card,
 
     // ---- the state the conversation cache keeps: the window layers' rings, the last row's normed hidden
     uint64_t state_bytes() const;
-    bool state_out(uint8_t* host);
-    bool state_in(int64_t p, const uint8_t* host);
     /// The rings (K then V) and hlast to or from `host` in state_bytes' layout, queued on each card's stream: the end
     /// of them in `host`
     uint8_t* states_copy(uint8_t* host, bool to_host);
     /// A parked copy's bytes for `cells` cells, card `card`'s share alone where given
     uint64_t kv_bytes(int64_t cells, int card = -1) const;
-    /// Cells [lo, hi) between the cards and `host` (or another card's memory) in a parked copy's layout of `held`
-    /// cells, card `card`'s layers alone where given (the cards' shares one after another: the whole copy's layout)
-    bool kv_range(int64_t lo, int64_t hi, int64_t held, uint8_t* host, bool to_host, int card = -1);
-    /// The regions kv_range copies, in its layout's order
+    /// Cells [lo, hi) and their places in a parked copy of `held` cells at `host` (program::kv_range copies them),
+    /// card `card`'s layers alone where given (the cards' shares one after another: the whole copy's layout)
     std::vector<lamina::core::KvSpan> kv_spans(int64_t lo, int64_t hi, int64_t held, uint8_t* host, int card = -1);
     void kv_pack(int64_t lo, int64_t hi, const uint8_t* copy, int64_t held, uint8_t* out) const;
     const std::vector<float>* end_logits = nullptr;   // a prompt's end's logits, which its checkpoint keeps

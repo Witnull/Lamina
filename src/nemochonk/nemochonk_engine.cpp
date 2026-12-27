@@ -561,18 +561,6 @@ int64_t Engine::feed(const int32_t* toks, int64_t n, const std::function<bool(in
     return done;
 }
 
-void Engine::host_logits(int r, std::vector<float>& out) {
-    const int64_t V = m->g.n_vocab;
-    out.resize((size_t) V);
-    CK(cudaMemcpyAsync(out.data(), logits + (size_t) r * V, (size_t) V * sizeof(float), cudaMemcpyDeviceToHost, st));
-    CK(cudaStreamSynchronize(st));
-}
-
-void Engine::host_picks(int n, int32_t* out) {
-    CK(cudaMemcpyAsync(out, pick, (size_t) n * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
-    CK(cudaStreamSynchronize(st));
-}
-
 void Engine::step(int32_t t) {
     mtp_settle();
     put_tokens(&t, 1);
@@ -662,13 +650,6 @@ void Engine::keep_rows(const std::vector<int32_t>& win, int n, int first) {
                        cudaMemcpyDeviceToDevice, st));
 }
 
-int32_t Engine::pick_next(const lamina::kernels::SamplerParams& sp, int r, const std::vector<int32_t>& hist) {
-    int32_t t = -1;
-    const int64_t V = m->g.n_vocab;
-    sampler.pick(sp, logits + (size_t) r * V, 1, (int) V, pos, hist.data(), (int64_t) hist.size(), nullptr, st, &t);
-    return t;
-}
-
 // ---- the state the conversation cache keeps: each DeltaProduct layer's recurrence then its conv rows, in layer order,
 // then the logits of a prompt's end
 uint64_t Engine::state_bytes() const {
@@ -682,6 +663,7 @@ uint64_t Engine::state_bytes() const {
 
 uint8_t* Engine::states_copy(uint8_t* host, bool to_host) {
     if (to_host) mtp_settle();
+    else unread.clear();   // (the state read back has every row in the MTP block)
     const Geometry& g = m->g;
     const auto copy = [&](void* at, size_t n) {
         CK(to_host ? cudaMemcpyAsync(host, at, n, cudaMemcpyDeviceToHost, st)
@@ -700,22 +682,6 @@ uint8_t* Engine::states_copy(uint8_t* host, bool to_host) {
     use_card(n_cards() - 1);
     if (mtp()) copy(hpend, (size_t) g.n_embd * sizeof(float));
     return host;
-}
-
-bool Engine::state_out(uint8_t* host) {
-    uint8_t* const end = states_copy(host, true);
-    if (!sync_cards()) throw lamina::core::Fatal{1};
-    lamina::core::end_logits_out(end, end_logits, m->g.n_vocab);
-    return true;
-}
-
-bool Engine::state_in(int64_t p_at, const uint8_t* host) {
-    const uint8_t* const end = states_copy(const_cast<uint8_t*>(host), false);   // (read alone)
-    logits_held = lamina::core::end_logits_in(end, m->g.n_vocab, held_logits);
-    if (!sync_cards()) throw lamina::core::Fatal{1};
-    pos = p_at;
-    unread.clear();
-    return true;
 }
 
 uint64_t Engine::kv_bytes(int64_t n, int card) const {
@@ -740,12 +706,6 @@ std::vector<lamina::core::KvSpan> Engine::kv_spans(int64_t lo, int64_t hi, int64
         spans.push_back(lamina::core::kv_rows_span(c.ik, 1, cap, ik, lo, hi, held, host, st));
     }
     return spans;
-}
-
-bool Engine::kv_range(int64_t lo, int64_t hi, int64_t held, uint8_t* host, bool to_host, int card) {
-    if (to_host) mtp_settle();
-    const bool ok = lamina::core::kv_spans_queue(kv_spans(lo, hi, held, host, card), to_host);
-    return sync_cards() && ok;
 }
 
 void Engine::kv_pack(int64_t lo, int64_t hi, const uint8_t* copy, int64_t held, uint8_t* out) const {

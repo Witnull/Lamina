@@ -379,25 +379,6 @@ int64_t Engine::feed(const int32_t* toks, int64_t n, const std::function<bool(in
     return done;
 }
 
-void Engine::host_logits(int r, std::vector<float>& out) {
-    const int64_t V = m->g.n_vocab;
-    out.resize((size_t) V);
-    CK(cudaMemcpyAsync(out.data(), logits + (size_t) r * V, (size_t) V * sizeof(float), cudaMemcpyDeviceToHost, st));
-    CK(cudaStreamSynchronize(st));
-}
-
-void Engine::host_picks(int n, int32_t* out) {
-    CK(cudaMemcpyAsync(out, pick, (size_t) n * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
-    CK(cudaStreamSynchronize(st));
-}
-
-int32_t Engine::pick_next(const lamina::kernels::SamplerParams& sp, int r, const std::vector<int32_t>& hist) {
-    int32_t t = -1;
-    const int64_t V = m->g.n_vocab;
-    sampler.pick(sp, logits + (size_t) r * V, 1, (int) V, pos, hist.data(), (int64_t) hist.size(), nullptr, st, &t);
-    return t;
-}
-
 void Engine::step(int32_t t) {
     put_tokens(&t, 1);
     forward(1, 1);
@@ -464,21 +445,6 @@ uint8_t* Engine::states_copy(uint8_t* host, bool to_host) {
     return host;
 }
 
-bool Engine::state_out(uint8_t* host) {
-    uint8_t* const end = states_copy(host, true);
-    if (!sync_cards()) throw lamina::core::Fatal{1};
-    lamina::core::end_logits_out(end, end_logits, m->g.n_vocab);
-    return true;
-}
-
-bool Engine::state_in(int64_t p_at, const uint8_t* host) {
-    const uint8_t* const end = states_copy(const_cast<uint8_t*>(host), false);   // (read alone)
-    logits_held = lamina::core::end_logits_in(end, m->g.n_vocab, held_logits);
-    if (!sync_cards()) throw lamina::core::Fatal{1};
-    pos = p_at;
-    return true;
-}
-
 // ---- the full layers' cells: a copy of cells [lo, held) holds each full layer's K then V, a KV head's cells each
 uint64_t Engine::kv_bytes(int64_t n, int card) const {
     uint64_t b = 0;
@@ -501,11 +467,6 @@ std::vector<lamina::core::KvSpan> Engine::kv_spans(int64_t lo, int64_t hi, int64
                 lamina::core::kv_rows_span(d, (size_t) L.n_kv, (size_t) c.cap, cell, lo, hi, held, host, st));
     }
     return spans;
-}
-
-bool Engine::kv_range(int64_t lo, int64_t hi, int64_t held, uint8_t* host, bool to_host, int card) {
-    const bool ok = lamina::core::kv_spans_queue(kv_spans(lo, hi, held, host, card), to_host);
-    return sync_cards() && ok;
 }
 
 void Engine::kv_pack(int64_t lo, int64_t hi, const uint8_t* copy, int64_t held, uint8_t* out) const {

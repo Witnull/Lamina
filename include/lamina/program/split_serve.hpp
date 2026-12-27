@@ -7,11 +7,12 @@
 //   draft(), none without one), kShares (a window's rows can be several sessions': window() of their SessionRows),
 //   kOverlaps (such windows in two parts, window_ahead() and window_end(), where overlaps()), kPictures (it reads
 //   pictures: vision, img), kWholePictures (a picture's rows in one forward: they see each other); m (its Model:
-//   g.n_vocab, end_ids, image_pad), ctx, tmax, ram, pos, seq, st, logits, sampler, drafts, logits_held, held_logits,
-//   end_logits; reset(), feed(), host_logits(), pick_next(), step(), state_bytes(), state_out(), state_in(),
-//   states_copy() (the state's copy queued on the cards' streams, not waited for: the end of it), kv_bytes() and
-//   kv_range() (a card's share too: SplitCache's park in VRAM), kv_pack(); n_cards(), use_card() and free_vram()
-//   (lamina/core/split_cards.hpp); session, n_sessions(), select() and session_of() (lamina/core/sessions.hpp).
+//   g.n_vocab, end_ids, image_pad), ctx, tmax, ram, pos, seq, st, logits, pick, sampler, drafts, logits_held,
+//   held_logits, end_logits; reset(), feed(), step(), state_bytes(), states_copy() (the state's copy queued on the
+//   cards' streams, not waited for: the end of it), kv_bytes() and kv_spans() (a card's share too: SplitCache's park in
+//   VRAM), kv_pack(), mtp_settle() where a drafter may have rows of the state yet to read; n_cards(), use_card(),
+//   sync_cards() and free_vram() (lamina/core/split_cards.hpp); session, n_sessions(), select() and session_of()
+//   (lamina/core/sessions.hpp).
 #pragma once
 
 #include "lamina/artifact/model_family.hpp"
@@ -161,6 +162,59 @@ std::string prompt_pictures(const E& e, const std::string& emb, std::vector<int3
     return bad;
 }
 
+// ------------------------------------------------------------------------------------------------ the engine's rows
+/// Logits row r of e's last forward
+template <class E> void host_logits(E& e, int r, std::vector<float>& out) {
+    const auto V = (size_t) e.m->g.n_vocab;
+    out.resize(V);
+    LAMINA_CK(cudaMemcpyAsync(out.data(), e.logits + (size_t) r * V, V * sizeof(float), cudaMemcpyDeviceToHost, e.st));
+    LAMINA_CK(cudaStreamSynchronize(e.st));
+}
+
+/// The greedy pick of its first head row
+template <class E> int32_t host_pick(E& e) {
+    int32_t t = -1;
+    LAMINA_CK(cudaMemcpyAsync(&t, e.pick, sizeof t, cudaMemcpyDeviceToHost, e.st));
+    LAMINA_CK(cudaStreamSynchronize(e.st));
+    return t;
+}
+
+/// The next token by a request's chain from its first logits row, after the text `hist`
+template <class E> int32_t pick_next(E& e, const lamina::kernels::SamplerParams& sp, const std::vector<int32_t>& hist) {
+    int32_t t = -1;
+    e.sampler.pick(sp, e.logits, 1, (int) e.m->g.n_vocab, e.pos, hist.data(), (int64_t) hist.size(), nullptr, e.st, &t);
+    return t;
+}
+
+/// The selected session's state as a checkpoint at `host`, a prompt's end's logits (e.end_logits) with it
+template <class E> void state_out(E& e, uint8_t* host) {
+    uint8_t* const end = e.states_copy(host, true);
+    if (!e.sync_cards()) throw lamina::core::Fatal{1};
+    lamina::core::end_logits_out(end, e.end_logits, e.m->g.n_vocab);
+}
+
+/// ... taken back, at position `pos`
+template <class E> void state_in(E& e, int64_t pos, const uint8_t* host) {
+    const uint8_t* const end = e.states_copy(const_cast<uint8_t*>(host), false);   // (read alone)
+    e.logits_held = lamina::core::end_logits_in(end, e.m->g.n_vocab, e.held_logits);
+    if (!e.sync_cards()) throw lamina::core::Fatal{1};
+    e.pos = pos;
+}
+
+/// The drafter's rows of the state read, before a copy of the cells
+template <class E> void settle_drafter(E& e) {
+    if constexpr (requires { e.mtp_settle(); }) e.mtp_settle();
+}
+
+/// Cells [lo, hi) between the cards and `host` (or another card's memory) in a parked copy's layout of `held` cells,
+/// card `card`'s layers alone where given (the cards' shares one after another: the whole copy's layout)
+template <class E>
+bool kv_range(E& e, int64_t lo, int64_t hi, int64_t held, uint8_t* host, bool to_host, int card = -1) {
+    if (to_host) settle_drafter(e);
+    const bool ok = lamina::core::kv_spans_queue(e.kv_spans(lo, hi, held, host, card), to_host);
+    return e.sync_cards() && ok;
+}
+
 // ------------------------------------------------------------------------------------------------ generate mode
 /// Generate mode: --tokens read, --n tokens greedy (--force's ids fed in their place; otherwise windows of the
 /// drafter's or the prompt lookup's drafts), the full logits (--dump-full-logits) and the run's numbers
@@ -186,30 +240,25 @@ template <class E> int generate(E& e, const GenModeArgs& gen, const DraftArgs& d
     e.feed(prompt.data(), (int64_t) prompt.size());
     e.img = nullptr;
     std::vector<float> lg;
-    e.host_logits(0, lg);
+    host_logits(e, 0, lg);
     const double pp_ms = lamina::core::ms_since(t0);
     const auto t1 = std::chrono::steady_clock::now();
     std::vector<int32_t> out;
     auto emit = [&](int32_t t, int row) {
         out.push_back(t);
         if (ff) {
-            e.host_logits(row, lg);
+            host_logits(e, row, lg);
             std::fwrite(lg.data(), 4, lg.size(), ff);
         }
         return (int) out.size() < n_gen;
-    };
-    auto greedy_pick = [&] {
-        int32_t x = -1;
-        e.host_picks(1, &x);
-        return x;
     };
     Lookup lookup(forced.empty() ? da.lookup : 0, e.ctx);
     Answered a;
     if (n_gen > 0) {
         Answer<E> answer(e, n_gen, forced.empty() ? e.drafts : 0, lookup.used(), sampler_params({}),
                          penalty_history(prompt), forced);
-        const auto pick = [&](const std::vector<int32_t>&) { return greedy_pick(); };
-        for (bool going = answer.start(greedy_pick(), emit); going;) going = answer.turn(emit, pick);
+        const auto pick = [&](const std::vector<int32_t>&) { return host_pick(e); };
+        for (bool going = answer.start(host_pick(e), emit); going;) going = answer.turn(emit, pick);
         a = answer.tally();
     }
     const double tg_ms = lamina::core::ms_since(t1);
@@ -249,7 +298,7 @@ protected:
     bool kv_from(int from, int64_t cells) override {
         const int to = e.session;
         e.select(from);
-        if constexpr (requires { e.mtp_settle(); }) e.mtp_settle();
+        settle_drafter(e);
         const std::vector<lamina::core::KvSpan> theirs = e.kv_spans(0, cells, cells, nullptr);
         e.select(to);
         const bool ok = lamina::core::kv_spans_copy(theirs, e.kv_spans(0, cells, cells, nullptr));
@@ -260,10 +309,11 @@ protected:
         (void) e.sync_cards();
     }
     bool state_save(int64_t, void* host, bool filled) override {
-        return filled || e.state_out(static_cast<uint8_t*>(host));
+        if (!filled) state_out(e, static_cast<uint8_t*>(host));
+        return true;
     }
     bool state_load(int64_t pos, const void* host) override {
-        if (!e.state_in(pos, static_cast<const uint8_t*>(host))) return false;
+        state_in(e, pos, static_cast<const uint8_t*>(host));
         e.seq.resize((size_t) pos);   // (the cache sets the tokens: begin() returns where the state continues)
         return true;
     }
@@ -278,15 +328,15 @@ protected:
         if (to_host) {
             kv_drop(host);
             if (cells == held && keep_on_cards(held, host)) return true;
-            return e.kv_range(0, cells, held, host, true);
+            return program::kv_range(e, 0, cells, held, host, true);
         }
         const auto it = on_cards.find(host);
-        if (it == on_cards.end()) return e.kv_range(0, cells, held, host, false);
+        if (it == on_cards.end()) return program::kv_range(e, 0, cells, held, host, false);
         bool ok = true;
         uint8_t* at = host;   // (a card's share in RAM: its place in the copy's layout)
         for (int s = 0; s < e.n_cards(); ++s) {
             uint8_t* const mine = it->second[(size_t) s];
-            ok = e.kv_range(0, cells, held, mine != nullptr ? mine : at, false, s) && ok;
+            ok = program::kv_range(e, 0, cells, held, mine != nullptr ? mine : at, false, s) && ok;
             at += e.kv_bytes(held, s);
         }
         return ok;
@@ -299,8 +349,7 @@ protected:
         } else if (on_cards.count(host) != 0) {
             return {};
         }
-        if constexpr (requires { e.mtp_settle(); })
-            if (to_host) e.mtp_settle();
+        if (to_host) settle_drafter(e);
         return e.kv_spans(0, cells, held, host);
     }
     void kv_drop(const uint8_t* host) override {
@@ -332,7 +381,7 @@ protected:
     }
     bool disk_ready() const override { return true; }
     bool kv_range(int64_t lo, int64_t hi, int64_t held, uint8_t* host, bool to_host) override {
-        return e.kv_range(lo, hi, held, host, to_host);
+        return program::kv_range(e, lo, hi, held, host, to_host);
     }
     uint64_t kv_range_bytes(int64_t lo, int64_t held) const override { return e.kv_bytes(held - lo); }
     void kv_pack(int64_t lo, int64_t hi, const uint8_t* copy, int64_t held, uint8_t* out) const override {
@@ -391,7 +440,7 @@ private:
         uint8_t* at = host;
         for (int s = 0; s < e.n_cards(); ++s) {
             const uint64_t b = e.kv_bytes(held, s);
-            ok = e.kv_range(0, held, held, c[(size_t) s] != nullptr ? c[(size_t) s] : at, true, s) && ok;
+            ok = program::kv_range(e, 0, held, held, c[(size_t) s] != nullptr ? c[(size_t) s] : at, true, s) && ok;
             if (c[(size_t) s] == nullptr) c.ram += b;
             at += b;
         }
@@ -674,7 +723,7 @@ template <class E> struct SplitServe {
             return false;
         }
         if (r.fresh > 0) {
-            e.host_logits(0, r.lg);
+            host_logits(e, 0, r.lg);
             if (cache && r.fresh > 1) {   // the prompt's end with its logits
                 e.end_logits = &r.lg;
                 cache->checkpoint((int64_t) ids.size(), nullptr, true);
@@ -695,7 +744,7 @@ template <class E> struct SplitServe {
         if (!r.rq.score.empty())
             print_logprobs(r.rq.score, r.lg.empty() ? nullptr : r.lg.data(), (int64_t) r.lg.size());
         r.answer.emplace(e, r.rq.max_new, e.drafts, lookups[(size_t) r.session].used(), sp, penalty_history(r.rq.ids));
-        r.going = r.answer->start(e.pick_next(sp, 0, r.answer->history()), [&](int32_t t, int) { return emit(r, t); });
+        r.going = r.answer->start(pick_next(e, sp, r.answer->history()), [&](int32_t t, int) { return emit(r, t); });
         settle(r);
     }
 
@@ -723,7 +772,7 @@ template <class E> struct SplitServe {
     void run(Request& r) {
         r.going =
             r.answer->run([&](int32_t t, int) { return emit(r, t); },
-                          [&](const std::vector<int32_t>& hist) { return e.pick_next(r.answer->chain(), 0, hist); });
+                          [&](const std::vector<int32_t>& hist) { return pick_next(e, r.answer->chain(), hist); });
         settle(r);
     }
     /// The answer's next window
