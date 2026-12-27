@@ -21,7 +21,7 @@ its config file ([below](#the-config)).
 | | Endpoint |
 | --- | --- |
 | OpenAI Chat Completions (stream and non-stream, tools) | `POST /v1/chat/completions` |
-| Anthropic Messages (stream and non-stream, tools) | `POST /v1/messages`, `POST /v1/messages/count_tokens` |
+| Anthropic Messages (stream and non-stream, tools) | `POST /v1/messages`, `POST /v1/messages/count_tokens` (a picture or video counts as its marker alone: its tokens are known once it is encoded) |
 | OpenAI Responses (stream and non-stream, tools; stateless, [below](#codex-cli-and-the-responses-api)) | `POST /v1/responses` |
 | A choice among single-token options in one pass ([below](#one-pass-choices)) | `POST /v1/choose` |
 | The model list, health | `GET /v1/models`, `GET /models`, `GET /health` |
@@ -419,9 +419,8 @@ start: `"api_key": "a-long-secret"` (or the `LAMINA_API_KEY` variable; several k
 which clients then send as their API key. The server window prints this PC's addresses;
 on Windows the firewall blocks them until lamina is allowed on private networks. Through a tunnel or a proxy, set
 the key first, and add the address the page is reached at to `"trusted_origins"` for the web app's settings and MCP
-tools. A request without the right key is refused before its body is read. The server has no deadline for a request's
-headers, though: a client that sends them a byte at a time holds one of its threads, so on a network you do not trust,
-put a reverse proxy in front of it.
+tools. A request without the right key is refused before its body is read, and one whose headers are not in after 60
+seconds is dropped.
 
 - **Browsers (CORS)**: off by default; `"cors_origins": ["https://chat.example.com"]` lets those pages call `/v1/*`.
 - **Host names**: without an API key the server answers only `Host` names it knows (localhost, IP addresses, this PC's
