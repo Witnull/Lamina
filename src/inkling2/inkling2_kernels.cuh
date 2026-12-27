@@ -51,8 +51,7 @@ using lamina::kernels::warp_sum;
 
 // An element of a kernel parameter's small array by a value known only at run time.  Indexing the array itself
 // (a.x[c]) makes the compiler copy the struct onto every thread's stack - local memory written and read by each
-// thread: a chunk's K and V convolution took 1.2 ms for 65,536 blocks that way, 0.05 without - so the elements are
-// selected.
+// thread, most of a small kernel's time - so the elements are selected.
 template <class P> __device__ __forceinline__ P at2(P const (&v)[2], int c) { return c == 0 ? v[0] : v[1]; }
 template <class P> __device__ __forceinline__ P at3(P const (&v)[3], int c) {
     return c == 0 ? v[0] : c == 1 ? v[1] : v[2];

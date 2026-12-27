@@ -335,8 +335,8 @@ struct Engine : CardState, Session, lamina::core::Sessions<Engine, Session, Card
     // the format and shape (native_mmvq_il: native_mmvq's values to the bit; LAMINA_INK_IL=0: native_mmvq)
     bool il_on = true;
     // A forward of il_proj_min rows or more: the attention's five projections read their columns interleaved too,
-    // from copies the norm writes (native_mmvq_il_jobs: the same values).  The RTX 3090 gains from 3 rows (1% of a
-    // forward, 2.8% at 8); the RTX 5070 Ti, whose plain kernel is as fast up to 6 columns, at 8 alone (1%).
+    // from copies the norm writes (native_mmvq_il_jobs: the same values; by the card, il_min: an RTX 50's plain kernel
+    // is as fast at few columns).
     bool il_proj = true;
     static constexpr int kIlIn = 8192;   // values a row of such a product has at most
     // A chunk's NVFP4 experts on the FP16 tensor cores (nvfp4_gemm) instead of MMQ: where the card has no FP4 tensor
@@ -591,7 +591,7 @@ struct Engine : CardState, Session, lamina::core::Sessions<Engine, Session, Card
     long long sp_blocks = 0;
     float sp_q[kMaxT] = {};   // the last block's drafts' probabilities under the drafter's head, each at its step
     // A sampled request's drafter chain: by the drafts' joint chance to pass under their positions' draws, at this
-    // share of the floor (0.35 for the configs' 0.5: the best of 0.1-0.5 over recorded chains at temperatures 0.6-1.2)
+    // share of the floor
     static constexpr float kSampledFloor = 0.7f;
     bool draw_rule = true;   // LAMINA_INK_DRAW_RULE=0: by the joint probability, as a greedy request's
     double sp_ms = 0;
@@ -610,9 +610,7 @@ struct Engine : CardState, Session, lamina::core::Sessions<Engine, Session, Card
     // coldest and takes the hottest whatever their layers (give_way, place: when the cells grow, and after a request
     // the slots move between layers), and between forwards a layer's hottest expert off the card changes places with
     // its coldest one on it once it leads by kSwapLead (adapt: its blob sent into that slot, kSwaps a forward at
-    // most).  A replayed agent session at 6 GiB of experts on the card: 27.5% of the entries the CPU's as the
-    // built-in ranking places them, 15.1% with the swaps in a layer, 13.9% with slots moving between layers (13.4%
-    // by a ranking of the session's own counts); ~1,000 copies in 8,700 tokens.
+    // most).
     std::unique_ptr<C::ExpertPool> pool;
     int cpu_threads = 0;                                   // --cpu-threads (0: a worker a core)
     std::vector<int> on_card;                              // a layer's slots in use
@@ -640,8 +638,6 @@ struct Engine : CardState, Session, lamina::core::Sessions<Engine, Session, Card
     // forward's entries without a slot computed there - the routing's groups, the rows sent over, rounded to q8_1 but
     // for BF16 experts - in place of the CPU's, that card reading the rows from moe_h and writing its rows into rows_h
     // through the mapping; this card copies them behind that card's event.  Prompt chunks keep the CPU and the uploads.
-    // A main RTX 3090 with 6 GiB of experts, the other RTX 3090 that card: 600 tokens along the thinking text with the
-    // drafter 95.7 / 96.1 -> 135.8 / 136.6 tok/s, a token at a time the same.
     struct XCard {
         int dev = -1;
         cudaStream_t st = nullptr;
@@ -664,10 +660,8 @@ struct Engine : CardState, Session, lamina::core::Sessions<Engine, Session, Card
     // first, then the layer's others, as many as the link carries in kAheadTime of the time the card takes for an
     // application's products (the attention and the router pass meanwhile too).  A fast link takes a layer's whole
     // set, and the products seldom wait for an upload; a slow one the few experts every chunk routes most - more
-    // of them there, and the link's work grows at the CPU's cost (the RTX 3090 on 4 lanes with 6 GiB of experts, a
-    // 21K-token prompt: 973 tok/s without, 1,046 / 1,094 / 1,077 / 928 at 0.75 / 1.2 / 2 / 4; the RTX 5070 Ti
-    // alone 2,915 without, 3,446 / 3,528 / 3,546 / 3,551).  The scratch holds both: an application's block lies at
-    // the scratch's start or at its end by its visit's parity, and the next one's experts go to the other end, into
+    // of them there, and the link's work grows at the CPU's cost.  The scratch holds both: an application's block lies
+    // at the scratch's start or at its end by its visit's parity, and the next one's experts go to the other end, into
     // the room this block leaves.  The experts not sent ahead that an application routes follow as before (the
     // CPU's, or sent before the products).
     // The budget is the card's own: kAheadTime to start, less where an application's products waited for what went
@@ -969,7 +963,7 @@ struct Engine : CardState, Session, lamina::core::Sessions<Engine, Session, Card
     /// The cells every lot holds on a card
     int64_t card_held(const Card& c) const;
     /// The live lot's ranges on the card have addresses for `slots` cells: where they do not, ranges of twice the
-    /// size (no more than the card holds) with their memory moved into them, 72 us a chunk.  False: none reserved.
+    /// size (no more than the card holds) with their memory moved into them.  False: none reserved.
     bool card_slots(Card& c, int64_t slots);
     /// The memory of the cells past `keep` in a lot's ranges on a card goes back to the driver
     void card_free(Card& c, std::vector<std::unique_ptr<lamina::core::VmmRange>>& k,
@@ -980,7 +974,7 @@ struct Engine : CardState, Session, lamina::core::Sessions<Engine, Session, Card
     /// Lot `l`'s graphs and segments dropped: the cells they read moved
     void drop_lot(int l);
     /// The live lot's window starts at chunk `b` from here: its memory keeps its place in the context (moved in the
-    /// ranges: 72 us a chunk), the kernels' pointers follow, and the graphs captured on the old ones are gone
+    /// ranges), the kernels' pointers follow, and the graphs captured on the old ones are gone
     void window_to(int64_t b);
     /// The live lot's window holds the cells [a, b): where it does not, it moves to start a quarter of its span before
     /// `a`.  False: they are more than a window.
@@ -1086,9 +1080,7 @@ struct Engine : CardState, Session, lamina::core::Sessions<Engine, Session, Card
     /// The chunk attention's warps a block (16 rows each) on a card of compute capability `arch`, for a full
     /// application or a window one: with q8_0 cells eight and four more that fetch the next tile and widen it while
     /// the eight score this one (tc_prods) - a full application's on every card, a window one's on the cards before
-    /// the RTX 50s (4,096 rows over 86K cells: 97.9 -> 79.8 ms on an RTX 3090, 66.1 -> 56.1 on an RTX 5070 Ti, whose
-    /// window applications keep four warps: 1.12 against 1.27 ms); FP16 cells four (eight lose 0.3-1.1% on an RTX 3090,
-    /// a tenth on an RTX 50).
+    /// the RTX 50s, which are faster with four warps there; FP16 cells four on every card.
     int tc_warps(int T, int arch, bool window) const;
     int tc_prods(int arch, bool window) const { return kv_q8 && tc_prod && (!window || arch < 10) ? 4 : 0; }
     /// rows of partial sums the segments of a chunk write at most, on a card of `sms` SMs
@@ -1406,8 +1398,8 @@ struct Engine : CardState, Session, lamina::core::Sessions<Engine, Session, Card
     /// (`with`: the norm of each query's mix as that input, in the same launch - a decode forward's sublayer without
     /// the loop's gate)
     void mix_launch(const ik::MixIn& a, const ik::NormIn* with = nullptr);
-    /// The loop gates' h of a.n inputs: a block four of a row's outputs where several rows run (a window of drafts:
-    /// 0.8% a window), one where a row is alone (four lose 0.4% there) - the same sums.
+    /// The loop gates' h of a.n inputs: a block four of a row's outputs where several rows run (a window of drafts),
+    /// one where a row is alone, the faster each - the same sums.
     void ctrl_h(const ik::CtrlIn& a, int T);
     void ctrl_apply(const ik::CtrlIn& a, int T);
     /// C [T][m] = B's rows [T][k] against A's rows [m][k]: c[t][i] = A[i] . b[t] (a chunk's float products)
@@ -1570,9 +1562,8 @@ struct Engine : CardState, Session, lamina::core::Sessions<Engine, Session, Card
     /// the one it follows is through; snap_state sends the image on (`imaged`).
     cudaError_t image_part(int part);
     // ---- the forwards: a pass's launches, the rows a window keeps, a decode forward, a chunk, a prompt's feed
-    /// The packed rows are in pinned memory once this card's stream is through; the other card is the current one
-    /// after, and its segment takes them from there (a copy between the cards' own memory took 1.1 ms a crossing
-    /// here, cudaMemcpyPeerAsync; outside the streams, cudaMemcpyPeer, it returned before the rows were there)
+    /// This card's stream is through, the rows it packed for the other card with it (in pinned memory, or with peer
+    /// access where that card reads them); the other card is the current one from here
     void carry(bool there);
     /// A forward's launches: the rows and the step record from their pinned copies, every visit, the head's rows; with
     /// `commit` the convolutions' states after a decode forward of several rows (without: keep() takes them)

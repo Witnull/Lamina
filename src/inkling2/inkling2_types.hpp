@@ -55,7 +55,7 @@ struct PlaceRef {
     LAMINA_HD_INLINE const Place& here() const { return of[(long long) *session * stride]; }
 };
 
-/// A decode forward's rows against a visit's cells, in stretches: attn_rows_kernel (with the chunks' kernel, below)
+/// A decode forward's rows against a visit's cells, in stretches: attn_rows_kernel (inkling2_kernels.cuh)
 /// keeps for a row and query head each stretch's largest logit m, the sum of exp(logit - m) and that-weighted sum of
 /// V (D values): the softmax's partial sums, which attn_out_kernel joins over the stretches (another card's cells send
 /// theirs joined: attn_join_kernel).  logit = q . k / sqrt(D) + bias[min(distance, ext)]; a cell after the row, or

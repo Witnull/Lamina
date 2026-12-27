@@ -437,13 +437,12 @@ void Engine::chunk_fit(int64_t left, bool whole) {
         const int64_t here = (int64_t) chunk_bytes_here(rows) - (int64_t) chunk_bytes_here(chunk_cap);
         return cells_fit(n, here > 0 ? here + (int64_t) kVramSlack : here);
     };
-    // The rows a chunk takes follow the part; buffers that hold more stay while the cells fit beside them (a
-    // resize takes 100-200 ms, what 20K tokens gain: the next long part, or request, finds them made).
+    // The rows a chunk takes follow the part; buffers that hold more stay while the cells fit beside them (a resize
+    // costs what a long part gains: the next one, or request, finds them made).
     auto holds = [&](int rows) { return (rows <= chunk_cap && fits(chunk_cap)) || fits(rows); };
     int want = prefill;
-    // In stages the cards overlap whatever the rows, and a larger chunk gains little (the RTX 3090 with an RTX
-    // 5070 Ti: 6% at 2,048 rows, 1% more at 4,096) for VRAM the cells do not get: 2,048 rows at most, for a
-    // stretch of eight such chunks or more.
+    // In stages the cards overlap whatever the rows, and a larger chunk gains little for VRAM the cells do not get:
+    // kStageRows at most, for a stretch of kStageChunks such chunks or more.
     if (whole) {   // (a size the second set exists at)
         for (int rows = std::min(prefill_max, kStageRows); rows > prefill && want == prefill; rows /= 2)
             if (left >= kStageChunks * (int64_t) rows && (chunk_cap > kStageRows ? fits(rows) : holds(rows)))
@@ -1015,7 +1014,6 @@ void Engine::empty_session() {
 }
 
 void Engine::make_cache_bufs() {
-    // get)
     auto mark_bufs_new = [&](MarkBufs& b) {   // (the card current)
         b.ring = dalloc<uint8_t>((size_t) kMarkRings * 2 * (size_t) ring_cap * cell_bytes);
         b.conv = dalloc<float>((size_t) kMaxMarks * conv_floats);
@@ -1733,8 +1731,8 @@ std::vector<int32_t> Engine::spark_draft(int32_t x, int n, float min_p) {
         }
         CK(cudaStreamSynchronize(st));
     };
-    // (the head is its bytes: one product of the block's rows reads them once, 0.7 ms where the first row's takes
-    // 0.5 and the others' 0.7 - which a block that ends at its first draft does not pay)
+    // (the head is its bytes: one product of the block's rows reads them once, where the first row's and the others'
+    // read them twice - but a block that ends at its first draft does not pay the second)
     const bool whole = n > 1 && sp_on >= kSparkWhole;
     if (whole) {
         issue(sp_whole[n], [&] { spark_launches(n); });
