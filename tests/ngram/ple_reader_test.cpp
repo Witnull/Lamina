@@ -13,6 +13,7 @@
 #include "lamina/kernels/ngram.hpp"
 #include "lamina/ngram/ple_reader.hpp"
 #include "lamina/platform/direct_file.hpp"
+#include "lamina/platform/memory.hpp"
 
 #include "ggml.h"
 #if defined(__linux__)
@@ -539,13 +540,13 @@ void direct_file_contract(const std::string& dir) {
             return;
         }
     }
-    uint8_t* buf = (uint8_t*) pf::DirectFile::alloc_aligned((size_t) (kReads + 1) * P);
+    uint8_t* buf = (uint8_t*) pf::alloc_pages((size_t) (kReads + 1) * P);
     {
         pf::DirectFile f;
         std::string err;
         if (!f.open(path, err, kDepth)) {
             CHECK(false, "DirectFile: open: %s", err.c_str());
-            pf::DirectFile::free_aligned(buf);
+            pf::free_pages(buf);
             return;
         }
         const std::string way = f.way();
@@ -611,7 +612,7 @@ void direct_file_contract(const std::string& dir) {
         CHECK(!f.is_open() && std::string(f.way()).empty(), "DirectFile (%s): open after close", way.c_str());
         if (g_fail == 0) std::printf("DirectFile through %s (depth %d): OK\n", way.c_str(), kDepth);
     }
-    pf::DirectFile::free_aligned(buf);
+    pf::free_pages(buf);
     std::filesystem::remove(path);
 }
 

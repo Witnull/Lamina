@@ -1,5 +1,6 @@
 // src/core/disk_tier.cpp - see include/lamina/core/disk_tier.hpp.
 #include "lamina/core/disk_tier.hpp"
+#include "lamina/platform/memory.hpp"
 #include "lamina/platform/units.hpp"
 
 #include <cuda_runtime.h>
@@ -26,7 +27,7 @@ bool failed(const std::string& why) {
 DiskTier::~DiskTier() {
     for (int h = 0; h < 2; ++h) {
         if (registered_[h]) cudaHostUnregister(stage_[h]);
-        lamina::platform::spill_free(stage_[h]);
+        lamina::platform::free_pages(stage_[h]);
     }
 }
 
@@ -60,7 +61,7 @@ bool DiskTier::open(const std::string& root, uint64_t budget, uint64_t slot_byte
         return false;
     }
     for (int h = 0; h < 2; ++h) {
-        stage_[h] = static_cast<uint8_t*>(lamina::platform::spill_alloc(half_));
+        stage_[h] = static_cast<uint8_t*>(lamina::platform::alloc_pages(half_));
         if (stage_[h] == nullptr) {
             msg = "its stage could not be allocated";
             dir_.close();

@@ -14,6 +14,7 @@
 //   8. ranges a file cannot take are refused: cells after a gap, more cells than it holds, a start off the unit's
 //      grid, a unit of 0.
 #include "lamina/core/disk_tier.hpp"
+#include "lamina/platform/memory.hpp"
 #include "lamina/platform/spill.hpp"
 
 #include <cstdio>
@@ -146,14 +147,14 @@ int main() {
         std::string r1(1000, 0);
         check(tier.get_record(*g, 100, r1.data(), r1.size()) && r1 == s1, "read back through the stage");
         const size_t page = 4096;   // (a slot is the record's bytes in whole pages)
-        uint8_t* const whole = static_cast<uint8_t*>(lamina::platform::spill_alloc(page));
-        uint8_t* const into = static_cast<uint8_t*>(lamina::platform::spill_alloc(page));
+        uint8_t* const whole = static_cast<uint8_t*>(lamina::platform::alloc_pages(page));
+        uint8_t* const into = static_cast<uint8_t*>(lamina::platform::alloc_pages(page));
         std::memcpy(whole, s1.data(), s1.size());
         check(tier.put_record(*g, 200, whole, s1.size(), true) && g->n_slots == 2 &&
                   tier.get_record(*g, 200, into, s1.size(), true) && std::memcmp(into, s1.data(), s1.size()) == 0,
               "a second slot: a buffer of whole pages written and read as it is");
-        lamina::platform::spill_free(whole);
-        lamina::platform::spill_free(into);
+        lamina::platform::free_pages(whole);
+        lamina::platform::free_pages(into);
         g->forget(100);
         check(tier.put_record(*g, 300, s1.data(), 300) && g->n_slots == 2 && *g->slot(300) == 0,
               "a freed slot taken again");

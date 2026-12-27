@@ -131,25 +131,6 @@ bool aligned(uint64_t offset, const void* buf, uint64_t bytes) {
 
 }   // namespace
 
-void* spill_alloc(uint64_t bytes) {
-    if (bytes == 0) return nullptr;
-#if defined(_WIN32)
-    return VirtualAlloc(nullptr, (SIZE_T) bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-#else
-    void* p = nullptr;
-    return posix_memalign(&p, kSpillAlign, (size_t) bytes) == 0 ? p : nullptr;
-#endif
-}
-
-void spill_free(void* p) {
-    if (p == nullptr) return;
-#if defined(_WIN32)
-    VirtualFree(p, 0, MEM_RELEASE);
-#else
-    std::free(p);
-#endif
-}
-
 void spill_remove(const std::string& path) {
     std::error_code ec;
     fs::remove(u8_path(path), ec);

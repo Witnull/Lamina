@@ -60,10 +60,6 @@ public:
     static constexpr uint64_t WAKE_TAG = ~0ull;
     void wake();
 
-    /// Allocation helpers for aligned read buffers (page-aligned, never touched by the cache manager).
-    static void* alloc_aligned(size_t bytes);
-    static void free_aligned(void* p);
-
 private:
     struct Impl;
     Impl* impl_ = nullptr;

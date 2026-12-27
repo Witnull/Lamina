@@ -51,24 +51,6 @@ double now_us() {
     return (double) duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count() / 1000.0;
 }
 
-void* DirectFile::alloc_aligned(size_t bytes) {
-#if defined(_WIN32)
-    return VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-#else
-    void* p = nullptr;
-    return posix_memalign(&p, alignment(), bytes) == 0 ? p : nullptr;
-#endif
-}
-
-void DirectFile::free_aligned(void* p) {
-    if (p == nullptr) return;
-#if defined(_WIN32)
-    VirtualFree(p, 0, MEM_RELEASE);
-#else
-    std::free(p);
-#endif
-}
-
 uint64_t ntfs3_pieces(const std::string& path, uint64_t offset, uint64_t length) {
 #if defined(__linux__)
     constexpr unsigned long kNtfs3Magic = 0x7366746e;   // "ntfs", fs/ntfs3/super.c's s_magic
@@ -95,9 +77,9 @@ uint64_t ntfs3_pieces(const std::string& path, uint64_t offset, uint64_t length)
 }
 
 namespace {
-/// A queued read: `submit` only queues it; the pool's threads issue it (perf-review C-4 / F-2).  One thread
-/// issuing every read was the limit of the n-gram table's prompt reads: ~12 us of kernel time per read, ~80K
-/// reads/s, while an NVMe drive serves several times that at depth.
+/// A queued read: `submit` only queues it; the pool's threads issue it.  One thread issuing every read would limit the
+/// n-gram table's prompt reads: ~12 us of kernel time a read, while an NVMe drive serves several times that rate at
+/// depth.
 struct Pending {
     uint64_t offset;
     void* buffer;
@@ -319,8 +301,7 @@ void DirectFile::wake() {
 // Two ways, chosen at `open`.  io_uring (Linux 5.11 and later): `submit` hands a read to the kernel at once and the
 // kernel keeps every read the caller has out in flight, from the caller's thread.  Where io_uring is missing,
 // refused or turned off (LAMINA_IO_URING=0): a pool of threads, each doing blocking preads, so the thread count is
-// the queue depth (perf-review F-2: it replaced one synchronous pread inside `submit`).  An NVMe drive serves three
-// to four times as many 4 KiB reads at 256 in flight as at 16 (the threads' old count).
+// the queue depth.  An NVMe drive serves three to four times as many 4 KiB reads at 256 in flight as at 16.
 namespace {
 #if defined(LAMINA_IO_URING)
 /// Why io_uring_setup failed with `e` (-1: the kernel's io_uring predates 5.11), and how to have it ("": no known way):

@@ -225,6 +225,25 @@ RamFit ram_fit(uint64_t need) {
     return f;
 }
 
+void* alloc_pages(uint64_t bytes) {
+    if (bytes == 0) return nullptr;
+#if defined(_WIN32)
+    return VirtualAlloc(nullptr, (SIZE_T) bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+#else
+    constexpr size_t kPage = 4096;
+    void* p = nullptr;
+    return posix_memalign(&p, kPage, (size_t) bytes) == 0 ? p : nullptr;
+#endif
+}
+
+void free_pages(void* p) {
+#if defined(_WIN32)
+    if (p != nullptr) VirtualFree(p, 0, MEM_RELEASE);
+#else
+    std::free(p);
+#endif
+}
+
 void* reserve_pageable(uint64_t bytes) {
 #if defined(_WIN32)
     return VirtualAlloc(nullptr, (SIZE_T) bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);

@@ -7,6 +7,7 @@
 #include "lamina/artifact/gguf_reader.hpp"
 #include "lamina/ngram/ple_reader.hpp"
 #include "lamina/platform/direct_file.hpp"
+#include "lamina/platform/memory.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -378,7 +379,7 @@ void PleTable::close() {
     impl_->cancel = false;
     impl_->ram = nullptr;
     if (impl_->ram_base != nullptr) {
-        lamina::platform::DirectFile::free_aligned(impl_->ram_base);
+        lamina::platform::free_pages(impl_->ram_base);
         impl_->ram_base = nullptr;
     }
     impl_->reader.close();
@@ -398,7 +399,7 @@ bool PleTable::start_ram_load(std::string& err) {
     const uint64_t a0 = impl_->table_offset & ~(uint64_t) (DirectFile::alignment() - 1);
     const uint64_t end = impl_->table_offset + impl_->n_rows * (uint64_t) impl_->row_bytes;
     impl_->ram_bytes = (end - a0 + DirectFile::alignment() - 1) / DirectFile::alignment() * DirectFile::alignment();
-    impl_->ram_base = (uint8_t*) DirectFile::alloc_aligned((size_t) impl_->ram_bytes);
+    impl_->ram_base = (uint8_t*) lamina::platform::alloc_pages(impl_->ram_bytes);
     if (impl_->ram_base == nullptr) {
         err = "PLE table in RAM: " + std::to_string(impl_->ram_bytes >> 20) + " MiB could not be allocated";
         return false;

@@ -38,6 +38,11 @@ bool keep_from_children(void* p, uint64_t bytes);
 /// how to raise the limit; nothing when it locked them all.
 void say_not_locked(const LockResult& r, uint64_t bytes, const std::string& what);
 
+/// Page-aligned pageable memory for unbuffered reads and writes (null: none, and for 0 bytes on every system:
+/// VirtualAlloc refuses them, where posix_memalign gives a block)
+void* alloc_pages(uint64_t bytes);
+void free_pages(void* p);
+
 /// `bytes` of page-aligned pageable memory (VirtualAlloc, mmap), committed; nullptr when the system has none
 void* reserve_pageable(uint64_t bytes);
 /// Gives back reserve_pageable's region

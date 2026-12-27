@@ -13,14 +13,10 @@
 
 namespace lamina::platform {
 
-/// Offsets, lengths and buffers of a SpillFile's reads and writes are multiples of this.
+/// Offsets, lengths and buffers (platform::alloc_pages) of a SpillFile's reads and writes are multiples of this.
 inline constexpr uint64_t kSpillAlign = 4096;
 inline uint64_t spill_align_up(uint64_t n) { return (n + kSpillAlign - 1) / kSpillAlign * kSpillAlign; }
 
-/// Page-aligned host memory for such I/O (null: none, and for 0 bytes on every system: VirtualAlloc refuses them, where
-/// posix_memalign gives a block).
-void* spill_alloc(uint64_t bytes);
-void spill_free(void* p);
 /// Removes the file at `path` (UTF-8), if there is one.
 void spill_remove(const std::string& path);
 

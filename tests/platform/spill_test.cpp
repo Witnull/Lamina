@@ -6,6 +6,7 @@
 //      engine's live folder and anything else under the root;
 //   3. unbuffered files: aligned writes and reads at offsets read back what was written, a file grows by a write
 //      past its end, an unaligned request is refused, an existing file opens without being emptied.
+#include "lamina/platform/memory.hpp"
 #include "lamina/platform/spill.hpp"
 
 #include <cstdio>
@@ -66,8 +67,8 @@ int main() {
 
         // 3. the files
         const uint64_t n = 3 * kSpillAlign;
-        auto* buf = (uint8_t*) lamina::platform::spill_alloc(n);
-        auto* back = (uint8_t*) lamina::platform::spill_alloc(n);
+        auto* buf = (uint8_t*) lamina::platform::alloc_pages(n);
+        auto* back = (uint8_t*) lamina::platform::alloc_pages(n);
         check(buf != nullptr && back != nullptr && (uintptr_t) buf % kSpillAlign == 0, "page-aligned buffers");
         for (uint64_t i = 0; i < n; ++i) buf[i] = (uint8_t) (i * 7 + 3);
         const std::string path = a.file("1.kv");
@@ -96,8 +97,8 @@ int main() {
               "its size: whole pages");
         lamina::platform::spill_remove(path);
         check(!fs::exists(pa / "1.kv"), "spill_remove removes it");
-        lamina::platform::spill_free(buf);
-        lamina::platform::spill_free(back);
+        lamina::platform::free_pages(buf);
+        lamina::platform::free_pages(back);
         a.close();
         check(!fs::exists(pa), "close() removes the folder");
         check(a.free_bytes() == SpillDir::kFreeUnknown, "free bytes it cannot read are unknown, not a full disk's 0");

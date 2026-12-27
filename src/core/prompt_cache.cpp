@@ -521,7 +521,7 @@ SequenceCache::Buffer SequenceCache::take_buffer() {
     // expert arena's too, and near the driver's limit even a pageable copy can fail.  Whole pages either way: the
     // disk tier writes a buffer whole.
     if (void* const h = pin_buffer()) return {h, true};
-    return {lamina::platform::spill_alloc(ckpt_alloc_), false};
+    return {lamina::platform::alloc_pages(ckpt_alloc_), false};
 }
 
 void* SequenceCache::pin_buffer() {
@@ -542,7 +542,7 @@ void SequenceCache::give_back(Buffer b) {
 void SequenceCache::free_idle() {
     for (void* h : idle_pinned_) cudaFreeHost(h);
     pinned_ -= (int) idle_pinned_.size();
-    for (void* h : idle_pageable_) lamina::platform::spill_free(h);
+    for (void* h : idle_pageable_) lamina::platform::free_pages(h);
     idle_pinned_.clear();
     idle_pageable_.clear();
 }
@@ -551,7 +551,7 @@ void SequenceCache::trim() {
     // idle, a buffer is outside the park's budget: no more are kept than a live chain can take at once (its chain
     // and its end, the pinned ones), the pageable rest goes back to the system
     while (idle_pinned_.size() + idle_pageable_.size() > (size_t) chain_cap_ + 1 && !idle_pageable_.empty()) {
-        lamina::platform::spill_free(idle_pageable_.back());
+        lamina::platform::free_pages(idle_pageable_.back());
         idle_pageable_.pop_back();
     }
 }
@@ -693,7 +693,7 @@ void SequenceCache::spare() {
         void* h = pin_buffer();
         if (h == nullptr) {
             const bool idle = !idle_pageable_.empty();
-            void* const pageable = idle ? idle_pageable_.back() : lamina::platform::spill_alloc(ckpt_alloc_);
+            void* const pageable = idle ? idle_pageable_.back() : lamina::platform::alloc_pages(ckpt_alloc_);
             if (pageable == nullptr) return;
             if (idle) idle_pageable_.pop_back();
             h = pinned_from_held(pageable);
@@ -797,7 +797,7 @@ void SequenceCache::stash_live(int64_t keep_upto) {
             return;
         }
         // logged when the RAM's limit is the lower one: the budget, or a conversation that lends its start, also
-        // turn one away (as before the reserve, silently)
+        // turn one away (silently)
         if (incoming <= parked_.budget() && parked_.ram_bound(spare))
             std::fprintf(stderr,
                          "lamina serve: prompt cache: a conversation of %lld cells (%.0f MiB) not parked: the "
@@ -808,10 +808,10 @@ void SequenceCache::stash_live(int64_t keep_upto) {
     }
     evict(evicted, "");   // to the disk tier where there is one, else gone: their K/V copies before this one's
     Seq s;                // (its copy's deleter tells the engine, except from ~SequenceCache: kv_drop's declaration)
-    s.kv = std::unique_ptr<uint8_t[], KvFree>((uint8_t*) lamina::platform::spill_alloc(spill_align_up(bytes)),
+    s.kv = std::unique_ptr<uint8_t[], KvFree>((uint8_t*) lamina::platform::alloc_pages(spill_align_up(bytes)),
                                               KvFree{[](void* who, uint8_t* host) {
                                                          static_cast<SequenceCache*>(who)->kv_drop(host);
-                                                         lamina::platform::spill_free(host);
+                                                         lamina::platform::free_pages(host);
                                                      },
                                                      this});
     if (!s.kv) {   // (the system's commit limit: what the reserve counts as available need not all be given)

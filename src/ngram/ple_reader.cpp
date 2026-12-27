@@ -1,6 +1,7 @@
 // src/ngram/ple_reader.cpp - see include/lamina/ngram/ple_reader.hpp.
 #include "lamina/ngram/ple_reader.hpp"
 #include "lamina/core/hash.hpp"
+#include "lamina/platform/memory.hpp"
 #include "lamina/platform/notice.hpp"
 
 #include <algorithm>
@@ -149,7 +150,7 @@ void sort_by_page(std::vector<uint64_t>& keys, int bits) {
 // THREADING. With `io_thread` (the default) one worker thread owns every DirectFile call: it submits queued jobs
 // and reaps completions, so `issue` on the caller's thread only builds jobs and wakes it (~11 us per ReadFile
 // no longer lands on the host loop). `mu` guards everything below except `file`, which only the worker touches
-// (plus `wake`, which is thread-safe). Without `io_thread` the caller does all of it, as before.
+// (plus `wake`, which is thread-safe). Without `io_thread` the caller does all of it.
 struct PleReader::Impl {
     DirectFile file;
     uint64_t table_offset = 0;
@@ -420,7 +421,7 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
     note_scattered(path, table_offset, n_rows * (uint64_t) row_bytes);
     impl_->table_offset = table_offset;
     impl_->n_rows = n_rows;
-    impl_->slab = (uint8_t*) DirectFile::alloc_aligned((size_t) max_inflight * 2 * PAGE);
+    impl_->slab = (uint8_t*) lamina::platform::alloc_pages((uint64_t) max_inflight * 2 * PAGE);
     if (impl_->slab == nullptr) {
         err = "PleReader: cannot allocate read buffers";
         close();
@@ -479,7 +480,7 @@ void PleReader::close() {
         }
     }
     m.file.close();
-    DirectFile::free_aligned(m.slab);
+    lamina::platform::free_pages(m.slab);
     m.slab = nullptr;
     m.queue.clear();
     m.tickets.clear();
