@@ -603,7 +603,7 @@ struct Engine {
     // the cell -> row map of its <|image_pad|> cells and the M-RoPE table of its prompt cells; the cells below the
     // prompt length take their rotary positions from the table, the text after it continues at cell + delta (what the
     // pictures did not use of their cells: llama.cpp's mtmd advances the text position by max(nx, ny) per picture).
-    bool img_active = false;
+    int img_session = -1;   // whose prompt has them (-1: none): the other sessions' steps beside its read are text
     void set_images(const std::vector<float>& rows, const std::vector<int32_t>& cell_row,
                     const std::vector<int32_t>& mrope, int64_t n_prompt, int32_t delta);
     void set_images_own(const std::vector<float>& rows, const std::vector<int32_t>& cell_row,
@@ -613,7 +613,8 @@ struct Engine {
     /// every stage's pictures for a forward over [c0, c0 + T), and none after it
     void pictures(int64_t c0, int T);
     void pictures_off();
-    /// A forward over the cells [c0, c0 + T): the picture rows of its cells, and the table when it is a prompt's.
+    /// A forward over the current session's cells [c0, c0 + T): the picture rows of its cells, and the table when it is
+    /// a prompt's.
     void chunk_pictures(int64_t c0, int T);
 
     /// The tokens at the current position: a prompt in chunks (eager), one token from the decode graph.  The last

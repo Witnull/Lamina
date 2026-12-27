@@ -812,7 +812,7 @@ int64_t Engine::process_tokens(const int32_t* toks, int64_t n, const std::functi
         return 1;
     }
     static const bool serial = std::getenv("LAMINA_Q36_SERIAL_CHUNKS") != nullptr;   // A/B: the stages in turn
-    const bool overlap = split && !img_active && !serial;
+    const bool overlap = split && img_session != cur && !serial;
     auto cap_of = [&](int j) { return overlap && j < (int) ramp.size() ? ramp[(size_t) j] : tmax; };   // chunk j's
     const Chunk first = chunk_at(0, cap_of(0));
     if (overlap && first.T < n) {

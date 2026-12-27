@@ -600,7 +600,7 @@ void Engine::set_images_own(const std::vector<float>& rows, const std::vector<in
     CK(cudaMemcpy(d_mtab, mrope.data(), mrope.size() * 4, cudaMemcpyHostToDevice));
     img_map = cell_row;
     img_prompt_cells = n_prompt;
-    img_active = true;
+    img_session = cur;
     set_delta_own(delta);
 }
 
@@ -610,7 +610,7 @@ void Engine::clear_images() {
 
 void Engine::clear_images_own() {
     img_map.clear();
-    img_active = false;
+    img_session = -1;
     img_prompt_cells = 0;
     mtab_now = nullptr;
     map_on = false;
@@ -631,7 +631,7 @@ void Engine::pictures_off() {
 void Engine::chunk_pictures(int64_t c0, int T) {
     mtab_now = nullptr;
     map_on = false;
-    if (!img_active) return;
+    if (img_session != cur) return;
     if (c0 < img_prompt_cells) mtab_now = d_mtab;
     bool any = false;
     for (int j = 0; j < T; ++j) {
