@@ -1224,128 +1224,169 @@ void rename_older(std::vector<std::string>& a) {
         }
 }
 
+/// The engine's arguments, word by word
+struct ArgWords {
+    std::vector<std::string> a;
+
+    /// after the option at i and its values
+    size_t end_of(size_t i) const {
+        ++i;
+        while (i < a.size() && !is_flag(a[i])) ++i;
+        return i;
+    }
+    void erase(size_t from, size_t to) { a.erase(a.begin() + (std::ptrdiff_t) from, a.begin() + (std::ptrdiff_t) to); }
+    /// the option and its values
+    void erase(const std::string& flag) {
+        const auto it = std::find(a.begin(), a.end(), flag);
+        if (it == a.end()) return;
+        const size_t i = (size_t) (it - a.begin());
+        erase(i, end_of(i));
+    }
+    /// the word after the flag
+    std::optional<std::string> value(const std::string& flag) const {
+        const auto it = std::find(a.begin(), a.end(), flag);
+        if (it == a.end() || it + 1 == a.end() || is_flag(*(it + 1))) return std::nullopt;
+        return *(it + 1);
+    }
+    /// ... a list's items
+    std::vector<std::string> list(const std::string& flag) const {
+        std::vector<std::string> v;
+        if (const auto s = value(flag))
+            for (const std::string& x : split(*s, ",")) v.push_back(std::string(strip(x)));
+        return v;
+    }
+};
+
+/// A card's setting where it has none of its own; true: set
+bool set_on(json& card, const char* key, const std::string& v) {
+    if (card.contains(key)) return false;
+    card[key] = v;
+    return true;
+}
+
+bool positive(const std::string& number) { return std::atof(number.c_str()) > 0; }
+
+/// The main GPU's older flags
+struct MainFlags {
+    std::optional<std::string> cache, reserve, only;
+
+    explicit MainFlags(const ArgWords& w)
+        : cache(w.value("--expert-cache")), reserve(w.value("--vram-reserve-mib")), only(w.value("--vram-pin-gib")) {}
+    bool any() const { return cache || reserve || only; }
+    bool put(json& card) const {
+        bool set = false;
+        if (cache && *cache != program::option_default("--expert-cache")) set |= set_on(card, "cache", *cache);
+        if (reserve && *reserve != program::option_default("--vram-reserve-mib"))
+            set |= set_on(card, "reserve", with_unit(*reserve, "M"));
+        if (only && positive(*only)) set |= set_on(card, "vram-only", with_unit(*only, "G"));
+        return set;
+    }
+};
+
+/// The tiers' older flags: lists of a value a tier, the last one the further tiers' too
+struct TierFlags {
+    std::vector<std::string> gib, reserve, prefetch, clocks, sleep;
+    std::optional<std::string> pin;   ///< the first tier's alone
+
+    explicit TierFlags(const ArgWords& w)
+        : gib(w.list("--second-gpu-gib")), reserve(w.list("--second-gpu-reserve-mib")),
+          prefetch(w.list("--second-gpu-prefetch-mb")), clocks(w.list("--second-gpu-clocks")),
+          sleep(w.list("--second-gpu-sleep-us")), pin(w.value("--second-gpu-pin-gib")) {}
+    bool any() const {
+        return !gib.empty() || !reserve.empty() || !prefetch.empty() || !clocks.empty() || !sleep.empty() || pin;
+    }
+    static std::string of(const std::vector<std::string>& v, size_t tier) {
+        return v.empty() ? std::string() : v[std::min(tier, v.size() - 1)];
+    }
+    bool put(json& card, size_t tier) const {
+        bool set = false;
+        if (positive(of(gib, tier))) set |= set_on(card, "cache", with_unit(of(gib, tier), "G"));
+        if (!reserve.empty()) set |= set_on(card, "reserve", with_unit(of(reserve, tier), "M"));
+        if (!prefetch.empty()) set |= set_on(card, "prefetch", with_unit(of(prefetch, tier), "M"));
+        if (const std::string k = of(clocks, tier); !k.empty() && k != "0") set |= set_on(card, "clocks", k);
+        if (positive(of(sleep, tier))) set |= set_on(card, "sleep", with_unit(of(sleep, tier), "us"));
+        if (tier == 0 && pin && positive(*pin)) set |= set_on(card, "vram-only", with_unit(*pin, "G"));
+        return set;
+    }
+};
+
+/// The GPUs as cards: "gpu"'s, else --main-gpu's and --second-gpu's (--tier-gpus') names; the older per-card flags
+/// their settings where a card has none of its own (its own wins, as in the engine).  The flags stay beside a "gpu" of
+/// numbers (the cards the engine sees), where they name or set a card and none is the main GPU (the engine picks it),
+/// and where a setting would go to an auto card (it takes none as the first, an auto tier's stay the per-tier lists')
+void flags_to_cards(json& cfg, ArgWords& w) {
+    if (!gpu_list(cfg).empty()) return;
+    std::optional<std::vector<json>> cards = card_objects(cfg);
+    const bool given = cards.has_value();
+    const auto main = w.value("--main-gpu");
+    const bool main_named = given || main;
+    if (!given) {
+        cards.emplace({json{{"id", main.value_or("")}}});
+        for (const std::string& t : tier_names(w.value("--second-gpu").value_or(w.value("--tier-gpus").value_or(""))))
+            cards->push_back(json{{"id", t}});
+    }
+    const auto is_auto = [](const json& c) { return lower(value_text(c["id"])) == "auto"; };
+    const bool auto_main = is_auto(cards->front());
+    const bool auto_tier = auto_main || std::any_of(cards->begin() + 1, cards->end(), is_auto);
+    const MainFlags main_flags(w);
+    const TierFlags tier_flags(w);
+    if ((main_flags.any() && auto_main) || (tier_flags.any() && auto_tier)) return;
+    bool changed = main_flags.put(cards->front());
+    for (size_t t = 0; t + 1 < cards->size(); ++t) changed |= tier_flags.put((*cards)[t + 1], t);
+    // "gpu" as it was unless a card took a setting; from the flags, unless they leave the engine's default
+    const bool cards_say = changed || (!given && (main || cards->size() > 1));
+    if (cards_say && !main_named) return;
+    if (cards_say) cfg["gpu"] = cards_json(*cards);
+    // the rest: at their default, a card's own in their place, per-tier lists without a tier, or (beside "gpu"'s cards)
+    // the names, which the engine reads no more
+    for (const char* f : {"--main-gpu", "--second-gpu", "--tier-gpus", "--expert-cache", "--vram-reserve-mib",
+                          "--vram-pin-gib", "--second-gpu-gib", "--second-gpu-reserve-mib", "--second-gpu-prefetch-mb",
+                          "--second-gpu-clocks", "--second-gpu-sleep-us", "--second-gpu-pin-gib"})
+        w.erase(f);
+}
+
+/// `v` says what the option's default does: the same words or the same number
+bool is_default(const std::string& flag, const std::string& v, const std::string& def) {
+    if (v == def || (flag == "--prefill" && v == "auto")) return true;
+    char* v_end = nullptr;
+    char* def_end = nullptr;
+    const double x = std::strtod(v.c_str(), &v_end), y = std::strtod(def.c_str(), &def_end);
+    return v_end != v.c_str() && *v_end == '\0' && def_end != def.c_str() && *def_end == '\0' && x == y;
+}
+
+/// Qwen3.8-Flash-Next's options at the engine's default left out (the qwen35 path's defaults are its own)
+void drop_defaults(ArgWords& w) {
+    for (size_t i = 0; i < w.a.size();) {
+        const size_t end = w.end_of(i), values = end - i - 1;
+        const std::string def = is_flag(w.a[i]) ? program::option_default(w.a[i].c_str()) : "";
+        // (without a value: a switch the engine has on anyway)
+        const bool same =
+            !def.empty() && ((values == 0 && def == "on") || (values == 1 && is_default(w.a[i], w.a[i + 1], def)));
+        if (same) w.erase(i, end);
+        else i = end;
+    }
+}
+
 }   // namespace
 
 json modern_config(json cfg, bool flash) {
-    std::vector<std::string> a = last_places(args_of(cfg));
-    auto at = [&](const std::string& f) -> std::optional<size_t> {
-        for (size_t i = 0; i < a.size(); ++i)
-            if (a[i] == f) return i;
-        return std::nullopt;
-    };
-    auto value = [&](const std::string& f) -> std::optional<std::string> {   // the word after the flag
-        const auto i = at(f);
-        if (!i || *i + 1 >= a.size() || is_flag(a[*i + 1])) return std::nullopt;
-        return a[*i + 1];
-    };
-    auto erase = [&](const std::string& f) {   // the flag and its values
-        if (const auto i = at(f)) {
-            size_t j = *i + 1;
-            while (j < a.size() && !is_flag(a[j])) ++j;
-            a.erase(a.begin() + (std::ptrdiff_t) *i, a.begin() + (std::ptrdiff_t) j);
-        }
-    };
-    // the GPUs as cards: "gpu"'s, else --main-gpu's and --second-gpu's (--tier-gpus') names; the older per-card flags
-    // their settings where a card has none of its own (its own wins, as in the engine).  The flags stay beside a "gpu"
-    // of numbers (the cards the engine sees), where they name or set a card and none is the main GPU (the engine picks
-    // it), and where a setting would go to an auto card (it takes none as the first, an auto tier's stay the per-tier
-    // lists').
-    if (gpu_list(cfg).empty()) {
-        auto list = [&](const char* f) {
-            std::vector<std::string> v;
-            if (const auto s = value(f))
-                for (const std::string& x : split(*s, ",")) v.push_back(std::string(strip(x)));
-            return v;
-        };
-        auto pick = [](const std::vector<std::string>& v, size_t t) {
-            return v.empty() ? std::string() : v[std::min(t, v.size() - 1)];
-        };
-        const auto gib = list("--second-gpu-gib"), reserve = list("--second-gpu-reserve-mib"),
-                   prefetch = list("--second-gpu-prefetch-mb"), clocks = list("--second-gpu-clocks"),
-                   sleep = list("--second-gpu-sleep-us");
-        const auto pin = value("--second-gpu-pin-gib");
-        const auto cache = value("--expert-cache"), keep = value("--vram-reserve-mib"), only = value("--vram-pin-gib");
-        const bool per_tier =
-            !gib.empty() || !reserve.empty() || !prefetch.empty() || !clocks.empty() || !sleep.empty() || pin;
-        std::optional<std::vector<json>> cards = card_objects(cfg);
-        const bool given = cards.has_value();
-        const auto main = value("--main-gpu");
-        const bool main_named = given || main;
-        if (!given) {
-            cards.emplace({json{{"id", main.value_or("")}}});
-            for (const std::string& t : tier_names(value("--second-gpu").value_or(value("--tier-gpus").value_or(""))))
-                cards->push_back(json{{"id", t}});
-        }
-        auto is_auto = [](const json& c) { return lower(value_text(c["id"])) == "auto"; };
-        const bool auto_main = is_auto(cards->front());
-        const bool auto_tier = auto_main || std::any_of(cards->begin() + 1, cards->end(), is_auto);
-        if (!((cache || keep || only) && auto_main) && !(per_tier && auto_tier)) {
-            bool changed = false;
-            auto set = [&](json& c, const char* k, const std::string& v) {
-                if (c.contains(k)) return;
-                c[k] = v;
-                changed = true;
-            };
-            json& m = cards->front();
-            if (cache && *cache != program::option_default("--expert-cache")) set(m, "cache", *cache);
-            if (keep && *keep != program::option_default("--vram-reserve-mib"))
-                set(m, "reserve", with_unit(*keep, "M"));
-            if (only && std::atof(only->c_str()) > 0) set(m, "vram-only", with_unit(*only, "G"));
-            for (size_t t = 0; t + 1 < cards->size(); ++t) {
-                json& c = (*cards)[t + 1];
-                if (std::atof(pick(gib, t).c_str()) > 0) set(c, "cache", with_unit(pick(gib, t), "G"));
-                if (!reserve.empty()) set(c, "reserve", with_unit(pick(reserve, t), "M"));
-                if (!prefetch.empty()) set(c, "prefetch", with_unit(pick(prefetch, t), "M"));
-                if (const std::string k = pick(clocks, t); !k.empty() && k != "0") set(c, "clocks", k);
-                if (std::atof(pick(sleep, t).c_str()) > 0) set(c, "sleep", with_unit(pick(sleep, t), "us"));
-                if (t == 0 && pin && std::atof(pin->c_str()) > 0) set(c, "vram-only", with_unit(*pin, "G"));
-            }
-            // "gpu" as it was unless a card took a setting; from the flags, unless they leave the engine's default
-            const bool cards_say = changed || (!given && (main || cards->size() > 1));
-            if (cards_say && main_named) cfg["gpu"] = cards_json(*cards);
-            // the rest: at their default, a card's own in their place, per-tier lists without a tier, or (beside
-            // "gpu"'s cards) the names, which the engine reads no more
-            if (!cards_say || main_named)
-                for (const char* f :
-                     {"--main-gpu", "--second-gpu", "--tier-gpus", "--expert-cache", "--vram-reserve-mib",
-                      "--vram-pin-gib", "--second-gpu-gib", "--second-gpu-reserve-mib", "--second-gpu-prefetch-mb",
-                      "--second-gpu-clocks", "--second-gpu-sleep-us", "--second-gpu-pin-gib"})
-                    erase(f);
-        }
-    }
-    rename_older(a);
-    // Qwen3.8-Flash-Next's options at the engine's default (the qwen35 path's defaults are its own)
-    for (size_t i = 0; flash && i < a.size();) {
-        size_t j = i + 1;
-        while (j < a.size() && !is_flag(a[j])) ++j;
-        const std::string def = is_flag(a[i]) ? program::option_default(a[i].c_str()) : "";
-        bool same = false;
-        if (!def.empty() && j == i + 1) {
-            same = def == "on";   // a switch the engine has on anyway
-        } else if (!def.empty() && j == i + 2) {
-            const std::string& v = a[i + 1];
-            char* e1 = nullptr;
-            char* e2 = nullptr;
-            const double x = std::strtod(v.c_str(), &e1), y = std::strtod(def.c_str(), &e2);
-            same = v == def || (a[i] == "--prefill" && v == "auto") ||
-                   (e1 != v.c_str() && *e1 == '\0' && e2 != def.c_str() && *e2 == '\0' && x == y);
-        }
-        if (same) a.erase(a.begin() + (std::ptrdiff_t) i, a.begin() + (std::ptrdiff_t) j);
-        else i = j;
-    }
+    ArgWords w{last_places(args_of(cfg))};
+    flags_to_cards(cfg, w);
+    rename_older(w.a);
+    if (flash) drop_defaults(w);
     // the model as "model", the pictures as their section says
-    if (const auto v = value("--native"); v && (jstr(cfg, "model").empty() || jstr(cfg, "model") == *v)) {
+    if (const auto v = w.value("--native"); v && (jstr(cfg, "model").empty() || jstr(cfg, "model") == *v)) {
         cfg["model"] = *v;
-        erase("--native");
+        w.erase("--native");
     }
     if (jget(cfg, "vision").is_object()) {
-        erase("--vision");
+        w.erase("--vision");
         if (!jstr(cfg, "model").empty() && jstr(cfg["vision"], "model") == jstr(cfg, "model"))
             cfg["vision"].erase("model");
     }
     cfg.erase("lib_dirs");   // taken and not read: the engine runs in the server's process
     json list = json::array();
-    for (const std::string& w : a) list.push_back(w);
+    for (const std::string& x : w.a) list.push_back(x);
     cfg["args"] = args_as_object(list).value_or(list);   // an empty one stays: a config without "args" is a preset's
     // the model, its cards and its options first
     json out = json::object();
