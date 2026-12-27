@@ -662,6 +662,7 @@ int ServeLoop::request(const std::string& line) {
     prefill.embd_rows = rq.row_ptr.empty() ? nullptr : rq.row_ptr.data();
     if (const int rc = prompt_part(rq); rc != 0) return rc;
     prefill.embd_rows = nullptr;
+    if (ddump.on() && !ddump.whole(err)) return failed(err);   // (the batched part's rows)
     if (const int rc = feed_prompt(rq); rc != 0) return rc;
     begin(rq);
     if (rq.slot >= 0) {   // (its first window here: a slot's answer starts with a token)
@@ -1142,7 +1143,7 @@ void ServeLoop::begin(Request& rq) {
                              none || W < 4 ? 0.0f : rq.dprob[2]};
         const float c3[3] = {none ? 0.0f : ch[0], none || W < 3 ? 0.0f : ch[1], none || W < 4 ? 0.0f : ch[2]};
         ddump.put_round((int32_t) dr.p, T, a, d3, p3, c3, none ? 0 : dr.kept);
-        return true;
+        return ddump.whole(e);
     };
     rq.going = rq.poison_at < 0 && rq.max_new > 0;
     if (!rq.going) end(rq);
@@ -1282,6 +1283,7 @@ void ServeLoop::end(Request& rq) {
     if (ddump.on()) {
         prefill.on_final = nullptr;
         ddump.close();
+        if (std::string e; !ddump.whole(e)) std::fprintf(stderr, "lamina serve: %s\n", e.c_str());
         if (ddump.overflow > 0)
             std::fprintf(stderr, "lamina serve: --dump-draft-data: %lld values past FP16's range so far\n",
                          (long long) ddump.overflow);

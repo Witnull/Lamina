@@ -117,45 +117,6 @@ bool give_back_loans(const std::vector<SlotLoan*>& loans, lamina::core::ExpertSo
     return ok;
 }
 
-std::vector<std::array<int32_t, 3>> refill_plan(const SlotLoan& loan, const std::vector<uint32_t>* routed,
-                                                std::vector<uint8_t>& taken, int64_t n_expert,
-                                                lamina::core::ExpertSource& src) {
-    std::vector<std::array<int32_t, 3>> out;
-    std::vector<std::pair<int32_t, int32_t>> lent = loan.lent;   // (residency index, slot), by layer
-    std::sort(lent.begin(), lent.end());
-    std::vector<std::pair<uint32_t, int32_t>> vict, cand;
-    for (size_t a = 0; a < lent.size();) {
-        const int64_t l = lent[a].first / n_expert;
-        size_t b = a;
-        while (b < lent.size() && lent[b].first / n_expert == l) ++b;
-        const uint32_t* r = routed ? routed->data() + l * n_expert : nullptr;
-        vict.clear();
-        cand.clear();
-        for (size_t i = a; i < b; ++i) {
-            const int32_t e = (int32_t) (lent[i].first % n_expert);
-            vict.emplace_back(r ? r[e] : 0u, e);
-        }
-        if (r != nullptr) {
-            for (int32_t e = 0; e < (int32_t) n_expert; ++e) {
-                const size_t i = (size_t) (l * n_expert + e);
-                bool own = false;
-                for (size_t k = a; k < b && !own; ++k) own = lent[k].first == (int32_t) i;
-                if (!own && !taken[i] && (*loan.res)[i] < 0 && r[e] > 0 && src.in_ram(l, e)) cand.emplace_back(r[e], e);
-            }
-            std::sort(vict.begin(), vict.end());
-            std::sort(cand.begin(), cand.end(), std::greater<>());   // the most routed first
-            for (size_t k = 0; k < vict.size() && k < cand.size() && cand[k].first >= 2 * vict[k].first + 2; ++k)
-                vict[k] = cand[k];
-        }
-        for (size_t k = 0; k < vict.size(); ++k) {
-            out.push_back({(int32_t) l, vict[k].second, lent[a + k].second});
-            taken[(size_t) (l * n_expert + vict[k].second)] = 1;
-        }
-        a = b;
-    }
-    return out;
-}
-
 uint64_t PromptBuffers::helper_bytes(int64_t chunk) const {
     return SlotLoan::rounded(lamina::prefill::ExpertRunner::bytes_needed(*lay, chunk, g->n_expert, true, false));
 }
@@ -274,7 +235,8 @@ bool PromptBuffers::give_back_tiers(lamina::core::AdaptiveTier* t1, lamina::core
             const lamina::core::OnDevice on(l->device);
             cudaDeviceSynchronize();   // the prompt path's last use of the slots
         }
-        auto moves = refill_plan(*l, routed, taken, g->n_expert, src);
+        auto moves = refill_plan(l->lent, *l->res, routed, taken, g->n_expert,
+                                 [&](int64_t layer, int64_t e) { return src.in_ram(layer, e); });
         if (routed != nullptr) {   // the prompt's most routed first
             auto uses = [&](const std::array<int32_t, 3>& m) {
                 return (*routed)[(size_t) m[0] * (size_t) g->n_expert + (size_t) m[1]];

@@ -6,6 +6,7 @@
 #include "lamina/kernels/qsa_select.hpp"
 #include "lamina/platform/units.hpp"
 
+#include "lamina/program/prompt_plan.hpp"
 #include "prompt_path.hpp"
 
 #include <cuda_runtime.h>
@@ -19,25 +20,6 @@ namespace lamina::program {
 namespace {
 
 using Clock = std::chrono::steady_clock;
-
-/// The chunk size a batched prompt of `len` tokens reads in: as few chunks of at most `cap` tokens as it takes, of one
-/// size (a multiple of 256, the last one shorter), not whole `cap` chunks and the rest.  Every chunk streams each
-/// expert its tokens use, so a short last one costs nearly a whole one's copies, and under --prompt-split it leaves the
-/// pipeline's last stage alone (UD-Q4_K_XL at 20K tokens: 4.33 -> 4.01 s).
-int64_t even_chunk(int64_t len, int64_t cap) {
-    if (len <= cap) return len;
-    const int64_t k = (len + cap - 1) / cap;
-    return std::min(cap, ((len + k - 1) / k + 255) / 256 * 256);
-}
-/// --prompt-split-from: the chunk that reads a part of `len` tokens in two of one size (a multiple of 256).
-int64_t half_chunk(int64_t len) { return even_chunk(len, ((len + 1) / 2 + 255) / 256 * 256); }
-// A prompt's chunk: of one size where a second GPU takes the experts the first lacks (a short last chunk streams
-// nearly every expert of every layer, and under --prompt-split runs its second stage alone after the first's); whole
-// chunks on one GPU, whose copy-ahead area grows with a chunk's tokens (UD-Q4_K_XL's 64K prompt on the 3090 alone
-// 45.6 s in whole chunks, 52.4 in chunks of one size)
-int64_t prompt_chunk(int64_t len, int64_t cap, bool second_gpu) {
-    return second_gpu ? even_chunk(len, cap) : std::min(len, cap);
-}
 
 }   // namespace
 
@@ -125,8 +107,7 @@ bool PromptPath::setup(const Options& o, const Resolved& rv, const Inputs& in, s
         // middle stage's layers go to its neighbours
         const bool ordered = o.prompt_split2 > rv.prompt_split;
         const bool three = ordered && n_tiers >= 2;
-        const int64_t split_at =
-            ordered && !three ? ((int64_t) rv.prompt_split + (int64_t) o.prompt_split2) / 2 : (int64_t) rv.prompt_split;
+        const int64_t split_at = ordered && !three ? (rv.prompt_split + o.prompt_split2) / 2 : rv.prompt_split;
         if (o.prompt_split2 > 0 && !three)
             std::fprintf(stderr, "lamina: --prompt-split %lld,%lld: %s: two stages, split at %lld\n",
                          (long long) rv.prompt_split, (long long) o.prompt_split2,
@@ -160,10 +141,10 @@ bool PromptPath::setup(const Options& o, const Resolved& rv, const Inputs& in, s
             // the middle stage's missing experts: a runner of the second GPU's, driven from that stage's thread
             if (pbuf.offload_mid.init(rv.second_gpu, rv.tier_gpus[1], nullptr, srcp, &cache2, res2, g.n_expert,
                                       rv.prefill_chunk, true, se)) {
-                stages.push_back({(int64_t) rv.prompt_split, rv.tier_gpus[1], &cache3, res3.data(), &pbuf.offload_mid,
+                stages.push_back({rv.prompt_split, rv.tier_gpus[1], &cache3, res3.data(), &pbuf.offload_mid,
                                   rv.transfer_for(rv.tier_gpus[1])});
                 stages.push_back(
-                    {(int64_t) o.prompt_split2, rv.second_gpu, &cache2, res2, nullptr, rv.transfer_for(rv.second_gpu)});
+                    {o.prompt_split2, rv.second_gpu, &cache2, res2, nullptr, rv.transfer_for(rv.second_gpu)});
             }
         } else if (se.empty()) {
             stages.push_back({split_at, rv.second_gpu, &cache2, res2, nullptr, rv.transfer_for(rv.second_gpu)});
@@ -274,7 +255,7 @@ bool PromptPath::take_for(int64_t part, int64_t end, std::string& err, int64_t m
     const Options& o = *o_;
     const Resolved& rv = *rv_;
     const bool stages = buf.split != nullptr && most == 0;
-    halves = stages && o.prompt_split_from > 0 && part <= rv.prefill_chunk && part >= (int64_t) o.prompt_split_from;
+    halves = stages && o.prompt_split_from > 0 && part <= rv.prefill_chunk && part >= o.prompt_split_from;
     chunk = halves ? half_chunk(part) : prompt_chunk(part, rv.prefill_chunk, buf.offload != nullptr);
     if (most > 0) chunk = std::min(chunk, most);
     split_try = stages && (part > rv.prefill_chunk || halves);

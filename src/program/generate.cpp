@@ -229,13 +229,18 @@ int parse_options(int argc, char** argv, Options& o, bool& help, bool usage_on_e
                 if (a == "--prompt-split") {   // a layer, or two
                     const std::string v = next(a.c_str());
                     const size_t comma = v.find(',');
-                    o.prompt_split = std::atof(v.c_str());
-                    o.prompt_split2 = comma == std::string::npos ? 0.0 : std::atof(v.c_str() + comma + 1);
+                    o.prompt_split = std::atoll(v.c_str());
+                    o.prompt_split2 = comma == std::string::npos ? 0 : std::atoll(v.c_str() + comma + 1);
+                    continue;
+                }
+                int64_t* count = a == "--prompt-tiers"        ? &o.prompt_tiers
+                                 : a == "--prompt-split-from" ? &o.prompt_split_from
+                                                              : nullptr;
+                if (count != nullptr) {
+                    *count = std::atoll(next(a.c_str()));
                     continue;
                 }
                 double* knob = a == "--prompt-shift"                ? &o.prompt_shift
-                               : a == "--prompt-tiers"              ? &o.prompt_tiers
-                               : a == "--prompt-split-from"         ? &o.prompt_split_from
                                : a == "--second-gpu-clocks-hold"    ? &o.clocks_hold
                                : a == "--second-gpu-clocks-lead"    ? &o.clocks_lead
                                : a == "--expert-profile-save-every" ? &o.expert_profile_save_min
@@ -524,7 +529,7 @@ const char* lamina::program::option_default(const char* flag) {
             {"--kv", o.kv},
             {"--head-split", o.head_split < 0 ? "auto" : num(o.head_split)},
             {"--prompt-shift", num(o.prompt_shift)},
-            {"--prompt-tiers", num(o.prompt_tiers)},
+            {"--prompt-tiers", std::to_string(o.prompt_tiers)},
             {"--prompt-cache", std::to_string(o.cache.chain)},
             {"--mtp-window", std::to_string(o.mtp_window)},
             {"--vram-reserve-mib", o.vram_reserve_mib < 0 ? "auto" : std::to_string(o.vram_reserve_mib)},

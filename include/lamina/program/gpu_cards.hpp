@@ -57,6 +57,9 @@ struct GpuCard {
     bool has_vram_only() const { return vram_only_auto || vram_only.has_value(); }
 };
 
+/// `text`'s comma-separated items, trimmed (none in "")
+std::vector<std::string_view> list_items(std::string_view text);
+
 /// "NAME[,key=value...]" as --gpu takes it (spaces around the items are dropped).  False (and `err` says why) for an
 /// empty name, an unknown or repeated key, or a value of the wrong form.
 bool parse_gpu_card(std::string_view text, GpuCard& card, std::string& err);

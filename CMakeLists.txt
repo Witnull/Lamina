@@ -867,6 +867,10 @@ if(LAMINA_BUILD_TESTS)
   add_executable(prompt_plan_test tests/core/prompt_plan_test.cpp)
   target_include_directories(prompt_plan_test PRIVATE include)
   add_test(NAME prompt_plan_test COMMAND prompt_plan_test)
+  # what Flash-Next's lent cache slots take back after a prompt (header-only, CPU)
+  add_executable(refill_plan_test tests/core/refill_plan_test.cpp)
+  target_include_directories(refill_plan_test PRIVATE src/program)
+  add_test(NAME refill_plan_test COMMAND refill_plan_test)
   # a read's checkpoint marks in the split paths' chat grammars, Gemma 4's and Mistral's (header-only, CPU)
   add_executable(chat_marks_test tests/core/chat_marks_test.cpp)
   target_include_directories(chat_marks_test PRIVATE include)
@@ -1563,15 +1567,15 @@ endif()
 
 # The tests that need no GPU (nor a CUDA driver): `ctest -L cpu`, what CI runs (.github/workflows/build.yml)
 if(LAMINA_BUILD_TESTS)
-  foreach(_t suffix_drafter_test accept_drafts_test gpu_cards_test bf16_bits_test prompt_plan_test chat_marks_test tool_args_test block_form_test
+  foreach(_t suffix_drafter_test answer_test accept_drafts_test gpu_cards_test bf16_bits_test prompt_plan_test refill_plan_test chat_marks_test tool_args_test block_form_test
  qwen_form_test gemma4_form_test hy4_form_test mistral_form_test json_test literal_tags_test output_parser_test jsonschema_suite pool_test pool_stress pool_placement iq_avx2_parity q8k_quant_parity draft_pass_test last_used_test
              adaptive_policy_test adaptive_guard_test transfer_policy_test split_stages_test gemma4_split_test state_ring_test expert_places_test expert_split_test gemma4_pictures_test gemm_plan_test expert_profile_save_test prompt_cache_spread_test prompt_cache_poison_test prompt_cache_room_test prompt_cache_ahead_test conversation_cache_test disk_tier_test
              layout_test gguf_loader_test gpu_select_test boot_cache_test native_dense_test
              control_vector_test hy4_file_check_test hy4_dfly_file_test hy4_entry_plan_test hy4_snap_places_test hy4_slot_moves_test engram_reads_test inkling2_file_check_test qwen35_file_check_test gemma4_file_check_test nemochonk_file_check_test mtp_tensors_test inkling2_marks_test model_family_test gguf_reader_test pack_embed_test pack_hadamard_test
-             qwen35_plan_test arena_read_test tokens_file_test serve_input_test read_share_test sessions_test vision_records_test deterministic_adapt_help platform_memory_test
+             qwen35_plan_test arena_read_test tokens_file_test serve_input_test flash_args_test read_share_test sessions_test vision_records_test deterministic_adapt_help platform_memory_test
              platform_cgroup_test platform_spill_test platform_workers_test safetensors_test pretokenize_parity tokenizer_test
              sha256_base64_test
-             ple_reader_selftest model_config_test params_test fifo_gate_test queue_restart_test queue_slot_test bench_test remote_model_test media_path_test media_cache_test mcp_result_test ffmpeg_version_test ffmpeg_files_test pictures_test media_formats_test projector_test http_fresh_test
+             ple_reader_selftest model_config_test params_test fifo_gate_test queue_restart_test queue_slot_test bench_test remote_model_test media_path_test media_cache_test mcp_result_test ffmpeg_version_test ffmpeg_files_test pictures_test vision_test media_formats_test projector_test http_fresh_test
              http_answers_test mcp_server_test net_test
              engine_peer_test engine_end_test prometheus_test
              cpu_floor_test q8_0_rows_test f16_bits_test peer_pick_test prefill_budget_test rope_scaling_test

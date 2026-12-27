@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <iostream>
 #include <mutex>
+#include <numeric>
 #include <string>
 #include <utility>
 #include <vector>
@@ -350,16 +351,35 @@ void print_gen(const std::vector<int32_t>& gen) {
     serve_print("%s\n", line.c_str());
 }
 
+double log_sum_exp(const float* row, int64_t n_vocab) {
+    float mx = -INFINITY;
+    for (int64_t i = 0; i < n_vocab; ++i)
+        if (std::isfinite(row[i]) && row[i] > mx) mx = row[i];
+    double sum = 0.0;
+    for (int64_t i = 0; i < n_vocab; ++i)
+        if (std::isfinite(row[i])) sum += std::exp((double) row[i] - mx);
+    return (double) mx + std::log(sum);
+}
+
+std::vector<std::pair<int32_t, double>> top_logprobs(const float* row, int64_t n_vocab, int k) {
+    std::vector<int32_t> ids((size_t) n_vocab);
+    std::iota(ids.begin(), ids.end(), 0);
+    const auto key = [&](int32_t id) { return std::isfinite(row[id]) ? row[id] : -INFINITY; };
+    const auto end = ids.begin() + std::min<int64_t>(k, n_vocab);
+    std::partial_sort(ids.begin(), end, ids.end(), [&](int32_t a, int32_t b) {
+        const float ka = key(a), kb = key(b);
+        return ka != kb ? ka > kb : a < b;
+    });
+    const double lse = log_sum_exp(row, n_vocab);
+    std::vector<std::pair<int32_t, double>> top;
+    for (auto id = ids.begin(); id != end; ++id) top.emplace_back(*id, (double) key(*id) - lse);
+    return top;
+}
+
 void print_logprobs(const std::vector<int32_t>& ids, const float* row, int64_t n_vocab) {
     std::string line(proto::kLogprobs);
     if (row != nullptr) {
-        float mx = -INFINITY;
-        for (int64_t i = 0; i < n_vocab; ++i)
-            if (std::isfinite(row[i]) && row[i] > mx) mx = row[i];
-        double sum = 0.0;
-        for (int64_t i = 0; i < n_vocab; ++i)
-            if (std::isfinite(row[i])) sum += std::exp((double) row[i] - mx);
-        const double lse = (double) mx + std::log(sum);
+        const double lse = log_sum_exp(row, n_vocab);
         char b[48];
         for (const int32_t id : ids) {
             const bool ok = id >= 0 && id < n_vocab && std::isfinite(row[id]);

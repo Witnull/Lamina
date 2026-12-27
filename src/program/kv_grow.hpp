@@ -8,6 +8,7 @@
 #include "lamina/core/adaptive_tier.hpp"
 #include "lamina/core/expert_cache.hpp"
 #include "lamina/core/expert_source.hpp"
+#include "lamina/core/layer.hpp"
 #include "lamina/core/vmm.hpp"
 #include "lamina/kernels/cpu/expert_layout.hpp"
 
@@ -19,9 +20,9 @@
 
 namespace lamina::program {
 
-/// THE ELASTIC K/V (--kv-grow; vmm.hpp; after Niko1221/Strata).  Allocated for the whole
-/// --max-context up front, the K/V takes VRAM the expert cache could hold more experts in (at 200K, int8: 7,222 ->
-/// 6,142 slots on a 3090, -14% decode).  Now the K/V pools hold physical memory only for the cells the requests reach.
+/// THE ELASTIC K/V (--kv-grow; vmm.hpp; after Niko1221/Strata).  A K/V allocated for the whole --max-context takes VRAM
+/// the expert cache could hold more experts in (at 200K, int8: 7,222 -> 6,142 slots on a 3090, -14% decode): the K/V
+/// pools hold physical memory only for the cells the requests reach.
 /// When a request needs more, the slots just below the prompt path's loan give up their experts (the CPU computes those
 /// from RAM, like any miss) and their whole chunks are mapped into the K/V; a later short request hands them back and
 /// the slots refill with the hottest experts.  Neither side's addresses move, so every captured graph stays
@@ -52,10 +53,10 @@ public:
     };
 
     bool on = false;
-    int64_t top = 0, lo = 0;   // slots [lo, top) hold no expert; their whole chunks may be with the K/V
-    int64_t floor = 128;       // the cache keeps at least these slots
-    int64_t step = 8192;       // the K/V grows in whole steps of cells
-    int64_t cells = 0;         // what every K/V pool holds now of the selected session's
+    int64_t top = 0, lo = 0;                // slots [lo, top) hold no expert; their whole chunks may be with the K/V
+    int64_t floor = SlotLoan::kLeastKept;   // the cache keeps at least these slots
+    int64_t step = 8192;                    // the K/V grows in whole steps of cells
+    int64_t cells = 0;                      // what every K/V pool holds now of the selected session's
 
     /// The start's sizing, once the prompt path is set up: the slots below `bound` (below every loan the prompt path
     /// can take) may go to the K/V while the cache keeps `pins` slots at least (its experts only in VRAM); the step
@@ -64,6 +65,15 @@ public:
     /// longest context that does, in whole steps (context()); without a cache that can give slots up, it is mapped
     /// now.  False, said: it cannot be.
     bool init(const Home& home, int64_t bound, int64_t pins, int64_t max_context, int vram_reserve_mib, bool fit_auto);
+    /// The chunks (vmm_granularity) a session's K/V takes for a context of `context` cells
+    static int64_t need(int64_t context, int session = 0) {
+        return lamina::core::qsa_kv_elastic_need(context + kPast, session);
+    }
+    /// The whole chunks of `cache` between two slots: what the K/V gets for those from `from` on, below `to`
+    static int64_t chunks_between(lamina::core::ExpertCache& cache, int64_t from, int64_t to) {
+        const Chunks c = whole_chunks(cache, from, to);
+        return std::max<int64_t>(c.end - c.begin, 0);
+    }
     /// The context the K/V holds: init's, or the longest that fits
     int64_t context() const { return max_context_; }
     /// Several sessions (qsa_set_kv_elastic), each with cells up to context(): one's whole context fits, the others'
@@ -98,6 +108,28 @@ public:
     uint64_t lent_bytes() const { return (uint64_t) lent_ * lamina::core::vmm_granularity(); }
 
 private:
+    static constexpr int64_t kPast = 64;   // the cells the pools hold past the context
+    struct Chunks {
+        int64_t begin = 0, end = 0;
+    };
+    static Chunks whole_chunks(lamina::core::ExpertCache& cache, int64_t from, int64_t to) {
+        const uint64_t G = lamina::core::vmm_granularity();
+        return {(int64_t) ((cache.slot_offset(from) + G - 1) / G), (int64_t) (cache.slot_offset(to) / G)};
+    }
+    /// The chunks of the VRAM free past the reserve
+    int64_t free_past_reserve() const;
+    /// Of the contexts in whole steps up to `most` the longest whose K/V (`need` chunks) fits `room` (0: none)
+    template <class Need> int64_t longest_fit(int64_t most, int64_t room, Need need) const {
+        int64_t fit = 0;
+        for (int64_t l = 1, h = most / step; l <= h;) {
+            const int64_t mid = l + (h - l) / 2;
+            if (need(mid * step) <= room) {
+                fit = mid * step;
+                l = mid + 1;
+            } else h = mid - 1;
+        }
+        return fit;
+    }
     /// The mapped chunks wholly inside [lo, top) (a chunk a live slot shares stays), and the unmapped ones from lo's
     int64_t freeable() const { return mapped_from(lo); }
     int64_t mapped_from(int64_t slot) const;   // (the first alone from `slot` on)
@@ -105,7 +137,9 @@ private:
     /// The spare chunks back to the slots they came from, which refill
     bool spare_back(int64_t& back);
     /// `want` cells in whole steps, within the context
-    int64_t target(int64_t want) const { return std::min<int64_t>(max_context_ + 64, (want + step - 1) / step * step); }
+    int64_t target(int64_t want) const {
+        return std::min<int64_t>(max_context_ + kPast, (want + step - 1) / step * step);
+    }
     /// Each expert's heat, by its residency index: the adaptive tiers' routing counts, then the profile's rank
     std::vector<float> heats() const;
     /// Slots below `lo` given up until the pool and freeable() make `want` chunks, or to the floor: a hotter expert

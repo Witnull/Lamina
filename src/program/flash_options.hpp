@@ -110,33 +110,16 @@ struct Options {
     /// the CUDA device (of the visible ones) the engine runs on: --main-gpu names it as find_gpu (gpu_select.hpp) reads
     /// it, an ordinal, a UUID, a PCI bus id or a name; "": core::pick_main_gpu's
     std::string main_gpu_name;
-    int main_gpu = 0;
     /// GPUs as further expert tiers, in order (--second-gpu A[,B,C], each named as --main-gpu is, or "auto": every
-    /// other visible GPU, the fastest link first): `second_gpu` is the first, which also takes the prompt path's
-    /// share, the head's rows and --prompt-split's second stage (-1: none).  Per tier, its VRAM for experts (0 = all
-    /// but its reserve), its reserve and its prefetch budget: a list's last value stands for the tiers past it
-    /// (tier_value).
+    /// other visible GPU, the fastest link first).  Per tier, its VRAM for experts (0 = all but its reserve), its
+    /// reserve and its prefetch budget: a list's last value stands for the tiers past it (tier_value).
     std::vector<std::string> tier_names;
-    std::vector<int> tier_gpus;
-    int second_gpu = -1;
     /// --gpu, in order: the first runs the model, the others are the tiers (program/gpu_cards.hpp).  parse_options
     /// moves them into main_gpu_name and the main GPU's settings, and into tier_names and tier_cards.
     std::vector<lamina::program::GpuCard> cards;
-    /// per tier, beside tier_names and then tier_gpus as they are resolved: the settings its --gpu gives (an empty
+    /// per tier, beside tier_names and then Resolved's tier_gpus: the settings its --gpu gives (an empty
     /// card for one --second-gpu names); the per-tier lists below stand in for a setting a card leaves out
     std::vector<lamina::program::GpuCard> tier_cards;
-    /// The tiers' settings once their links are probed (beside
-    /// tier_gpus): the card's, else the list's, else the probe's.
-    struct TierSet {
-        double gib = 0.0;   ///< its VRAM for experts (0: all but the reserve)
-        double reserve_mib = 0.0;
-        double prefetch_mb = 0.0;
-        std::string clocks;   ///< its clocks' lock while generating ("" or "0": none)
-        double sleep_us = 0.0;
-        uint64_t vram_only = 0;   ///< the profile's experts only in its VRAM, out of the RAM arena
-        bool vram_only_auto = false;
-    };
-    std::vector<TierSet> tier_set;
     uint64_t expert_cache_bytes = 0;   ///< the main GPU's cache=SIZE: its slots once their size is known
     bool vram_pin_auto = false;        ///< the main GPU's vram-only=auto
     std::vector<double> second_gpu_gib{0.0};
@@ -182,13 +165,13 @@ struct Options {
     /// while the main GPU runs the next chunk (0: off).  Prompts of more than one chunk.  With `prompt_split2` (a
     /// later layer; 0: none) three stages: the tier after the first runs the layers from prompt_split up to it, the
     /// second GPU those from it on (without such a tier: two stages, split halfway between the two layers).
-    double prompt_split = 0.0, prompt_split2 = 0.0;
+    int64_t prompt_split = 0, prompt_split2 = 0;
     /// With the split: a batched part of this many tokens or more that fits one chunk is read in two chunks of one
     /// size, through the stages (0: a part of one chunk runs on the main GPU's stage alone).
-    double prompt_split_from = 0.0;
+    int64_t prompt_split_from = 0;
     /// The GPU tiers that compute their experts in prompts, counted from the first (1: the second GPU alone, which
     /// streams the later tiers' experts; 2: the tier after it computes the ones its cache holds).
-    double prompt_tiers = 1.0;
+    int64_t prompt_tiers = 1;
     /// The elastic K/V (--kv-grow, LAMINA_KV_GROW=1): the K/V
     /// takes VRAM as the context grows, the expert cache the rest.
     bool kv_grow = true;
@@ -197,7 +180,7 @@ struct Options {
     /// --control-vector*, --cvec-mode, --cvec-dir: a control vector on the residual stream (core::ControlVector)
     lamina::core::ControlVectorSpec cvec;
     /// the second GPU's share of the head's rows (0: all on the main GPU); -1 (the default): by the two cards' memory
-    /// bandwidth (FlashEngine::load_head)
+    /// bandwidth (FlashEngine::make_host)
     double head_split = -1.0;
     /// The share (0..1) of each layer's distinct missed experts the GPU reads over PCIe from the
     /// pinned arena while the CPU computes the rest (verify windows).  -1 (the default): by the main GPU's link as
@@ -230,9 +213,10 @@ struct Options {
     std::string window_logits;      ///< per emitted position: the 64 likeliest tokens and their log-probabilities
     std::string dump_draft_data;    ///< --serve: each request's positions for the draft layer's training (DraftDump)
     bool prefill_profile = false;   ///< GPU time per section of the batched prompt path
-    /// Stay resident and take requests on stdin (see the --serve block in main).
+    /// Stay resident and take requests on stdin (serve_loop.hpp).
     bool serve = false;
-    /// --serve's batch slots (--batch): sessions that decode in turns, each with cells and states (session_bank.hpp)
+    /// --serve's batch slots (--batch): sessions that share passes or decode in turns, each with cells and states
+    /// (session_bank.hpp)
     int sessions = 1;
     /// The vision path: keep a per-cell (t, h, w) rotary position table so --serve can take GENI requests.
     bool vision = false;
@@ -265,9 +249,8 @@ struct Options {
 struct Resolved {
     explicit Resolved(const Options& o)
         : no_prompt_offload(o.prompt_offload == Options::PromptOffload::Main), tier_names(o.tier_names),
-          tier_cards(o.tier_cards), adapt_every(o.adapt_every), main_gpu(o.main_gpu), tier_gpus(o.tier_gpus),
-          second_gpu(o.second_gpu), ple_gguf(o.ple_gguf), no_file_cache(o.no_file_cache), pcie_frac(o.pcie_frac),
-          prompt_tiers(o.prompt_tiers), mtp(o.mtp), tier_set(o.tier_set), expert_cache(o.expert_cache),
+          tier_cards(o.tier_cards), adapt_every(o.adapt_every), ple_gguf(o.ple_gguf), no_file_cache(o.no_file_cache),
+          pcie_frac(o.pcie_frac), prompt_tiers(o.prompt_tiers), mtp(o.mtp), expert_cache(o.expert_cache),
           vram_reserve_mib(o.vram_reserve_mib), prefill_chunk(o.prefill_chunk), feed_max(o.feed_max),
           prompt_split(o.prompt_split), max_context(o.max_context), pcie_mode(o.pcie_mode),
           prefill_borrow(!o.no_prefill_borrow), eos_ids(o.eos_ids) {}
@@ -275,9 +258,10 @@ struct Resolved {
     std::vector<std::string> tier_names;
     std::vector<lamina::program::GpuCard> tier_cards;
     int adapt_every;
-    int main_gpu;
-    std::vector<int> tier_gpus;
-    int second_gpu;
+    int main_gpu = 0;             // a CUDA ordinal, as the tiers'
+    std::vector<int> tier_gpus;   // the tiers that run
+    int second_gpu = -1;          // the first of them, which also takes the prompt path's share, the head's rows and
+                                  // --prompt-split's second stage (-1: none)
     std::vector<lamina::prefill::TransferPolicy> prompt_transfer;   // CUDA ordinal, unaffected by tier ordering
     lamina::prefill::TransferPolicy transfer_for(int device) const {
         return device >= 0 && (size_t) device < prompt_transfer.size() ? prompt_transfer[(size_t) device]
@@ -286,15 +270,25 @@ struct Resolved {
     std::string ple_gguf;
     bool no_file_cache;   // (also where the table's reads would empty the cache of the model's one file)
     double pcie_frac;
-    double prompt_tiers;
+    int64_t prompt_tiers;
     std::string mtp;
     std::string dflash;   // the drafter named, where it is a DFlash2 block drafter (in mtp's place)
-    std::vector<Options::TierSet> tier_set;
+    /// A tier's settings once its link is probed (beside tier_gpus): the card's, else the list's, else the probe's
+    struct TierSet {
+        double gib = 0.0;   ///< its VRAM for experts (0: all but the reserve)
+        double reserve_mib = 0.0;
+        double prefetch_mb = 0.0;
+        std::string clocks;   ///< its clocks' lock while generating ("" or "0": none)
+        double sleep_us = 0.0;
+        uint64_t vram_only = 0;   ///< the profile's experts only in its VRAM, out of the RAM arena
+        bool vram_only_auto = false;
+    };
+    std::vector<TierSet> tier_set;
     int expert_cache;
     int vram_reserve_mib;   // the main GPU's, the card's own where the command line gave none (select_gpus)
     int64_t prefill_chunk;
     int64_t feed_max;
-    double prompt_split;
+    int64_t prompt_split;
     int64_t max_context;            // the requests' context: --max-context, else what the main GPU holds (KvGrow)
     std::string pcie_mode;          // --pcie-mode, else kernel (direct where the main GPU shares the system's memory)
     bool prefill_borrow;            // the prompt path borrows cache slots (not --no-prefill-borrow, not uma)

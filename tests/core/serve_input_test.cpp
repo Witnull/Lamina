@@ -2,15 +2,17 @@
 // request's line waits in the queue is that request's at its start; one read before the line, between requests, is
 // stale; a line taken out of turn changes neither. The batch slots' lines: a request line's start, BSTOPs out of
 // turn, the slots' windows between the lines and after the input's end, a loop without idle steps; the slots' answers
-// in turn (program/batch_slots.hpp). CPU only.
+// in turn (program/batch_slots.hpp). A logits row's likeliest tokens (top_logprobs). CPU only.
 #include "lamina/program/batch_slots.hpp"
 #include "lamina/program/passes.hpp"
 #include "lamina/program/serve_io.hpp"
 
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <deque>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -73,9 +75,25 @@ void read_from(Script& s) {
     lamina::program::set_serve_io(io);
 }
 
+void likeliest_tokens() {
+    constexpr float kInf = std::numeric_limits<float>::infinity(), kNan = std::numeric_limits<float>::quiet_NaN();
+    const std::vector<float> row = {1.0f, 3.0f, kNan, 3.0f, -kInf, 2.0f};
+    const double lse = std::log(std::exp(1.0) + 2 * std::exp(3.0) + std::exp(2.0));
+    check(std::fabs(lamina::program::log_sum_exp(row.data(), (int64_t) row.size()) - lse) < 1e-6,
+          "a row's log-sum-exp over its finite logits");
+    const auto top = lamina::program::top_logprobs(row.data(), (int64_t) row.size(), 3);
+    check(top.size() == 3 && top[0].first == 1 && top[1].first == 3 && top[2].first == 5 &&
+              std::fabs(top[0].second - (3.0 - lse)) < 1e-6,
+          "the likeliest tokens, the lower id first of equals");
+    const auto all = lamina::program::top_logprobs(row.data(), (int64_t) row.size(), 64);
+    check(all.size() == row.size() && all[4].first == 2 && all[4].second == -kInf && all[5].first == 4,
+          "no more than the vocabulary, the logits that are not finite last");
+}
+
 }   // namespace
 
 int main() {
+    likeliest_tokens();
     Script s;
     read_from(s);
     {

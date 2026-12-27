@@ -33,18 +33,6 @@ bool all_digits(std::string_view s) {
     return true;
 }
 
-/// `text`'s comma-separated items, trimmed (none in "")
-std::vector<std::string_view> list_items(std::string_view text) {
-    std::vector<std::string_view> out;
-    if (trim(text).empty()) return out;
-    for (size_t at = 0;;) {
-        const size_t comma = std::min(text.find(',', at), text.size());
-        out.push_back(trim(text.substr(at, comma - at)));
-        if (comma == text.size()) return out;
-        at = comma + 1;
-    }
-}
-
 constexpr size_t kIntDigits = 9;    // the most a list's int item has: below 2^31
 constexpr size_t kMibDigits = 12;   // ... a MiB item: below 2^64 bytes
 
@@ -62,6 +50,17 @@ template <class T> T or_fatal(const std::string& flag, bool ok, const std::strin
 }
 
 }   // namespace
+
+std::vector<std::string_view> list_items(std::string_view text) {
+    std::vector<std::string_view> out;
+    if (trim(text).empty()) return out;
+    for (size_t at = 0;;) {
+        const size_t comma = std::min(text.find(',', at), text.size());
+        out.push_back(trim(text.substr(at, comma - at)));
+        if (comma == text.size()) return out;
+        at = comma + 1;
+    }
+}
 
 bool parse_size(std::string_view text, uint64_t& bytes, std::string& err) {
     const std::string_view s = trim(text);
@@ -208,14 +207,8 @@ const std::vector<std::string_view>& gpu_card_keys() {
 
 bool parse_gpu_card(std::string_view text, GpuCard& card, std::string& err) {
     card = GpuCard{};
-    std::vector<std::string_view> items;
-    for (size_t at = 0;;) {
-        const size_t comma = text.find(',', at);
-        items.push_back(trim(text.substr(at, comma == std::string_view::npos ? std::string_view::npos : comma - at)));
-        if (comma == std::string_view::npos) break;
-        at = comma + 1;
-    }
-    card.name = std::string(items[0]);
+    const std::vector<std::string_view> items = list_items(text);
+    if (!items.empty()) card.name = std::string(items[0]);
     if (card.name.empty() || card.name.find('=') != std::string::npos) {
         err = "'" + std::string(text) +
               "': a card's name comes first (a number, a UUID's start, a PCI bus id or a "

@@ -143,7 +143,7 @@ public:
     lamina::kernels::PleTable ple_table;
     lamina::kernels::PleConsts ple_consts{};         // the PLE hash's constants, the model file's (read_model)
     std::vector<std::pair<int32_t, int32_t>> pin1;   // the main GPU's
-    std::vector<std::vector<std::pair<int32_t, int32_t>>> tier_pins;   // per tier (o.tier_gpus's order at the pins)
+    std::vector<std::vector<std::pair<int32_t, int32_t>>> tier_pins;   // per tier (rv.tier_gpus's order at the pins)
     std::vector<uint8_t> vram_only;   // per (layer, expert): 1 only in the main GPU's VRAM, 2 + t only in tier t's
     int pin_auto = -2;                // the card with vram-only=auto: -1 the main GPU, t a tier, -2 none
     bool pinning{};
@@ -173,11 +173,7 @@ public:
                                                                   // with the tiers' (make_tiers)
     Drive drive;
     std::unique_ptr<std::FILE, FileClose> routing;
-    std::vector<int64_t> produced;
-    double total_ms = 0;
-    double prefill_ms = 0;   // positions 0 .. n_prompt-2: prompt tokens that only condition
     Clock::time_point t_start{};
-    double ttft_ms = 0;
     int64_t n_prompt{};
     int64_t tok{};   // the first verify window's token: the prompt's last, once the batched path read the rest
     std::vector<int32_t> host_res;
@@ -249,6 +245,28 @@ private:
     void set_lower_shares();       ///< how much each card counts the experts a card behind it holds
     int make_tiers();   ///< the GPU tiers, the fitted prompt chunk, --arena-place, the tiers' adaptation and what the
                         ///< drive reads of them
+    // make_tiers' steps (false: `err` says why)
+    /// A tier in the making: its place among the GPUs named and among those that work, its card and what it starts with
+    struct TierPlan {
+        size_t ti = 0;
+        int t = 0, dev = -1;
+        const Resolved::TierSet& set;
+        const std::vector<std::pair<int32_t, int32_t>>& own;   // its vram-only experts: the lowest slots, frozen
+        std::vector<int64_t> sizes{};                          // its slots' bytes
+        std::vector<std::pair<int32_t, int32_t>> experts{};    // ... the first ones' experts, its own and then the
+                                                               // profile's no GPU before it holds
+        std::vector<int32_t> empty{};                          // ... the layers of the slots after them
+    };
+    int add_tier(size_t ti);   ///< GPU `ti` of those named as a tier, or left out where it cannot be: an exit code
+    bool open_tier(TierPlan& p, uint64_t prefetch_bytes);
+    void plan_slots(TierPlan& p, uint64_t budget) const;   ///< its slots within `budget` bytes
+    bool open_slots(TierPlan& p, uint64_t reserve);        ///< its cache, `reserve` bytes of the card's VRAM left free
+    bool fill_slots(const TierPlan& p);                    ///< its experts read or queued into their slots
+    bool adapt_tier(const TierPlan& p);                    ///< its adaptive tier, behind those before it
+    void cross_tiers();   ///< the peer access of the pairs of GPUs that copy to each other
+    void fit_chunk();     ///< the prompt chunk halved until its buffers, then the context's K/V, fit the main GPU
+    bool place_arena();   ///< --arena-place (false, said: a failure)
+    void wire_drive();    ///< the tiers' adaptation, the clocks and the costs the drive reads
 };
 
 /// LAMINA_TRACE's VRAM marks (the start's and the modes')

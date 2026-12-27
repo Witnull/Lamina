@@ -250,6 +250,11 @@ void print_gen(const std::vector<int32_t>& gen);
 /// Generate mode's numbers on stderr, the line scripts read: "lamina: prompt N tokens in X ms (R tok/s), G generated in
 /// Y ms (S tok/s)" and the path's own `tail`
 void print_gen_times(size_t prompt, double pp_ms, size_t generated, double gen_ms, const std::string& tail = {});
+/// log(sum(exp(l))) over a row's finite logits (-infinity: none)
+double log_sum_exp(const float* row, int64_t n_vocab);
+/// A row's k likeliest tokens (fewer in a smaller vocabulary) with their log-probabilities: the lower id first of
+/// equals, a logit that is not finite after every one that is (its log-probability -infinity)
+std::vector<std::pair<int32_t, double>> top_logprobs(const float* row, int64_t n_vocab, int k);
 /// score='s answer, before the request's first `T`: "LP <id>:<log-probability> ..." of the ids in `row`, the logits
 /// right after the prompt (each logit less the log-sum-exp of the row's finite ones; -inf for an id outside it or a
 /// non-finite logit), or "LP" alone where the row could not be read (null): the request fails, the engine goes on

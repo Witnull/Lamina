@@ -217,38 +217,29 @@ int GenerateMode::decode() {
     const int W = o.max_window();
     std::vector<int64_t> window_hist((size_t) W + 1, 0);
     std::vector<uint8_t> fdiff((size_t) W, 0);
-    std::FILE* hashes = o.window_hashes.empty() ? nullptr : std::fopen(o.window_hashes.c_str(), "w");
-    if (!o.window_hashes.empty() && hashes == nullptr) {
-        std::fprintf(stderr, "lamina: cannot write %s\n", o.window_hashes.c_str());
-        return 1;
-    }
-    std::FILE* wlog = o.window_logits.empty() ? nullptr : std::fopen(o.window_logits.c_str(), "w");
-    if (!o.window_logits.empty() && wlog == nullptr) {
-        std::fprintf(stderr, "lamina: cannot write %s\n", o.window_logits.c_str());
-        return 1;
-    }
+    using File = std::unique_ptr<std::FILE, FlashEngine::FileClose>;
+    const auto open_log = [](const std::string& path, File& f) {
+        if (path.empty()) return true;
+        f.reset(std::fopen(path.c_str(), "w"));
+        if (f == nullptr) std::fprintf(stderr, "lamina: cannot write %s\n", path.c_str());
+        return f != nullptr;
+    };
+    File hashes, wlog;
+    if (!open_log(o.window_hashes, hashes) || !open_log(o.window_logits, wlog)) return 1;
     std::vector<float> wl(wlog != nullptr ? (size_t) W * (size_t) n_vocab : 0);
-    std::vector<int32_t> wl_ids(wlog != nullptr ? (size_t) n_vocab : 0);
     auto write_logits = [&](int64_t k, int32_t emitted, const float* l) {   // generated token k's line
-        constexpr int K = 64;
-        double m = l[0], s = 0;
-        for (int64_t i = 1; i < n_vocab; ++i) m = std::max(m, (double) l[i]);
-        for (int64_t i = 0; i < n_vocab; ++i) s += std::exp((double) l[i] - m);
-        const double lse = m + std::log(s);
-        for (int64_t i = 0; i < n_vocab; ++i) wl_ids[(size_t) i] = (int32_t) i;
-        std::partial_sort(wl_ids.begin(), wl_ids.begin() + K, wl_ids.end(),
-                          [&](int32_t a, int32_t b) { return l[a] > l[b] || (l[a] == l[b] && a < b); });
-        std::fprintf(wlog, "%lld %d", (long long) k, (int) emitted);
-        for (int j = 0; j < K; ++j)
-            std::fprintf(wlog, " %d:%.6f", (int) wl_ids[(size_t) j], (double) l[wl_ids[(size_t) j]] - lse);
-        std::fprintf(wlog, "\n");
+        constexpr int kLogged = 64;
+        std::fprintf(wlog.get(), "%lld %d", (long long) k, (int) emitted);
+        for (const auto& [id, lp] : top_logprobs(l, n_vocab, kLogged))
+            std::fprintf(wlog.get(), " %d:%.6f", (int) id, lp);
+        std::fprintf(wlog.get(), "\n");
     };
     std::vector<int64_t> accepted_hist((size_t) W, 0);
     int64_t rounds = 0, drafts_total = 0, drafts_ok = 0;
     clocks.hold();
     // prompt lookup: the text so far, the prompt and then each emitted token
-    lamina::spec::SuffixDrafter lookup(o.spec_lookup, lamina::spec::SuffixDrafter::kMaxMatch,
-                                       o.spec_lookup > 0 ? (size_t) (n_prompt + max_new) + 16 : 16);
+    lamina::spec::SuffixDrafter lookup =
+        lamina::spec::SuffixDrafter::for_context(o.spec_lookup, o.spec_lookup > 0 ? n_prompt + max_new : 0);
     if (o.spec_lookup > 0)
         for (int64_t t : o.tokens) lookup.append((int32_t) t);
     DecodeRound dr(ver, drafter, drive, lookup, rounds, o, rv.eos_ids, rv.max_context, rv.adapt_every);
@@ -271,10 +262,10 @@ int GenerateMode::decode() {
         if (hashes != nullptr) {   // FNV-1a over the window's final residual rows
             const size_t n_floats = (size_t) T * (size_t) (g.hc * g.n_embd);
             const uint64_t h = core::fnv1a(ver.final_R_host(), n_floats * sizeof(float));
-            std::fprintf(hashes, "%lld %lld %d %016llx", (long long) rounds, (long long) dr.p, T,
+            std::fprintf(hashes.get(), "%lld %lld %d %016llx", (long long) rounds, (long long) dr.p, T,
                          (unsigned long long) h);
-            for (int i = 0; i < T; ++i) std::fprintf(hashes, " %d", (int) dr.outv[(size_t) i]);
-            std::fprintf(hashes, "\n");
+            for (int i = 0; i < T; ++i) std::fprintf(hashes.get(), " %d", (int) dr.outv[(size_t) i]);
+            std::fprintf(hashes.get(), "\n");
         }
         if (!follow.empty()) {   // the continuation stands in for the argmax
             const size_t k0 = produced.size();
@@ -323,8 +314,8 @@ int GenerateMode::decode() {
             std::fprintf(stderr, "lamina: position %lld, %lld tokens, %lld rounds\n", (long long) dr.p,
                          (long long) produced.size(), (long long) rounds);
     }
-    if (hashes != nullptr) std::fclose(hashes);
-    if (wlog != nullptr) std::fclose(wlog);
+    hashes.reset();
+    wlog.reset();
     serve_print("%-24s %lld rounds of %d, drafts accepted %lld of %lld (%.3f), %.2f tokens per round\n", "speculation",
                 (long long) rounds, o.spec, (long long) drafts_ok, (long long) drafts_total,
                 drafts_total > 0 ? (double) drafts_ok / (double) drafts_total : 0.0,
@@ -412,7 +403,6 @@ int GenerateMode::decode() {
         serve_print("%-24s %.2f distinct experts per layer read over PCIe (share %d/%d of the misses)\n",
                     "pcie experts", (double) (drive.d.pcie_experts - pcie0) / (double) (rounds * g.n_layers),
                     drive.d.pcie_num, lamina::core::kPcieShareOne);
-    (void) pool_ms0;
     if (drafter != nullptr && drafter->rounds > 0)
         serve_print("%-24s %.3f ms/round drafting (%lld rounds), %.0f MiB of VRAM\n",
                     rv.dflash.empty() ? "mtp" : "dflash", drafter->ms_draft / (double) drafter->rounds,
@@ -446,11 +436,8 @@ void GenerateMode::report() {
     if (o.stats) {
         serve_print("%-24s %.3f ms/token (wall clock)\n", "  per token", decode_ms);
         if (const std::string io = ple_table.io_report(); !io.empty()) serve_print("  %s\n", io.c_str());
-        // **THE DENOMINATOR IS THE POSITIONS THE POOL ACTUALLY RAN ON, NOT THE DECODED TOKENS (A6).**
-        // `drive_pool` is called once per layer per position and PREFILL runs the loop too, so accumulating
-        // `cpu_ms` over prefill and then dividing by `decoded` inflates this figure.  `drive.calls / n_layers`
-        // is the number of positions - the same correction the ring counters below already received, which is
-        // why they print "of 192" rather than "240 of 192".
+        // over the positions the pool ran on, not the decoded tokens: drive_pool_multi runs once a layer of a
+        // window, the prompt's windows too
         const double pool_positions = g.n_layers > 0 ? (double) drive.calls / (double) g.n_layers : 0.0;
         serve_print("%-24s %.3f ms/token over %lld layers (%.0f positions, %lld dispatches)\n", "  the CPU expert pool",
                     pool_positions > 0.0 ? drive.cpu_ms / pool_positions : 0.0, (long long) g.n_layers, pool_positions,

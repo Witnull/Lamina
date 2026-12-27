@@ -38,22 +38,9 @@ bool KvGrow::init(const Home& home, int64_t bound, int64_t pins, int64_t max_con
         // cells on a 3090: 13.40 GiB needed, ~12.2 GiB of slots).  Without a --max-context the context is the longest
         // that fits, in whole K/V steps (a smaller card's).
         const uint64_t G = lamina::core::vmm_granularity();
-        const int64_t c0 = (int64_t) ((xcache.slot_offset(floor) + G - 1) / G);
-        const int64_t c1 = (int64_t) (xcache.slot_offset(bound) / G);
-        size_t free_b = 0, total_b = 0;
-        lamina::core::device_mem_info(&free_b, &total_b);
-        const int64_t spare = std::max<int64_t>((int64_t) free_b - ((int64_t) vram_reserve_mib << 20), 0);
-        const int64_t room = std::max<int64_t>(c1 - c0, 0) + spare / (int64_t) G;
-        auto need = [](int64_t cells) { return lamina::core::qsa_kv_elastic_need(cells + 64); };
+        const int64_t room = chunks_between(xcache, floor, bound) + free_past_reserve();
         if (need(max_context) > room) {
-            int64_t fit = 0;   // the longest context, in whole K/V steps, whose K/V fits
-            for (int64_t l = 1, h = max_context / step; l <= h;) {
-                const int64_t mid = l + (h - l) / 2;
-                if (need(mid * step) <= room) {
-                    fit = mid * step;
-                    l = mid + 1;
-                } else h = mid - 1;
-            }
+            const int64_t fit = longest_fit(max_context, room, [](int64_t c) { return need(c); });
             const double gib = (double) G / kGiB;
             if (fit_auto && fit >= step) {
                 std::fprintf(stderr,
@@ -91,25 +78,20 @@ bool KvGrow::init(const Home& home, int64_t bound, int64_t pins, int64_t max_con
         // nothing can grow it later: the whole context now, every session's, in new VRAM; without a --max-context the
         // longest the VRAM free past the reserve holds, in whole steps
         if (fit_auto) {
-            const uint64_t G = lamina::core::vmm_granularity();
-            size_t free_b = 0, total_b = 0;
-            lamina::core::device_mem_info(&free_b, &total_b);
-            const int64_t room =
-                std::max<int64_t>((int64_t) free_b - ((int64_t) vram_reserve_mib << 20), 0) / (int64_t) G;
-            auto need = [&](int64_t c) {
+            const int64_t room = free_past_reserve();
+            const auto every = [&](int64_t c) {
                 int64_t n = 0;
-                for (int s = 0; s < sessions; ++s) n += lamina::core::qsa_kv_elastic_need(c + 64, s);
+                for (int s = 0; s < sessions; ++s) n += need(c, s);
                 return n;
             };
-            if (need(max_context) > room) {
-                int64_t fit = 0;
-                for (int64_t c = step; c < max_context && need(c) <= room; c += step) fit = c;
+            if (every(max_context) > room) {
+                const int64_t fit = longest_fit(max_context, room, every);
                 if (fit == 0) {
                     std::fprintf(stderr,
                                  "lamina serve: elastic K/V: the cache cannot give slots up beside the prompt path's "
                                  "loan and %.2f GiB is free past --vram-reserve-mib, short of %lld cells' K/V; a "
                                  "smaller expert cache leaves the context VRAM\n",
-                                 (double) room * (double) G / kGiB, (long long) step);
+                                 (double) room * (double) lamina::core::vmm_granularity() / kGiB, (long long) step);
                     return false;
                 }
                 std::fprintf(stderr,
@@ -121,7 +103,7 @@ bool KvGrow::init(const Home& home, int64_t bound, int64_t pins, int64_t max_con
         }
         bool all = true;
         for (int s = 0; s < sessions && all; ++s)
-            all = lamina::core::qsa_kv_elastic_grow(max_context + 64, [] { return (lamina::core::VmmChunk) 0; }, s);
+            all = lamina::core::qsa_kv_elastic_grow(max_context + kPast, [] { return (lamina::core::VmmChunk) 0; }, s);
         if (!all) {
             std::fprintf(stderr, "lamina serve: elastic K/V: the cache cannot give slots up here and the whole K/V "
                                  "does not fit; start without --kv-grow\n");
@@ -140,13 +122,16 @@ void KvGrow::select(int s) {
     if (on) cells = lamina::core::qsa_kv_elastic_cells(s);
 }
 
-bool KvGrow::room(int64_t want) const {
-    if (!on || want <= cells) return true;
+int64_t KvGrow::free_past_reserve() const {
     size_t free_b = 0, total_b = 0;
     lamina::core::device_mem_info(&free_b, &total_b);
-    const int64_t fresh = free_b > reserve_ ? (int64_t) ((free_b - reserve_) / lamina::core::vmm_granularity()) : 0;
-    return lamina::core::qsa_kv_elastic_need(target(want), session_) <=
-           (int64_t) spare_.size() + mapped_from(floor) + fresh;
+    return free_b > reserve_ ? (int64_t) ((free_b - reserve_) / lamina::core::vmm_granularity()) : 0;
+}
+
+bool KvGrow::room(int64_t want) const {
+    return !on || want <= cells ||
+           lamina::core::qsa_kv_elastic_need(target(want), session_) <=
+               (int64_t) spare_.size() + mapped_from(floor) + free_past_reserve();
 }
 
 void KvGrow::empty() {
@@ -161,11 +146,9 @@ void KvGrow::empty() {
 int64_t KvGrow::mapped_from(int64_t slot) const {
     lamina::core::ExpertCache& xcache = *home_.cache;   // (vmm_range has no const form)
     const lamina::core::VmmRange& r = *xcache.vmm_range();
-    const uint64_t G = lamina::core::vmm_granularity();
-    const int64_t c0 = (int64_t) ((xcache.slot_offset(slot) + G - 1) / G);
-    const int64_t c1 = (int64_t) (xcache.slot_offset(top) / G);
+    const Chunks whole = whole_chunks(xcache, slot, top);
     int64_t k = 0;
-    for (int64_t c = c0; c < c1; ++c) k += r.mapped(c) ? 1 : 0;
+    for (int64_t c = whole.begin; c < whole.end; ++c) k += r.mapped(c) ? 1 : 0;
     return k;
 }
 
@@ -183,10 +166,11 @@ std::vector<float> KvGrow::heats() const {
     const std::vector<std::pair<int32_t, int32_t>>& profile = *home_.profile;
     const std::vector<float>& usage = *home_.usage;
     const size_t n = home_.res->size();
+    constexpr float kPastProfile = 1048576.0f;          // a routing count outweighs any rank in the profile
     std::vector<float> h(n, -(float) profile.size());   // not in the profile: after every one that is
     for (size_t k = 0; k < profile.size(); ++k)
         h[(size_t) profile[k].first * (size_t) home_.n_expert + (size_t) profile[k].second] = -(float) k;
-    for (size_t i = 0; i < n && !usage.empty(); ++i) h[i] += usage[i] * 1048576.0f;
+    for (size_t i = 0; i < n && !usage.empty(); ++i) h[i] += usage[i] * kPastProfile;
     return h;
 }
 

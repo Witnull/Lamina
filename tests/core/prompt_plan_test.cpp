@@ -189,6 +189,15 @@ int main() {
         got = lamina::core::fit_marks({300, 100}, 301, fits, optional);
         check(got == std::vector<int64_t>{100, 300} && optional == 0, "an optional mark next to another left out");
     }
+    {   // 10. a batched part's chunks: of one size with a second GPU, whole ones without, halves for the split
+        using namespace lamina::program;
+        check(even_chunk(16384, 16384) == 16384 && even_chunk(300, 16384) == 300, "a part that fits one chunk: whole");
+        check(even_chunk(20000, 16384) == 10240 && even_chunk(16385, 16384) == 8448, "two chunks of one size, in 256s");
+        check(even_chunk(32768, 16384) == 16384 && even_chunk(32769, 16384) == 11008, "no chunk past the most");
+        check(half_chunk(20000) == 10240 && half_chunk(512) == 256, "two halves");
+        check(prompt_chunk(20000, 16384, true) == 10240 && prompt_chunk(20000, 16384, false) == 16384,
+              "whole chunks on one GPU");
+    }
     std::printf(g_fail ? "FAILED: %d\n" : "all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

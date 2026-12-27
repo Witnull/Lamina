@@ -59,11 +59,7 @@ private:
     lamina::core::NativeHead& native_head = eng.native_head;
     Drive& drive = eng.drive;
     std::unique_ptr<std::FILE, FlashEngine::FileClose>& routing = eng.routing;
-    std::vector<int64_t>& produced = eng.produced;
-    double& total_ms = eng.total_ms;
-    double& prefill_ms = eng.prefill_ms;
     Clock::time_point& t_start = eng.t_start;
-    double& ttft_ms = eng.ttft_ms;
     int64_t& n_prompt = eng.n_prompt;
     int64_t& tok = eng.tok;
     std::vector<int32_t>& host_res = eng.host_res;
@@ -76,6 +72,9 @@ private:
 
     // the mode's own
     int64_t pos_start = 0;   // the first verify window's position: the prompt's last
+    std::vector<int64_t> produced;
+    double prefill_ms = 0;   // positions 0 .. n_prompt-2: prompt tokens that only condition
+    double ttft_ms = 0, total_ms = 0;
     PromptPath pp;
     lamina::prefill::Prefill& prefill = pp.prefill;
     lamina::prefill::ExpertRunner& offload = pp.offload;

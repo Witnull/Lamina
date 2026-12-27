@@ -3,6 +3,8 @@
 // tiers' moves (refill_plan); the residency table's upload (prompt_buffers.cpp).
 #pragma once
 
+#include "refill_plan.hpp"
+
 #include "lamina/core/adaptive_tier.hpp"
 #include "lamina/core/expert_cache.hpp"
 #include "lamina/core/expert_source.hpp"
@@ -67,30 +69,6 @@ struct SlotLoan {
 /// copy fails (each one's copies waited for all the same; the tables then left without the lent experts).
 bool give_back_loans(const std::vector<SlotLoan*>& loans, lamina::core::ExpertSource& src, int64_t n_expert,
                      std::string& err);
-
-/// The prompt's counts into the tiers' usage, each layer's scaled to kPromptUsage: about a conversation's settled
-/// counts a layer (~30 routed entries a round kept at 0.7 an update), so the answer's own rounds soon outweigh
-/// them, while the prompt's most-routed experts pass the tiers' threshold (2) for their first updates.  (400 a
-/// layer: the first answer on new content as fast on average, IQ3_S's slower.)
-constexpr float kPromptUsage = 120.0f;
-template <class T> void add_prompt_usage(std::vector<T>& usage, const std::vector<uint32_t>& routed, int64_t n_expert) {
-    const float total = kPromptUsage;
-    if (usage.size() != routed.size()) return;
-    for (size_t l0 = 0; l0 < routed.size(); l0 += (size_t) n_expert) {
-        double sum = 0;
-        for (size_t e = 0; e < (size_t) n_expert; ++e) sum += routed[l0 + e];
-        if (sum > 0)
-            for (size_t e = 0; e < (size_t) n_expert; ++e) usage[l0 + e] += (T) (total * routed[l0 + e] / sum);
-    }
-}
-
-/// What a loan's slots take back after a prompt, (layer, expert, slot) each: per layer the lent slots' own experts,
-/// except that with `routed` (the prompt's counts) a missing expert routed clearly more often (twice as often and
-/// twice more) takes the place of the least-routed of them.  `taken` (n_layers x n_expert): the experts another GPU
-/// holds or takes back; this loan's are added to it.
-std::vector<std::array<int32_t, 3>> refill_plan(const SlotLoan& loan, const std::vector<uint32_t>* routed,
-                                                std::vector<uint8_t>& taken, int64_t n_expert,
-                                                lamina::core::ExpertSource& src);
 
 /// The batched prompt path's device buffers on each GPU: expert-cache slots lent for every prompt, as many as its
 /// chunk needs, else allocated once for the longest chunk.

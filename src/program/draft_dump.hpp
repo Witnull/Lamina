@@ -22,8 +22,8 @@ struct DraftDump {
     std::FILE *r16 = nullptr, *meta = nullptr, *rounds = nullptr;
     std::vector<float> rows;
     std::vector<uint16_t> h16;
-    std::vector<int32_t> idx;
     int64_t overflow = 0;   // values past FP16's range
+    std::string broken;     // why the request's files are not whole ("": they are)
     DraftDump() = default;
     DraftDump(const DraftDump&) = delete;
     DraftDump& operator=(const DraftDump&) = delete;
@@ -32,6 +32,8 @@ struct DraftDump {
     bool on() const { return r16 != nullptr; }
     bool open(std::string& err);
     void close();
+    /// Whether every record so far is in its file (`err`: why not)
+    bool whole(std::string& err) const;
     /// `n` rows of `D` floats from the device.
     void put_rows(const float* dev, int64_t n, int64_t D);
     /// A position's record; `row` (n_vocab logits) or null for none.
@@ -40,6 +42,9 @@ struct DraftDump {
     /// they were kept by (a sampled request's chances to pass, else the probabilities again) and how many were kept.
     void put_round(int32_t p, int32_t T, int32_t a, const int32_t* d, const float* dp, const float* chance,
                    int32_t kept);
+
+private:
+    void write(std::FILE* f, const void* data, size_t bytes);
 };
 
 }   // namespace lamina::program

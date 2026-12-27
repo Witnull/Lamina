@@ -1,6 +1,7 @@
 // include/lamina/program/prompt_plan.hpp - how Flash-Next's serve loop reads a prompt past what the prompt cache
 // restores: the part the batched prompt path reads, the checkpoints taken on the way (prompt_marks.hpp's rules in
-// Qwen's chat grammar, with its pictures and videos), and where the first decode window starts.  CPU only
+// Qwen's chat grammar, with its pictures and videos), the batched part's chunks, and where the first decode window
+// starts.  CPU only
 // (tests/core/prompt_plan_test.cpp).
 #pragma once
 
@@ -147,6 +148,28 @@ inline MergePoint merge_point(int64_t n, int64_t q, int64_t batched_end, const s
         if (n - 1 - k < W) m.merge_from = k;
     }
     return m;
+}
+
+/// `tokens` up to a whole number of kChunkGrid
+constexpr int64_t kChunkGrid = 256;
+constexpr int64_t in_grid(int64_t tokens) { return (tokens + kChunkGrid - 1) / kChunkGrid * kChunkGrid; }
+/// The chunk size a batched prompt of `len` tokens reads in: as few chunks of at most `cap` tokens as it takes, of one
+/// size (a multiple of 256, the last one shorter), not whole `cap` chunks and the rest.  Every chunk streams each
+/// expert its tokens use, so a short last one costs nearly a whole one's copies, and under --prompt-split it leaves the
+/// pipeline's last stage alone (UD-Q4_K_XL at 20K tokens: 4.33 -> 4.01 s).
+inline int64_t even_chunk(int64_t len, int64_t cap) {
+    if (len <= cap) return len;
+    const int64_t k = (len + cap - 1) / cap;
+    return std::min(cap, in_grid((len + k - 1) / k));
+}
+/// --prompt-split-from: the chunk that reads a part of `len` tokens in two of one size (a multiple of 256).
+inline int64_t half_chunk(int64_t len) { return even_chunk(len, in_grid((len + 1) / 2)); }
+/// A prompt's chunk: of one size where a second GPU takes the experts the first lacks (a short last chunk streams
+/// nearly every expert of every layer, and under --prompt-split runs its second stage alone after the first's); whole
+/// chunks on one GPU, whose copy-ahead area grows with a chunk's tokens (UD-Q4_K_XL's 64K prompt on the 3090 alone
+/// 45.6 s in whole chunks, 52.4 in chunks of one size)
+inline int64_t prompt_chunk(int64_t len, int64_t cap, bool second_gpu) {
+    return second_gpu ? even_chunk(len, cap) : std::min(len, cap);
 }
 
 }   // namespace lamina::program
