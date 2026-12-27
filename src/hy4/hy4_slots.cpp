@@ -169,7 +169,7 @@ void Engine::place_slots(double main_gib, const std::vector<int>& tier_devs) {
             } else {
                 s.slots = dalloc<uint8_t>((size_t) s.n * l.stride);
             }
-            s.slot_expert.assign((size_t) s.n, -1);
+            s.slot_expert.assign((size_t) s.n, kEmptySlot);
         }
         const std::vector<int32_t> order = ranking(l);
         size_t at = 0;
@@ -319,63 +319,28 @@ void Engine::put_slot(Layer& l, int gi, int k, int32_t e) {
 
 int Engine::plan_moves(int max_copies, bool halve) {
     dump_route(4, halve ? max_copies : -max_copies, 0, nullptr);   // negative: the counts not halved
-    std::vector<Planned> cand;
+    std::vector<Planned> moves;
     for (size_t li = 0; li < m->layers.size(); ++li) {
-        Layer& l = m->layers[li];
+        const Layer& l = m->layers[li];
         if (l.dense || l.held.empty()) continue;
         const std::vector<int32_t> order = ranking(l);
-        int total = 0;
-        for (const SlotSet& s : l.held) total += s.n;
-        std::vector<char> top(order.size(), 0);
-        for (int i = 0; i < total && i < (int) order.size(); ++i) top[(size_t) order[(size_t) i]] = 1;
-        std::vector<int32_t> in;   // the most used first
-        for (int i = 0; i < total && i < (int) order.size(); ++i) {
-            const int32_t e = order[(size_t) i];
-            if (l.holder(e) < 0 && !l.moving[(size_t) e]) in.push_back(e);
-        }
-        if (in.empty()) continue;
-        struct Slot {
-            int gi, k;
-            int32_t e;
-        };
-        std::vector<Slot> free, out;
-        for (size_t gi = 0; gi < l.held.size(); ++gi) {
-            const SlotSet& s = l.held[gi];
-            for (int k = 0; k < s.n; ++k) {
-                const int32_t e = s.slot_expert[(size_t) k];
-                if (e == -1) free.push_back({(int) gi, k, -1});
-                else if (e >= 0 && !top[(size_t) e] && !l.moving[(size_t) e]) out.push_back({(int) gi, k, e});
-            }
-        }
-        std::stable_sort(out.begin(), out.end(),
-                         [&](const Slot& a, const Slot& b) { return l.use[(size_t) a.e] < l.use[(size_t) b.e]; });
-        size_t fi = 0, oi = 0;
-        for (const int32_t e : in) {
-            if (fi < free.size()) {
-                const Slot& f = free[fi++];
-                cand.push_back({l.use[(size_t) e], (int) li, f.gi, f.k, e, -1});
-                continue;
-            }
-            if (oi >= out.size() || l.use[(size_t) e] <= 1.25f * l.use[(size_t) out[oi].e] + 0.5f) break;
-            const Slot& r = out[oi++];
-            cand.push_back({l.use[(size_t) e] - l.use[(size_t) r.e], (int) li, r.gi, r.k, e, r.e});
-        }
+        LayerSlots now{order, l.use, l.moving, {}};
+        for (const SlotSet& s : l.held) now.slots.push_back(s.slot_expert);
+        plan_layer_moves((int) li, now, moves);
     }
-    std::stable_sort(cand.begin(), cand.end(), [](const Planned& a, const Planned& b) { return a.gain > b.gain; });
     size_t waiting = 0;
     for (const Gpu& gp : gpus) waiting += gp.backlog.size() - gp.next;
-    const size_t keep = std::max<size_t>((size_t) std::max(0, max_copies), waiting);
-    if (cand.size() > keep) cand.resize(keep);
+    keep_best_moves(moves, std::max((size_t) std::max(0, max_copies), waiting));
     for (Gpu& gp : gpus) {
         gp.backlog.clear();
         gp.next = 0;
     }
-    for (const Planned& c : cand) gpus[(size_t) c.gi].backlog.push_back(c);
+    for (const Planned& c : moves) gpus[(size_t) c.gi].backlog.push_back(c);
     if (halve)
         for (Layer& l : m->layers)
             for (float& u : l.use) u *= 0.5f;
     pump();
-    return (int) cand.size();
+    return (int) moves.size();
 }
 
 void Engine::pump() {
@@ -439,7 +404,7 @@ void Engine::issue(int li, int gi, int k, int32_t e) {
     Layer& l = m->layers[(size_t) li];
     Gpu& gp = gpus[(size_t) gi];
     SlotSet& s = l.held[(size_t) gi];
-    s.slot_expert[(size_t) k] = kPending;
+    s.slot_expert[(size_t) k] = kPendingSlot;
     l.moving[(size_t) e] = 1;
     if (gp.free_ev.empty()) {
         lamina::core::OnDevice ds(gp.dev, gi > 0);
@@ -485,13 +450,13 @@ void Engine::settle(bool wait) {
             Layer& l = m->layers[(size_t) mv.li];
             if (dirty.empty()) dirty.assign(m->layers.size(), std::vector<char>(gpus.size(), 0));
             SlotSet& s = l.held[gi];
-            if (mv.ok.load() && mv.k < s.n && s.slot_expert[(size_t) mv.k] == kPending) {
+            if (mv.ok.load() && mv.k < s.n && s.slot_expert[(size_t) mv.k] == kPendingSlot) {
                 s.slot_expert[(size_t) mv.k] = mv.e;
                 s.slot_of[(size_t) mv.e] = mv.k;
                 dirty[(size_t) mv.li][gi] = 1;
                 ++moves_landed;
-            } else if (mv.k < s.n && s.slot_expert[(size_t) mv.k] == kPending) {
-                s.slot_expert[(size_t) mv.k] = -1;   // a copy that failed: the slot empty again
+            } else if (mv.k < s.n && s.slot_expert[(size_t) mv.k] == kPendingSlot) {
+                s.slot_expert[(size_t) mv.k] = kEmptySlot;   // a copy that failed
             }
             l.moving[(size_t) mv.e] = 0;
             gp.free_ev.push_back(mv.ev);

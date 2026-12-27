@@ -516,7 +516,7 @@ void Engine::shrink_slots(int gi, int64_t chunks) {
                 sl.slot_of[(size_t) e] = -1;
                 ++gone;
             }
-            sl.slot_expert[(size_t) k] = -1;
+            sl.slot_expert[(size_t) k] = kEmptySlot;
         }
         sl.n = s2;
         sl.slot_expert.resize((size_t) s2);
@@ -579,7 +579,7 @@ int Engine::queue_restore(int gi) {
         const SlotSet& hs = l.held[(size_t) gi];
         size_t bi = 0;
         for (int k = 0; k < hs.n && bi < back.size(); ++k)
-            if (hs.slot_expert[(size_t) k] == -1) gp.restore.push_back({1e9f, (int) li, gi, k, back[bi++], -1});
+            if (hs.slot_expert[(size_t) k] == kEmptySlot) gp.restore.push_back({1e9f, (int) li, gi, k, back[bi++], -1});
     }
     gp.lent_from.clear();
     const int n = (int) gp.restore.size();
@@ -622,7 +622,7 @@ void Engine::grow_slots(int gi, int s2) {
     for (Layer& l : m->layers) {
         if (slot_vm(l, gi) == nullptr) continue;
         l.held[(size_t) gi].n = s2;
-        l.held[(size_t) gi].slot_expert.resize((size_t) s2, -1);
+        l.held[(size_t) gi].slot_expert.resize((size_t) s2, kEmptySlot);
     }
     gp.S = s2;
     std::fprintf(stderr, "lamina: %s expert slots back %d -> %d a layer\n", whose(gi).c_str(), S, s2);

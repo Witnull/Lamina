@@ -35,7 +35,7 @@ struct SlotSet {
     uint8_t* slots = nullptr;   // n blobs, the layer's stride apart (device)
     int n = 0;
     std::vector<int32_t> slot_of;                 // [n_expert]: its slot or -1 (host)
-    std::vector<int32_t> slot_expert;             // [n]: its expert or -1
+    std::vector<int32_t> slot_expert;             // [n]: its expert, kEmptySlot or kPendingSlot (slot_moves.hpp)
     int32_t* slot_of_d = nullptr;                 // slot_of on that GPU
     std::shared_ptr<lamina::core::VmmRange> vm;   // the slots' range where their chunks can be lent
                                                   // (Engine::lend_chunks)

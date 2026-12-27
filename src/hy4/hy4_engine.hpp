@@ -19,6 +19,7 @@
 #include "entry_plan.hpp"
 #include "hy4_model.hpp"
 #include "hy4_types.hpp"
+#include "slot_moves.hpp"
 #include "snap_places.hpp"
 
 #include "lamina/artifact/drafter.hpp"
@@ -130,12 +131,6 @@ using lamina::kWeightPad;                      // zero bytes after each dense we
 using ImgReq = lamina::program::ImageCells;   // a request's pictures (--vision)
 
 // ------------------------------------------------------------------------------------------------ the engine
-/// A planned move: expert e into slot k of GPU gi's slots of layer li (its resident `out` leaving it, or none)
-struct Planned {
-    float gain;
-    int li, gi, k;
-    int32_t e, out;
-};
 /// A slot's copy from the arena: expert e into slot k of GPU gi's slots of layer li, recorded by `ev` on that GPU's
 /// copy stream once `issued` (its queue's thread issues it)
 struct SlotMove {
@@ -762,8 +757,7 @@ struct Engine : CardSession, Session, lamina::core::Sessions<Engine, Session, Ca
                                                         // gain first; `next` the first not started
         size_t next = 0;
     };
-    std::vector<Gpu> gpus;                    // [0]: the main GPU
-    static constexpr int32_t kPending = -2;   // slot_expert of a slot whose copy is in flight
+    std::vector<Gpu> gpus;   // [0]: the main GPU
     // the moves: when an answer starts, the slots toward the ranking with the prompt's routing counted, every copy it
     // takes (LAMINA_HY4_ANSWER_MOVE=0: none); every 128 generated tokens up to move_budget copies
     int move_at_start = [] {
@@ -795,13 +789,11 @@ struct Engine : CardSession, Session, lamina::core::Sessions<Engine, Session, Ca
     void upload_tables(const std::vector<std::vector<char>>& dirty);
     /// Expert e into GPU gi's slot k, empty so far (its blob from the RAM arena)
     void put_slot(Layer& l, int gi, int k, int32_t e);
-    /// The GPUs' slots toward the ranking: in each layer the experts the GPUs hold together should be the most used, as
-    /// many as they have slots; each of those on the CPU takes an empty slot, else the slot of the least used resident
-    /// outside them while that one is used less (by 1.25x).  Which GPU holds an expert is left as it is (a tier's rows
-    /// come beside the CPU's).  The moves, the largest gain first, at most `max_copies` (and no fewer than the moves
-    /// still waiting from the last plan), replace those: pump() copies them a GPU's link at a time, a resident leaving
-    /// its slot when its copy starts, an expert switched in when its copy has landed (settle).  With `halve` the counts
-    /// are halved after.
+    /// The GPUs' slots toward the ranking (plan_layer_moves).  Which GPU holds an expert is left as it is (a tier's
+    /// rows come beside the CPU's).  The moves, the largest gain first, at most `max_copies` (and no fewer than the
+    /// moves still waiting from the last plan), replace those: pump() copies them a GPU's link at a time, a resident
+    /// leaving its slot when its copy starts, an expert switched in when its copy has landed (settle).  With `halve`
+    /// the counts are halved after.
     int plan_moves(int max_copies, bool halve);
     /// The planned moves started while each GPU's copies in flight are under about a window's worth of its link
     /// (`kMoveWindowMs`), each checked against the slots as they are now: its resident out of the slot first.  Between
