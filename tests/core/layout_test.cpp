@@ -2,6 +2,7 @@
 // layer's and a QSA layer's, each member its own tensor, another layer's not taken, the first missing one named, a
 // member's name for messages, the control vector optional); and the QSA kernels' shapes (qsa.hpp's qsa_shapes) every
 // field from each compiled shape's geometry.  CPU only, a few milliseconds.
+#include "../check.hpp"
 #include "lamina/artifact/block_name.hpp"
 #include "lamina/core/layout.hpp"
 #include "lamina/kernels/qsa.hpp"
@@ -9,17 +10,6 @@
 #include <cstdio>
 #include <set>
 #include <string>
-
-namespace {
-
-int g_fail = 0;
-
-void check(bool ok, const std::string& what) {
-    std::printf("  %s %s\n", ok ? "ok  " : "FAIL", what.c_str());
-    if (!ok) ++g_fail;
-}
-
-}   // namespace
 
 int main() {
     using namespace lamina::core;
@@ -83,6 +73,5 @@ int main() {
                   q.idx_top_k == g.idx_top_k && q.page_size == lamina::kernels::qsa_real_shapes().page_size,
               std::string(kShapeTitles[s]) + ": the QSA shapes every field from its geometry, the page the kernels'");
     }
-    std::printf(g_fail == 0 ? "all passed\n" : "%d FAILED\n", g_fail);
-    return g_fail == 0 ? 0 : 1;
+    return finish();
 }

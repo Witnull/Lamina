@@ -13,6 +13,7 @@
 //
 // `model_family_test --real SHARD`: the same view of a real model (headers only): family, geometry, the kernels'
 // verdict and the layout check over every shard.
+#include "../check.hpp"
 #include "gguf_fixture.hpp"
 
 #include "lamina/core/family_layout.hpp"
@@ -27,12 +28,6 @@
 namespace fs = std::filesystem;
 
 namespace {
-int g_fail = 0;
-void check(bool ok, const std::string& what) {
-    std::printf("  %-90s %s\n", what.c_str(), ok ? "ok" : "FAIL");
-    if (!ok) ++g_fail;
-}
-
 struct TempDir {
     fs::path path;
     TempDir() {
@@ -427,6 +422,5 @@ int main(int argc, char** argv) {
         check(e == "missing blk.3.indexer.k_proj.weight",
               "Flash-Next: a missing indexer tensor is refused (" + e + ")");
     }
-    std::printf(g_fail ? "FAILED (%d)\n" : "ALL PASSED\n", g_fail);
-    return g_fail ? 1 : 0;
+    return finish();
 }

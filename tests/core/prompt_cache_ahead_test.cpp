@@ -25,6 +25,7 @@
 //      other is let go without being written (its file would only have taken the other's room);
 //  10. (Windows) a park whose copy the RAM does not give (a job's commit limit) goes to the disk tier, and the
 //      conversation comes back from its file whole.
+#include "../check.hpp"
 #include "lamina/core/prompt_cache.hpp"
 
 #include <algorithm>
@@ -52,14 +53,6 @@ using lamina::core::ImgKey;
 using lamina::core::SequenceCache;
 
 namespace {
-
-int g_fail = 0;
-
-void check(bool ok, const char* what) {
-    std::printf("  %s %s\n", ok ? "ok  " : "FAIL", what);
-    if (!ok) ++g_fail;
-}
-
 constexpr int kChain = 2;
 constexpr uint64_t kCkptBytes = 4096;
 constexpr int64_t kRow = 16;    // a cell's bytes
@@ -373,6 +366,5 @@ int main() {
     }
 #endif
     std::filesystem::remove_all(root, ec);
-    std::printf(g_fail == 0 ? "all ok\n" : "%d failed\n", g_fail);
-    return g_fail == 0 ? 0 : 1;
+    return finish();
 }

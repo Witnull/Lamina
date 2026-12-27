@@ -1,6 +1,6 @@
 // tests/kernels/sampler_parity.cpp - the test for the sampler chain.
 //
-// THE CHECK THAT MATTERS IS THAT THE ORDER IS OBSERVABLE.  A sampler in the wrong order still returns a valid
+// The check that matters is that the order is observable.  A sampler in the wrong order still returns a valid
 // token, so "it produced a token" proves nothing; and because temperature is MONOTONIC it does not change which
 // tokens `top_k` keeps, so a top-k-only fixture cannot see the order either.  What it changes is `top_p`'s CUT:
 // at T < 1 the distribution sharpens, the cumulative mass reaches p sooner, and fewer tokens survive.
@@ -659,7 +659,7 @@ int main(int argc, char** argv) try {
         bad += run("greedy argmax", l, NT, p, want);
     }
 
-    // ---- fixture 2: THE ORDER FIXTURE.  T = 0.5 sharpens the distribution enough that top_p = 0.5 cuts
+    // ---- fixture 2: the order fixture.  T = 0.5 sharpens the distribution enough that top_p = 0.5 cuts
     // differently before and after the scaling, and the two orders then pick DIFFERENT tokens.
     {
         lamina::kernels::SamplerParams p;
@@ -681,7 +681,7 @@ int main(int argc, char** argv) try {
         }
         // If the two orders agree on this fixture the test cannot see the order, and saying "the kernel
         // matches the spec" would be vacuous.
-        // GREEDY CANNOT SEE THE ORDER, and saying otherwise would be a vacuous check: no filter removes the
+        // Greedy cannot see the order, and saying otherwise would be a vacuous check: no filter removes the
         // global argmax, and temperature is monotonic, so the greedy pick is order-independent by
         // construction.  What the order changes is the top_p CUT, so the fixture is asserted to be
         // order-SENSITIVE at the cut, which is a property of the fixture rather than of the kernel.
@@ -833,7 +833,7 @@ int main(int argc, char** argv) try {
         bad += run("penalties: presence is boolean", lb, NT2, q, want_b, hist_b, 4);
     }
 
-    // ---- fixture 5: TEMPERATURE 0 MUST STILL RETURN THE ARGMAX.  Regression test for a real bug.
+    // ---- fixture 5: temperature 0 must still return the argmax.  Regression test for a real bug.
     //
     // The greedy branch used to read `apply_penalties(l[v] * inv_t, ...)`.  `inv_t` is 0.0f whenever
     // temperature <= 0, so at temperature 0 EVERY logit became 0.0f and the argmax returned index 0 - the
@@ -870,7 +870,7 @@ int main(int argc, char** argv) try {
         bad += run("T=1 greedy=true  is the argmax", l, NT3, p2, want);
     }
 
-    // ---- fixture 6: PENALTIES IN THE SAMPLED CHAIN.  Fixture 4 pins the greedy (argmax) path; the sampled
+    // ---- fixture 6: penalties in the sampled chain.  Fixture 4 pins the greedy (argmax) path; the sampled
     // chain gets its own reference (the full chain with the host Philox) and its own observability check: with
     // the penalties on, the history row's favourite must LOSE a pick it would win penalty-free.
     {
@@ -966,7 +966,7 @@ int main(int argc, char** argv) try {
         }
     }
 
-    // ---- fixture 8: THE PENALTY WINDOW IS THE TAIL.  With an 8-entry history and penalty_last_n = 4, only
+    // ---- fixture 8: the penalty window is the tail.  With an 8-entry history and penalty_last_n = 4, only
     // the LAST four entries count: a token punished in the old half must come back to full strength, and one
     // punished in the tail half stays down.  The reference counts the same tail; the observability check runs
     // the reference once more WITHOUT the clamp (counting all 8) and requires the picks to differ.
@@ -1016,7 +1016,7 @@ int main(int argc, char** argv) try {
         else bad += run("penalty window: tail only", {l.begin(), l.end()}, 1, p, {want}, hist, 8);
     }
 
-    // ---- fixture 9: ONE PENALTIES STAGE, against an independently computed distribution, not the
+    // ---- fixture 9: one penalties stage, against an independently computed distribution, not the
     // reference above (which had copied the kernel's mistake).  Two tokens with equal logits, token 0 in the
     // history, presence penalty 1.5, temperature 0.7: llama.cpp's chain gives token 0 the logit (0 - 1.5) / 0.7,
     // P = 1 / (1 + exp(1.5 / 0.7)) = 0.1050; a second penalty after the temperature made it 0.0255.  Over 8,000
@@ -1080,7 +1080,7 @@ int main(int argc, char** argv) try {
         bad += run("sampled chain: top_p then min_p", l, NT10, p, want);
     }
 
-    // ---- fixture 11: A STALE HISTORY WITH last_n = 0 IS INERT.  A caller can hand over a history buffer
+    // ---- fixture 11: a stale history with last_n = 0 is inert.  A caller can hand over a history buffer
     // from a previous penalised request while this request disables the penalties - the run must equal the
     // no-history run in both kernels, and the bitmap the launch did not size must stay untouched.
     {
@@ -1113,7 +1113,7 @@ int main(int argc, char** argv) try {
         bad += run("stale history, last_n=0 (greedy)", l, NT, gp, gwant, hist, 8);
     }
 
-    // ---- fixture 12: ONE HISTORY PER ROW.  A verify window samples T rows, and row t's pick
+    // ---- fixture 12: one history per row.  A verify window samples T rows, and row t's pick
     // follows the drafts 1..t: its penalties must count them.  The engine used to stage row 0 alone, so rows
     // 1..T-1 read slots nobody wrote.  Here every row gets `penalty_rows`' history and is pinned against a
     // per-row scalar reference; the fixture first asserts it can SEE the difference - with row 0's history
@@ -1197,7 +1197,7 @@ int main(int argc, char** argv) try {
         if (observable == 0) ++bad;
     }
 
-    // ---- fixture 13: HISTORY IDS OUTSIDE THE VOCABULARY ARE IGNORED.  The bitmap is sized for n_vocab bits;
+    // ---- fixture 13: history ids outside the vocabulary are ignored.  The bitmap is sized for n_vocab bits;
     // an id >= n_vocab used to set a bit past its end (a shared-memory write out of bounds - compute-sanitizer
     // memcheck reports it).  They can never be a candidate, so the result equals the reference without them.
     {
@@ -1364,7 +1364,7 @@ int main(int argc, char** argv) try {
         cudaFree(output);
     }
 
-    // ---- fixture 16: THE WHOLE top_k LIST, POSITION BY POSITION, UNDER TIES.  A pick shows the list
+    // ---- fixture 16: the whole top_k list, position by position, under ties.  A pick shows the list
     // through one draw; this reads the list itself.  Every row holds a +inf logit, so the tail's arithmetic is NaN
     // (inf - inf), no cut fires and no draw lands: the chain returns its LAST kept entry, sel_ids[k - 1].  Launching
     // top_k = 1..64 then reads the list one position at a time - its set and its order.  The rows make the order
@@ -1463,7 +1463,7 @@ int main(int argc, char** argv) try {
         bad += wrong + (sentinels == 0);
     }
 
-    // ---- fixture 17: SAMPLED DRAWS UNDER TIES.  The realistic chain - finite logits on half steps,
+    // ---- fixture 17: sampled draws under ties.  The realistic chain - finite logits on half steps,
     // so dozens of tokens share each value near the top - through every stage: top_k 1 / 20 / 64, top_p 0.9 / 1,
     // min_p 0 / 0.05, a hot temperature that spreads the draws over the whole list, penalties off and on (half of
     // each window on the row's head, so they reorder it).  17 rows (the split's scratch is first sized for 16: this
@@ -1548,7 +1548,7 @@ int main(int argc, char** argv) try {
         bad += wrong + (tied == 0);
     }
 
-    // ---- fixture 18: GRAPHS AND THE DEFAULT PATH'S FALLBACKS.  (a) A stream under graph capture (ThreadLocal mode)
+    // ---- fixture 18: graphs and the default path's fallbacks.  (a) A stream under graph capture (ThreadLocal mode)
     // takes the split path on the caller's scratch inside the graph: the capture must succeed and the replayed graph
     // (twice) must pick the mirror's tokens; the same stream uncaptured picks the same, and so does a launch given no
     // scratch (the one-block kernel).  (b) More rows than a split launch takes (64) fall back to one block; exactly
@@ -1692,7 +1692,7 @@ int main(int argc, char** argv) try {
         bad += wrong;
     }
 
-    // ---- fixture 19: THE COUNTS OVER LONG WINDOWS.  The frequency penalty takes an id's count in the window: windows
+    // ---- fixture 19: the counts over long windows.  The frequency penalty takes an id's count in the window: windows
     // of 3 to 4,096 entries (none a power of two but the last) drawn from 300 ids, ~14 occurrences each at 4,096, at
     // the engine's vocabulary, a small one, one at 48 KB exactly (262,144 ids at 4,096: past what a launch takes
     // without the opt-in, 48 KB less the kernels' static shared memory; before the next, whose opt-in would cover it)

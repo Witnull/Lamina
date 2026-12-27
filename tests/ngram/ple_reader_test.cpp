@@ -103,7 +103,7 @@ bool check_rows(ng::PleReader& rd, const std::vector<uint32_t>& rows, uint32_t n
     return true;
 }
 
-/// EVERY FORMAT OF THE TABLE, END TO END: IQ4_NL and Q8_0 (the model files), Q5_1 and BF16 (unsloth's engram tables),
+/// Every format of the table, end to end: IQ4_NL and Q8_0 (the model files), Q5_1 and BF16 (unsloth's engram tables),
 /// the types `PleTable::open` takes, in rows of 160 values (Flash-Next's) and of 128 (Qwen4-35B-A3B's). A minimal
 /// PLE-only GGUF holds `rows` rows of that format's row size, each filled
 /// with bytes that encode the row, and every I/O mode must return exactly what `ple_dequant_row` makes of those bytes -

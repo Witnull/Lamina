@@ -4,7 +4,7 @@
 // timing number.  The jobs are native layers' (synthetic experts that ggml's quantizers made, through
 // `run_split_multi_native` and `run_fused_native`), every output bitwise against the same kernels run serially:
 //
-//   1. THE SAME ANSWER AS SERIAL.  Every token's output must be bit-identical to running that expert serially.
+//   1. The same answer as serial.  Every token's output must be bit-identical to running that expert serially.
 //      A task is a range of rows the kernels compute independently, each expert's intermediate has its own buffer
 //      and the activations are shared read-only, so there is no legitimate source of difference - "close enough"
 //      here would be hiding a data race.
@@ -13,20 +13,20 @@
 //      dropped range of rows is visible as untouched values rather than as a slightly wrong number.
 //   3. REPEATED BATCHES.  A pool that works once and hangs or corrupts on the second phase is the failure
 //      mode the park protocol exists to prevent, so a layer is run many times in a row.
-//   4. LAYERS SMALLER AND BIGGER THAN THE WORKER COUNT, because the tasks are cut by the threads and the experts
+//   4. Layers smaller and bigger than the worker count, because the tasks are cut by the threads and the experts
 //      (one expert, the threads give or take one), and past `kMaxSplitMulti`, which runs in batches of it.
 //   Q2_0 KERNELS' ROWS.  A Q2_0 layer as wide as those kernels take, its jobs carrying the Q2_0 kernels' activations
 //      (expert_source's, for a Q2_0 pack): each token's output the same in an eight-token job as in a job of its
 //      own, every value written - a token's rows never land in another's.
-//   5. (--stress) SLEEPING AND LATE WORKERS.  Idle workers sleep after `kIdleSpin`; a phase opened while they
+//   5. (--stress) sleeping and late workers.  Idle workers sleep after `kIdleSpin`; a phase opened while they
 //      sleep is often finished by the host alone before they wake, and a worker that wakes then must not join it:
 //      the host may already be writing the next phase.  500 batches a format (--iters N: more), with idle gaps
 //      either side of `kIdleSpin` and one-expert batches after the long ones.
-//   6. (--placement) WHERE THE THREADS GO.  place_threads on CPUs this PC lacks: one kind of core, a hybrid
+//   6. (--placement) where the threads go.  place_threads on CPUs this PC lacks: one kind of core, a hybrid
 //      Intel CPU (P-cores with SMT first, E-cores after), Arm's little cores before its big ones, and the first core
 //      spared; the host on a core of the fastest class, every other core a worker's, none twice; a CPU quota's cut
 //      (keep_fastest) to the fastest cores.
-//   (--rate) THE POOL'S READS.  A layer's time on experts that fill no cache, Gemma 4's and Mistral 5 Nano's shapes,
+//   (--rate) the pool's reads.  A layer's time on experts that fill no cache, Gemma 4's and Mistral 5 Nano's shapes,
 //      by the experts a layer and the tokens an expert.
 #include "ggml.h"
 #include "lamina/kernels/cpu/expert.hpp"

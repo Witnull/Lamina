@@ -1,6 +1,7 @@
 // tests/core/expert_split_test.cpp - a MoE model over several GPUs by its experts (lamina/core/expert_split.hpp; CPU
 // only): each card's share at a context, the longest context, the layers' cards, the plan where nothing sets them,
 // which card holds which expert.
+#include "../check.hpp"
 #include "lamina/core/expert_split.hpp"
 
 #include <algorithm>
@@ -11,16 +12,8 @@
 #include <vector>
 
 namespace {
-
 using namespace lamina::core;
 using Held = std::vector<int>;
-
-int g_fail = 0;
-
-void check(bool ok, const std::string& what) {
-    std::printf("  %s %s\n", ok ? "ok  " : "FAIL", what.c_str());
-    if (!ok) ++g_fail;
-}
 
 /// 100 experts of 10 bytes; a first card with every layer: 200 bytes, 1 a cell and 50 of buffers beside its experts
 ExpertSplit split(const std::vector<uint64_t>& room) {
@@ -210,6 +203,5 @@ int main() {
     plans();
     places();
     refusals();
-    std::printf(g_fail ? "FAIL\n" : "PASS\n");
-    return g_fail ? 1 : 0;
+    return finish();
 }

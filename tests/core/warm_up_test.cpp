@@ -2,6 +2,7 @@
 // then waits for the kernel's ms), a sync under a Pause does not wait (the kernel stopped), the kernel runs again for
 // the rest after the Pause, a request right after another is not warmed, one after a pause of kPauseMs is; off (0 ms)
 // it launches nothing.  A GPU, about two seconds; no device: skipped (77).
+#include "../check.hpp"
 #include "lamina/core/warm_up.hpp"
 
 #include <cuda_runtime.h>
@@ -12,18 +13,10 @@
 #include <thread>
 
 namespace {
-
 using Clock = std::chrono::steady_clock;
 constexpr int kMs = 400;            // the warm-up tested
 constexpr double kWaited = 250.0;   // a sync that waited for the kernel takes this long or more ...
 constexpr double kQuick = 100.0;    // ... one that did not, this long or less (a loaded machine's margin)
-
-int g_fail = 0;
-
-void check(bool ok, const std::string& what) {
-    std::printf("  %s %s\n", ok ? "ok  " : "FAIL", what.c_str());
-    if (!ok) ++g_fail;
-}
 
 /// a device sync's ms
 double sync_ms() {
@@ -77,6 +70,5 @@ int main() {
     check(ms >= kWaited, "a request after a pause: warmed (" + std::to_string(ms) + " ms)");
     w.end();
 
-    std::printf("%s\n", g_fail == 0 ? "PASS" : "FAILED");
-    return g_fail == 0 ? 0 : 1;
+    return finish();
 }

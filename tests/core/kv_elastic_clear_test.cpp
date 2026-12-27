@@ -4,6 +4,7 @@
 // Flash-Next's shapes grown from 4,096 cells to 65,536 (a GPU with virtual memory management; skipped without one).
 // The second new chunk's clear fails: the growth fails, and every cell the pools then say they hold is zero; a later
 // growth is through, every cell zero again (a new sequence's).
+#include "../check.hpp"
 #include "lamina/core/geometry.hpp"
 #include "lamina/core/layer.hpp"
 #include "lamina/core/vmm.hpp"
@@ -19,14 +20,6 @@
 using namespace lamina::core;
 
 namespace {
-
-int g_fail = 0;
-
-void check(bool ok, const std::string& what) {
-    std::printf("  %s %s\n", ok ? "ok  " : "FAIL", what.c_str());
-    if (!ok) ++g_fail;
-}
-
 /// Chunks holding 0x5A, for the growths to take as they take the expert cache's slots
 std::vector<VmmChunk> g_stale;
 void make_stale(int64_t n) {
@@ -104,6 +97,5 @@ int main() {
     cudaFree(base);
     for (const VmmChunk h : g_stale) vmm_chunk_free(h);
     g_stale.clear();
-    std::printf(g_fail == 0 ? "all passed\n" : "%d FAILED\n", g_fail);
-    return g_fail == 0 ? 0 : 1;
+    return finish();
 }

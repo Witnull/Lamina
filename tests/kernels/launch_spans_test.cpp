@@ -1,20 +1,13 @@
 // tests/kernels/launch_spans_test.cpp - the wrappers' buffer checks (lamina/kernels/launch.hpp): span_ok takes a
 // non-null span at its alignment that ends within the address space, spans_overlap counts a shared byte alone (touching
 // ends, empty spans and either order: apart), with spans at the address space's top.  No GPU.
+#include "../check.hpp"
 #include "lamina/kernels/launch.hpp"
 
 #include <cstdint>
 #include <cstdio>
 
 namespace {
-
-int g_fail = 0;
-
-void check(bool ok, const char* what) {
-    std::printf("  %s %s\n", ok ? "ok  " : "FAIL", what);
-    if (!ok) ++g_fail;
-}
-
 const void* at(uintptr_t x) { return reinterpret_cast<const void*>(x); }
 
 }   // namespace
@@ -42,6 +35,5 @@ int main() {
         check(both({at(kTop), 15}, {at(kTop + 14), 1}) && !both({at(kTop), 8}, {at(kTop + 8), 7}),
               swap ? "spans at the address space's top (swapped)" : "spans at the address space's top");
     }
-    std::printf(g_fail ? "FAILED: %d\n" : "all ok\n", g_fail);
-    return g_fail ? 1 : 0;
+    return finish();
 }

@@ -1,5 +1,6 @@
 // tests/core/expert_places_test.cpp - which experts lie on the card (lamina/core/expert_places.hpp; CPU only): trades,
 // the fading counts, the trades and promotions that pay, a prompt chunk's experts between the link and the CPU.
+#include "../check.hpp"
 #include "lamina/core/expert_places.hpp"
 
 #include <cmath>
@@ -9,16 +10,8 @@
 #include <vector>
 
 namespace {
-
 using namespace lamina::core;
 using Ids = std::vector<int32_t>;
-
-int g_fail = 0;
-
-void check(bool ok, const std::string& what) {
-    std::printf("  %s %s\n", ok ? "ok  " : "FAIL", what.c_str());
-    if (!ok) ++g_fail;
-}
 
 /// Every cell of the card and of the RAM holds one expert, every expert in one cell
 bool whole(const ExpertPlaces& p) {
@@ -112,6 +105,5 @@ int main() {
     use_clock();
     moves();
     order();
-    std::printf(g_fail ? "%d FAILED\n" : "all passed\n", g_fail);
-    return g_fail ? 1 : 0;
+    return finish();
 }

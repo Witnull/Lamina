@@ -3,9 +3,9 @@
 //
 // TWO CHECKS, deliberately separated so each can be tight:
 //
-//   1. THE ROTATION (the kernel's own angles, pos * powf(...) through the fast cosf/sinf) against the float64
+//   1. The rotation (the kernel's own angles, pos * powf(...) through the fast cosf/sinf) against the float64
 //      rotation.
-//   2. THE PAIRING, structurally: under NEOX a dim-0 input moves dim half and not dim 1.
+//   2. The pairing, structurally: under NEOX a dim-0 input moves dim half and not dim 1.
 //
 // A single end-to-end comparison would have had to carry one loose tolerance for both, and the interesting failure -
 // the NEOX pairing being wrong - is a PERMUTATION that a loose tolerance over all 256 dims would happily accept.
@@ -114,7 +114,7 @@ int main(int argc, char** argv) {
         bad += (int) over;
     }
 
-    // ---- 2. THE PAIRING, asserted structurally rather than as a tolerance.  NEOX pairs (i, i+half); the
+    // ---- 2. The pairing, asserted structurally rather than as a tolerance.  NEOX pairs (i, i+half); the
     // adjacent-pair convention would pair (2i, 2i+1).  Feed an input that is 1 at dim 0 and 0 elsewhere, and
     // check WHICH dims move: under NEOX only dims 0 and half may change, under the adjacent convention only
     // dims 0 and 1 may.  A tolerance over all 256 dims cannot tell the two apart.

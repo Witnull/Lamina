@@ -3,6 +3,7 @@
 // neighbour's bytes kept; a fill of the slot's own size (bytes 0) bounded by that slot, not by the largest; a read back
 // past a slot refused; a list of pinned and pageable blobs, each slot its own; a cache larger than the card refused,
 // uniform or sized, the refusal naming its own slots.  A GPU, well under a second; no device: skipped (77).
+#include "../check.hpp"
 #include "lamina/core/cuda_owners.hpp"
 #include "lamina/core/expert_cache.hpp"
 
@@ -15,15 +16,7 @@
 #include <vector>
 
 namespace {
-
 constexpr int64_t kSmall = 1000, kLarge = 3000;   // two layers' blobs (UD-Q4_K_XL's differ by layer)
-
-int g_fail = 0;
-
-void check(bool ok, const std::string& what) {
-    std::printf("  %s %s\n", ok ? "ok  " : "FAIL", what.c_str());
-    if (!ok) ++g_fail;
-}
 
 std::vector<uint8_t> blob(int64_t bytes, int seed) {
     std::vector<uint8_t> b((size_t) bytes);
@@ -92,6 +85,5 @@ int main() {
     const bool sized = huge.open_sized(std::vector<int64_t>((size_t) kHuge, kMiB), 2, 4, why);
     check(!sized && why.find("1048576 slots of their layers' sizes") != std::string::npos,
           "a sized cache too large: " + why);
-    std::printf(g_fail ? "FAILED: %d\n" : "all ok\n", g_fail);
-    return g_fail ? 1 : 0;
+    return finish();
 }

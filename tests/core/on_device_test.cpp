@@ -4,6 +4,7 @@
 // cudaSetDevice makes the context it names); with two GPUs, a scope on the second leaves the thread there, the first
 // still without one; scopes nest on a thread that chose one; and a GPU CUDA refuses is told (ok, device_refused), the
 // thread staying where it was.  A GPU, well under a second; no device: skipped (77).
+#include "../check.hpp"
 #include "lamina/core/cuda_fault.hpp"
 #include "lamina/core/cuda_host.hpp"
 
@@ -15,14 +16,6 @@
 #include <thread>
 
 namespace {
-
-int g_fail = 0;
-
-void check(bool ok, const std::string& what) {
-    std::printf("  %s %s\n", ok ? "ok  " : "FAIL", what.c_str());
-    if (!ok) ++g_fail;
-}
-
 /// whether `dev`'s primary context is made (the driver's own count, which no runtime call changes)
 bool made(int dev) {
     static const decltype(&cuDevicePrimaryCtxGetState) state = [] {
@@ -108,6 +101,5 @@ int main() {
                   words.rfind("GPU " + std::to_string(bad) + " could not be made current: ", 0) == 0,
               "a GPU CUDA refuses: the scope says so (" + words + "), GPU 0 current throughout, no error left");
     });
-    std::printf(g_fail ? "on_device_test: %d failed\n" : "on_device_test: all passed\n", g_fail);
-    return g_fail ? 1 : 0;
+    return finish();
 }

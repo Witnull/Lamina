@@ -1,6 +1,7 @@
 // The matrix products' planner (src/kernels/cuda/gemm_plan.hpp) on cards described by hand, without a GPU: the two
 // fitted cards take their fits as they are, another card its lineage's fit (or both fits' mean) scaled by its own
 // facts (its multiply-adds a clock, memory and SMs; not its clock), and every card's plans keep the planner's rules.
+#include "../check.hpp"
 #include "gemm_plan.hpp"
 
 #include <algorithm>
@@ -12,12 +13,6 @@
 using namespace lamina::kernels::gemm_plan;
 
 namespace {
-
-int failed = 0;
-void check(bool ok, const char* what) {
-    std::printf("%s: %s\n", what, ok ? "ok" : "FAIL");
-    failed += !ok;
-}
 bool near(double a, double b) { return std::fabs(a - b) <= 1e-9 * std::fabs(b); }
 
 Device card(const char* name, int cc, int sms, int l2_mib, int clock_mhz, int mem_mhz, int bus_bits, int mma,
@@ -211,5 +206,5 @@ int main() {
         check(ok, lin == 0 ? "RTX 3090: a product of 4 outputs at the memory's floor takes the narrowest tile"
                            : "RTX 5070 Ti: a product of 4 outputs at the memory's floor takes the narrowest tile");
     }
-    return failed ? 1 : 0;
+    return finish();
 }

@@ -2,7 +2,7 @@
 //
 //     build/mmvq_multi_parity
 //
-// WHY IT EXISTS.  `include/lamina/kernels/native_mmvq.hpp` says of `native_mmvq_set_multi_exact`:
+// Why it exists.  `include/lamina/kernels/native_mmvq.hpp` says of `native_mmvq_set_multi_exact`:
 //
 //     "true (default): the ncols == 1 layout, every column bitwise equal to a single-column call"
 //
@@ -11,7 +11,7 @@
 // with two columns and compares against a float64 reference at 2e-2, which cannot see a difference between one
 // column and T columns.
 //
-// WHAT IT COMPARES.  The SAME Q8_1 bytes: one T-column call against T single-column calls, each reading column j
+// What it compares.  The same Q8_1 bytes: one T-column call against T single-column calls, each reading column j
 // from the same buffer (the header: "its Q8_1 blocks at j * n_in / 32").  The quantization is shared, so the only
 // thing under test is how the columns are laid out.
 //
@@ -21,7 +21,7 @@
 // whatever operations produced it and proves nothing.  With finite scales and finite normal activations (the
 // precondition the header puts on the input) every output is finite, and a non-finite one fails the test.
 //
-// THE NEGATIVE CONTROL.  The same comparison with `multi_exact` off must find differences, or the test has no power
+// The negative control.  The same comparison with `multi_exact` off must find differences, or the test has no power
 // and its pass means nothing.  Where it has power depends on T: in `native_mmvq.cu` the generic layout uses
 // `NW = NCOLS <= 4 ? 4 : 2` warps, and with `WARPS = 4` and `BPI = F::BPI * NW / WARPS` it coincides with the
 // exact layout at T <= 4.  So the control is ASSERTED on T > 4 for every case, and at T <= 4 its silence is
@@ -61,7 +61,7 @@ const Case CASES[] = {
     {"Q4_K", 12, 2048, 512, 256, 144, {0, 2}},      // Q4KBlock: half2 dm
     {"Q5_K", 13, 2048, 512, 256, 176, {0, 2}},      // Q5KBlock: half2 dm
     {"Q6_K", 14, 2048, 512, 256, 210, {208, -1}},   // Q6KBlock: half d after ql, qh, scales
-    {"IQ4_XS", 23, 4096, 512, 256, 136, {0, -1}},   // IQ4XSBlock: half d; n_in 4096, see THE NEGATIVE CONTROL
+    {"IQ4_XS", 23, 4096, 512, 256, 136, {0, -1}},   // IQ4XSBlock: half d; n_in 4096, see the negative control
     {"Q5_K wide", 13, 4096, 2048, 256, 176, {0, 2}},
 };
 
@@ -250,7 +250,7 @@ int main() {
                     bad, bad_off);
         return 1;
     }
-    // THE NEGATIVE CONTROL, asserted where it can see something: past T = 4 the generic layout is a different one,
+    // The negative control, asserted where it can see something: past T = 4 the generic layout is a different one,
     // so if it still finds no difference the comparison cannot tell the layouts apart and the pass proves nothing.
     if (off.powerless_cases != 0) {
         std::printf("\nmmvq_multi_parity: FAILED (no power). In %d case(s) no output differs with multi_exact off at "

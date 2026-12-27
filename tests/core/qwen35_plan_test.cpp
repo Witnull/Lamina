@@ -3,6 +3,7 @@
 // (q36_marks.hpp).
 #include "../../src/qwen35/q36_marks.hpp"
 #include "../../src/qwen35/q36_plan.hpp"
+#include "../check.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -10,15 +11,8 @@
 #include <vector>
 
 namespace {
-
 using namespace lamina::qwen35;
 
-int g_fail = 0;
-
-void check(bool ok, const std::string& what) {
-    std::printf("  %s %s\n", ok ? "ok  " : "FAIL", what.c_str());
-    if (!ok) ++g_fail;
-}
 template <class T> std::string list(const std::vector<T>& v) {
     std::string s;
     for (const T& x : v) s += (s.empty() ? "" : ", ") + std::to_string(x);
@@ -155,6 +149,5 @@ int main() {
     chunks();
     ramps();
     checkpoints();
-    std::printf(g_fail == 0 ? "all ok\n" : "%d failed\n", g_fail);
-    return g_fail == 0 ? 0 : 1;
+    return finish();
 }

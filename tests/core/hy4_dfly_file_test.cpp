@@ -2,6 +2,7 @@
 // CPU only: Hy4-flash's (DFly2: the block's second row gives the first draft, the state corrected) and Hy4.1-flash's
 // (DFly2.1: the first row does, three rows fused, the logits corrected) read as their checkpoints have them, and what
 // the path does not run refused, naming it; a tensor of another model's sizes refused too.
+#include "../check.hpp"
 #include "hy4/hy4_dfly_file.hpp"
 
 #include <nlohmann/json.hpp>
@@ -19,12 +20,6 @@ using lamina::hy4::DFlyConfig;
 using nlohmann::json;
 
 namespace {
-int g_fail = 0;
-void check(bool ok, const std::string& what) {
-    std::printf("  %s %s\n", ok ? "ok  " : "FAIL", what.c_str());
-    if (!ok) ++g_fail;
-}
-
 /// What both checkpoints say alike
 json common() {
     return {{"dfly_target_kv_layers", {25, 29, 33, 37, 41}},
@@ -124,6 +119,5 @@ int main() {
           "a width the buffers do not hold, or not in whole blocks: refused");
     std::error_code ec;
     fs::remove_all(dir, ec);
-    std::printf(g_fail ? "FAILED: %d\n" : "all ok\n", g_fail);
-    return g_fail ? 1 : 0;
+    return finish();
 }

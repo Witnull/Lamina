@@ -2,6 +2,7 @@
 // stand-in of two cards, both the one GPU: a conversation parked with its first card's share on that card and its last
 // card's in RAM comes back whole, a prompt's end with its logits, and after the park and the return the last card is
 // the current one, as everything outside a pass takes it to be.  (A CUDA device: 77 without one.)
+#include "../check.hpp"
 #include "lamina/program/split_serve.hpp"
 
 #include <algorithm>
@@ -12,14 +13,6 @@
 #include <vector>
 
 namespace {
-
-int g_fail = 0;
-
-void check(bool ok, const char* what) {
-    std::printf("  %s %s\n", ok ? "ok  " : "FAIL", what);
-    if (!ok) ++g_fail;
-}
-
 constexpr int kCards = 2;
 constexpr uint64_t kCell = 64;   // a cell's bytes on a card
 constexpr uint64_t kPlenty = 1ull << 40;
@@ -144,6 +137,5 @@ int main() {
           "A's prompt again: its cells come back on both cards");
     check(e.logits_held && e.held_logits == after_a, "its end's logits with them");
     check(e.current == kCards - 1, "its parked copy has gone: the last card is current");
-    std::printf(g_fail == 0 ? "all ok\n" : "%d failed\n", g_fail);
-    return g_fail == 0 ? 0 : 1;
+    return finish();
 }

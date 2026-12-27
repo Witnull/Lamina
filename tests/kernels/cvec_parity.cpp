@@ -10,6 +10,7 @@
 // At every compiled shape's width (core::kCompiledShapes: 2560, 2048).
 //
 //     cvec_parity --selftest
+#include "../check.hpp"
 #include "lamina/core/geometry.hpp"
 #include "lamina/kernels/bf16_bits.hpp"
 #include "lamina/kernels/cvec.hpp"
@@ -29,18 +30,12 @@
 #include <vector>
 
 namespace {
-
 using lamina::kernels::GrReadRow;
 using lamina::kernels::kGrInjectParts;
 constexpr int HC = lamina::kernels::kGrStreams;
 constexpr float EPS = 1e-6f;
 int N = 0, LR = 0, D = 0;   // the compiled shape under test's n_embd, hc_lr, hc x n_embd
-int fails = 0;
 
-void expect(bool ok, const std::string& what) {
-    std::printf("  %-74s %s\n", what.c_str(), ok ? "ok" : "FAIL");
-    if (!ok) ++fails;
-}
 template <typename T> T* up(const std::vector<T>& h) {
     T* d = dev<T>(h.size());
     check(cudaMemcpy(d, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice), "upload");
@@ -222,12 +217,12 @@ void run(int shape) {
         // ---- 1. zero vectors: the writes it stands in for
         lamina::prefill::gr_write_norm_rs(R1, bo, parts, read(o1), T, nullptr, part, shape);
         lamina::kernels::cvec_apply(rows(R2, true, true, &o2), d_zero, nullptr);
-        expect(same(down(R1, c.R.size()), down(R2, c.R.size())) && same_out(T),
-               "zero vector, write + FP16 sums + norm + inject = gr_write_norm_rs");
+        check(same(down(R1, c.R.size()), down(R2, c.R.size())) && same_out(T),
+              "zero vector, write + FP16 sums + norm + inject = gr_write_norm_rs");
         reset();
         lamina::prefill::gr_write(R1, bo, parts, T, nullptr, part, shape);
         lamina::kernels::cvec_apply(rows(R2, true, true, nullptr), d_zero, nullptr);
-        expect(same(down(R1, c.R.size()), down(R2, c.R.size())), "zero vector, write + FP16 sums = gr_write");
+        check(same(down(R1, c.R.size()), down(R2, c.R.size())), "zero vector, write + FP16 sums = gr_write");
         reset();
         {   // the verify window's read with the write folded in writes R' in place
             std::vector<uint16_t> w_down((size_t) LR * D), w_up((size_t) D * LR), w_inj((size_t) HC * D);
@@ -263,8 +258,8 @@ void run(int shape) {
             }
             lamina::kernels::fused_gr_read_multi(fa, T, scratch, nullptr, shape);
             lamina::kernels::cvec_apply(rows(R2, true, false, nullptr), d_zero, nullptr);
-            expect(same(down(R1, c.R.size()), down(R2, c.R.size())),
-                   "zero vector, write = the verify read's folded write (fused_gr_read_multi)");
+            check(same(down(R1, c.R.size()), down(R2, c.R.size())),
+                  "zero vector, write = the verify read's folded write (fused_gr_read_multi)");
             for (void* p : {(void*) dd, (void*) du, (void*) di, (void*) lo, (void*) rsw, (void*) io, (void*) mixed,
                             (void*) scratch})
                 cudaFree(p);
@@ -276,14 +271,14 @@ void run(int shape) {
         lamina::kernels::cvec_apply(rows(R1, true, true, &o1), d_both, nullptr);
         lamina::kernels::cvec_apply(rows(R2, true, true, nullptr), d_both, nullptr);
         lamina::prefill::gr_norm_rs(R2, read(o2), T, nullptr, shape);
-        expect(same(down(R1, c.R.size()), down(R2, c.R.size())) && same_out(T),
-               "write + vector + norm + inject in one pass = the pass, then gr_norm_rs");
+        check(same(down(R1, c.R.size()), down(R2, c.R.size())) && same_out(T),
+              "write + vector + norm + inject in one pass = the pass, then gr_norm_rs");
         {
             const double e =
                 inject_error(down(o2.parts, (size_t) T * kGrInjectParts), down(o2.xn, (size_t) T * D), c.w_inject);
             char what[160];
             std::snprintf(what, sizeof what, "the inject's parts vs FP64: %.2e of the largest", e);
-            expect(e < 1e-6, what);
+            check(e < 1e-6, what);
         }
         reset();
 
@@ -306,7 +301,7 @@ void run(int shape) {
                 char what[160];
                 std::snprintf(what, sizeof what, "%s%s vs FP64: rows %.2e of their RMS, row scales %.2e", m.name,
                               write ? " after the write" : "", e, e_rs);
-                expect(e < 2e-6 && e_rs < 1e-6, what);
+                check(e < 2e-6 && e_rs < 1e-6, what);
                 reset();
             }
             cudaFree((void*) d_cv);
@@ -327,7 +322,7 @@ void run(int shape) {
             }
             char what[160];
             std::snprintf(what, sizeof what, "project at 1: what is left along v, %.2e of the row's norm", worst);
-            expect(worst < 1e-6, what);
+            check(worst < 1e-6, what);
             cudaFree((void*) d_cv);
             reset();
         }
@@ -349,6 +344,5 @@ int main(int argc, char** argv) {
         return 2;
     }
     for (int shape = 0; shape < lamina::core::kShapeCount; ++shape) run(shape);
-    std::printf("cvec_parity: %s\n", fails == 0 ? "OK" : "FAILED");
-    return fails == 0 ? 0 : 1;
+    return finish();
 }

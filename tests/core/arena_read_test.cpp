@@ -8,6 +8,7 @@
 //      gives its bytes (the GPU that keeps it reads them so);
 //   3. the arena read past the file cache (--no-file-cache): the file's reads too, unbuffered at offsets no sector
 //      starts at (an expert's slice of a tensor), give each expert's bytes.
+#include "../check.hpp"
 #include "gguf_fixture.hpp"
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/core/expert_source.hpp"
@@ -24,14 +25,6 @@
 namespace C = lamina::kernels::cpu;
 
 namespace {
-
-int g_fail = 0;
-
-void check(bool ok, const std::string& what) {
-    std::printf("  %s %s\n", ok ? "ok  " : "FAIL", what.c_str());
-    if (!ok) ++g_fail;
-}
-
 constexpr int64_t kEmbd = 256, kFf = 64, kExperts = 3;
 constexpr uint8_t kSeed[3] = {11, 22, 33};   // the gate's, the up's and the down's payloads
 
@@ -145,6 +138,5 @@ int main() {
         }
     }
     std::filesystem::remove_all(dir, ec);
-    std::printf(g_fail == 0 ? "all passed\n" : "%d FAILED\n", g_fail);
-    return g_fail == 0 ? 0 : 1;
+    return finish();
 }

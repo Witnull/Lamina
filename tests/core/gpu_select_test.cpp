@@ -3,6 +3,7 @@
 // number only as a word of it; white space, a line's end and quotes around it aside), and why none is found where
 // several match or none; a number past int's range none (card_number), the bus ids' forms (parse_pci_bus).  Cards made
 // up; CPU only, no device asked but for the empty list's reason.
+#include "../check.hpp"
 #include "lamina/core/gpu_select.hpp"
 
 #include <cstdio>
@@ -10,15 +11,7 @@
 #include <vector>
 
 namespace {
-
 using lamina::core::GpuInfo;
-
-int g_fail = 0;
-
-void check(bool ok, const std::string& what) {
-    std::printf("  %s %s\n", ok ? "ok  " : "FAIL", what.c_str());
-    if (!ok) ++g_fail;
-}
 
 GpuInfo card(int ordinal, const char* name, const char* bus, const char* uuid) {
     GpuInfo g;
@@ -92,6 +85,5 @@ int main() {
     check(!parse_pci_bus("RTX 3090") && !parse_pci_bus("GPU-aaaa") && !parse_pci_bus("10:") && !parse_pci_bus(":1") &&
               !parse_pci_bus("1:2:3:4") && !parse_pci_bus("10:00.x") && !parse_pci_bus("fffffffffffffffff:02:00.0"),
           "no bus id: a name, a UUID, a field missing or too many, not hexadecimal, past 64 bits");
-    std::printf(g_fail == 0 ? "all passed\n" : "%d FAILED\n", g_fail);
-    return g_fail == 0 ? 0 : 1;
+    return finish();
 }

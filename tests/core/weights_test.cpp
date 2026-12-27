@@ -3,6 +3,7 @@
 // skipped one's metadata without bytes), and every index it refuses before it writes a byte: no header, a row that
 // does not parse whole or of an unknown kind, a tensor only the GGUF form holds, sizes that disagree, a row past the
 // pool, an arena smaller than the pool, a pack read that fails.  A GPU, well under a second; no device: skipped (77).
+#include "../check.hpp"
 #include "lamina/core/weights.hpp"
 
 #include <cuda_runtime.h>
@@ -15,15 +16,7 @@
 #include <vector>
 
 namespace {
-
 using namespace lamina::core;
-
-int g_fail = 0;
-
-void check(bool ok, const std::string& what) {
-    std::printf("  %s %s\n", ok ? "ok  " : "FAIL", what.c_str());
-    if (!ok) ++g_fail;
-}
 
 constexpr uint64_t kAlign = 256;
 constexpr uint64_t kF32Bytes = 64 * 4, kBf16Bytes = 128 * 2;   // a.weight: 64 floats; b.weight: 128 BF16 values
@@ -160,6 +153,5 @@ int main() {
         check(!loaded && !err.empty() && untouched, std::string(r.name) + ": " + (loaded ? "loaded" : err));
     }
     cudaFree(d);
-    std::printf(g_fail == 0 ? "all passed\n" : "%d FAILED\n", g_fail);
-    return g_fail == 0 ? 0 : 1;
+    return finish();
 }

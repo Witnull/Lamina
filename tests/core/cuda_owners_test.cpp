@@ -4,6 +4,7 @@
 // of the second GPU's memory ended while the first is current gives it back there, the current device kept and no
 // error left; last, once a fault is reported, an owner's end makes no call.  A GPU, well under a second; no device:
 // skipped (77).
+#include "../check.hpp"
 #include "lamina/core/cuda_fault.hpp"
 #include "lamina/core/cuda_owners.hpp"
 
@@ -15,17 +16,9 @@
 #include <utility>
 
 namespace {
-
 constexpr size_t kMiB = 1ull << 20;
 constexpr size_t kBig = 256 * kMiB;   // well above the VRAM other programs move meanwhile
 constexpr double kSlackMiB = 64;      // what they may move
-
-int g_fail = 0;
-
-void check(bool ok, const std::string& what) {
-    std::printf("  %s %s\n", ok ? "ok  " : "FAIL", what.c_str());
-    if (!ok) ++g_fail;
-}
 
 double free_mib() {
     size_t f = 0, t = 0;
@@ -144,6 +137,5 @@ int main() {
         Counted{}.reset(&g_released);
         check(before == 1 && g_released == 1, "after a fault an owner's end makes no call (a lost context)");
     }
-    std::printf(g_fail ? "FAILED: %d\n" : "all ok\n", g_fail);
-    return g_fail ? 1 : 0;
+    return finish();
 }

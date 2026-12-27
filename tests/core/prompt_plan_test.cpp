@@ -14,6 +14,7 @@
 //      inside one, a changed picture parting the prompts at its first pad;
 //   8. merge_point(): the last feed window as the first decode window where it has room;
 //   9. fit_marks() (the qwen35 path's and Inkling 2's filter).
+#include "../check.hpp"
 #include "lamina/program/prompt_plan.hpp"
 
 #include <cstdint>
@@ -28,16 +29,9 @@ using lamina::program::PlanRules;
 using lamina::program::PromptPlan;
 
 namespace {
-
-int g_fail = 0;
 // Qwen's chat tokens, as GgufFile::chat_tokens reads them from its vocabulary (the prompts below are written in it)
 const lamina::ChatTokens kChat{248045, 248046, 248056, 248057};
 const int64_t kImStart = kChat.im_start, kImEnd = kChat.im_end;
-
-void check(bool ok, const char* what) {
-    std::printf("  %s %s\n", ok ? "ok  " : "FAIL", what);
-    if (!ok) ++g_fail;
-}
 
 constexpr int64_t kNl = 198, kSystem = 8948, kUser = 872, kAssistant = 77091, kEffort = 99999;
 constexpr int64_t kVisionStart = 900, kVisionEnd = 901;   // (any ids but the pads)
@@ -198,6 +192,5 @@ int main() {
         check(prompt_chunk(20000, 16384, true) == 10240 && prompt_chunk(20000, 16384, false) == 16384,
               "whole chunks on one GPU");
     }
-    std::printf(g_fail ? "FAILED: %d\n" : "all passed\n", g_fail);
-    return g_fail ? 1 : 0;
+    return finish();
 }

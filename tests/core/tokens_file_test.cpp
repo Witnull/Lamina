@@ -2,6 +2,7 @@
 // file's bytes as --tokens' text, which gen_inputs reads as the prompt; a file that is not there and one holding a NUL
 // byte are errors.  And --dump-full-logits' file (GenModeArgs::open_dump): one that cannot be written ends the run. CPU
 // only.
+#include "../check.hpp"
 #include "lamina/core/fatal.hpp"
 #include "lamina/program/serve_io.hpp"
 
@@ -16,14 +17,6 @@ using lamina::program::gen_inputs;
 using lamina::program::read_tokens_file;
 
 namespace {
-
-int g_fail = 0;
-
-void check(bool ok, const char* what) {
-    std::printf("  %s %s\n", ok ? "ok  " : "FAIL", what);
-    if (!ok) ++g_fail;
-}
-
 void text_file(const fs::path& p, const std::string& text) {
     std::FILE* f = std::fopen(p.string().c_str(), "wb");
     std::fwrite(text.data(), 1, text.size(), f);
@@ -94,6 +87,5 @@ int main() {
     check(code == 2, "a file that cannot be written: the run ends with 2");
 
     fs::remove_all(dir, ec);
-    std::printf(g_fail == 0 ? "tokens_file_test OK\n" : "tokens_file_test: %d FAILED\n", g_fail);
-    return g_fail == 0 ? 0 : 1;
+    return finish();
 }

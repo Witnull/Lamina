@@ -4,6 +4,7 @@
 // valid position and its width (one and several splits), each row's 16 likeliest of a vocabulary, the selector's
 // walk over Q8_0 tables (and a candidate outside the vocabulary), the prompt's FP16 rows.  A GPU, well under a second;
 // no device: skipped (77).
+#include "../check.hpp"
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/kernels/dflash.hpp"
 
@@ -19,17 +20,11 @@
 #include <vector>
 
 namespace {
-
 using namespace lamina::kernels;
 constexpr int HD = kDFlashHeadDim;
 
-int g_fail = 0;
 std::mt19937 g_rng(1234);
 
-void check(bool ok, const char* what) {
-    std::printf("  %s %s\n", ok ? "ok  " : "FAIL", what);
-    if (!ok) ++g_fail;
-}
 std::vector<float> rnd(size_t n, float lo = -1.0f, float hi = 1.0f) {
     std::uniform_real_distribution<float> u(lo, hi);
     std::vector<float> v(n);
@@ -344,6 +339,5 @@ int main() {
     }
     for (void* p : g_dev) cudaFree(p);
     cudaStreamDestroy(s);
-    std::printf("%s\n", g_fail ? "FAILED" : "all passed");
-    return g_fail ? 1 : 0;
+    return finish();
 }

@@ -6,6 +6,7 @@
 // bytes a cell in q8_0, so 17.0 KiB of cells a token across the pair.  A --layer-split
 // 6-17 leaves 2 of the 8 full visits on the first card and 6 on the second.
 // The VRAM figures are round numbers, so each expectation can be followed by hand.
+#include "../check.hpp"
 #include "lamina/inkling2/prefill_budget.hpp"
 
 #include <cstdint>
@@ -13,14 +14,7 @@
 
 using lamina::inkling2::PrefillBudget;
 
-static int g_fail = 0;
-static void check(bool ok, const char* what) {
-    std::printf("  %s   %s\n", ok ? "ok" : "FAIL", what);
-    if (!ok) ++g_fail;
-}
-
 namespace {
-
 constexpr uint64_t KiB = 1024ull, MiB = 1024ull * KiB, GiB = 1024ull * MiB;
 
 constexpr uint64_t kCell = 1088;                             // a cell's K (or V), q8_0
@@ -161,10 +155,5 @@ int main() {
                     (unsigned long long) m, (unsigned long long) (spare_main / MiB));
     }
 
-    if (g_fail) {
-        std::printf("FAIL\n");
-        return 1;
-    }
-    std::printf("PASS\n");
-    return 0;
+    return finish();
 }

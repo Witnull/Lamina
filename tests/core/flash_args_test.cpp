@@ -1,5 +1,6 @@
 // program/flash_args.hpp: Flash-Next's command line into its options: switches and their --no- forms, numbers with
 // their "auto" and bounds, lists, what a later flag takes from an earlier one, and the lines refused.  No CUDA call.
+#include "../check.hpp"
 #include "flash_args.hpp"
 #include "lamina/program/engine.hpp"
 
@@ -8,14 +9,7 @@
 #include <vector>
 
 namespace {
-
 using lamina::program::Options;
-
-int g_fail = 0;
-void check(bool ok, const std::string& what) {
-    std::printf("  %s %s\n", ok ? "ok  " : "FAIL", what.c_str());
-    if (!ok) ++g_fail;
-}
 
 /// The words after the program's name into `o`: the parser's code
 int parse(std::vector<std::string> words, Options& o) {
@@ -112,6 +106,5 @@ int main() {
     cards();
     refusals();
     check(std::string(lamina::program::option_default("--spec")) == "4", "an option's default as text");
-    std::printf(g_fail ? "flash_args_test: FAILED: %d\n" : "flash_args_test: all passed\n", g_fail);
-    return g_fail ? 1 : 0;
+    return finish();
 }

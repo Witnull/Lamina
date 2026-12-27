@@ -2,6 +2,7 @@
 // lamina check) on synthetic GGUFs, no model and no GPU: a small two-layer file (a window layer, a full one) at widths
 // the path's kernels take passes, with its experts' optional scales in F32 too; a scale of a type the load cannot read
 // as floats (I32) is refused, as the load refuses it; so is a matrix of a type the path's kernels do not read.
+#include "../check.hpp"
 #include "gguf_fixture.hpp"
 
 #include "lamina/artifact/ggml_type.hpp"
@@ -18,12 +19,6 @@
 namespace fs = std::filesystem;
 
 namespace {
-int g_fail = 0;
-void check(bool ok, const std::string& what) {
-    std::printf("  %-90s %s\n", what.c_str(), ok ? "ok" : "FAIL");
-    if (!ok) ++g_fail;
-}
-
 struct TempDir {
     fs::path path;
     TempDir() {
@@ -136,6 +131,5 @@ int main() {
         const std::string e = problem(dir.path, {{q, GgmlType::I32}});
         check(e.find(q) != std::string::npos, "a matrix in I32 refused" + (e.empty() ? " (accepted)" : " (" + e + ")"));
     }
-    std::printf(g_fail ? "FAILED: %d\n" : "all ok\n", g_fail);
-    return g_fail ? 1 : 0;
+    return finish();
 }

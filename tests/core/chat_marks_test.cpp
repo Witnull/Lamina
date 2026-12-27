@@ -11,6 +11,7 @@
 //   5. Gemma 4's generation prompt (the model's turn opened, an empty thought channel after it, which the history
 //      renders otherwise): the turn's start is a mark, also a few cells past the read's start; Mistral's prompts end
 //      where a turn ends, and take none there.
+#include "../check.hpp"
 #include "lamina/core/prompt_marks.hpp"
 
 #include <cstdint>
@@ -21,13 +22,6 @@ using lamina::core::ChatGrammar;
 using lamina::core::read_marks;
 
 namespace {
-
-int g_fail = 0;
-void check(bool ok, const char* what) {
-    std::printf("  %s %s\n", ok ? "ok  " : "FAIL", what);
-    if (!ok) ++g_fail;
-}
-
 constexpr int32_t kBos = 2, kNl = 10, kWord = 1000;
 // Gemma 4's tags
 constexpr int32_t kTurn = 105, kTurnEnd = 106, kUser = 900, kModel = 901;
@@ -200,6 +194,5 @@ int main() {
     test_pictures();
     test_quoted();
     test_turn();
-    std::printf(g_fail == 0 ? "chat_marks_test: all ok\n" : "chat_marks_test: %d FAILED\n", g_fail);
-    return g_fail == 0 ? 0 : 1;
+    return finish();
 }

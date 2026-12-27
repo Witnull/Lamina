@@ -2,7 +2,7 @@
 // conversion of their scales (f16_bits.hpp) against numpy's float16, and the Q8_K quantizer against a host
 // transcription of ggml's `quantize_row_q8_K_ref`.
 //
-// THE CHECK IS ON THE BYTES, not on dequantized values: a quantizer that rounds a few integers differently stays
+// The check is on the bytes, not on dequantized values: a quantizer that rounds a few integers differently stays
 // within a rounding step of the reference's values and still disagrees with ggml.  Comparing the blocks catches that
 // directly.
 #include "lamina/kernels/f16_bits.hpp"
@@ -24,7 +24,7 @@ namespace {
 
 // A host transcription of ggml's `quantize_row_q8_K_ref` (ggml-quants.c L2768), including `nearest_int`.
 //
-// NOTE WHICH REFERENCE THIS IS.  A numpy transcription would multiply in
+// Note which reference this is.  A numpy transcription would multiply in
 // FLOAT64 (`iscale * blk.astype(np.float64)`), while ggml multiplies in FLOAT32 before `nearest_int`.  The
 // oracle is ggml, so this follows ggml.  The two agree except where an f32 product lands exactly on a tie or
 // a rounding boundary, which is exactly the regime the "exact ties" case below constructs.
@@ -139,19 +139,10 @@ int main(int argc, char** argv) {
 
     // ============================== the fp16 conversion itself ==============================
     //
-    // REGRESSION CHECK FOR A BUG THAT SHIPPED.  The private encoder in `quantize_act.cu` - and the identical
-    // one in `shared_expert.cu` - tested `if (exp >= 31)` to catch an out-of-range exponent, which conflates
-    // an f32 INF/NAN (raw exponent 255) with a FINITE value too large for fp16.  Every finite overflow came
-    // back as a NaN instead of saturating to inf.  **Neither file's fixture could see it, because every value
-    // in both is O(1)** - a quantizer's fixture scales by a max that is never near 65504.  A
-    // numpy-generated oracle caught it on the first run.
-    //
-    // The decoder in this same test had the matching defect in the other direction: it flushed fp16
-    // SUBNORMALS to zero, so 0x0001 decoded as 0.0 instead of 2^-24.
-    //
-    // These are the exact values, asserted against what numpy's float16 says.  They are here rather than
-    // only in `qsa_parity` because this is the file that OWNS the Q8_0/Q8_K scales, and a scale that is NaN
-    // poisons a whole block silently.
+    // The exact values numpy's float16 gives.  A finite value too large for fp16 saturates to inf (raw exponent 255
+    // alone is an f32 inf or NaN), and an fp16 subnormal decodes to itself, not to zero.  The quantizers' fixtures
+    // scale by a maximum far below 65504 and do not reach either, while a scale that is NaN poisons a whole block
+    // silently.
     {
         struct F16Case {
             float in;

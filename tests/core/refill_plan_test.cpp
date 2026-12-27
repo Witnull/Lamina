@@ -1,15 +1,11 @@
 // program/refill_plan.hpp: a prompt's counts in the tiers' usage and the experts the lent slots take back.  CPU only.
+#include "../check.hpp"
 #include "refill_plan.hpp"
 
 #include <cmath>
 #include <cstdio>
 
 namespace {
-int g_fail = 0;
-void check(bool ok, const char* what) {
-    std::printf("%s: %s\n", ok ? "ok" : "FAIL", what);
-    if (!ok) ++g_fail;
-}
 using Moves = std::vector<std::array<int32_t, 3>>;
 constexpr int64_t kExperts = 4;   // of a layer, in 2 layers
 }   // namespace
@@ -54,6 +50,5 @@ int main() {
         check(refill_plan({{0, 8}, {1, 9}}, res, &routed, taken, kExperts, all) == Moves{{0, 2, 8}, {0, 0, 9}},
               "the least routed of the lent gives way");
     }
-    std::printf(g_fail ? "FAILED: %d\n" : "all passed\n", g_fail);
-    return g_fail ? 1 : 0;
+    return finish();
 }

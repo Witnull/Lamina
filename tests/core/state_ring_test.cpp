@@ -1,6 +1,7 @@
 // tests/core/state_ring_test.cpp - the length of a state's ring (lamina/core/state_ring.hpp): on random runs of
 // forwards that keep some of their rows and of ways back within the limit, every row finds the cells it reads; a ring
 // three cells shorter loses one; whole grains.  CPU only.
+#include "../check.hpp"
 #include "lamina/core/state_ring.hpp"
 
 #include <algorithm>
@@ -12,12 +13,6 @@
 using lamina::core::ring_cells;
 
 namespace {
-int g_fail = 0;
-void check(bool ok, const char* what) {
-    std::printf("  %-90s %s\n", what, ok ? "ok" : "FAIL");
-    if (!ok) ++g_fail;
-}
-
 /// Whether every row of a random run finds its cells in a ring of `cells`
 bool finds_all(int64_t cells, int64_t reach, int64_t rows, int64_t rewind) {
     std::mt19937_64 rng(7);
@@ -54,6 +49,5 @@ int main() {
     check(finds_all(ring_cells(64, 8, 0), 64, 8, 0), "no way back without a checkpoint: the forwards' rows alone");
     check(ring_cells(4, 8, 8, 4) == 20 && ring_cells(512, 8, 0, 64) == 576 && ring_cells(504, 8, 0, 64) == 512,
           "whole grains");
-    std::printf(g_fail ? "%d FAILED\n" : "all passed\n", g_fail);
-    return g_fail ? 1 : 0;
+    return finish();
 }

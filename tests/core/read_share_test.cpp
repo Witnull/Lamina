@@ -1,5 +1,6 @@
 // tests/core/read_share_test.cpp - a prompt's read beside decoding slots (program/read_share.hpp): the pieces' rows,
 // the slots' part of the time over many pieces, a window longer than what is owed paid back. CPU only.
+#include "../check.hpp"
 #include "lamina/program/read_share.hpp"
 
 #include <cmath>
@@ -8,14 +9,6 @@
 using lamina::program::ReadShare;
 
 namespace {
-
-int g_fail = 0;
-
-void check(bool ok, const char* what) {
-    std::printf("  %s %s\n", ok ? "ok  " : "FAIL", what);
-    if (!ok) ++g_fail;
-}
-
 /// The slots' part of the time over `pieces` pieces of `read_ms`, their windows `window_ms` each
 double part(ReadShare& share, int pieces, double read_ms, double window_ms) {
     double slots = 0;
@@ -53,6 +46,5 @@ int main() {
         share.start();
         check(!share.due(), "a read's start owes nothing");
     }
-    std::printf("read_share_test: %s\n", g_fail ? "FAIL" : "PASS");
-    return g_fail ? 1 : 0;
+    return finish();
 }

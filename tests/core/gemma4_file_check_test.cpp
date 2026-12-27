@@ -6,6 +6,7 @@
 // or of another size's model is refused; the routed experts' formats taken and refused.
 // The geometry (lamina/gemma4/geometry.hpp): the shared K/V layers' cells, per-layer keys of one number or an array
 // (another count refused), the drafter's fit to the model (draft_fits), the shared layers' rules.
+#include "../check.hpp"
 #include "gguf_fixture.hpp"
 
 #include "lamina/artifact/ggml_type.hpp"
@@ -23,12 +24,6 @@ namespace fs = std::filesystem;
 namespace g4 = lamina::gemma4;
 
 namespace {
-int g_fail = 0;
-void check(bool ok, const std::string& what) {
-    std::printf("  %-90s %s\n", what.c_str(), ok ? "ok" : "FAIL");
-    if (!ok) ++g_fail;
-}
-
 struct TempDir {
     fs::path path;
     TempDir() {
@@ -365,6 +360,5 @@ int main() {
         check(e.empty() && x.n_head_kv == std::vector<int64_t>(8, 2),
               "head_count_kv one number: every layer's" + (e.empty() ? "" : " (" + e + ")"));
     }
-    std::printf(g_fail ? "%d FAILED\n" : "all passed\n", g_fail);
-    return g_fail ? 1 : 0;
+    return finish();
 }

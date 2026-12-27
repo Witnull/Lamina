@@ -4,6 +4,7 @@
 // later shard whose split metadata is not the first's (by the GGUF reader, at open), one cut short, a block that does
 // not divide a row; an in-file MTP block's tensor of an unknown type left to the draft layer's load.  Synthetic GGUFs;
 // CPU only.
+#include "../check.hpp"
 #include "gguf_fixture.hpp"
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/core/native_dense.hpp"
@@ -16,17 +17,9 @@
 #include <vector>
 
 namespace {
-
 namespace fs = std::filesystem;
 using fixture::Tensor;
 using lamina::GgmlType;
-
-int g_fail = 0;
-
-void check(bool ok, const std::string& what) {
-    std::printf("  %s %s\n", ok ? "ok  " : "FAIL", what.c_str());
-    if (!ok) ++g_fail;
-}
 
 constexpr uint64_t kVocab = 16;
 constexpr uint64_t kIn = 256, kOut = 8;   // each projection's shape
@@ -139,6 +132,5 @@ int main() {
         refused({s1}, "opened as a whole model", "a later shard without the first, by the reader");
     }
     fs::remove_all(dir, ec);
-    std::printf(g_fail == 0 ? "all passed\n" : "%d FAILED\n", g_fail);
-    return g_fail == 0 ? 0 : 1;
+    return finish();
 }

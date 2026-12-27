@@ -1,6 +1,7 @@
 // tests/core/hy4_entry_plan_test.cpp - Hy4-flash's plan of a layer's routed entries (src/hy4/entry_plan.hpp): every
 // entry once in a group of at most kPlanEntries, a group's rows by expert, and its runs each token's rows in pick order
 // with their weights.  A second layer planned into the same vectors comes out as from new ones.
+#include "../check.hpp"
 #include "hy4/entry_plan.hpp"
 
 #include <cstdio>
@@ -9,13 +10,6 @@
 using namespace lamina::hy4;
 
 namespace {
-int failures = 0;
-void check(bool ok, const char* what) {
-    if (ok) return;
-    std::fprintf(stderr, "FAIL: %s\n", what);
-    ++failures;
-}
-
 constexpr int kTopK = 16, kExperts = 64, kGpus = 2;
 constexpr size_t kStride = 100;
 const uint8_t blobs[kGpus][kExperts * kStride] = {};
@@ -83,12 +77,12 @@ void check_plan(const EntryPlan& p, const Routing& r) {
         }
     bool once = true;
     for (const int n : seen) once = once && n == 1;
-    check(once, "every entry is in one group");
-    check(experts, "a row belongs to its entry's expert");
-    check(tokens, "a row and its run belong to the entry's token");
-    check(runs, "the runs cover the group");
-    check(order, "a group's runs go in pick order");
-    check(sizes, "the bounds cover a group of at most kPlanEntries entries");
+    expect(once, "every entry is in one group");
+    expect(experts, "a row belongs to its entry's expert");
+    expect(tokens, "a row and its run belong to the entry's token");
+    expect(runs, "the runs cover the group");
+    expect(order, "a group's runs go in pick order");
+    expect(sizes, "the bounds cover a group of at most kPlanEntries entries");
 }
 
 bool same(const EntryPlan& a, const EntryPlan& b) {
@@ -105,12 +99,11 @@ int main() {
     const Routing big = route(2048, 1), small = route(40, 2);
     plan(p, big);
     check_plan(p, big);
-    check(p.plans[0].groups.size() > 1, "an expert with more entries than a group holds is split");
+    expect(p.plans[0].groups.size() > 1, "an expert with more entries than a group holds is split");
     plan(p, small);   // fewer entries than before, in the same vectors
     check_plan(p, small);
     EntryPlan fresh;
     plan(fresh, small);
-    check(same(p, fresh), "a layer's plan does not depend on the one before");
-    if (failures == 0) std::printf("hy4_entry_plan_test: ok\n");
-    return failures ? 1 : 0;
+    expect(same(p, fresh), "a layer's plan does not depend on the one before");
+    return finish();
 }

@@ -1,6 +1,7 @@
 // tests/ngram/engram_reads_test.cpp - Hy4-flash's Engram rows read a chunk ahead (src/hy4/engram_reads.hpp) over a
 // small table whose rows hold their numbers: every chunk's rows are the hash's whether they were named ahead or not,
 // a chunk other than the named one gets its own, and a module's place is filled again only once it is idle.
+#include "../check.hpp"
 #include "hy4/engram_reads.hpp"
 
 #include <atomic>
@@ -16,12 +17,6 @@ using namespace lamina::hy4;
 namespace {
 constexpr int kVocab = 500, kChunk = 64, kDim = 96;
 constexpr uint32_t kRows = 20000;
-int failures = 0;
-void check(bool ok, const char* what) {
-    if (ok) return;
-    std::fprintf(stderr, "FAIL: %s\n", what);
-    ++failures;
-}
 
 Geometry geometry() {
     Geometry g;
@@ -55,7 +50,7 @@ struct Bench {
     explicit Bench(const std::string& path) : raw(g.eng_layers.size() * EngramReads::module_bytes(g, kDim, kChunk)) {
         std::string err;
         // (no rows kept in RAM: every chunk reads the file)
-        check(reader.open(path, 0, kRows, 64, 0, err, true, kDim), err.c_str());
+        expect(reader.open(path, 0, kRows, 64, 0, err, true, kDim), err.c_str());
     }
 };
 
@@ -70,7 +65,7 @@ bool chunk_right(Bench& b, EngramReads& reads, const std::vector<int32_t>& seq, 
         std::string err;
         const uint8_t* rows = reads.rows((int) e, err);
         if (rows == nullptr) {
-            check(false, err.c_str());
+            expect(false, err.c_str());
             return false;
         }
         for (int t = 0; t < T; ++t) {
@@ -109,7 +104,7 @@ void prompts(const std::string& path) {
         if (end < text.size()) reads.follow(text.data() + end, (int) std::min<size_t>(kChunk, text.size() - end));
         ok = ok && chunk_right(b, reads, seq, T);
     }
-    check(ok, "a prompt's chunks read ahead have their rows");
+    expect(ok, "a prompt's chunks read ahead have their rows");
 
     // one token at a time from an empty context: the hash's tokens before the chunk come from the chunks before
     ok = true;
@@ -120,16 +115,16 @@ void prompts(const std::string& path) {
         reads.follow(text.data() + i + 1, 1);
         ok = ok && chunk_right(b, reads, seq, 1);
     }
-    check(ok, "chunks of a token have their rows");
+    expect(ok, "chunks of a token have their rows");
 
     // the same tokens at another position (the start of a context), then other tokens than the ones named
     seq.assign(text.begin() + 6, text.begin() + 7);
     reads.start(seq, 1, (int64_t) seq.size() - 1);
-    check(chunk_right(b, reads, seq, 1), "a chunk at another position than the named one has its rows");
+    expect(chunk_right(b, reads, seq, 1), "a chunk at another position than the named one has its rows");
     reads.follow(text.data(), kChunk);
     seq = tokens(kChunk, 2);
     reads.start(seq, kChunk, (int64_t) seq.size() - kChunk);
-    check(chunk_right(b, reads, seq, kChunk), "a chunk of other tokens than the named one has its rows");
+    expect(chunk_right(b, reads, seq, kChunk), "a chunk of other tokens than the named one has its rows");
     reads.follow(text.data(), kChunk);   // left unread: the destructor ends its reads
 }
 
@@ -157,10 +152,10 @@ void stages(const std::string& path) {
         ok = ok && chunk_right(b, first, seq, kChunk, 0, (size_t) split) &&
              chunk_right(b, later, seq, kChunk, (size_t) split);
     }
-    check(ok, "two stages read their modules' rows");
+    expect(ok, "two stages read their modules' rows");
     first.modules(0, modules);
     first.start(text, kChunk, 2 * kChunk);
-    check(chunk_right(b, first, text, kChunk), "every module's rows again after a prompt in stages");
+    expect(chunk_right(b, first, text, kChunk), "every module's rows again after a prompt in stages");
 }
 
 /// While a module's rows are in use (its idle not returned) the chunk after may not take their place
@@ -174,21 +169,21 @@ void waits_for_idle(const std::string& path) {
     std::atomic<bool> release{false};
     std::string err;
     const uint8_t* rows = reads.rows(0, err);
-    check(rows != nullptr, "the first module's rows are read");
+    expect(rows != nullptr, "the first module's rows are read");
     if (rows == nullptr) return;
     const std::vector<uint8_t> before(rows, rows + EngramReads::module_bytes(b.g, kDim, kChunk));
     reads.done(0, [&] {
         while (!release) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     });
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    check(std::memcmp(before.data(), rows, before.size()) == 0, "rows in use are not overwritten");
+    expect(std::memcmp(before.data(), rows, before.size()) == 0, "rows in use are not overwritten");
     release = true;
     for (int e = 1; e < (int) b.g.eng_layers.size(); ++e) {
-        check(reads.rows(e, err) != nullptr, "the later modules' rows are read");
+        expect(reads.rows(e, err) != nullptr, "the later modules' rows are read");
         reads.done(e, [] {});
     }
     reads.start(text, kChunk, (int64_t) text.size() - kChunk);
-    check(chunk_right(b, reads, text, kChunk), "the chunk after has its rows");
+    expect(chunk_right(b, reads, text, kChunk), "the chunk after has its rows");
 }
 
 void closed_reader() {
@@ -198,7 +193,7 @@ void closed_reader() {
     EngramReads reads(g, reader, kDim, kChunk, raw.data());
     reads.start(tokens(kChunk, 4), kChunk, 0);
     std::string err;
-    check(reads.rows(0, err) == nullptr && !err.empty(), "a table that cannot be read is reported");
+    expect(reads.rows(0, err) == nullptr && !err.empty(), "a table that cannot be read is reported");
 }
 }   // namespace
 
@@ -213,6 +208,5 @@ int main() {
     closed_reader();
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
-    if (failures == 0) std::printf("engram_reads_test: ok\n");
-    return failures ? 1 : 0;
+    return finish();
 }

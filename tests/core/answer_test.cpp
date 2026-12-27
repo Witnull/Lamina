@@ -2,6 +2,7 @@
 // stand-in whose next token is a function of the last one: drafted text is the plain steps' text whatever the drafts,
 // a window never passes the answer's end, a run of forced ids feeds them, several answers' windows share a forward, the
 // prompt lookup drafts where it has more than the drafter's chain, and a non-finite row ends the answer.  CPU only.
+#include "../check.hpp"
 #include "lamina/program/answer.hpp"
 
 #include <algorithm>
@@ -10,17 +11,9 @@
 #include <vector>
 
 namespace {
-
 using lamina::program::Answer;
 using lamina::program::Lookup;
 using Tokens = std::vector<int32_t>;
-
-int g_fail = 0;
-
-void check(bool ok, const char* what) {
-    std::printf("  %s %s\n", ok ? "ok  " : "FAIL", what);
-    if (!ok) ++g_fail;
-}
 
 constexpr int32_t kCycle = 40;   // the text repeats after so many tokens
 int32_t next(int32_t t) { return t % kCycle + 1; }
@@ -198,6 +191,5 @@ int main() {
     lookups();
     shared();
     broken();
-    std::printf(g_fail == 0 ? "all ok\n" : "%d failed\n", g_fail);
-    return g_fail == 0 ? 0 : 1;
+    return finish();
 }

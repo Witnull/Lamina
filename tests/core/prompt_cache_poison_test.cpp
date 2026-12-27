@@ -2,6 +2,7 @@
 // prompt_cache.hpp), on an engine stand-in of three sessions whose states are never saved: the poisoned session's
 // conversation is forgotten at once, the others' at the next begin(), but for a session that decodes then, which
 // keeps its conversation with its pictures and continues it whole (CPU only).
+#include "../check.hpp"
 #include "lamina/core/prompt_cache.hpp"
 
 #include <cstdint>
@@ -12,14 +13,6 @@ using lamina::core::ImgKey;
 using lamina::core::SequenceCache;
 
 namespace {
-
-int g_fail = 0;
-
-void check(bool ok, const char* what) {
-    std::printf("  %s %s\n", ok ? "ok  " : "FAIL", what);
-    if (!ok) ++g_fail;
-}
-
 constexpr int kSessions = 3;
 constexpr int kChain = 2;
 constexpr uint64_t kCkptBytes = 4096;
@@ -87,6 +80,5 @@ int main() {
     a.push_back(7000);
     check(c.begin(a, picture, 0, 0, &s) == 1002 && s == sa,
           "A, which decoded meanwhile, continues whole, its picture kept: 1,002 cells");
-    std::printf(g_fail == 0 ? "all ok\n" : "%d failed\n", g_fail);
-    return g_fail == 0 ? 0 : 1;
+    return finish();
 }

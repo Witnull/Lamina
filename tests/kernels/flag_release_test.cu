@@ -9,6 +9,7 @@
 //   2. release_flags: the graph runs to its end.
 // A GPU, ~3 s; no device: skipped (77).  No kernel is left spinning: a watchdog raises the flag after 5 s whatever the
 // code under test does.
+#include "../check.hpp"
 #include "lamina/kernels/iq_kernels.hpp"
 #include "lamina/kernels/verify_kernels.hpp"
 
@@ -21,7 +22,6 @@
 #include <thread>
 
 namespace {
-
 using Clock = std::chrono::steady_clock;
 
 __global__ void sleep_kernel(unsigned long long ns) {
@@ -31,13 +31,6 @@ __global__ void sleep_kernel(unsigned long long ns) {
         __nanosleep(10000);
         asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
     } while (t - t0 < ns);
-}
-
-int g_fail = 0;
-
-void check(bool ok, const char* what) {
-    std::printf("  %s %s\n", ok ? "ok  " : "FAIL", what);
-    if (!ok) ++g_fail;
 }
 
 double ms_since(Clock::time_point t0) { return std::chrono::duration<double, std::milli>(Clock::now() - t0).count(); }
@@ -151,6 +144,5 @@ int main() {
     cudaFree(flag_at);
     cudaFree(counter);
     cudaFreeHost(flag);
-    std::printf(g_fail == 0 ? "all passed\n" : "%d FAILED\n", g_fail);
-    return g_fail == 0 ? 0 : 1;
+    return finish();
 }

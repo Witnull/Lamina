@@ -6,6 +6,7 @@
 //      engine's live folder and anything else under the root;
 //   3. unbuffered files: aligned writes and reads at offsets read back what was written, a file grows by a write
 //      past its end, an unaligned request is refused, an existing file opens without being emptied.
+#include "../check.hpp"
 #include "lamina/platform/memory.hpp"
 #include "lamina/platform/spill.hpp"
 
@@ -22,14 +23,6 @@ using lamina::platform::SpillDir;
 using lamina::platform::SpillFile;
 
 namespace {
-
-int g_fail = 0;
-
-void check(bool ok, const char* what) {
-    std::printf("  %s %s\n", ok ? "ok  " : "FAIL", what);
-    if (!ok) ++g_fail;
-}
-
 std::string u8(const fs::path& p) {
     const std::u8string u = p.u8string();
     return std::string(u.begin(), u.end());
@@ -104,6 +97,5 @@ int main() {
         check(a.free_bytes() == SpillDir::kFreeUnknown, "free bytes it cannot read are unknown, not a full disk's 0");
     }
     fs::remove_all(root, ec);
-    std::printf(g_fail == 0 ? "all passed\n" : "%d FAILED\n", g_fail);
-    return g_fail == 0 ? 0 : 1;
+    return finish();
 }

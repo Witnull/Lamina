@@ -7,6 +7,7 @@
 //
 // With files: blend_learned_profile over a run's dumped counts against a profile ranked from them by a separate
 // implementation of the same blend.
+#include "../check.hpp"
 #include "lamina/core/expert_cache.hpp"
 
 #include <algorithm>
@@ -17,16 +18,6 @@
 #include <string>
 #include <utility>
 #include <vector>
-
-namespace {
-int fails = 0;
-void check(bool ok, const char* what) {
-    if (!ok) {
-        std::fprintf(stderr, "FAIL: %s\n", what);
-        ++fails;
-    }
-}
-}   // namespace
 
 int main(int argc, char** argv) {
     using Pair = std::pair<int32_t, int32_t>;
@@ -64,8 +55,8 @@ int main(int argc, char** argv) {
     std::filesystem::create_directories(dir);
     const std::string path = (dir / "learned.bin").string();
     std::string err;
-    check(lamina::core::write_expert_profile(path, L, E, r, err), "written");
-    check(!std::filesystem::exists(path + ".tmp"), "no temporary file left");
+    expect(lamina::core::write_expert_profile(path, L, E, r, err), "written");
+    expect(!std::filesystem::exists(path + ".tmp"), "no temporary file left");
     // the bytes make_profile.write_profile would write for the same ranking
     std::vector<uint8_t> want(4);
     std::memcpy(want.data(), "STRP", 4);
@@ -89,24 +80,24 @@ int main(int argc, char** argv) {
         got.resize(std::fread(got.data(), 1, got.size(), f));
         std::fclose(f);
     }
-    check(got == want, "the file is make_profile.py's format, byte for byte");
+    expect(got == want, "the file is make_profile.py's format, byte for byte");
     std::vector<Pair> back;
     int64_t slots = 0;
-    check(lamina::core::read_expert_profile(path, L, E, back, slots, err) && back == r && slots == 12,
-          "read back by the loader");
+    expect(lamina::core::read_expert_profile(path, L, E, back, slots, err) && back == r && slots == 12,
+           "read back by the loader");
     // a second save replaces the first (the rename over an existing file)
-    check(lamina::core::write_expert_profile(path, L, E, r0, err), "written again");
-    check(lamina::core::read_expert_profile(path, L, E, back, slots, err) && back == r0, "replaced");
+    expect(lamina::core::write_expert_profile(path, L, E, r0, err), "written again");
+    expect(lamina::core::read_expert_profile(path, L, E, back, slots, err) && back == r0, "replaced");
     const std::string taken = (dir / "taken").string();   // (a folder with a file in it: nothing renames over it)
     std::filesystem::create_directories(std::filesystem::path(taken) / "in");
-    check(!lamina::core::write_expert_profile(taken, L, E, r, err) && std::filesystem::is_directory(taken) &&
-              !std::filesystem::exists(taken + ".tmp"),
-          "a file that cannot be replaced stays, no temporary one left");
-    check(!lamina::core::write_expert_profile(path, L, E, {{3, 0}}, err), "a pair out of range is refused");
-    check(!lamina::core::write_expert_profile(path, L, E, {{0, 1}, {1, 1}, {0, 1}}, err),
-          "a pair ranked twice is refused");
-    check(lamina::core::read_expert_profile(path, L, E, back, slots, err) && back == r0,
-          "a refused save keeps the file");
+    expect(!lamina::core::write_expert_profile(taken, L, E, r, err) && std::filesystem::is_directory(taken) &&
+               !std::filesystem::exists(taken + ".tmp"),
+           "a file that cannot be replaced stays, no temporary one left");
+    expect(!lamina::core::write_expert_profile(path, L, E, {{3, 0}}, err), "a pair out of range is refused");
+    expect(!lamina::core::write_expert_profile(path, L, E, {{0, 1}, {1, 1}, {0, 1}}, err),
+           "a pair ranked twice is refused");
+    expect(lamina::core::read_expert_profile(path, L, E, back, slots, err) && back == r0,
+           "a refused save keeps the file");
     // a header alone (24 bytes) whose counts the model or the file cannot hold: refused before anything is sized from
     // them (2^32 - 1 pairs asked 48 GiB first)
     auto header_only = [&](uint32_t want_slots, uint32_t pairs) {
@@ -133,30 +124,31 @@ int main(int argc, char** argv) {
             std::fwrite(ranks.data(), 4, ranks.size(), f);
             std::fclose(f);
         }
-        check(!lamina::core::read_expert_profile(h, L, E, back, slots, err) &&
-                  err.find("pair 2 is (layer 0, expert 1), which pair 0 ranked") != std::string::npos,
-              "a profile ranking a pair twice is refused, naming both places");
+        expect(!lamina::core::read_expert_profile(h, L, E, back, slots, err) &&
+                   err.find("pair 2 is (layer 0, expert 1), which pair 0 ranked") != std::string::npos,
+               "a profile ranking a pair twice is refused, naming both places");
     }
-    check(header_only(0xffffffffu, 0xffffffffu), "a header claiming 2^32 - 1 pairs is refused");
-    check(header_only((uint32_t) (L * E) + 1, 0), "a header claiming more slots than the model's experts is refused");
-    check(header_only((uint32_t) (L * E), (uint32_t) (L * E)), "a ranked list the file does not hold is refused");
+    expect(header_only(0xffffffffu, 0xffffffffu), "a header claiming 2^32 - 1 pairs is refused");
+    expect(header_only((uint32_t) (L * E) + 1, 0), "a header claiming more slots than the model's experts is refused");
+    expect(header_only((uint32_t) (L * E), (uint32_t) (L * E)), "a ranked list the file does not hold is refused");
     std::filesystem::remove_all(dir);
 
     // the blend, one layer: prior ranks e2 0, e0 1, e3 2, e1 3 -> estimated shares 0.48, 0.24, 0.16, 0.12; counted
     // shares e1 0.75, e3 0.25 -> scores e1 0.87, e2 0.48, e3 0.41, e0 0.24
     const std::vector<Pair> prior1 = {{0, 2}, {0, 0}, {0, 3}, {0, 1}};
     const std::vector<double> heat1 = {0.0, 6.0, 0.0, 2.0};
-    check(lamina::core::blend_learned_profile(1, 4, heat1, prior1) == std::vector<Pair>{{0, 1}, {0, 2}, {0, 3}, {0, 0}},
-          "the blend: counted and estimated shares added");
-    check(lamina::core::blend_learned_profile(1, 4, {}, prior1) == prior1, "the blend without counts: the prior");
-    check(lamina::core::blend_learned_profile(1, 4, heat1, prior1, 0.0) ==
-              std::vector<Pair>{{0, 1}, {0, 3}, {0, 2}, {0, 0}},
-          "the blend at w 0: the counts, then the prior");
+    expect(lamina::core::blend_learned_profile(1, 4, heat1, prior1) ==
+               std::vector<Pair>{{0, 1}, {0, 2}, {0, 3}, {0, 0}},
+           "the blend: counted and estimated shares added");
+    expect(lamina::core::blend_learned_profile(1, 4, {}, prior1) == prior1, "the blend without counts: the prior");
+    expect(lamina::core::blend_learned_profile(1, 4, heat1, prior1, 0.0) ==
+               std::vector<Pair>{{0, 1}, {0, 3}, {0, 2}, {0, 0}},
+           "the blend at w 0: the counts, then the prior");
     // two layers ranked across: layer 1's shares outrank layer 0's prior-only pairs
     const std::vector<Pair> prior2 = {{0, 0}, {1, 0}, {0, 1}, {1, 1}};
     const std::vector<double> heat2 = {0.0, 0.0, 0.0, 5.0};
     const std::vector<Pair> b2 = lamina::core::blend_learned_profile(2, 2, heat2, prior2);
-    check(b2.size() == 4 && b2[0] == Pair(1, 1) && b2[1] == Pair(0, 0), "the blend ranks across layers by score");
+    expect(b2.size() == 4 && b2[0] == Pair(1, 1) && b2[1] == Pair(0, 0), "the blend ranks across layers by score");
     {   // over all pairs (a model whose looped layers count each visit): a pair's share of all the heat plus 1 / (its
         // start place + 1) over the places' sum taken place by place, stable by score - written out here directly
         const int64_t L3 = 5, E3 = 37;
@@ -183,9 +175,8 @@ int main(int argc, char** argv) {
         std::vector<Pair> want3;
         for (const auto& x : score) want3.push_back(start[x.second]);
         const std::vector<double> heat3(heat_f.begin(), heat_f.end());
-        check(lamina::core::blend_learned_profile(L3, E3, heat3, start, 1.0, false) == want3,
-              "the blend over all pairs: the shares of all the heat and of the start's places, to the bit");
+        expect(lamina::core::blend_learned_profile(L3, E3, heat3, start, 1.0, false) == want3,
+               "the blend over all pairs: the shares of all the heat and of the start's places, to the bit");
     }
-    if (fails == 0) std::puts("expert_profile_save_test: OK");
-    return fails == 0 ? 0 : 1;
+    return finish();
 }

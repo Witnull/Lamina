@@ -1,5 +1,6 @@
 // tests/core/draft_pass_test.cpp - a sampled request's drafts (core/draft_pass.hpp) and the number they are judged by
 // (kernels/sampler.hpp's philox_uniform on the host), CPU only.
+#include "../check.hpp"
 #include "lamina/core/draft_pass.hpp"
 #include "lamina/kernels/sampler.hpp"
 
@@ -12,14 +13,6 @@ using lamina::core::draft_pass_floor;
 using lamina::kernels::philox_uniform;
 
 namespace {
-
-int g_fail = 0;
-
-void check(bool ok, const char* what) {
-    std::printf("  %s %s\n", ok ? "ok  " : "FAIL", what);
-    if (!ok) ++g_fail;
-}
-
 // Philox 4x32-10 with the round keys (i, 0), written out from the definition (two 32 x 32 -> 64 products a round):
 // the header's loop against it.
 float philox_reference(uint64_t seed, uint64_t counter) {
@@ -140,6 +133,5 @@ int main() {
         }
         check(plain, "at a temperature near 0 a draft is kept by its probability alone");
     }
-    std::printf(g_fail == 0 ? "draft_pass_test OK\n" : "draft_pass_test: %d FAILED\n", g_fail);
-    return g_fail == 0 ? 0 : 1;
+    return finish();
 }

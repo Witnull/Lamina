@@ -1,5 +1,6 @@
 // tests/core/prompt_cache_spread_test.cpp - a conversation's checkpoint retention (chain_victim,
 // conversation_cache.hpp) against least recent use, on conversations checkpointed as the engine does it (CPU only).
+#include "../check.hpp"
 #include "lamina/core/conversation_cache.hpp"
 
 #include <algorithm>
@@ -11,14 +12,6 @@
 using lamina::core::chain_victim;
 
 namespace {
-
-int g_fail = 0;
-
-void check(bool ok, const char* what) {
-    std::printf("  %s %s\n", ok ? "ok  " : "FAIL", what);
-    if (!ok) ++g_fail;
-}
-
 // A conversation's checkpoints, at most `cap`: its first prompt's (every 16,384 cells and its end), then `turns` turns
 // of `turn` cells, each adding one 4 cells before its prompt's end (the last <|im_start|>) and one at its end.  Over
 // the cap, chain_victim's point leaves, or with least recent use the oldest.
@@ -83,6 +76,5 @@ int main() {
         const int64_t three[] = {100, 200, 300};
         check(chain_victim(three, 3) == 1, "three points: the middle one, never the root or the last");
     }
-    std::printf(g_fail ? "FAIL\n" : "PASS\n");
-    return g_fail ? 1 : 0;
+    return finish();
 }

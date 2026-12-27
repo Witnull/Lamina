@@ -1,6 +1,7 @@
 // tests/core/vmm_test.cpp - VmmRange (vmm.hpp) on its own card: a range reserved on one GPU and mapped with another one
 // current holds chunks of its own card, opened to that card (cuMemGetAccess), where a memset lands; released, it maps
 // nothing.  Two GPUs with virtual memory management, well under a second; fewer: skipped (77).
+#include "../check.hpp"
 #include "lamina/core/cuda_fault.hpp"
 #include "lamina/core/cuda_host.hpp"
 #include "lamina/core/vmm.hpp"
@@ -13,14 +14,6 @@
 #include <vector>
 
 namespace {
-
-int g_fail = 0;
-
-void check(bool ok, const std::string& what) {
-    std::printf("  %s %s\n", ok ? "ok  " : "FAIL", what.c_str());
-    if (!ok) ++g_fail;
-}
-
 /// Whether card `dev` may read and write `p` (cuMemGetAccess)
 bool opened_to(const void* p, int dev) {
     static const decltype(&cuMemGetAccess) get = [] {
@@ -81,6 +74,5 @@ int main() {
     check(landed, "a memset on GPU 1 lands in the range");
     r.release();
     check(r.base() == nullptr && r.mapped_count() == 0, "released: no addresses, nothing mapped");
-    std::printf(g_fail == 0 ? "all passed\n" : "%d FAILED\n", g_fail);
-    return g_fail == 0 ? 0 : 1;
+    return finish();
 }

@@ -4,6 +4,7 @@
 // throws (a kernel wrapper's refusal), its capture ended all the same, and one that throws run_owned's Fatal, which
 // goes on once the capture is ended.  After each failure no error left for the next launch's check, and the stream
 // capturing again.  A GPU, well under a second; no device: skipped (77).
+#include "../check.hpp"
 #include "lamina/core/graph_capture.hpp"
 #include "lamina/core/run_owned.hpp"
 
@@ -15,16 +16,8 @@
 #include <string>
 
 namespace {
-
 constexpr size_t kBytes = 256;
 constexpr int kValue = 7;
-
-int g_fail = 0;
-
-void check(bool ok, const std::string& what) {
-    std::printf("  %s %s\n", ok ? "ok  " : "FAIL", what.c_str());
-    if (!ok) ++g_fail;
-}
 
 bool begin(cudaStream_t s) { return cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal) == cudaSuccess; }
 
@@ -143,6 +136,5 @@ int main() {
     }
     err.clear();
     check(runs(s, d, kValue + 1, err) && err.empty(), "the stream captures again after them");
-    std::printf(g_fail ? "FAILED: %d\n" : "all ok\n", g_fail);
-    return g_fail ? 1 : 0;
+    return finish();
 }

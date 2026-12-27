@@ -26,6 +26,7 @@
 //   8. copies an engine holds in part on its device (copy_in_ram): the budget counts their bytes, the RAM what they
 //      hold there (an eviction for the RAM's sake credited with that alone), and shed() takes the copies whole in
 //      RAM first.
+#include "../check.hpp"
 #include "lamina/core/conversation_cache.hpp"
 #include "lamina/core/prompt_cache.hpp"
 
@@ -44,14 +45,6 @@ using lamina::core::shared_start;
 using lamina::core::superseded;
 
 namespace {
-
-int g_fail = 0;
-
-void check(bool ok, const char* what) {
-    std::printf("  %s %s\n", ok ? "ok  " : "FAIL", what);
-    if (!ok) ++g_fail;
-}
-
 constexpr uint64_t kCkpt = 100;   // a checkpoint's bytes in these tests; a cell's K/V: 10
 
 // a conversation of `cells` tokens (all 7) with checkpoints at `pos`, its K/V copy held
@@ -501,6 +494,5 @@ int main() {
         check(both.shed(-20150, evicted) == 2 && evicted[0].kv_cells == 2000 && evicted[1].kv_cells == 1000,
               "then the others, each credited with what it holds in RAM");
     }
-    std::printf(g_fail ? "FAIL\n" : "PASS\n");
-    return g_fail ? 1 : 0;
+    return finish();
 }

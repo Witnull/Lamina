@@ -2,6 +2,7 @@
 // pointers, the same kernel given its arguments packed in one buffer (`extra`, as the driver's launches pass them), a
 // memset and a host call, each after the one before: a line a node, both kernels' arguments in hex, each node's
 // predecessor.  A GPU, well under a second; no device: skipped (77).
+#include "../check.hpp"
 #include "lamina/core/graph_dump.hpp"
 
 #include <cuda.h>
@@ -15,19 +16,11 @@
 #include <vector>
 
 namespace {
-
 __global__ void add_kernel(int* p, int v) { p[threadIdx.x] += v; }
 void host_call(void*) {}
 
 constexpr int kInts = 32;
 constexpr int kFirst = 0x11223344, kSecond = 0x55667788;
-
-int g_fail = 0;
-
-void check(bool ok, const std::string& what) {
-    std::printf("  %s %s\n", ok ? "ok  " : "FAIL", what.c_str());
-    if (!ok) ++g_fail;
-}
 
 std::vector<std::string> lines_of(const std::string& path) {
     std::vector<std::string> out;
@@ -106,6 +99,5 @@ int main() {
     std::remove(path.c_str());
     if (g != nullptr) cudaGraphDestroy(g);
     cudaFree(d);
-    std::printf(g_fail ? "FAILED: %d\n" : "all ok\n", g_fail);
-    return g_fail ? 1 : 0;
+    return finish();
 }

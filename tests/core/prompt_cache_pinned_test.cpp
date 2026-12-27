@@ -20,6 +20,7 @@
 //      gives it back once the engine's copies have ended (kv_settle), and one with nothing to give back settles
 //      nothing.
 // Needs a CUDA device for the pinned buffers (exit 77 without one).
+#include "../check.hpp"
 #include "lamina/core/prompt_cache.hpp"
 
 #include <cuda_runtime.h>
@@ -34,14 +35,6 @@ using lamina::core::ImgKey;
 using lamina::core::SequenceCache;
 
 namespace {
-
-int g_fail = 0;
-
-void check(bool ok, const char* what) {
-    std::printf("  %s %s\n", ok ? "ok  " : "FAIL", what);
-    if (!ok) ++g_fail;
-}
-
 constexpr uint64_t kBytes = 64 << 10;   // a checkpoint
 constexpr int64_t kCells = 1 << 16;     // the stand-in's K/V, 8 bytes a cell
 
@@ -353,6 +346,5 @@ int main() {
         check(c.queued == nullptr && c.settles == settled + 1,
               "the next prepare() gives m back once the engine's copies have ended");
     }
-    std::printf(g_fail ? "FAILED: %d\n" : "all ok\n", g_fail);
-    return g_fail ? 1 : 0;
+    return finish();
 }

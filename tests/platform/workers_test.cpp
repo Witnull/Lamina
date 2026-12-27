@@ -6,6 +6,7 @@
 //      process; a single thread is the caller's;
 //   2. JoiningThread: join() throws what its function threw; destroyed unjoined by an exception past it (its function
 //      still running), it waits for that function instead of ending the process.
+#include "../check.hpp"
 #include "lamina/platform/workers.hpp"
 
 #include <atomic>
@@ -17,14 +18,6 @@
 #include <vector>
 
 namespace {
-
-int g_fail = 0;
-
-void check(bool ok, const char* what) {
-    std::printf("  %s %s\n", ok ? "ok  " : "FAIL", what);
-    if (!ok) ++g_fail;
-}
-
 constexpr size_t kItems = 1000, kThreads = 8;
 
 /// run_workers over kItems items, item `bad` throwing (none: kItems) on a thread other than the caller's when
@@ -87,6 +80,5 @@ int main() {
     } catch (const std::runtime_error&) {
         check(finished.load(), "an exception past a running JoiningThread waits for it");
     }
-    std::printf(g_fail == 0 ? "all passed\n" : "%d FAILED\n", g_fail);
-    return g_fail == 0 ? 0 : 1;
+    return finish();
 }

@@ -3,6 +3,7 @@
 // run twice, a prompt chunk's two halves at once, and cards let go of in the middle of a window; StageHand
 // (stage_hand.hpp) between two cards that each have layers, in windows and over several chunks.  No device: skipped
 // (77).
+#include "../check.hpp"
 #include "lamina/core/cuda_host.hpp"
 #include "lamina/core/expert_exchange.hpp"
 #include "lamina/core/run_owned.hpp"
@@ -17,17 +18,9 @@
 #include <vector>
 
 namespace {
-
 using namespace lamina::core;
 
 constexpr int kCards = 3, kIn = 768, kTopK = 10, kWindow = 8, kHalfRows = 300, kLayers = 5;
-
-int g_fail = 0;
-
-void check(bool ok, const std::string& what) {
-    std::printf("  %s %s\n", ok ? "ok  " : "FAIL", what.c_str());
-    if (!ok) ++g_fail;
-}
 
 struct Rig {
     std::vector<int> devs;
@@ -281,6 +274,5 @@ int main() {
     int gpus = 0;
     if (cudaGetDeviceCount(&gpus) != cudaSuccess || gpus == 0) return 77;
     if (const int code = run_owned(run); code != 0) return code;
-    std::printf(g_fail ? "FAIL\n" : "PASS\n");
-    return g_fail ? 1 : 0;
+    return finish();
 }

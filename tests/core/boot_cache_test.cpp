@@ -2,6 +2,7 @@
 // or replaced as the caller says, other boots' dropped at a write, a write that fails leaving the file as it was
 // (POSIX: a file size limit), the file an environment variable names (or none: 0). CPU only: a file in the temporary
 // folder.
+#include "../check.hpp"
 #include "lamina/core/boot_cache.hpp"
 
 #include <cstdio>
@@ -20,14 +21,6 @@
 #endif
 
 namespace {
-
-int g_fail = 0;
-
-void check(bool ok, const std::string& what) {
-    std::printf("  %s %s\n", ok ? "ok  " : "FAIL", what.c_str());
-    if (!ok) ++g_fail;
-}
-
 std::string joined(const std::vector<std::string>& v) {
     std::string out;
     for (const std::string& s : v) out += (out.empty() ? "" : "|") + s;
@@ -103,6 +96,5 @@ int main() {
           "no file of a process's own left behind");
 
     fs::remove_all(file.parent_path(), ec);
-    std::printf("boot_cache_test: %s\n", g_fail ? "FAILED" : "passed");
-    return g_fail ? 1 : 0;
+    return finish();
 }

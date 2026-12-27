@@ -7,6 +7,7 @@
 // FP8 and in what the GPU dequantizes, from the model or from --ple-gguf's file, whose shape must be the model's.
 // Routed experts of a type the GGUF reader sizes but ggml-cpu's type table lacks (MXFP8, a trellis type, whose kernels
 // take Flash-Next's widths alone) are refused, naming it.
+#include "../check.hpp"
 #include "gguf_fixture.hpp"
 
 #include "lamina/artifact/ggml_type.hpp"
@@ -25,12 +26,6 @@
 namespace fs = std::filesystem;
 
 namespace {
-int g_fail = 0;
-void check(bool ok, const std::string& what) {
-    std::printf("  %-90s %s\n", what.c_str(), ok ? "ok" : "FAIL");
-    if (!ok) ++g_fail;
-}
-
 struct TempDir {
     fs::path path;
     TempDir() {
@@ -348,6 +343,5 @@ int main() {
         check(held_expert_bytes(t(T::BF16), t(T::BF16), t(T::BF16)) == 3 * q8, "BF16 experts held in Q8_0");
         check(held_expert_bytes(t(T::Q4_0), t(T::Q8_0), t(T::Q4_0)) == 2 * q8 + q4, "a mixed gate and up held in Q8_0");
     }
-    std::printf(g_fail ? "FAILED: %d\n" : "all ok\n", g_fail);
-    return g_fail ? 1 : 0;
+    return finish();
 }

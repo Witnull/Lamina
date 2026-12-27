@@ -6,6 +6,7 @@
 // convolution of another width (llama.cpp's checks), an MTP block without attention, an FFN of no whole blocks. The
 // geometry (lamina/nemochonk/geometry.hpp) and the split's facts (lamina/nemochonk/split.hpp): a cell's bytes, a
 // DeltaProduct layer's state, the indexer's score rows, the widest rows of a product.
+#include "../check.hpp"
 #include "gguf_fixture.hpp"
 
 #include "lamina/artifact/ggml_type.hpp"
@@ -24,12 +25,6 @@ namespace fs = std::filesystem;
 namespace nc = lamina::nemochonk;
 
 namespace {
-int g_fail = 0;
-void check(bool ok, const std::string& what) {
-    std::printf("  %-90s %s\n", what.c_str(), ok ? "ok" : "FAIL");
-    if (!ok) ++g_fail;
-}
-
 struct TempDir {
     fs::path path;
     TempDir() {
@@ -208,6 +203,5 @@ int main() {
     plain_mtp.mtp_attention = false;
     check(has(problem(dir.path, "plain_mtp", plain_mtp), "the MTP block is not an attention and MoE layer"),
           "an MTP block without attention: refused");
-    std::printf(g_fail ? "%d FAILED\n" : "all passed\n", g_fail);
-    return g_fail ? 1 : 0;
+    return finish();
 }

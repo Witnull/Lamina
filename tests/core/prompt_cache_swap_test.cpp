@@ -9,6 +9,7 @@
 //   4. each switch is one swap, no cell copied by kv_copy, where the card copies both ways at once (Linux, two copy
 //      engines), and the same answers through kv_copy where it does not (LAMINA_KV_SWAP=0 too).
 // Needs a CUDA device (exit 77 without one).
+#include "../check.hpp"
 #include "lamina/core/prompt_cache.hpp"
 
 #include <cuda_runtime.h>
@@ -22,14 +23,6 @@ using lamina::core::KvSpan;
 using lamina::core::SequenceCache;
 
 namespace {
-
-int g_fail = 0;
-
-void check(bool ok, const char* what) {
-    std::printf("  %s %s\n", ok ? "ok  " : "FAIL", what);
-    if (!ok) ++g_fail;
-}
-
 constexpr int kChain = 4;
 constexpr uint64_t kCkptBytes = 4096, kPark = 1ull << 30;
 constexpr int64_t kArrays = 4, kCell = 320, kMaxCells = 40000;   // (a long conversation's row: past one piece)
@@ -180,6 +173,5 @@ int main() {
     check(c.run(a) > 0 && c.holds(a), "and the conversation parked for the borrower");
     check(c.copies - before == (swaps ? 0 : 6), "each of these a swap too");
     check(c.bad_states == 0, "the states match");
-    std::printf("prompt_cache_swap_test: %s\n", g_fail ? "FAILED" : "OK");
-    return g_fail ? 1 : 0;
+    return finish();
 }

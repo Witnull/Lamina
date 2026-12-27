@@ -2,6 +2,7 @@
 // (mtp_tensors_problem, MtpDrafter::load's check after its loaders), no file and no GPU: Qwen3.8-Flash-Next's draft
 // layer file as published (its tensors' shapes, the indexer's it does not read among them) and Qwen4-35B-A3B's MTP
 // block in the layer's forms pass; one tensor missing, of another kind or shorter is refused, named.
+#include "../check.hpp"
 #include "lamina/core/geometry.hpp"
 #include "lamina/core/mtp.hpp"
 
@@ -13,12 +14,6 @@
 
 namespace {
 using lamina::core::MtpTensor;
-
-int g_fail = 0;
-void check(bool ok, const std::string& what) {
-    std::printf("  %-100s %s\n", what.c_str(), ok ? "ok" : "FAIL");
-    if (!ok) ++g_fail;
-}
 
 struct Shape {
     const char *name, *kind;
@@ -152,6 +147,5 @@ int main() {
         e = mtp_tensors_problem(with(flash_next(), c.name, c.edit), fn);
         check(e == c.says, std::string(c.what) + ": refused (" + (e.empty() ? "taken" : e) + ")");
     }
-    std::printf(g_fail ? "FAILED: %d\n" : "all ok\n", g_fail);
-    return g_fail ? 1 : 0;
+    return finish();
 }

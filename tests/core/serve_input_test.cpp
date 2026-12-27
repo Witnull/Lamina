@@ -3,6 +3,7 @@
 // stale; a line taken out of turn changes neither. The batch slots' lines: a request line's start, BSTOPs out of
 // turn, the slots' windows between the lines and after the input's end, a loop without idle steps; the slots' answers
 // in turn (program/batch_slots.hpp). A logits row's likeliest tokens (top_logprobs). CPU only.
+#include "../check.hpp"
 #include "lamina/program/batch_slots.hpp"
 #include "lamina/program/passes.hpp"
 #include "lamina/program/serve_io.hpp"
@@ -24,14 +25,6 @@ using lamina::program::ServeInput;
 using lamina::program::ServeIo;
 
 namespace {
-
-int g_fail = 0;
-
-void check(bool ok, const char* what) {
-    std::printf("  %s %s\n", ok ? "ok  " : "FAIL", what);
-    if (!ok) ++g_fail;
-}
-
 /// In-process input, a line at a time: feed() returns once the reader asks for the line after it, so the line fed is
 /// queued (or taken as a STOP) by then
 struct Script {
@@ -292,6 +285,5 @@ int main() {
         check(lamina::program::serve_lines(in, {}) == 0, "no idle steps: the loop waits for the input's end");
         late.join();
     }
-    std::printf("serve_input_test: %s\n", g_fail ? "FAIL" : "PASS");
-    return g_fail ? 1 : 0;
+    return finish();
 }

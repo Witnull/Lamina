@@ -8,6 +8,7 @@
 //   4. no limit set ("max", v1's -1); a hybrid system's memory on v1 beside an empty cgroup2 mount; a path outside the
 //      mount (a namespace's "/.."); use past the limit;
 //   5. this process's, as the system has them.
+#include "../check.hpp"
 #include "lamina/platform/cgroup.hpp"
 
 #include <chrono>
@@ -24,15 +25,7 @@ using lamina::platform::cgroup_limits;
 using lamina::platform::CgroupLimits;
 
 namespace {
-
 constexpr uint64_t kMiB = 1ull << 20, kGiB = 1ull << 30;
-
-int g_fail = 0;
-
-void check(bool ok, const std::string& what) {
-    std::printf("  %s %s\n", ok ? "ok  " : "FAIL", what.c_str());
-    if (!ok) ++g_fail;
-}
 
 void put(const fs::path& file, const std::string& text) {
     fs::create_directories(file.parent_path());
@@ -140,6 +133,5 @@ int main() {
         check(l.ram_free <= l.ram && l.cpus >= 0, "read without error");
     }
     fs::remove_all(root, ec);
-    std::printf("platform_cgroup_test: %s\n", g_fail ? "FAILED" : "OK");
-    return g_fail ? 1 : 0;
+    return finish();
 }

@@ -8,6 +8,7 @@
 // upload_files' pieces of a file and its refusal past the file's end; the default stream's zeros written first
 // (cudaMemset, dzero) landing before an upload's bytes or a non-blocking stream's copy.  CPU only without a GPU (that
 // part skipped); under a second.
+#include "../check.hpp"
 #include "gguf_fixture.hpp"
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/core/gguf_loader.hpp"
@@ -29,17 +30,9 @@
 #include <vector>
 
 namespace {
-
 namespace fs = std::filesystem;
 using lamina::GgmlType;
 using lamina::kWeightPad;
-
-int g_fail = 0;
-
-void check(bool ok, const std::string& what) {
-    std::printf("  %s %s\n", ok ? "ok  " : "FAIL", what.c_str());
-    if (!ok) ++g_fail;
-}
 
 constexpr uint64_t kValues = 64;   // each float tensor's values: two Q8_0 blocks
 constexpr uint64_t kQ4K = 256;     // a Q4_K tensor's: one block
@@ -378,6 +371,5 @@ int main() {
         }
     }
     fs::remove_all(dir, ec);
-    std::printf(g_fail == 0 ? "all passed\n" : "%d FAILED\n", g_fail);
-    return g_fail == 0 ? 0 : 1;
+    return finish();
 }

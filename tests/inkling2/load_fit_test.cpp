@@ -1,17 +1,12 @@
 // lamina/inkling2/load_fit_test.cpp - where Inkling 2's weights go, one card or two with some layers on the second
 // (CPU only: byte counts, round numbers).
+#include "../check.hpp"
 #include "lamina/inkling2/load_fit.hpp"
 
 #include <cstdint>
 #include <cstdio>
 
 using lamina::inkling2::LoadFit;
-
-static int g_fail = 0;
-static void check(bool ok, const char* what) {
-    std::printf("  %s   %s\n", ok ? "ok" : "FAIL", what);
-    if (!ok) ++g_fail;
-}
 
 int main() {
     std::printf("load_fit_test\n");
@@ -39,6 +34,5 @@ int main() {
     check(f.joint(80, 100) == 15 + 33, "the two's room is what each has free past its weights");
     check(f.joint(50, 100) == 33, "a card past its VRAM adds nothing to it");
 
-    std::printf(g_fail ? "FAIL\n" : "PASS\n");
-    return g_fail ? 1 : 0;
+    return finish();
 }

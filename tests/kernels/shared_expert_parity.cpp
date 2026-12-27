@@ -5,9 +5,9 @@
 // by evaluation order and the fast-math SiLU alone.  The bound stays loose (1e-2 of the output's scale) because the
 // test is for the STRUCTURE, which was once believed wrong in two ways:
 //
-//   1. SILU ON GATE, not on up.  Both readings have the right shapes, so the test computes the WHOLE reference the
+//   1. SILU on gate, not on up.  Both readings have the right shapes, so the test computes the whole reference the
 //      wrong way round and requires it to differ materially before comparing the kernel.
-//   2. THE SCALAR GATE.  `ffn_gate_inp_shexp` is (n_embd,) and yields ONE value per token, dotted with the F32
+//   2. The scalar gate.  `ffn_gate_inp_shexp` is (n_embd,) and yields one value per token, dotted with the F32
 //      hidden state: a witness value BF16 cannot hold shows the gate reads it unrounded.
 //
 // And `native_moe_combine`: the routed outputs router-weighted, the shared output added plain, each rival reading

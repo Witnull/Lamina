@@ -3,6 +3,7 @@
 // the named rows past them behind (place() finds both) and refusing a count or a row it cannot keep; a second load, a
 // head of another shape, a width not of whole 256-value rows, a file cut short and a head of no rows refused, by load()
 // and by problem() (lamina check's).  A GPU, well under a second; no device: skipped (77).
+#include "../check.hpp"
 #include "gguf_fixture.hpp"
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/artifact/gguf_reader.hpp"
@@ -19,16 +20,8 @@
 #include <vector>
 
 namespace {
-
 namespace fs = std::filesystem;
 using lamina::GgmlType;
-
-int g_fail = 0;
-
-void check(bool ok, const std::string& what) {
-    std::printf("  %s %s\n", ok ? "ok  " : "FAIL", what.c_str());
-    if (!ok) ++g_fail;
-}
 
 constexpr uint64_t kVocab = 16, kKept = 10;
 constexpr uint8_t kSeed = 9;
@@ -122,6 +115,5 @@ int main() {
         lamina::core::NativeHead::problem(lamina::GgufModel::open(f16.string()), (int64_t) n_in);
     check(f16_why.find("F16") != std::string::npos, "problem(), an F16 head: " + f16_why);
     fs::remove_all(dir, ec);
-    std::printf(g_fail == 0 ? "all passed\n" : "%d FAILED\n", g_fail);
-    return g_fail == 0 ? 0 : 1;
+    return finish();
 }

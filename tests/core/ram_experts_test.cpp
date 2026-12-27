@@ -3,6 +3,7 @@
 // rows bitwise the pool's on the blob as loaded), a window's likewise, and every expert's blob whole in the cell the
 // tables name after the chunks' promotions, the moves after a prompt and an answer's; the same with a split's streamed
 // chunks; the moves of a drafted answer those of an undrafted one, none in a warm-up.  No device: skipped (77).
+#include "../check.hpp"
 #include "ggml.h"
 #include "lamina/core/ram_experts.hpp"
 #include "lamina/core/run_owned.hpp"
@@ -21,7 +22,6 @@
 #include <vector>
 
 namespace {
-
 namespace cpu = lamina::kernels::cpu;
 namespace K = lamina::kernels;
 using namespace lamina::core;
@@ -30,13 +30,6 @@ constexpr int kExperts = 40, kTopK = 4, kIn = 256, kFf = 128, kLi = 3;
 constexpr int kChunk = 96, kWindow = 4;
 constexpr int kFew = 12, kMost = 30;   // the experts on the card: too few to stream the others, enough to
 constexpr float kSentinel = -1.2345e33f;
-
-int g_fail = 0;
-
-void check(bool ok, const std::string& what) {
-    std::printf("  %s %s\n", ok ? "ok  " : "FAIL", what.c_str());
-    if (!ok) ++g_fail;
-}
 
 void ck(cudaError_t e) {
     if (e == cudaSuccess) return;
@@ -442,6 +435,5 @@ int main() {
     no_stream();
     one_chunk();
     stages();
-    std::printf(g_fail ? "%d FAILED\n" : "all passed\n", g_fail);
-    return g_fail ? 1 : 0;
+    return finish();
 }

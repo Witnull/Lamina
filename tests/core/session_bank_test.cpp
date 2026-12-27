@@ -3,6 +3,7 @@
 // the engine uses, then selected in turn, hold what each was given, and are read where they are kept; the indexer's
 // appends and block scores of a session are those of a state that has none beside it; a session's cells given back
 // leave the others'.  A GPU with virtual memory management, a few seconds; else skipped (77).
+#include "../check.hpp"
 #include "lamina/core/geometry.hpp"
 #include "lamina/core/session_bank.hpp"
 
@@ -20,16 +21,8 @@
 #include <vector>
 
 namespace {
-
 using namespace lamina::core;
 namespace kn = lamina::kernels;
-
-int g_fail = 0;
-
-void check(bool ok, const std::string& what) {
-    std::printf("  %s %s\n", ok ? "ok  " : "FAIL", what.c_str());
-    if (!ok) ++g_fail;
-}
 
 constexpr int kSessions = 3;
 constexpr int64_t kContext = 8192;                          // each session's addresses
@@ -289,6 +282,5 @@ int main() {
         std::printf("%s\n", kShapeTitles[shape]);
         test_shape(kCompiledShapes[shape], cs);
     }
-    std::printf(g_fail == 0 ? "all passed\n" : "%d FAILED\n", g_fail);
-    return g_fail == 0 ? 0 : 1;
+    return finish();
 }

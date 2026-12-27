@@ -10,6 +10,7 @@
 //   continue  history = first half of the prompt; generate its second half (natural continuation)
 //   copy      history = the whole prompt; generate its middle third again (output quoting input: edits)
 // No model runs; this measures the drafter on text, not on the model's own outputs.
+#include "../check.hpp"
 #include "lamina/spec/suffix_drafter.hpp"
 
 #include <algorithm>
@@ -24,14 +25,6 @@
 using lamina::spec::SuffixDrafter;
 
 namespace {
-int g_fail = 0;
-void check(bool ok, const char* what) {
-    if (!ok) {
-        std::fprintf(stderr, "FAIL: %s\n", what);
-        ++g_fail;
-    }
-}
-
 std::vector<int32_t> read_ids(const char* path) {
     std::ifstream f(path);
     std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
@@ -79,15 +72,15 @@ void unit_tests() {
         d.append(again, 3);
         int32_t out[8];
         const int n = d.propose(5, out);
-        check(n == 5 && out[0] == 13 && out[4] == 17, "repeat proposes the continuation");
-        check(d.last_match() == 3, "match length is the shared suffix");
+        expect(n == 5 && out[0] == 13 && out[4] == 17, "repeat proposes the continuation");
+        expect(d.last_match() == 3, "match length is the shared suffix");
     }
     {   // no earlier occurrence: nothing proposed
         SuffixDrafter d;
         const std::vector<int32_t> doc = {1, 2, 3, 4, 5, 6, 7};
         d.append(doc.data(), doc.size());
         int32_t out[4];
-        check(d.propose(4, out) == 0, "no match proposes nothing");
+        expect(d.propose(4, out) == 0, "no match proposes nothing");
     }
     {   // two occurrences of the trigram: the longer match wins even though it is older
         SuffixDrafter d;
@@ -95,15 +88,15 @@ void unit_tests() {
         d.append(doc.data(), doc.size());
         int32_t out[2];
         const int n = d.propose(2, out);
-        check(n == 2 && out[0] == 100 && out[1] == 101, "longest match preferred over most recent");
-        check(d.last_match() == 5, "longest match length 5");
+        expect(n == 2 && out[0] == 100 && out[1] == 101, "longest match preferred over most recent");
+        expect(d.last_match() == 5, "longest match length 5");
     }
     {   // a match shorter than min_match is ignored (only a bigram in common)
         SuffixDrafter d(4);
         const std::vector<int32_t> doc = {1, 2, 3, 9, 5, 2, 3};
         d.append(doc.data(), doc.size());
         int32_t out[2];
-        check(d.propose(2, out) == 0, "min_match respected");
+        expect(d.propose(2, out) == 0, "min_match respected");
     }
     {   // periodic text: the continuation may run into the current suffix
         SuffixDrafter d;
@@ -111,7 +104,7 @@ void unit_tests() {
         d.append(doc.data(), doc.size());
         int32_t out[6];
         const int n = d.propose(6, out);
-        check(n >= 3 && out[0] == 1 && out[1] == 2 && out[2] == 3, "periodic continuation");
+        expect(n >= 3 && out[0] == 1 && out[1] == 2 && out[2] == 3, "periodic continuation");
     }
     {   // beyond the nominal capacity the table grows
         SuffixDrafter d(3, 32, 1024);
@@ -119,21 +112,21 @@ void unit_tests() {
         for (int i = 0; i < 5000; ++i) doc.push_back(i % 997);
         d.append(doc.data(), doc.size());
         int32_t out[4];
-        check(d.propose(4, out) > 0, "propose after overflow of nominal capacity");
+        expect(d.propose(4, out) > 0, "propose after overflow of nominal capacity");
     }
     {   // assign: the shared prefix stays, the rest of the old text proposes nothing
         SuffixDrafter d;
         const std::vector<int32_t> a = {1, 2, 3, 4, 5, 6, 7, 8, 9, 1, 2, 3};
         d.append(a.data(), a.size());
         int32_t out[4];
-        check(d.propose(4, out) > 0 && out[0] == 4, "before assign");
+        expect(d.propose(4, out) > 0 && out[0] == 4, "before assign");
         const std::vector<int32_t> b = {1, 2, 3, 40, 50, 60, 70, 1, 2, 3};
         d.assign(b.data(), b.size());
-        check(d.size() == b.size(), "assign replaces the history");
+        expect(d.size() == b.size(), "assign replaces the history");
         const int n = d.propose(4, out);
-        check(n == 4 && out[0] == 40 && out[3] == 70, "the new text's continuation, not the old one's");
+        expect(n == 4 && out[0] == 40 && out[3] == 70, "the new text's continuation, not the old one's");
         d.assign(a.data(), a.size());
-        check(d.propose(4, out) == 4 && out[0] == 4 && out[3] == 7, "the old text again");
+        expect(d.propose(4, out) == 4 && out[0] == 4 && out[3] == 7, "the old text again");
     }
     {   // many texts: the slots of undone positions are dropped when the table is rebuilt
         SuffixDrafter d(3, 32, 256);
@@ -143,7 +136,7 @@ void unit_tests() {
             d.assign(doc.data(), doc.size());
         }
         int32_t out[4];
-        check(d.propose(4, out) == 4 && out[0] == 49000 + 50, "propose after many texts");
+        expect(d.propose(4, out) == 4 && out[0] == 49000 + 50, "propose after many texts");
     }
     {   // proposals depend on the history alone: after assign undid a longer text and the table grew, as a fresh
         // drafter's (a 6-token alphabet: every trigram recurs, more often than WAYS)
@@ -170,7 +163,7 @@ void unit_tests() {
             x.append(t);
             y.append(t);
         }
-        check(same, "proposals after assign and growth are a fresh drafter's");
+        expect(same, "proposals after assign and growth are a fresh drafter's");
     }
     std::printf("suffix_drafter unit tests: %s\n", g_fail ? "FAILED" : "OK");
 }
@@ -201,5 +194,5 @@ int main(int argc, char** argv) {
         return 0;
     }
     unit_tests();
-    return g_fail ? 1 : 0;
+    return finish();
 }

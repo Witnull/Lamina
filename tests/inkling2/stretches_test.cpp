@@ -1,5 +1,6 @@
 // lamina/inkling2/stretches_test.cpp - the stretches a decode forward scores a full visit's cells in: where each one
 // begins, how many cover a range's first cells, which one holds a cell (CPU only).
+#include "../check.hpp"
 #include "inkling2_types.hpp"
 
 #include <cstdio>
@@ -7,12 +8,6 @@
 using ik::stretch_lo;
 using ik::stretch_of;
 using ik::stretches;
-
-static int g_fail = 0;
-static void check(bool ok, const char* what) {
-    std::printf("  %s   %s\n", ok ? "ok" : "FAIL", what);
-    if (!ok) ++g_fail;
-}
 
 int main() {
     std::printf("stretches_test\n");
@@ -34,6 +29,5 @@ int main() {
     check(tiles, "each is a whole number of tiles");
     check(stretch_lo(all) >= kCells, "they cover the trained context");
 
-    std::printf(g_fail ? "FAIL\n" : "PASS\n");
-    return g_fail ? 1 : 0;
+    return finish();
 }

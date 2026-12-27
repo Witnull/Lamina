@@ -1,6 +1,7 @@
 // tests/core/vision_records_test.cpp - the picture rows' reader (program/serve_io.hpp, read_vision_records): a list of
 // the encoder's files reads as their records one after the other, the rows and pictures of one file of them all; a
 // list in a list and a file the list names that is not there are errors. CPU only.
+#include "../check.hpp"
 #include "lamina/program/serve_io.hpp"
 
 #include <cstdint>
@@ -14,14 +15,6 @@ using lamina::program::read_vision_records;
 using lamina::program::VisionImage;
 
 namespace {
-
-int g_fail = 0;
-
-void check(bool ok, const char* what) {
-    std::printf("  %s %s\n", ok ? "ok  " : "FAIL", what);
-    if (!ok) ++g_fail;
-}
-
 constexpr int32_t kEmbd = 4;
 
 /// A record as the encoder writes it: 'SVE1', n, nx, ny, n_embd, then n x n_embd floats (row r's value i: base + r + i)
@@ -90,6 +83,5 @@ int main() {
     check(!read_vision_records(list.string(), kEmbd + 1, rows, imgs).empty(), "records of another width: an error");
 
     fs::remove_all(dir, ec);
-    std::printf(g_fail == 0 ? "vision_records_test OK\n" : "vision_records_test: %d FAILED\n", g_fail);
-    return g_fail == 0 ? 0 : 1;
+    return finish();
 }

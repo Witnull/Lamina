@@ -13,6 +13,7 @@
 //      leave no room;
 //   8. ranges a file cannot take are refused: cells after a gap, more cells than it holds, a start off the unit's
 //      grid, a unit of 0.
+#include "../check.hpp"
 #include "lamina/core/disk_tier.hpp"
 #include "lamina/platform/memory.hpp"
 #include "lamina/platform/spill.hpp"
@@ -28,14 +29,6 @@ using lamina::core::DiskFile;
 using lamina::core::DiskTier;
 
 namespace {
-
-int g_fail = 0;
-
-void check(bool ok, const char* what) {
-    std::printf("  %s %s\n", ok ? "ok  " : "FAIL", what);
-    if (!ok) ++g_fail;
-}
-
 constexpr int64_t kCells = 40000;
 const uint64_t kRow[2] = {8, 3};   // the arrays' bytes a cell
 
@@ -192,6 +185,5 @@ int main() {
               "the default budget: a quarter of the free bytes, 32 GiB at most");
     }
     std::filesystem::remove_all(root, ec);
-    std::printf(g_fail ? "FAIL\n" : "PASS\n");
-    return g_fail ? 1 : 0;
+    return finish();
 }

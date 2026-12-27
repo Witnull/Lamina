@@ -5,6 +5,7 @@
 //   2. a header that does not hold together is refused at open, naming the tensor: the file cut short (a download that
 //      stopped), a span of 2^40 bytes, a shape that is not its span's bytes, a negative dimension;
 //   3. a dtype whose size is not known (a 4-bit one) is checked by its span alone.
+#include "../check.hpp"
 #include "lamina/core/safetensors.hpp"
 
 #include <cstdint>
@@ -19,14 +20,6 @@
 namespace fs = std::filesystem;
 
 namespace {
-
-int g_fail = 0;
-
-void check(bool ok, const std::string& what) {
-    std::printf("  %s %s\n", ok ? "ok  " : "FAIL", what.c_str());
-    if (!ok) ++g_fail;
-}
-
 struct Entry {
     std::string name, dtype, shape;   // shape as JSON: "[4,8]"
     uint64_t begin, end;
@@ -97,6 +90,5 @@ int main() {
     e = refusal(p);
     check(e.empty(), "a 4-bit dtype's span alone checked: it opens" + (e.empty() ? std::string() : ": " + e));
     fs::remove_all(dir, ec);
-    std::printf(g_fail == 0 ? "all passed\n" : "%d FAILED\n", g_fail);
-    return g_fail == 0 ? 0 : 1;
+    return finish();
 }

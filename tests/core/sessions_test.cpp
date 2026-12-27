@@ -1,5 +1,6 @@
 // tests/core/sessions_test.cpp - an engine's sessions over its cards (core/sessions.hpp): each session keeps its part
 // of the engine and of every card, whichever is selected. CPU only.
+#include "../check.hpp"
 #include "lamina/core/sessions.hpp"
 
 #include <cstdio>
@@ -7,14 +8,6 @@
 #include <vector>
 
 namespace {
-
-int g_fail = 0;
-
-void check(bool ok, const char* what) {
-    std::printf("  %s %s\n", ok ? "ok  " : "FAIL", what);
-    if (!ok) ++g_fail;
-}
-
 struct CardSession {
     int graphs = 0;
 };
@@ -82,6 +75,5 @@ int main() {
     }
     check(lamina::core::sessions_note(1).empty() && lamina::core::sessions_note(2) == " in each of 2 sessions",
           "the start line's note");
-    std::printf("sessions_test: %s\n", g_fail ? "FAIL" : "PASS");
-    return g_fail ? 1 : 0;
+    return finish();
 }

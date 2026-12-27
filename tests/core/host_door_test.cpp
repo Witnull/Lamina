@@ -1,6 +1,7 @@
 // tests/core/host_door_test.cpp - HostDoor (host_door.hpp) on the first GPU: a captured graph that hands the host the
 // rows without a slot and takes its outputs, launch after launch; a stream that ends without its ring is an error, not
 // a wait without an end; a graph that waits for an answer ends once the door is open.  No device: skipped (77).
+#include "../check.hpp"
 #include "lamina/core/fatal.hpp"
 #include "lamina/core/host_door.hpp"
 #include "lamina/core/run_owned.hpp"
@@ -11,19 +12,11 @@
 #include <vector>
 
 namespace {
-
 namespace K = lamina::kernels;
 using namespace lamina::core;
 
 constexpr int kRows = 3, kTopK = 2, kIn = 64, kEntries = kRows * kTopK;
 constexpr float kCard = 1.0f, kHost = 100.0f;   // the products' values: the card's, the host's from here up
-
-int g_fail = 0;
-
-void check(bool ok, const char* what) {
-    std::printf("  %s %s\n", ok ? "ok  " : "FAIL", what);
-    if (!ok) ++g_fail;
-}
 
 template <class T> T* on_card(const std::vector<T>& h) {
     T* const d = dzero<T>(h.size());
@@ -125,6 +118,5 @@ int main() {
     answers();
     no_ring();
     opened();
-    std::printf(g_fail ? "%d FAILED\n" : "all passed\n", g_fail);
-    return g_fail ? 1 : 0;
+    return finish();
 }

@@ -2,6 +2,7 @@
 // lamina check) on small dense and MoE models with their MTP block, no model file and no GPU: the types of matrices and
 // of routed experts the path's products take (a quant's blocks, BF16, F16 and F32, mixed as unsloth's UD-Q8_K_XL mixes
 // them) and those they refuse.
+#include "../check.hpp"
 #include "gguf_fixture.hpp"
 
 #include "lamina/artifact/ggml_type.hpp"
@@ -22,13 +23,6 @@ namespace core = lamina::core;
 using lamina::GgmlType;
 
 namespace {
-
-int g_fail = 0;
-void check(bool ok, const std::string& what) {
-    std::printf("  %-90s %s\n", what.c_str(), ok ? "ok" : "FAIL");
-    if (!ok) ++g_fail;
-}
-
 struct TempDir {
     fs::path path =
         fs::temp_directory_path() / ("lamina-qwen35-file-check-test-" +
@@ -139,6 +133,5 @@ int main() {
     refused(experts(GgmlType::NVFP4, GgmlType::Q8_0), "blk.0.experts are NVFP4/Q8_0", "do not take");
     refused(experts(GgmlType::MXFP4, GgmlType::BF16), "blk.0.experts are MXFP4/BF16", "do not take");
     refused(experts(GgmlType::NVFP4, GgmlType::BF16), "blk.0.experts are NVFP4/BF16", "do not take");
-    std::printf(g_fail == 0 ? "ALL PASSED\n" : "%d FAILED\n", g_fail);
-    return g_fail != 0;
+    return finish();
 }

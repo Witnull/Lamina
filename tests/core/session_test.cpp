@@ -2,6 +2,7 @@
 // the bytes session_bytes counts and none past them, and a checkpoint loaded into the session and saved from it again
 // gives back the same bytes, its token window too, while one saved after session_zero holds zeros.  A GPU, under a
 // second; no device: skipped (77).
+#include "../check.hpp"
 #include "lamina/core/geometry.hpp"
 #include "lamina/core/session.hpp"
 
@@ -15,15 +16,7 @@
 #include <vector>
 
 namespace {
-
 using namespace lamina::core;
-
-int g_fail = 0;
-
-void check(bool ok, const std::string& what) {
-    std::printf("  %s %s\n", ok ? "ok  " : "FAIL", what.c_str());
-    if (!ok) ++g_fail;
-}
 
 constexpr int64_t kCells = 1024;    // the context the sessions are carved for
 constexpr uint64_t kGuard = 4096;   // bytes after the session's, which must stay as they were
@@ -111,6 +104,5 @@ int main() {
         cudaFree(base);
     }
     cudaStreamDestroy(cs);
-    std::printf(g_fail == 0 ? "all passed\n" : "%d FAILED\n", g_fail);
-    return g_fail == 0 ? 0 : 1;
+    return finish();
 }

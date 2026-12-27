@@ -3,6 +3,7 @@
 // vocabulary or given twice, every token banned), and BiasRow's device row: the request's biases at their tokens, -inf
 // a ban, zeros elsewhere, the last request's tokens cleared for the next one, none for a request without a bias.  The
 // row's part needs a GPU (without one it is skipped).
+#include "../check.hpp"
 #include "lamina/program/head_sampler.hpp"
 #include "lamina/program/serve_io.hpp"
 
@@ -18,14 +19,6 @@ using lamina::program::GenRequest;
 using lamina::program::TokenBias;
 
 namespace {
-
-int g_fail = 0;
-
-void check(bool ok, const std::string& what) {
-    std::printf("  %s %s\n", ok ? "ok  " : "FAIL", what.c_str());
-    if (!ok) ++g_fail;
-}
-
 constexpr int64_t kVocab = 16;
 constexpr float kBan = -std::numeric_limits<float>::infinity();
 
@@ -98,6 +91,5 @@ int main() {
     parsing();
     std::printf("logit_bias: the device row\n");
     device_row();
-    std::printf("%s\n", g_fail ? "FAILED" : "all passed");
-    return g_fail ? 1 : 0;
+    return finish();
 }

@@ -5,6 +5,7 @@
 // EOS among the predecessors cuts it and every older one to EOS, a missing one (-1) cuts as EOS does, token 0 is a
 // token; the token's own EOS cuts nothing; each token of a batch its own predecessors.  The artifact's constants: the
 // offsets the running sum of the vocabularies.  CPU only.
+#include "../check.hpp"
 #include "lamina/kernels/ngram.hpp"
 
 #include <cstdint>
@@ -14,14 +15,6 @@
 namespace k = lamina::kernels;
 
 namespace {
-
-int g_fail = 0;
-
-void check(bool ok, const char* rule) {
-    std::printf("  %s %s\n", ok ? "ok  " : "FAIL", rule);
-    if (!ok) ++g_fail;
-}
-
 using Rows = std::vector<uint32_t>;
 
 /// The rows of a token whose context is c0 (the token), c1 (its newest predecessor), c2 (the one before), the rule
@@ -112,6 +105,5 @@ int main() {
         for (int h = 1; h < k::PLE_N_HEADS; ++h) sums = sums && c.offset[h] == c.offset[h - 1] + c.vocab[h - 1];
         check(sums, "the artifact's offsets: the running sum of its vocabularies");
     }
-    std::printf("ngram_rows_test: %s\n", g_fail ? "FAILED" : "all rules hold");
-    return g_fail ? 1 : 0;
+    return finish();
 }

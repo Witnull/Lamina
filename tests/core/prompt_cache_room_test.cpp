@@ -2,6 +2,7 @@
 // of all (SequenceCache::make_room, prompt_cache.hpp), on an engine stand-in: a conversation that comes back from the
 // park, or a start one lends, finds room in place of an idle session's, which is parked; a session that decodes keeps
 // its cells (CPU only).
+#include "../check.hpp"
 #include "lamina/core/prompt_cache.hpp"
 
 #include <algorithm>
@@ -16,14 +17,6 @@
 using lamina::core::SequenceCache;
 
 namespace {
-
-int g_fail = 0;
-
-void check(bool ok, const char* what) {
-    std::printf("  %s %s\n", ok ? "ok  " : "FAIL", what);
-    if (!ok) ++g_fail;
-}
-
 constexpr int kSessions = 3;
 constexpr int64_t kRoom = 2500;   // cells of memory, all sessions'
 
@@ -185,6 +178,5 @@ int main() {
     check(c.ask(longer(d, 20)) == 600 && c.fits && c.same, "and its conversation comes back whole");
     lone_answer();
     longer_request();
-    std::printf(g_fail == 0 ? "all ok\n" : "%d failed\n", g_fail);
-    return g_fail == 0 ? 0 : 1;
+    return finish();
 }

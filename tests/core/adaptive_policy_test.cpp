@@ -1,3 +1,4 @@
+#include "../check.hpp"
 #include "lamina/core/adaptive_policy.hpp"
 
 #include <algorithm>
@@ -11,13 +12,6 @@ using lamina::core::copies_ms;
 using lamina::core::lower_share;
 
 namespace {
-int failures = 0;
-
-void check(bool ok, const char* what) {
-    std::printf("  %-70s %s\n", what, ok ? "ok" : "FAIL");
-    if (!ok) ++failures;
-}
-
 bool same_key(const AdaptiveMoveOrder& a, const AdaptiveMoveOrder& b) {
     return a.gain == b.gain && a.layer == b.layer && a.in == b.in && a.out == b.out && a.slot == b.slot;
 }
@@ -64,5 +58,5 @@ int main() {
     check(beside > 0.0 && beside < 750.0, "beside long work they end before the CPU's rows go back");
     check(beside_pool_us(800.0, 790.0, 500.0) == 0.0, "none starts near the work's end");
 
-    return failures == 0 ? 0 : 1;
+    return finish();
 }

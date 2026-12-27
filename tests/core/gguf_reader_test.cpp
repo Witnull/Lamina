@@ -19,6 +19,7 @@
 //   * a split model's shards: a lone later shard named by its number, a split named with .GGUF, a later shard of
 //     another architecture refused
 //   * a qwen4exp file's merged weights listed by their halves (split_merged), a later shard's by the first's rows
+#include "../check.hpp"
 #include "gguf_fixture.hpp"
 
 #include "lamina/artifact/block_name.hpp"
@@ -43,12 +44,6 @@
 namespace fs = std::filesystem;
 
 namespace {
-int g_fail = 0;
-void check(bool ok, const std::string& what) {
-    std::printf("  %-100s %s\n", what.c_str(), ok ? "ok" : "FAIL");
-    if (!ok) ++g_fail;
-}
-
 struct TempDir {
     fs::path path;
     TempDir() {
@@ -592,6 +587,5 @@ int main() {
     numbers(dir.path);
     split_names(dir.path);
     merged_weights(dir.path);
-    std::printf(g_fail ? "FAILED (%d)\n" : "ALL PASSED\n", g_fail);
-    return g_fail ? 1 : 0;
+    return finish();
 }
