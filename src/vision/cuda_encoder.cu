@@ -1593,12 +1593,20 @@ private:
         const int E = proj_.n_embd, H = proj_.n_head;
         k_norm<<<(unsigned) N, kNormThreads, 0, st_>>>(x_, l.ln1_w, nullptr, h_, E, proj_.eps, true);
         if (il == 0) dump("ln0", h_, (size_t) N * E);
+        // q, k and v over one input rounded once, where they take the same 16-bit rows (an F32 file's take FP32 ones)
+        const bool one16 = l.q.fp16_products() && l.q.type == l.k.type && l.q.type == l.v.type;
         for (int64_t t0 = 0; t0 < N; t0 += chunk_) {
             const int64_t T = std::min<int64_t>(chunk_, N - t0);
-            to16(l.q, h_ + t0 * E, T * E);   // (q, k and v of one type)
-            mul16(l.q, x16_, T, c32_, 3 * E);
-            mul16(l.k, x16_, T, c32_ + E, 3 * E);
-            mul16(l.v, x16_, T, c32_ + 2 * E, 3 * E);
+            if (one16) {
+                to16(l.q, h_ + t0 * E, T * E);
+                mul16(l.q, x16_, T, c32_, 3 * E);
+                mul16(l.k, x16_, T, c32_ + E, 3 * E);
+                mul16(l.v, x16_, T, c32_ + 2 * E, 3 * E);
+            } else {
+                mul(l.q, h_ + t0 * E, T, c32_, 3 * E);
+                mul(l.k, h_ + t0 * E, T, c32_ + E, 3 * E);
+                mul(l.v, h_ + t0 * E, T, c32_ + 2 * E, 3 * E);
+            }
             k_qkv_pix<<<(unsigned) T, 256, 0, st_>>>(c32_, q16_, k16_, v16_, cs_, (int) t0, N, H, pw);
         }
         attention(N, proj_.kq_scale());   // into h_

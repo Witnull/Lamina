@@ -750,7 +750,7 @@ that turns thinking off gets low, as the template has no setting without it. The
 with min-p 0.005 (the model card).
 
 Pictures: the repositories' projectors (`mmproj-*.gguf`, Pixtral's tower: BF16 and F16 in unsloth's and
-lmstudio-community's, Q8_0 in ggml-org's) on the GPU or the CPU, the preset naming none (`--mmproj FILE` names one). A
+lmstudio-community's, Q8_0 in ggml-org's; F32 runs too) on the GPU or the CPU, the preset naming none (`--mmproj FILE` names one). A
 picture's rows go into the prompt's chunks like its text, `[IMG]` a row and `[IMG_END]` after them, at up to 1,540
 pixels on its longer side (3,025 tokens). The encoder takes 3.6 GB with the BF16
 projector, 2.2 GB with Q8_0. `--vision-gpu --vision-lend` borrows them on the main GPU for each new picture; without
