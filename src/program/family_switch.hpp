@@ -8,8 +8,8 @@ namespace lamina::program {
 /// read: that engine's own parse says why)
 constexpr int kOwnFile = -1;
 
-/// The command line's model file read for its family: a file of the qwen35 path's, Hy4-flash's or Inkling 2's run
-/// on that path (its exit code; a --gpu card it cannot read: 2), else kOwnFile
+/// The command line's model file read for its family: one of another path's run on that path (its exit code; a --gpu
+/// card it cannot read or place: 2), else kOwnFile
 int family_switch(int argc, char** argv);
 /// The same for check mode: the path's check of the command line (no CUDA call), else kOwnFile
 int family_check(int argc, char** argv);

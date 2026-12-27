@@ -43,7 +43,8 @@ struct CpuidWords {
 };
 /// What a CPU runs of what the kernels' files are compiled for, the OS's saved state included: `avx2` AVX2 with FMA,
 /// F16C, BMI1 and BMI2 (/arch:AVX2 emits BMI instructions, and the portable ggml-cpu takes BMI2); `avx512` that and F,
-/// CD, BW, DQ and VL (/arch:AVX512's), VNNI and VBMI (the kernels' intrinsics)
+/// CD, BW, DQ and VL (/arch:AVX512's), VNNI (the kernels' intrinsics) and VBMI (GCC and Clang are told of it and may
+/// use it)
 struct IsaLevels {
     bool avx2 = false, avx512 = false;
 };

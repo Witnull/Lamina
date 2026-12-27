@@ -58,7 +58,7 @@ bool apply_cards(Options& o, bool main_after, bool tiers_after) {
     };
     if (m.name == "auto") {   // the main GPU as by default, every other one a tier
         if (o.cards.size() > 1) return refuse(m, "auto stands for every GPU: name the main GPU first, then auto");
-        if (m.has_cache() || m.reserve || m.has_vram_only() || m.prefetch || m.clocks || m.sleep)
+        if (lamina::program::gpu_card_text(m) != m.name)
             return refuse(m, "auto as the first card takes no settings (name the main GPU to give it some)");
         if (!main_after) o.main_gpu_name.clear();
         if (!tiers_after) {
@@ -160,11 +160,12 @@ int parse_options(int argc, char** argv, Options& o, bool& help, bool usage_on_e
                 return argv[++i];
             };
             {   // switches outside the chain below: MSVC refuses one this long (C1061)
-                const bool no = a.rfind("--no-", 0) == 0;
-                const std::string name = a.substr(no ? 5 : 2);
+                const std::string_view flag = a;
+                const bool no = flag.starts_with("--no-");
+                const std::string_view name = flag.starts_with("--") ? flag.substr(no ? 5 : 2) : std::string_view();
                 bool hit = false;
                 for (const Switch& s : switches)
-                    if (a.rfind("--", 0) == 0 && name == s.name) {
+                    if (name == s.name) {
                         *s.field = no == s.negative;
                         hit = true;
                     }

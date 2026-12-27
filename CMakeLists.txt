@@ -832,9 +832,9 @@ add_test(NAME suffix_drafter_test COMMAND suffix_drafter_test)
 add_executable(accept_drafts_test tests/spec/accept_drafts_test.cpp)
 target_include_directories(accept_drafts_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 add_test(NAME accept_drafts_test COMMAND accept_drafts_test)
-# --gpu's cards, the units of the engine's sizes and times and its options' help (the engine's parser and the server's
-# config and help)
-add_library(lamina_cards STATIC src/program/gpu_cards.cpp src/program/options.cpp)
+# --gpu's cards and the model paths' flags of them, the units of the engine's sizes and times and its options' help
+# (the engine's parser and the server's config and help)
+add_library(lamina_cards STATIC src/program/gpu_cards.cpp src/program/card_flags.cpp src/program/options.cpp)
 target_include_directories(lamina_cards PUBLIC include)
 add_executable(gpu_cards_test tests/core/gpu_cards_test.cpp)
 target_link_libraries(gpu_cards_test PRIVATE lamina_cards)
@@ -859,8 +859,8 @@ endif()
 # A SEPARATE LIBRARY from `lamina_kernels`, and `/arch:AVX512` is set on the SOURCE rather than on the target
 # so that the flag applies only to the TU that needs it.  Both parts matter:
 #
-#   * the CPU expert kernel uses `_mm256_dpbusd_epi32` (AVX512-VNNI) and `_mm256_multishift_epi64_epi8`
-#     (AVX512-VBMI); without the flag MSVC reports undeclared intrinsics and never mentions AVX-512;
+#   * the CPU expert kernels use `_mm512_dpbusd_epi32` (AVX512-VNNI); without the flag MSVC reports undeclared
+#     intrinsics and never mentions AVX-512;
 #   * a TU compiled WITH `/arch:AVX512` may use AVX-512 in ANY of its code, so the scalar fallback and the
 #     test drivers must NOT be in it - otherwise the fallback is not a fallback, it is the same bet with
 #     worse opt-out.

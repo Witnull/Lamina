@@ -1,5 +1,7 @@
 // program/gpu_cards.hpp: --gpu's cards (the name, then key=value settings) and the units of sizes and times, what each
-// accepts and refuses, and the text a card reads back as.  CPU only.
+// accepts and refuses, and the text a card reads back as; program/card_flags.hpp: the cards as the model paths' flags.
+// CPU only.
+#include "lamina/program/card_flags.hpp"
 #include "lamina/program/gpu_cards.hpp"
 
 #include <cstdio>
@@ -48,10 +50,60 @@ std::string card_refused(const char* s) {
     check(!lamina::program::parse_gpu_card(s, c, e), std::string("card ") + s + " accepted");
     return e;
 }
+
+/// The flags `make` gives GPUs 0, 1, ... for these cards, "--flag value ..." (refused: "!" and why)
+template <class Make> std::string flags_of(Make make, const std::vector<const char*>& cards) {
+    std::vector<lamina::program::CardGpu> gpus;
+    for (const char* c : cards) gpus.push_back({(int) gpus.size(), card_of(c)});
+    std::vector<lamina::program::PathFlag> flags;
+    std::string err, out;
+    if (!make(gpus, flags, err)) return "!" + err;
+    for (const auto& f : flags) out += (out.empty() ? "" : " ") + f.flag + " " + f.value;
+    return out;
+}
+/// The settings `none` says a path has no use for
+template <class None> std::string left_of(None none, const std::vector<const char*>& cards) {
+    std::vector<lamina::program::GpuCard> of;
+    for (const char* c : cards) of.push_back(card_of(c));
+    return none(of);
+}
+void same(const std::string& got, const std::string& want) { check(got == want, "'" + got + "', not '" + want + "'"); }
+
+void path_flags() {
+    using namespace lamina::program;
+    // a layer split: more than one GPU named, a reserve or clocks where a card gives one ("-" and "0": none)
+    same(flags_of(stage_flags, {"A"}), "");
+    same(flags_of(stage_flags, {"A,reserve=1G"}), "--stage-reserve-mib 1024");
+    same(flags_of(stage_flags, {"A", "B,reserve=4G", "C,clocks=1800-2100/9501"}),
+         "--stage-gpus 0,1,2 --stage-reserve-mib -,4096,- --stage-clocks 0,0,1800-2100/9501");
+    same(flags_of(stage_flags, {"A,clocks=0", "B"}), "--stage-gpus 0,1");
+    same(flags_of(stage_flags_no_clocks, {"A", "B,clocks=1800-2100/9501"}), "--stage-gpus 0,1");
+    same(left_of(stage_unused, {"A,reserve=1G,clocks=0", "B,cache=6G,reserve=1G"}), "B,cache=6G");
+    same(left_of(stage_unused_no_clocks, {"A,reserve=1G", "B,clocks=0"}), "B,clocks=0");
+    // expert tiers: the order alone
+    same(flags_of(tier_flags, {"A"}), "");
+    same(flags_of(tier_flags, {"A", "B", "C"}), "--tier-gpus 1,2");
+    same(left_of(tier_unused, {"A,reserve=4G", "B", "C,sleep=55us"}), "A,reserve=4G; C,sleep=55us");
+    // Inkling 2: the main card's settings, the split's card, the experts' and the cells'
+    same(flags_of(inkling2_flags, {"A"}), "");
+    same(flags_of(inkling2_flags, {"A,cache=6G,reserve=1G,clocks=1395-2100/9751", "B,layers=6-17,reserve=4G"}),
+         "--expert-cache 6G --vram-reserve-mib 1024 --main-gpu-clocks 1395-2100/9751 --layer-split 1:6-17 "
+         "--layer-split-reserve-mib 4096");
+    same(flags_of(inkling2_flags, {"A", "B,reserve=4G", "C,cache=auto", "D,clocks=1800-2100/9501"}),
+         "--expert-gpu 2 --cell-gpus 1,3 --cell-gpu-clocks 0,1800-2100/9501 --cell-gpu-reserve-mib 4096,-");
+    check(flags_of(inkling2_flags, {"A", "B,layers=1-2", "C,layers=3-4"}).starts_with("!one card takes layers="),
+          "two cards with layers=");
+    check(flags_of(inkling2_flags, {"A", "B,cache=auto", "C,cache=auto"}).starts_with("!one card takes cache="),
+          "two cards with cache=");
+    same(left_of(inkling2_unused, {"A,cache=9000,layers=1-2", "B,cache=6G,reserve=1G", "C,layers=6-17,clocks=0",
+                                   "D,reserve=4G,prefetch=0"}),
+         "A,cache=9000,layers=1-2; B,reserve=1G; D,prefetch=0");
+}
 }   // namespace
 
 int main() {
     using lamina::program::gpu_card_text;
+    path_flags();
     // sizes: binary units, with or without i and B, any case, fractions; 0 alone
     check(size_of("8G") == 8ull << 30, "8G");
     check(size_of("8GiB") == 8ull << 30 && size_of("8gb") == 8ull << 30 && size_of(" 8 g ") == 8ull << 30,
