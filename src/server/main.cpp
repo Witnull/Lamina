@@ -67,7 +67,6 @@
 using namespace lamina;
 
 namespace {
-constexpr auto kConsoleCloseWait = std::chrono::milliseconds(4500);   // the system ends the process soon after
 constexpr double kCancelledDrainS = 5;   // a drain's cancelled requests (or a stop's at once) ending
 
 // a config or a command line that asks for replicas (an engine on each group of the cards) is refused
@@ -81,6 +80,9 @@ void request_stop() {
 }
 
 #ifdef _WIN32
+// a clean stop's time after the console closes: the system ends the process soon after
+constexpr auto kConsoleCloseWait = std::chrono::milliseconds(4500);
+
 BOOL WINAPI on_console(DWORD event) {
     switch (event) {
         case CTRL_C_EVENT:
@@ -88,7 +90,6 @@ BOOL WINAPI on_console(DWORD event) {
         case CTRL_CLOSE_EVENT:
         case CTRL_LOGOFF_EVENT:
         case CTRL_SHUTDOWN_EVENT:
-            // the system ends the process a few seconds after this returns: wait for the clean stop (up to 4.5 s)
             request_stop();
             for (const auto until = std::chrono::steady_clock::now() + kConsoleCloseWait;
                  !g_finished && std::chrono::steady_clock::now() < until;)
