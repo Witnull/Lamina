@@ -25,6 +25,7 @@ inline std::string kernel_limits(const Geometry& g) {
     if (g.n_expert > k::kExpertMax || g.top_k * k::kMaxT > k::kTB) return no("that many experts a layer or a token");
     if (g.n_pass > 1 && (g.gate_rank > k::kRankMax || g.gate_rank % 16 != 0)) return no("a loop gate of that rank");
     if ((g.n_layers + g.res_block - 1) / g.res_block > k::kBlk) return no("more than 4 blocks of layers");
+    if (g.n_conv > k::kConvMax) return no("convolutions of more than 8 taps");
     if (g.n_embd % 256 != 0 || g.q_width() % 256 != 0) return no("rows that are no multiple of 256 values");
     if (g.n_embd > 4 * k::kWide) return no("rows of more than 4,096 values");
     if (g.rel_extent % k::kTcCells != 0 || g.n_swa % k::kTcCells != 0)

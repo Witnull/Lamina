@@ -197,9 +197,9 @@ inline std::string read_geometry(const GgufFile& f, Geometry& g) {
         return bad("the tokenizer's size is not vocab_size_unpadded");
     if (g.n_embd <= 0 || g.n_embd % 32 || g.n_head <= 0 || g.n_head_kv <= 0 || g.n_head % g.n_head_kv ||
         g.head_dim <= 0 || g.head_dim % 32 || g.n_swa <= 0 || g.n_rel <= 0 || g.rel_extent <= 0 || g.n_conv < 2 ||
-        g.n_conv > 8 || g.res_block <= 0 || g.n_expert <= 0 || g.top_k <= 0 || g.top_k > g.n_expert || g.n_ff <= 0 ||
-        g.n_ff % 32 || g.n_vocab <= 0 || g.n_vocab > g.n_vocab_padded || g.log_floor <= 0 || !(g.qk_clip > 0) ||
-        !(g.rel_clip > 0) || !(g.situ_beta > 0) || !(g.situ_lbeta > 0) || !(g.eps > 0) || g.log_alpha < 0)
+        g.res_block <= 0 || g.n_expert <= 0 || g.top_k <= 0 || g.top_k > g.n_expert || g.n_ff <= 0 || g.n_ff % 32 ||
+        g.n_vocab <= 0 || g.n_vocab > g.n_vocab_padded || g.log_floor <= 0 || !(g.qk_clip > 0) || !(g.rel_clip > 0) ||
+        !(g.situ_beta > 0) || !(g.situ_lbeta > 0) || !(g.eps > 0) || g.log_alpha < 0)
         return bad("a geometry key is zero or out of range");
     return {};
 }

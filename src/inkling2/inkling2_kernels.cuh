@@ -426,18 +426,20 @@ __device__ __forceinline__ float conv_in(const float* raw, const float* state, i
     const int r = t - lag;
     return r >= 0 ? raw[(size_t) r * n + i] : state[(size_t) (C - 1 + r) * n + i];
 }
+/// Channel i of n of a convolution's state after its next r rows: the last C - 1 rows of [state | raw], in place
+__device__ __forceinline__ void conv_shift(const float* raw, float* state, int r, int n, int i, int C) {
+    float keep[kConvMax - 1];   // (constant bounds: the rows stay in registers)
+#pragma unroll
+    for (int j = 0; j < kConvMax - 1; ++j) keep[j] = j < C - 1 ? conv_in(raw, state, r, C - 1 - j, n, i, C) : 0.f;
+#pragma unroll
+    for (int j = 0; j < kConvMax - 1; ++j)
+        if (j < C - 1) state[(size_t) j * n + i] = keep[j];
+}
 
 /// A visit's state after a forward: the last C - 1 rows of [state | raw].  A thread a channel.
 __global__ void conv_state_kernel(float* __restrict__ state, const float* __restrict__ raw, int n, int T, int C) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    float keep[7];   // (read_geometry: up to 8 taps; constant bounds: the rows stay in registers)
-#pragma unroll
-    for (int j = 0; j < 7; ++j)
-        keep[j] = j < C - 1 ? conv_in(raw, state, T, C - 1 - j, n, i, C) : 0.f;   // rows T - (C-1) .. T - 1
-#pragma unroll
-    for (int j = 0; j < 7; ++j)
-        if (j < C - 1) state[(size_t) j * n + i] = keep[j];
+    if (i < n) conv_shift(raw, state, T, n, i, C);
 }
 
 /// Every visit's states after the rows first .. first + rows - 1 of a decode forward: conv_state_kernel's for each of
@@ -459,12 +461,7 @@ __global__ void __launch_bounds__(kTB) conv_commit_kernel(float* __restrict__ st
     i = c - before;
     float* st = state + (size_t) v * (C - 1) * per + (size_t) (C - 1) * before;
     const float* rw = raw + (size_t) v * cap * per + (size_t) cap * before + (size_t) first * n;
-    float keep[7];
-#pragma unroll
-    for (int j = 0; j < 7; ++j) keep[j] = j < C - 1 ? conv_in(rw, st, rows, C - 1 - j, n, i, C) : 0.f;
-#pragma unroll
-    for (int j = 0; j < 7; ++j)
-        if (j < C - 1) st[(size_t) j * n + i] = keep[j];
+    conv_shift(rw, st, rows, n, i, C);
 }
 
 /// K and V of T rows from their projections: y = (x + sum over lags of w[C - 1 - lag] x(t - lag) [+ the row's own taps
@@ -1211,12 +1208,7 @@ __global__ void __launch_bounds__(kTB) conv_at_kernel(float* __restrict__ out, c
     const float* const raw = which == 0 ? kraw : which == 1 ? vraw : which == 2 ? oraw : fraw;
     const int i = c - before;
     float* const st = out + (size_t) (C - 1) * before;
-    float keep[7];
-#pragma unroll
-    for (int j = 0; j < 7; ++j) keep[j] = j < C - 1 ? conv_in(raw, st, r, C - 1 - j, n, i, C) : 0.f;
-#pragma unroll
-    for (int j = 0; j < 7; ++j)
-        if (j < C - 1) st[(size_t) j * n + i] = keep[j];
+    conv_shift(raw, st, r, n, i, C);
 }
 
 /// T rows' experts picked, a warp a row, as pick_plan_kernel picks them: ids, w [T][top_k].

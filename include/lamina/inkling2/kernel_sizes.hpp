@@ -19,6 +19,7 @@ inline constexpr int kRingRs = 1024;      // a row's r values, every head's
 inline constexpr int kRingHeads = 64;     // heads at most
 inline constexpr int kQH = 4;             // query heads a K/V head at most
 inline constexpr int kExpertMax = 256;    // experts a layer at most
+inline constexpr int kConvMax = 8;        // the causal convolutions' taps at most
 inline constexpr int kTcCells = 32;       // cells a tile
 inline constexpr int kMarkovRank = 256;   // the drafter's Markov head's rank: head_m8_kernel's block
 

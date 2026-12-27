@@ -22,6 +22,7 @@ constexpr int kTB = lamina::inkling2::sizes::kTB;                   // threads o
 constexpr int kWide = lamina::inkling2::sizes::kWide;               // of those whose time is their threads' loop
                                                                     // over a row: the mix, the norm, the bias
 constexpr int kQH = lamina::inkling2::sizes::kQH;                   // query heads a K/V head at most
+constexpr int kConvMax = lamina::inkling2::sizes::kConvMax;         // a convolution's taps at most
 constexpr int kGroupTile = 64;                                      // entries a tile (K::kNvfp4GemmEntries)
 constexpr int kTcCells = lamina::inkling2::sizes::kTcCells;         // cells a tile
 
