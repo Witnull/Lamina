@@ -4,6 +4,7 @@
 #include "base64.hpp"
 #include "http_client.hpp"
 #include "log.hpp"
+#include "pictures.hpp"
 #include "process.hpp"
 #include "service.hpp"
 #include "sha256.hpp"
@@ -13,7 +14,6 @@
 #include "lamina/platform/whole_file.hpp"
 #include "lamina/program/gpu_cards.hpp"
 #include "lamina/vision/image.hpp"
-#include "lamina/vision/webp.hpp"
 #if LAMINA_VISION
 #include "lamina/core/gpu_select.hpp"
 #include "lamina/platform/notice.hpp"
@@ -39,31 +39,17 @@
 #include <stdexcept>
 #include <thread>
 
-#define STB_IMAGE_IMPLEMENTATION
-#define STBI_NO_STDIO
-#define STBI_FAILURE_USERMSG
-#ifdef _MSC_VER
-#pragma warning(push, 0)
-#endif
-#include "stb_image.h"
-#ifdef _MSC_VER
-#pragma warning(pop)
-#endif
-
-#ifdef _WIN32
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#include <wincodec.h>
-#else
-#include <fcntl.h>
-#include <unistd.h>
-#endif
-
 namespace lamina {
 namespace fs = std::filesystem;
 namespace {
+/// the entry of `list` (the least recently used first) that `is` holds for, made the most recently used; null for none
+template <class T, class Is> T* touched(std::vector<T>& list, Is is) {
+    const auto it = std::find_if(list.begin(), list.end(), is);
+    if (it == list.end()) return nullptr;
+    std::rotate(it, it + 1, list.end());
+    return &list.back();
+}
+
 /// the warm-up's picture: a grey square well above any limit (the encoder scales it down: a picture at its limit)
 vision::Rgb warmup_picture() {
     constexpr int kSide = 2048;
@@ -73,233 +59,6 @@ vision::Rgb warmup_picture() {
     grey.px.assign((size_t) grey.w * grey.h * 3, kGrey);
     return grey;
 }
-
-bool is_jpeg(const std::string& d) {
-    return d.size() >= 3 && (unsigned char) d[0] == 0xff && (unsigned char) d[1] == 0xd8 &&
-           (unsigned char) d[2] == 0xff;
-}
-/// a WebP file's canvas by its header (libwebp's, in the encoder's library)
-bool webp_header(const uint8_t* d, size_t n, int& w, int& h) {
-#if LAMINA_VISION
-    return vision::webp_size(d, n, w, h);
-#else
-    (void) d, (void) n, (void) w, (void) h;
-    return false;
-#endif
-}
-bool passes(const std::string& d) {
-    return starts_with(d, std::string_view("\x89PNG\r\n\x1a\n", 8)) || starts_with(d, "BM") ||
-           starts_with(d, "GIF87a") || starts_with(d, "GIF89a") ||
-           (vision_built() && vision::is_webp((const uint8_t*) d.data(), d.size()));   // (libwebp's, in the encoder)
-}
-
-/// a TIFF's first directory's compression (its tag 259: 1 none, 5 LZW, 6 and 7 JPEG, ...; 0 for no TIFF, a BigTIFF or
-/// none named)
-int tiff_compression(const std::string& d) {
-    const bool le = starts_with(d, std::string_view("II\x2a\0", 4)),
-               be = starts_with(d, std::string_view("MM\0\x2a", 4));
-    if (!le && !be) return 0;
-    const auto u = [&](size_t at, int n) -> uint32_t {   // n bytes at `at`, in the file's order
-        uint32_t v = 0;
-        for (int i = 0; i < n; ++i) v |= (uint32_t) (unsigned char) d[at + (size_t) (le ? i : n - 1 - i)] << (8 * i);
-        return v;
-    };
-    if (d.size() < 8) return 0;
-    const size_t ifd = u(4, 4);
-    if (ifd + 2 > d.size()) return 0;
-    for (size_t i = 0, count = u(ifd, 2); i < count && ifd + 2 + 12 * (i + 1) <= d.size(); ++i)
-        if (const size_t e = ifd + 2 + 12 * i; u(e, 2) == 259) return (int) u(e + 8, 2);   // (a SHORT, first)
-    return 0;
-}
-
-/// a JPEG's EXIF Orientation (1 when it has none): stb_image ignores the tag
-int exif_orientation(const std::string& d) {
-    auto u16 = [&](size_t at, bool le) -> uint32_t {
-        if (at + 2 > d.size()) return 0;
-        const auto a = (unsigned char) d[at], b = (unsigned char) d[at + 1];
-        return le ? (uint32_t) (a | b << 8) : (uint32_t) (a << 8 | b);
-    };
-    auto u32 = [&](size_t at, bool le) -> uint32_t {
-        return le ? u16(at, le) | u16(at + 2, le) << 16 : u16(at, le) << 16 | u16(at + 2, le);
-    };
-    size_t at = 2;
-    while (at + 4 <= d.size() && (unsigned char) d[at] == 0xff) {
-        const auto marker = (unsigned char) d[at + 1];
-        if (marker == 0xd9 || marker == 0xda) break;   // the end, or the image data
-        const uint32_t len = u16(at + 2, false);
-        if (len < 2) break;
-        if (marker == 0xe1 && d.compare(at + 4, 6, std::string("Exif\0\0", 6)) == 0) {
-            const size_t tiff = at + 10;
-            if (tiff + 8 > d.size()) return 1;
-            const bool le = d[tiff] == 'I';
-            const size_t ifd = tiff + u32(tiff + 4, le);
-            const uint32_t count = u16(ifd, le);
-            for (uint32_t i = 0; i < count; ++i) {
-                const size_t e = ifd + 2 + 12 * (size_t) i;
-                if (e + 12 > d.size()) break;
-                if (u16(e, le) == 0x0112) return (int) u16(e + 8, le);
-            }
-            return 1;
-        }
-        at += 2 + len;
-    }
-    return 1;
-}
-
-/// a picture over kImagePixelsMax, as Pillow words it
-std::string too_many_pixels(uint64_t w, uint64_t h) {
-    return "Image size (" + std::to_string(w * h) + " pixels) exceeds limit of " + std::to_string(kImagePixelsMax) +
-           " pixels, could be decompression bomb DOS attack.";
-}
-
-struct Pixels {
-    int w = 0, h = 0;
-    std::vector<unsigned char> rgb;   // 3 bytes a pixel, rows top to bottom
-};
-
-/// RGBA pixels -> RGB, transparent areas white (not black: vision::on_white)
-Pixels on_white(const unsigned char* rgba, int w, int h) {
-    Pixels p{w, h, std::vector<unsigned char>((size_t) w * h * 3)};
-    vision::on_white(rgba, (size_t) w * h, p.rgb.data());
-    return p;
-}
-
-/// Pillow's exif_transpose for orientations 2-8
-Pixels upright(const Pixels& s, int orientation) {
-    const bool swap = orientation >= 5;
-    Pixels o{swap ? s.h : s.w, swap ? s.w : s.h, std::vector<unsigned char>(s.rgb.size())};
-    for (int y = 0; y < o.h; ++y)
-        for (int x = 0; x < o.w; ++x) {
-            int sx = x, sy = y;
-            switch (orientation) {
-                case 2: sx = s.w - 1 - x; break;
-                case 3:
-                    sx = s.w - 1 - x;
-                    sy = s.h - 1 - y;
-                    break;
-                case 4: sy = s.h - 1 - y; break;
-                case 5:
-                    sx = y;
-                    sy = x;
-                    break;
-                case 6:
-                    sx = y;
-                    sy = s.h - 1 - x;
-                    break;
-                case 7:
-                    sx = s.w - 1 - y;
-                    sy = s.h - 1 - x;
-                    break;
-                case 8:
-                    sx = s.w - 1 - y;
-                    sy = x;
-                    break;
-                default: break;
-            }
-            std::memcpy(&o.rgb[3 * ((size_t) y * o.w + x)], &s.rgb[3 * ((size_t) sy * s.w + sx)], 3);
-        }
-    return o;
-}
-
-/// a 24-bit BMP (the decoder reads it; the converted picture's lossless form)
-std::string bmp(const Pixels& p) {
-    const size_t row = ((size_t) p.w * 3 + 3) & ~(size_t) 3, size = 54 + row * p.h;
-    std::string out(size, '\0');
-    auto put32 = [&](size_t at, uint32_t v) {
-        for (int i = 0; i < 4; ++i) out[at + i] = (char) (v >> (8 * i));
-    };
-    out[0] = 'B';
-    out[1] = 'M';
-    put32(2, (uint32_t) size);
-    put32(10, 54);
-    put32(14, 40);
-    put32(18, (uint32_t) p.w);
-    put32(22, (uint32_t) p.h);   // positive: rows bottom to top
-    out[26] = 1;
-    out[28] = 24;
-    put32(34, (uint32_t) (row * p.h));
-    for (int y = 0; y < p.h; ++y) {
-        char* dst = out.data() + 54 + row * (size_t) (p.h - 1 - y);
-        const unsigned char* src = &p.rgb[(size_t) y * p.w * 3];
-        for (int x = 0; x < p.w; ++x) {
-            dst[3 * x] = (char) src[3 * x + 2];
-            dst[3 * x + 1] = (char) src[3 * x + 1];
-            dst[3 * x + 2] = (char) src[3 * x];
-        }
-    }
-    return out;
-}
-
-/// the formats stb_image, libwebp and Windows' codecs do not read (TIFF, AVIF, HEIF, ...) through ffmpeg (`ff`), the
-/// bytes in a temporary file of `dir`: the first frame on white; nullopt with `why` (the others' reason, then ffmpeg's)
-std::optional<Pixels> ffmpeg_picture(const FfmpegTools& ff, const std::string& dir, const std::string& data,
-                                     std::string& why) {
-    if (const int c = tiff_compression(data); c == 6 || c == 7) {
-        why =
-            "a TIFF compressed as JPEG, which ffmpeg (8.1 too) decodes into wrong colours: send it as a PNG or a JPEG";
-        return std::nullopt;
-    }
-    if (!ff.ok()) {
-        why += "; other formats (TIFF, AVIF, HEIF, ...) are read through ffmpeg: " + ff.why;
-        return std::nullopt;
-    }
-    struct Temp {
-        fs::path p;
-        ~Temp() {
-            std::error_code ec;
-            fs::remove(p, ec);
-        }
-    } temp{u8_path(dir) / ("picture-" + random_hex(12) + ".bin")};
-    try {
-        write_file(temp.p, data);
-        const FfmpegPicture pic = read_picture(ff, u8_str(temp.p), kImagePixelsMax);
-        return on_white(pic.rgba.data(), pic.w, pic.h);
-    } catch (const std::exception& e) {
-        why = e.what();
-        return std::nullopt;
-    }
-}
-
-#ifdef _WIN32
-/// the formats neither stb_image nor libwebp reads (TIFF, ICO, HEIF, AVIF ...) through Windows' own codecs
-std::optional<Pixels> wic_decode(const std::string& data, std::string& why) {
-    const HRESULT init = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    struct Uninit {
-        bool on;
-        ~Uninit() {
-            if (on) CoUninitialize();
-        }
-    } uninit{SUCCEEDED(init)};
-    IWICImagingFactory* factory = nullptr;
-    IWICStream* stream = nullptr;
-    IWICBitmapDecoder* decoder = nullptr;
-    IWICBitmapFrameDecode* frame = nullptr;
-    IWICBitmapSource* rgba = nullptr;
-    auto release = [&] {
-        for (IUnknown* u : std::initializer_list<IUnknown*>{rgba, frame, decoder, stream, factory})
-            if (u != nullptr) u->Release();
-    };
-    std::optional<Pixels> out;
-    UINT w = 0, h = 0;
-    if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory))) &&
-        SUCCEEDED(factory->CreateStream(&stream)) &&
-        SUCCEEDED(stream->InitializeFromMemory((BYTE*) data.data(), (DWORD) data.size())) &&
-        SUCCEEDED(factory->CreateDecoderFromStream(stream, nullptr, WICDecodeMetadataCacheOnDemand, &decoder)) &&
-        SUCCEEDED(decoder->GetFrame(0, &frame)) && SUCCEEDED(frame->GetSize(&w, &h)) && w > 0 && h > 0 &&
-        (uint64_t) w * h <= kImagePixelsMax &&
-        SUCCEEDED(WICConvertBitmapSource(GUID_WICPixelFormat32bppRGBA, frame, &rgba)) &&
-        SUCCEEDED(rgba->GetSize(&w, &h)) && w > 0 && h > 0) {
-        std::vector<unsigned char> px((size_t) w * h * 4);
-        if (SUCCEEDED(rgba->CopyPixels(nullptr, w * 4, (UINT) px.size(), px.data())))
-            out = on_white(px.data(), (int) w, (int) h);
-    }
-    if (!out)
-        why = (uint64_t) w * h > kImagePixelsMax ? too_many_pixels(w, h)
-                                                 : "not a format this computer's image codecs read";
-    release();
-    return out;
-}
-#endif
 
 /// a directory for the pictures' rows whose path has no space (the engine's GENI line splits at spaces), this
 /// process's own under `lamina-vision` (lamina/platform/spill.hpp: it holds a lock there for its life, and a start
@@ -953,16 +712,11 @@ void Vision::refresh_url(const std::string& url, const HttpReply& reply) {
 
 bool Vision::held_picture(const std::string& key, Medium& m) {
     const std::lock_guard<std::mutex> lk(mu_);
-    for (auto it = cache_.begin(); it != cache_.end(); ++it)
-        if (it->key == key || it->sent == key) {
-            Picture hit = std::move(*it);   // most recently used last
-            cache_.erase(it);
-            cache_.push_back(std::move(hit));
-            m.cached = cache_.back().enc;
-            m.pin = pinned(m.cached->first);
-            return true;
-        }
-    return false;
+    const Picture* hit = touched(cache_, [&](const Picture& p) { return p.key == key; });
+    if (hit == nullptr) return false;
+    m.cached = hit->enc;
+    m.pin = pinned(hit->enc.first);
+    return true;
 }
 
 std::shared_ptr<void> Vision::pinned(const std::string& file) {
@@ -1060,35 +814,6 @@ Medium Vision::fetch_picture(const std::string& url, bool earlier) {
     m.source = std::move(r.body);
     m.is_bytes = true;
     return m;
-}
-
-std::string Vision::normalize(const std::string& data) {
-    // a header over the limit is refused before a decoder holds its pixels: this process's, or the encoder's for the
-    // formats that pass through
-    int w = 0, h = 0, n = 0;
-    if ((stbi_info_from_memory((const stbi_uc*) data.data(), (int) data.size(), &w, &h, &n) ||
-         webp_header((const uint8_t*) data.data(), data.size(), w, h)) &&
-        (uint64_t) w * (uint64_t) h > kImagePixelsMax)
-        throw std::invalid_argument("the image could not be read (" + too_many_pixels((uint64_t) w, (uint64_t) h) +
-                                    ")");
-    const bool jpeg = is_jpeg(data);
-    const int orientation = jpeg ? exif_orientation(data) : 1;
-    if ((jpeg && (orientation == 0 || orientation == 1 || orientation > 8)) || passes(data)) return data;
-    unsigned char* px = stbi_load_from_memory((const stbi_uc*) data.data(), (int) data.size(), &w, &h, &n, 4);
-    std::optional<Pixels> p;
-    if (px != nullptr) {
-        p = on_white(px, w, h);
-        stbi_image_free(px);
-    } else {
-        std::string why = stbi_failure_reason() != nullptr ? stbi_failure_reason() : "unknown format";
-#ifdef _WIN32
-        p = wic_decode(data, why);
-#endif
-        if (!p) p = ffmpeg_picture(picture_ffmpeg(), temp_files(), data, why);
-        if (!p) throw std::invalid_argument("the image could not be read (" + why + ")");
-    }
-    if (jpeg) *p = upright(*p, orientation);   // the camera's orientation tag, applied
-    return bmp(*p);
 }
 
 FfmpegTools Vision::picture_ffmpeg() {
@@ -1384,13 +1109,8 @@ EncodedMedium Vision::encode_video(VideoJob& job, const std::vector<std::string>
     constexpr size_t kVideoCacheItems = 32;
     {
         const std::lock_guard<std::mutex> lk(mu_);
-        for (auto it = video_cache_.begin(); it != video_cache_.end(); ++it)
-            if (it->first == job.key) {
-                auto hit = std::move(*it);   // most recently used last
-                video_cache_.erase(it);
-                video_cache_.push_back(std::move(hit));
-                return video_cache_.back().second.enc;
-            }
+        if (const auto* hit = touched(video_cache_, [&](const auto& v) { return v.first == job.key; }))
+            return hit->second.enc;
     }
     // planned from the cache and dropped from it since: read now
     if (job.cached) {
@@ -1487,14 +1207,7 @@ EncodedMedium Vision::encode_video(VideoJob& job, const std::vector<std::string>
 }
 
 Vision::Upload* Vision::touch_media(const std::string& id) {
-    for (auto it = media_.begin(); it != media_.end(); ++it)
-        if (it->id == id) {
-            Upload u = std::move(*it);
-            media_.erase(it);
-            media_.push_back(std::move(u));
-            return &media_.back();
-        }
-    return nullptr;
+    return touched(media_, [&](const Upload& u) { return u.id == id; });
 }
 
 std::string Vision::media_file(const std::string& id) {
@@ -1587,49 +1300,29 @@ bool Vision::in_use(const std::string& file) {
 
 std::pair<std::string, int64_t> Vision::encode(const std::string& source, bool is_bytes,
                                                const std::vector<std::string>& keep) {
-    // looked for by the bytes it came as first: a picture normalize() changes (a JPEG turned upright by its EXIF tag,
-    // a format converted) is not decoded again each time a chat app sends the conversation with it
-    const auto find = [&](const std::string& k) -> Picture* {   // (mu_ held) made the most recently used
-        for (auto it = cache_.begin(); it != cache_.end(); ++it)
-            if (it->key == k || it->sent == k) {
-                Picture hit = std::move(*it);
-                cache_.erase(it);
-                cache_.push_back(std::move(hit));
-                return &cache_.back();
-            }
-        return nullptr;
+    const auto cached = [&](const std::string& key) -> std::optional<std::pair<std::string, int64_t>> {
+        const std::lock_guard<std::mutex> lk(mu_);
+        const Picture* hit = touched(cache_, [&](const Picture& p) { return p.key == key; });
+        return hit != nullptr ? std::optional(hit->enc) : std::nullopt;
     };
-    // an upload's id is that hash already: its file is not read (nor needed) while its rows are cached
+    // an upload's id is its bytes' hash: its file is not read (nor needed) while its rows are cached
     if (const auto id = after_prefix(source, kMediaScheme); id && !is_bytes) {
         {
             const std::lock_guard<std::mutex> lk(media_mu_);
             media_file(std::string(*id));   // (the upload, where it is kept, made the most recently used)
         }
-        const std::lock_guard<std::mutex> lk(mu_);
-        if (const Picture* hit = find(std::string(*id))) return hit->enc;
+        if (const auto hit = cached(std::string(*id))) return *hit;
     }
     std::string loaded;
-    const std::string& raw = is_bytes ? source : (loaded = load(readable(source, "an image")));
-    const std::string sent = sha256_hex(raw).substr(0, 32);
-    {
-        const std::lock_guard<std::mutex> lk(mu_);
-        if (const Picture* hit = find(sent)) return hit->enc;
-    }
-    const std::string data = normalize(raw);
-    const std::string key = data == raw ? sent : sha256_hex(data).substr(0, 32);
-    std::lock_guard<std::mutex> lk(mu_);
-    if (Picture* hit = find(key)) {   // the same picture as other bytes
-        hit->sent = sent;
-        return hit->enc;
-    }
-    const fs::path out = u8_path(dir) / (key + ".sve");
-    int64_t ntok = 0;
+    const std::string& bytes = is_bytes ? source : (loaded = load(readable(source, "an image")));
+    const std::string key = sha256_hex(bytes).substr(0, 32);
+    if (const auto hit = cached(key)) return *hit;
 #if LAMINA_VISION
-    vision::Rgb picture;
+    const vision::Rgb picture = decode_picture(bytes, picture_ffmpeg(), temp_files());
+    const std::lock_guard<std::mutex> lk(mu_);
+    const fs::path out = u8_path(dir) / (key + ".sve");
     vision::Rows rows;
     std::string err;
-    if (!vision::decode_memory((const uint8_t*) data.data(), data.size(), picture, err))
-        throw std::invalid_argument("the image could not be read (" + err + ")");
     struct LeaseEnd {   // a picture encoded outside encode_all: its lease ends with it
         Vision& v;
         ~LeaseEnd() {
@@ -1646,12 +1339,8 @@ std::pair<std::string, int64_t> Vision::encode(const std::string& source, bool i
         throw std::invalid_argument("the image could not be read: its embeddings could not be written to " +
                                     u8_str(out));
     }
-    ntok = rows.n;
-#else
-    throw std::invalid_argument(std::string("the image could not be read: ") + vision_not_built());
-#endif
-    const std::pair<std::string, int64_t> result{u8_str(out), ntok};
-    cache_.push_back({key, sent, result});
+    const std::pair<std::string, int64_t> result{u8_str(out), rows.n};
+    cache_.push_back({key, result});
     std::vector<std::string> held = keep;
     held.push_back(u8_str(out));
     for (auto it = cache_.begin(); it != cache_.end() && cache_.size() > 64;) {   // oldest first, never one in use
@@ -1664,6 +1353,10 @@ std::pair<std::string, int64_t> Vision::encode(const std::string& source, bool i
         }
     }
     return result;
+#else
+    (void) keep;
+    throw std::invalid_argument(std::string("the image could not be read: ") + vision_not_built());
+#endif
 }
 
 }   // namespace lamina

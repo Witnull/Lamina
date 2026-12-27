@@ -9,7 +9,7 @@
 #include <cstring>
 #include <stdexcept>
 
-// stb_image, its functions this file's own (the server has a copy of its own for the formats it converts)
+// stb_image, its functions this file's own
 #define STB_IMAGE_STATIC
 #define STB_IMAGE_IMPLEMENTATION
 #if defined(_MSC_VER)
@@ -54,6 +54,12 @@ bool decode_memory(const uint8_t* data, size_t n, Rgb& out, std::string& err) {
     on_white(px, (size_t) w * (size_t) h, out.px.data());
     stbi_image_free(px);
     return true;
+}
+
+bool picture_size(const uint8_t* data, size_t n, int& w, int& h) {
+    int channels = 0;
+    return (n <= (size_t) INT32_MAX && stbi_info_from_memory(data, (int) n, &w, &h, &channels) != 0) ||
+           webp_size(data, n, w, h);
 }
 
 bool decode_file(const std::string& path, Rgb& out, std::string& err) {

@@ -168,6 +168,11 @@ std::string version_refusal(const std::string& exe, const char* name) { return c
 
 }   // namespace
 
+std::string too_many_pixels(uint64_t w, uint64_t h) {
+    return "Image size (" + std::to_string(w * h) + " pixels) exceeds limit of " + std::to_string(kImagePixelsMax) +
+           " pixels, could be decompression bomb DOS attack.";
+}
+
 bool FfmpegVersion::older_than(int rel_major, int rel_minor, int avutil_major, int avutil_minor) const {
     if (major >= 0) return major < rel_major || (major == rel_major && minor < rel_minor);
     if (lib_major >= 0) return lib_major < avutil_major || (lib_major == avutil_major && lib_minor < avutil_minor);

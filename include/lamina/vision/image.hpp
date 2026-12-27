@@ -41,6 +41,8 @@ inline void on_white(const uint8_t* rgba, size_t n, uint8_t* rgb) {
 /// palette's transparent colour).  False with `err` for a file that is not there or not such a picture.
 bool decode_file(const std::string& path, Rgb& out, std::string& err);
 bool decode_memory(const uint8_t* data, size_t n, Rgb& out, std::string& err);
+/// a picture's size by its header alone; false for a file whose format decode_memory does not read
+bool picture_size(const uint8_t* data, size_t n, int& w, int& h);
 
 enum class Filter { bilinear, bicubic, lanczos };
 

@@ -49,9 +49,6 @@ namespace lamina {
 /// an image URL or file is read up to this much (the web app attaches pictures of up to 20 MB)
 inline constexpr size_t kImageBytesMax = 32u << 20;
 inline constexpr int kImageFetchTimeoutS = 60;   ///< an image URL's download
-/// the pixels a picture the server decodes may have: Pillow's limit (twice Image.MAX_IMAGE_PIXELS), where it
-/// refuses a decompression bomb
-inline constexpr uint64_t kImagePixelsMax = 178956970;
 /// an upload's reference, where a picture's or a video's URL goes: kMediaScheme + its id
 inline constexpr std::string_view kMediaScheme = "lamina-media:";
 /// the uploads kept at most, the least recently used leaving first (never the newest)
@@ -149,11 +146,6 @@ public:
     /// fetch_picture's), else the reference, for encode() to read the upload; MediaNotHeld where this server has
     /// neither (a restart, an eviction): the model answered it, the history holds that
     Medium earlier_upload(const std::string& ref);
-    /// the formats the encoder's decoder reads pass through (PNG, BMP, GIF, WebP, a JPEG stored upright); any other is
-    /// converted (stb_image's others, then Windows' codecs, then ffmpeg's: TIFF, AVIF, HEIF, ...), a JPEG stored turned
-    /// (its EXIF Orientation) is turned upright (std::invalid_argument when it cannot be read, or has over
-    /// kImagePixelsMax)
-    std::string normalize(const std::string& data);
     /// "" where the encoder takes videos (Qwen's and Hy4-flash's projectors, with ffmpeg), else why not
     std::string video_refusal();
     /// ffmpeg and ffprobe for the pictures ffmpeg converts: the encoder's, or the config's before it starts
@@ -214,8 +206,8 @@ private:
     bool cached_video(VideoJob& job, const std::string& key);
     /// the video `file`'s probe (probe_video), kept by its key (kProbesMax)
     VideoInfo probed(const VideoFile& file);
-    /// (mu_ taken) the cached rows of the picture `key` (the hash of the bytes it came as, or of those the encoder
-    /// read) in `m`, held until the request is done with them and made the most recently used; false for none
+    /// (mu_ taken) the cached rows of the picture `key` in `m`, held until the request is done with them and made the
+    /// most recently used; false for none
     bool held_picture(const std::string& key, Medium& m);
     /// a video's groups through the encoder into its file (mu_ held by the caller's lock)
     EncodedMedium encode_video(VideoJob& job, const std::vector<std::string>& keep);
@@ -234,13 +226,12 @@ private:
     std::atomic<bool> alive_{false};
     std::mutex mu_;   ///< the encoder and the cache:
                       ///< a picture at a time
-    /// an encoded picture: `key` the hash of the bytes the encoder reads (its file's name), `sent` that of the bytes a
-    /// request last sent it as (where normalize() changed them: a JPEG turned upright, a format converted)
+    /// an encoded picture: `key` the hash of the bytes a request sent it as (its file's name)
     struct Picture {
-        std::string key, sent;
+        std::string key;
         std::pair<std::string, int64_t> enc;   ///< (file, tokens)
     };
-    std::vector<Picture> cache_;   ///< oldest first
+    std::vector<Picture> cache_;   ///< the least recently used first
     struct Upload {
         std::string id, path;
         uintmax_t bytes = 0;
@@ -257,8 +248,8 @@ private:
     void keep_download(const std::string& key, std::string_view bytes);
     /// a video URL's download moved into the cache folder by its hash, where there is one: `f` then names that file
     void keep_download(VideoFile& f);
-    /// a URL downloaded: its bytes' hash (a video's file key, a picture's `sent`), the validators and the caching
-    /// headers its server gave, and until when it is fresh (used without asking)
+    /// a URL downloaded: its bytes' hash (a picture's key, a video's file's), the validators and the caching headers
+    /// its server gave, and until when it is fresh (used without asking)
     struct UrlFile {
         std::string url, key, etag, modified, cache_control, expires;
         std::chrono::steady_clock::time_point fresh_until{};
@@ -290,7 +281,7 @@ private:
         VideoJob plan;   ///< (no file, no pixels)
         uintmax_t bytes = 0;
     };
-    std::vector<std::pair<std::string, VideoEntry>> video_cache_;   ///< key -> its rows, oldest first
+    std::vector<std::pair<std::string, VideoEntry>> video_cache_;   ///< key -> its rows, the least recently used first
     std::deque<std::pair<std::string, VideoInfo>> probes_;          ///< (mu_) a file's key -> its probe, oldest first
     std::mutex use_mu_;                     ///< in_use_ (beside mu_: a request's end waits for no encoding)
     std::map<std::string, int> in_use_;     ///< hold()'s files: the requests that name each

@@ -1,11 +1,14 @@
 // The files ffprobe and ffmpeg open for the server (src/server/video.hpp): a request's bytes that name other files (a
 // DASH manifest, an HLS playlist, a concat list) are refused by the probe, by the frames' reader and as a picture, so
 // that a request reads the file it sent alone, and every container and picture format is read, whatever the file's
-// name.  The files are made here by the ffmpeg on the PATH; one it has no encoder for is passed over.  Without ffmpeg
-// and ffprobe: skipped (77).  (CPU only.)
+// name; a picture by the server's own order of decoders too (pictures.hpp).  The files are made here by the ffmpeg on
+// the PATH; one it has no encoder for is passed over.  Without ffmpeg and ffprobe: skipped (77).  (CPU only.)
 #include "check.hpp"
+#include "pictures.hpp"
 #include "process.hpp"
 #include "video.hpp"
+
+#include "lamina/platform/whole_file.hpp"
 
 #include <cstdio>
 #include <filesystem>
@@ -41,6 +44,12 @@ struct Tools {
         return u8_str(dir / name);
     }
 };
+
+std::string bytes_of(const fs::path& p) {
+    std::string bytes;
+    CHECK(platform::read_whole_file(p, bytes));
+    return bytes;
+}
 
 /// what `read` throws ("": nothing)
 template <class F> std::string refusal(F read) {
@@ -93,7 +102,7 @@ void video_read(const Tools& t, const char* ext, const std::vector<std::string>&
     }
 }
 
-/// a picture in format `ext`, named without its extension: decoded at its size
+/// a picture in format `ext`, named without its extension: decoded at its size, by ffmpeg and by the server's order
 void picture_read(const Tools& t, const char* ext, const std::vector<std::string>& codec) {
     const fs::path made = t.dir / (std::string("p.") + ext), sent = t.dir / "sent.bin";
     std::vector<std::string> args = {"-f", "lavfi", "-i", kSource, "-frames:v", "1"};
@@ -108,6 +117,31 @@ void picture_read(const Tools& t, const char* ext, const std::vector<std::string
     const std::string why = refusal([&] { p = read_picture(t.ff, u8_str(sent), 1 << 20); });
     if (!why.empty()) std::fprintf(stderr, "  %s: %s\n", ext, why.c_str());
     CHECK(p.w == kW && p.h == kH);
+    vision::Rgb shown;
+    const std::string no = refusal([&] { shown = decode_picture(bytes_of(made), t.ff, u8_str(t.dir)); });
+    if (!no.empty()) std::fprintf(stderr, "  %s: %s\n", ext, no.c_str());
+    CHECK(shown.w == kW && shown.h == kH);
+}
+
+/// a JPEG stored on its side in a coding the encoder's decoder does not know (lossless), decoded by the next: turned
+/// upright once
+void turned_jpeg_read(const Tools& t) {
+    const fs::path made = t.dir / "lossless.jpg";
+    if (!t.run({"-f", "lavfi", "-i", kSource, "-frames:v", "1", "-c:v", "ljpeg", "-pix_fmt", "yuvj420p", "-update", "1",
+                u8_str(made)})) {
+        std::fprintf(stderr, "  ljpeg: this ffmpeg writes none\n");
+        return;
+    }
+    std::string d = bytes_of(made);
+    // EXIF of one tag: Orientation 6 (the picture's top at the right)
+    d.insert(2, std::string("\xff\xe1\0\x22"
+                            "Exif\0\0II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0",
+                            36));
+    CHECK(exif_orientation(d) == 6);
+    vision::Rgb p;
+    const std::string why = refusal([&] { p = decode_picture(d, t.ff, u8_str(t.dir)); });
+    if (!why.empty()) std::fprintf(stderr, "  ljpeg: %s\n", why.c_str());
+    CHECK(p.w == kH && p.h == kW);
 }
 
 }   // namespace
@@ -167,6 +201,7 @@ int main() {
                             "ras", "xwd", "xbm", "ico", "pfm", "phm"})
         picture_read(t, ext, {});
     picture_read(t, "avif", {"-c:v", "libaom-av1", "-cpu-used", "8"});
+    turned_jpeg_read(t);
 
     std::error_code ec;
     fs::remove_all(t.dir, ec);

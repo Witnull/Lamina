@@ -1416,10 +1416,9 @@ if(TARGET cpp-httplib AND TARGET ggml-base)
                 src/server/telemetry.cpp src/server/video.cpp src/server/vision.cpp ${CMAKE_CURRENT_BINARY_DIR}/web_assets.cpp
                 ${CMAKE_CURRENT_BINARY_DIR}/presets.cpp ${CMAKE_CURRENT_BINARY_DIR}/bench_files.cpp)
     target_include_directories(lamina_server_core PUBLIC src/server)
-    # stb_image (a vendored header: its warnings are not the build's, LAMINA_WERROR)
-    target_include_directories(lamina_server_core SYSTEM PUBLIC third_party/stb)
     target_link_libraries(lamina_server_core PUBLIC lamina_text cpp-httplib lamina_program)
     if(TARGET lamina_vision)   # the image encoder, in the server's process (src/server/vision.cpp)
+      target_sources(lamina_server_core PRIVATE src/server/pictures.cpp)
       target_link_libraries(lamina_server_core PUBLIC lamina_vision)
       target_compile_definitions(lamina_server_core PRIVATE LAMINA_VISION=1)
     endif()
@@ -1475,14 +1474,18 @@ if(TARGET cpp-httplib AND TARGET ggml-base)
     add_executable(ffmpeg_version_test tests/server/ffmpeg_version_test.cpp)
     target_link_libraries(ffmpeg_version_test PRIVATE lamina_server_core)
     add_test(NAME ffmpeg_version_test COMMAND ffmpeg_version_test)
-    # the files the PATH's ffmpeg opens for a request: none that names others, every container and picture (CPU only)
-    add_executable(ffmpeg_files_test tests/server/ffmpeg_files_test.cpp)
-    target_link_libraries(ffmpeg_files_test PRIVATE lamina_server_core)
-    add_test(NAME ffmpeg_files_test COMMAND ffmpeg_files_test)
-    set_tests_properties(ffmpeg_files_test PROPERTIES SKIP_RETURN_CODE 77)
     # pictures and videos as the processors read them: transparent parts on white, ffmpeg's formats with alpha (CPU
     # only; the encoder's decoder, so with the image encoder alone)
     if(TARGET lamina_vision)
+      # a request's picture decoded: the eight EXIF orientations, headers cut short, a damaged file (CPU only)
+      add_executable(pictures_test tests/server/pictures_test.cpp)
+      target_link_libraries(pictures_test PRIVATE lamina_server_core)
+      add_test(NAME pictures_test COMMAND pictures_test)
+      # the files the PATH's ffmpeg opens for a request: none that names others, every container and picture (CPU only)
+      add_executable(ffmpeg_files_test tests/server/ffmpeg_files_test.cpp)
+      target_link_libraries(ffmpeg_files_test PRIVATE lamina_server_core)
+      add_test(NAME ffmpeg_files_test COMMAND ffmpeg_files_test)
+      set_tests_properties(ffmpeg_files_test PROPERTIES SKIP_RETURN_CODE 77)
       add_executable(media_formats_test tests/server/media_formats_test.cpp)
       target_link_libraries(media_formats_test PRIVATE lamina_server_core)
       add_test(NAME media_formats_test COMMAND media_formats_test)
@@ -1548,7 +1551,7 @@ if(LAMINA_BUILD_TESTS)
              arena_read_test tokens_file_test serve_input_test read_share_test sessions_test vision_records_test deterministic_adapt_help platform_memory_test
              platform_cgroup_test platform_spill_test platform_workers_test safetensors_test pretokenize_parity tokenizer_test
              sha256_base64_test
-             ple_reader_selftest model_config_test params_test fifo_gate_test queue_restart_test queue_slot_test bench_test remote_model_test media_path_test media_cache_test mcp_result_test ffmpeg_version_test ffmpeg_files_test media_formats_test projector_test http_fresh_test
+             ple_reader_selftest model_config_test params_test fifo_gate_test queue_restart_test queue_slot_test bench_test remote_model_test media_path_test media_cache_test mcp_result_test ffmpeg_version_test ffmpeg_files_test pictures_test media_formats_test projector_test http_fresh_test
              engine_peer_test prometheus_test
              cpu_floor_test q8_0_rows_test f16_bits_test peer_pick_test prefill_budget_test rope_scaling_test
              launch_spans_test ngram_rows_test vram_budget_test)

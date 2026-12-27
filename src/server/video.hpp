@@ -31,6 +31,11 @@ inline constexpr const char* kPrivateUrlsHint =
     "; this server fetches pictures and videos from such addresses only with --media-allow-private-urls (the "
     "config's \"media_allow_private_urls\")";
 
+/// the pixels a picture may have: Pillow's limit (twice Image.MAX_IMAGE_PIXELS), where it refuses a decompression bomb
+inline constexpr uint64_t kImagePixelsMax = 178956970;
+/// why a w x h picture, over kImagePixelsMax, is refused (Pillow's words)
+std::string too_many_pixels(uint64_t w, uint64_t h);
+
 /// ffmpeg and ffprobe, or why there are none
 struct FfmpegTools {
     std::string ffmpeg, ffprobe, why;
