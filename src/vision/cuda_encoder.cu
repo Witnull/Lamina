@@ -728,7 +728,7 @@ public:
             const std::vector<float> pixels = frame_planes(proj_, first, second);
             std::vector<float> more;
             if (second != nullptr) more = planes(*second, proj_.mean, proj_.std);
-            run(pixels, second != nullptr ? &more : nullptr, first.w, first.h, out);
+            run(pixels, second != nullptr ? &more : nullptr, first.w, first.h, out, true);
             return true;
         } catch (const std::exception& e) {
             err = e.what();
@@ -1373,18 +1373,20 @@ private:
 
     // ---- a picture -------------------------------------------------------------------------------------------------
     /// `pixels`: a picture's planes at tw x th; `second`: Qwen's second frame of a video's pair (its patches beside the
-    /// first's through the pair's matrix), else null.  `out`: the rows, on the host when it returns.
-    void run(const std::vector<float>& pixels, const std::vector<float>* second, int tw, int th, Rows& out) {
+    /// first's through the pair's matrix), else null.  `out`: the rows, on the host when it returns.  `video`: a
+    /// group of a video's, whose position rows are kept for the next one, of the same size.
+    void run(const std::vector<float>& pixels, const std::vector<float>* second, int tw, int th, Rows& out,
+             bool video = false) {
         if (proj_.kind == ProjectorKind::gemma4v) run_gemma4v(pixels, tw, th, out);
         else if (proj_.kind == ProjectorKind::gemma4uv) run_gemma4uv(pixels, tw, th, out);
         else if (proj_.pixtral()) run_pixtral(pixels, tw, th, out);
-        else run_layernorm_tower(pixels, second, tw, th, out);
+        else run_layernorm_tower(pixels, second, tw, th, out, video);
         ck(cudaStreamSynchronize(st_), "the encoder's kernels");
     }
 
     /// Qwen's, Hy4-flash's and Inkling 2's picture (load_layernorm_tower's weights; the stages in the file's header)
     void run_layernorm_tower(const std::vector<float>& pixels, const std::vector<float>* second, int tw, int th,
-                             Rows& out) {
+                             Rows& out, bool video) {
         const bool qwen = proj_.kind == ProjectorKind::qwen3vl, ink = proj_.kind == ProjectorKind::inkling2v;
         const int E = proj_.n_embd, H = proj_.n_head, D = proj_.d_head(), P = proj_.patch_size;
         // (Inkling 2: the class token's row before the patches')
@@ -1404,7 +1406,7 @@ private:
                 px = p % pw;
             }
         };
-        host_.resize((size_t) N * std::max(row_in, E));
+        host_.resize((size_t) n_patch * row_in);
         const size_t plane = (size_t) tw * th;
         for (int p = 0; p < n_patch; ++p) {
             int py, px;
@@ -1422,19 +1424,31 @@ private:
         to_device(h_, host_.data(), (size_t) n_patch * row_in * 4);
         if (ink) ck(cudaMemsetAsync(x_, 0, (size_t) E * 4, st_), "the class token's row");
         mul_rows(frames == 2 ? patch2_ : patch_, h_, n_patch, x_ + (size_t) cls * E);
-        {
-            const std::vector<float> table = qwen  ? qwen_position_table(pos_host_, E, n_side_, pw, ph)
-                                             : ink ? qwen_position_table(pos_host_, E, n_side_, pw, ph, false)
-                                                   : hy4_position_table(pos_host_, E, n_side_, pw, ph);
-            if (ink) std::copy(cls_.begin(), cls_.end(), host_.begin());
-            for (int p = 0; p < n_patch; ++p) {
-                int py, px;
-                patch_of(p, py, px);
-                std::copy(&table[((size_t) py * pw + px) * E], &table[((size_t) py * pw + px) * E] + E,
-                          &host_[(size_t) (p + cls) * E]);
+        if (positions_.empty() || positions_w_ != pw || positions_h_ != ph) {
+            positions_ = qwen  ? qwen_position_table(pos_host_, E, n_side_, pw, ph)
+                         : ink ? qwen_position_table(pos_host_, E, n_side_, pw, ph, false)
+                               : hy4_position_table(pos_host_, E, n_side_, pw, ph);
+            positions_w_ = pw;
+            positions_h_ = ph;
+            if (qwen) {   // into the tokens' order, which takes each pair of the grid's rows among themselves
+                const int n_band = 2 * pw;
+                std::vector<float> band((size_t) n_band * E);
+                for (int p0 = 0; p0 < n_patch; p0 += n_band) {
+                    float* rows = &positions_[(size_t) p0 * E];
+                    std::copy(rows, rows + band.size(), band.begin());
+                    for (int k = 0; k < n_band; ++k) {
+                        int py, px;
+                        patch_of(p0 + k, py, px);
+                        const float* row = &band[(size_t) (py * pw + px - p0) * E];
+                        std::copy(row, row + E, rows + (size_t) k * E);
+                    }
+                }
             }
         }
-        to_device(h_, host_.data(), (size_t) N * E * 4);   // after the patch products, which read h_
+        // after the patch products, which read h_
+        if (ink) to_device(h_, cls_.data(), (size_t) E * 4);
+        to_device(h_ + (size_t) cls * E, positions_.data(), positions_.size() * 4);
+        if (!video) std::vector<float>().swap(positions_);
         // x = patches + bias + positions (Inkling 2's first row: the class token)
         k_add<<<grid1((int64_t) N * E), kThreads, 0, st_>>>(x_, h_, patch_b_, N, E);
         dump("embed", x_, (size_t) N * E);
@@ -1871,7 +1885,9 @@ private:
     bool gated_ = false;             // a gated FFN (gemma4v's, Pixtral's): its gate's product into g32_
     std::vector<Layer> layers_;
     std::vector<float> pos_host_;
-    int n_side_ = 0;   // the position table's cells a side (Qwen's, Hy4's, Inkling 2's)
+    std::vector<float> positions_;            // a video's groups' position rows, in the tokens' order,
+    int positions_w_ = 0, positions_h_ = 0;   // for a grid of this size
+    int n_side_ = 0;                          // the position table's cells a side (Qwen's, Hy4's, Inkling 2's)
     int n_ff_ = 0, n_mid_ = 0;
     // the buffers
     int64_t n_max_ = 0, chunk_ = 0, ref_b_ = 0;
