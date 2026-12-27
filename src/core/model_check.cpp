@@ -486,7 +486,7 @@ std::string hy4_file_problem(const GgufModel& m, const FileCheckOptions& o) {
     const bool has_mtp = o.mtp && g.n_mtp > 0;
     for (int64_t l = 0; l < g.n_layers + (has_mtp ? 1 : 0) && fp.ok(); ++l) {
         const bool mtp = l >= g.n_layers;
-        const std::string at = "blk." + std::to_string(l), p = at + ".";
+        const std::string at = block_label(l), p = block_prefix(l);
         const bool swa = g.swa[(size_t) l] != 0, has_idx = g.has_indexer(l), dense = !mtp && l < g.n_dense;
         const int eng = mtp ? -1 : g.engram_index(l);
         if (!swa && !has_idx) return at + ": a sparse layer without an indexer, which this path does not run";
@@ -587,7 +587,7 @@ std::string gemma4_file_problem(const GgufModel& m) {
         f32("per_layer_proj_norm.weight");
     }
     for (int64_t l = 0; l < g.n_layers && fp.ok(); ++l) {
-        const std::string at = "blk." + std::to_string(l), p = at + ".";
+        const std::string at = block_label(l), p = block_prefix(l);
         const bool own_kv = g.kv_layer(l) == l;
         for (const char* n : {"attn_norm.weight", "attn_q_norm.weight", "post_attention_norm.weight", "ffn_norm.weight",
                               "post_ffw_norm.weight"})
@@ -655,7 +655,7 @@ std::string inkling2_file_problem(const GgufModel& m, const FileCheckOptions& o)
     const int64_t N = g.n_embd, E = g.n_expert;
     // the experts (load(): the kernels' formats at this geometry, E blobs of the layout's rows)
     for (int64_t l = 0; l < g.n_layers; ++l) {
-        const std::string at = "blk." + std::to_string(l), p = at + ".";
+        const std::string at = block_label(l), p = block_prefix(l);
         const TensorInfo* tg = m.find(p + "ffn_gate_up_exps.weight");
         const TensorInfo* td = m.find(p + "ffn_down_exps.weight");
         if (!tg || !td) return "missing " + p + (tg ? "ffn_down_exps.weight" : "ffn_gate_up_exps.weight");
@@ -850,7 +850,7 @@ std::string nemochonk_blocks_problem(const GgufModel& m, const nemochonk::Geomet
         }
     for (int64_t l = from; l < to && fp.ok(); ++l) {
         if (!g.moe(l)) continue;
-        const std::string at = "blk." + std::to_string(l), p = at + ".";
+        const std::string at = block_label(l), p = block_prefix(l);
         const TensorInfo* tu = fp.find(p + "ffn_up_exps.weight");
         const TensorInfo* td = fp.find(p + "ffn_down_exps.weight");
         if (!tu || !td) break;

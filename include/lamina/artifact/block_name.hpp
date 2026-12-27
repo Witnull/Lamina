@@ -10,8 +10,10 @@
 
 namespace lamina {
 
+/// A layer as the messages name it
+inline std::string block_label(int64_t layer) { return "blk." + std::to_string(layer); }
 /// "blk.<layer>."
-inline std::string block_prefix(int64_t layer) { return "blk." + std::to_string(layer) + "."; }
+inline std::string block_prefix(int64_t layer) { return block_label(layer) + "."; }
 
 /// "blk.<layer>.<suffix>"
 inline std::string block_name(int64_t layer, std::string_view suffix) {
