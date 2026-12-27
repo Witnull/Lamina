@@ -852,60 +852,61 @@ struct ServerOptions {
     bool loopback = true;
 };
 
-ServerOptions server_options(json& cfg, const CommandLine& cl) {
-    ServerOptions so;
-    // the config's relative paths start from its folder, or from its cwd (a relative one from its folder), some read
-    // before the change to it
-    so.cfg_cwd = jstr(cfg, "cwd");
-    so.cfg_dir = config_base(cfg);
-    so.cfg_chdir = !so.cfg_cwd.empty() || !cl.config.empty();
-    if (const std::string log = jstr(cfg, "log"); !log.empty() && !u8_path(log).is_absolute())
-        cfg["log"] = u8_str(so.cfg_dir / u8_path(log));   // the engine's stderr goes to it
-                                                          // before the change, the rest after
-    if (const std::string rf = jstr(cfg, "ready_file"); !rf.empty()) {
-        const std::filesystem::path p = u8_path(rf);
-        std::error_code ec;
-        if (!p.is_absolute()) usage_error("ready_file (--ready-file) must be an absolute path");
-        if (!std::filesystem::is_directory(p.parent_path(), ec))
-            usage_error("ready_file (--ready-file): its folder must exist");
-        if (std::filesystem::exists(std::filesystem::symlink_status(p, ec)))
-            usage_error("ready_file (--ready-file) already exists; verify and remove a stale file before reuse");
-        so.ready_path = rf;
-    }
+/// "ready_file": a file to make once the server answers, in a folder that is there ("": none asked for)
+std::string ready_file(const json& cfg) {
+    const std::string file = jstr(cfg, "ready_file");
+    if (file.empty()) return "";
+    const std::filesystem::path p = u8_path(file);
+    std::error_code ec;
+    if (!p.is_absolute()) usage_error("ready_file (--ready-file) must be an absolute path");
+    if (!std::filesystem::is_directory(p.parent_path(), ec))
+        usage_error("ready_file (--ready-file): its folder must exist");
+    if (std::filesystem::exists(std::filesystem::symlink_status(p, ec)))
+        usage_error("ready_file (--ready-file) already exists; verify and remove a stale file before reuse");
+    return file;
+}
+
+/// "shutdown_timeout", "max_queue" and "queue_timeout" into `so`
+void read_limits(const json& cfg, ServerOptions& so) {
+    const auto seconds = [](const json& v, double lo, double hi) {   // (a NaN is in no range)
+        return v.is_number() && v.get<double>() >= lo && v.get<double>() <= hi;
+    };
     if (const json& st = jget(cfg, "shutdown_timeout"); !st.is_null()) {
-        if (st.is_boolean() || !st.is_number() || !(st.get<double>() >= 0 && st.get<double>() <= kShutdownTimeoutMaxS))
+        if (!seconds(st, 0, kShutdownTimeoutMaxS))
             usage_error("shutdown_timeout (--shutdown-timeout) must be in 0.." + std::to_string(kShutdownTimeoutMaxS) +
                         " seconds");
         so.shutdown_timeout = st.get<double>();
     }
     so.max_queue = jget(cfg, "max_queue");
-    const json& max_queue = so.max_queue;
-    if (!max_queue.is_null() &&
-        (!max_queue.is_number_integer() || max_queue.get<int64_t>() < 0 || max_queue.get<int64_t>() > kMaxQueueMax))
+    if (const json& n = so.max_queue;
+        !n.is_null() && (!n.is_number_integer() || n.get<int64_t>() < 0 || n.get<int64_t>() > kMaxQueueMax))
         usage_error("max_queue (--max-queue) must be a whole number in 0.." + std::to_string(kMaxQueueMax));
     so.queue_timeout = jget(cfg, "queue_timeout");
-    const json& queue_timeout = so.queue_timeout;
-    if (!queue_timeout.is_null() &&
-        (queue_timeout.is_boolean() || !queue_timeout.is_number() || !std::isfinite(queue_timeout.get<double>()) ||
-         queue_timeout.get<double>() < kQueueTimeoutMinS || queue_timeout.get<double>() > kQueueTimeoutMaxS))
+    if (so.queue_timeout.is_null()) return;
+    if (!seconds(so.queue_timeout, kQueueTimeoutMinS, kQueueTimeoutMaxS))
         usage_error("queue_timeout (--queue-timeout) must be finite seconds in " + py_repr(kQueueTimeoutMinS) + ".." +
                     std::to_string(kQueueTimeoutMaxS));
-    if (!queue_timeout.is_null() && max_queue.is_null())
+    if (so.max_queue.is_null())
         usage_error("queue_timeout (--queue-timeout) needs max_queue (--max-queue) to bound pending calls");
+}
+
+/// The sessions asked for: "parallel", which goes with no --batch of the config's args
+void check_parallel(const json& cfg, const CommandLine& cl) {
     try {
         parallel_of(cfg);   // the command line's or the config's
     } catch (const ConfigError& e) {
         usage_error(e.what());
     }
     say_parallel_limit(cfg);
-    if (cl.settings.contains("parallel")) {   // the command line's, over a config's own --batch or --slots
-        const json& args = jget(cfg, "args");
-        if (args.is_array() &&
-            std::any_of(args.begin(), args.end(), [](const json& x) { return x == "--batch" || x == "--slots"; }))
-            usage_error("--parallel conflicts with an explicit --batch/--slots in the saved engine args");
-    }
-    // the Settings view's keys by the rules a change there is checked by (the sampling block's are its reader's,
-    // sampling_defaults_from_config; an engine option the engine's)
+    const json& args = jget(cfg, "args");
+    if (cl.settings.contains("parallel") && args.is_array() &&
+        std::any_of(args.begin(), args.end(), [](const json& x) { return x == "--batch" || x == "--slots"; }))
+        usage_error("--parallel conflicts with an explicit --batch/--slots in the saved engine args");
+}
+
+/// The Settings view's keys by the rules a change there is checked by (the sampling block's are its reader's,
+/// sampling_defaults_from_config; an engine option the engine's)
+void check_editable(const json& cfg) {
     for (const runconfig::Editable& e : runconfig::kEditable) {
         if (e.kind == "sampling" || e.kind == "arg") continue;
         const auto p = std::find_if(kParams.begin(), kParams.end(), [&](const Param& x) { return x.key == e.key; });
@@ -916,30 +917,47 @@ ServerOptions server_options(json& cfg, const CommandLine& cl) {
             usage_error(x.what());
         }
     }
+}
+
+/// The API key: the command line's, else $LAMINA_API_KEY, else the config's
+json api_key_given(const json& cfg, const CommandLine& cl) {
+    json key = cfg.contains("api_key") ? cfg["api_key"] : json("");
+    const char* const env = cl.settings.contains("api_key") ? nullptr : std::getenv("LAMINA_API_KEY");
+    if (env != nullptr) key = env;
+    const bool given = env != nullptr || cl.settings.contains("api_key");
+    if (given && key.is_string() && strip(key.get<std::string>()).empty()) {
+        log_err("an API key was given but it is empty: set a key, or leave it out");
+        throw Exit{2};
+    }
+    try {
+        return api_key_of(key);
+    } catch (const std::invalid_argument& e) {
+        log_err(std::string(e.what()) + ": set a key, or leave it out");
+        throw Exit{2};
+    }
+}
+
+ServerOptions server_options(json& cfg, const CommandLine& cl) {
+    ServerOptions so;
+    // the config's relative paths start from its folder, or from its cwd (a relative one from its folder), some read
+    // before the change to it
+    so.cfg_cwd = jstr(cfg, "cwd");
+    so.cfg_dir = config_base(cfg);
+    so.cfg_chdir = !so.cfg_cwd.empty() || !cl.config.empty();
+    if (const std::string log = jstr(cfg, "log"); !log.empty() && !u8_path(log).is_absolute())
+        cfg["log"] = u8_str(so.cfg_dir / u8_path(log));   // the engine's stderr goes to it
+                                                          // before the change, the rest after
+    so.ready_path = ready_file(cfg);
+    read_limits(cfg, so);
+    check_parallel(cfg, cl);
+    check_editable(cfg);
     so.host = jstr(cfg, "host").empty() ? kDefaultHost : jstr(cfg, "host");
     if (cfg.contains("port")) {
         if (!cfg["port"].is_number_integer() || cfg["port"].get<int64_t>() < 0 || cfg["port"].get<int64_t>() > 65535)
             usage_error("port (--port) must be a whole number in 0..65535");
         so.port = (int) cfg["port"].get<int64_t>();
     }
-    // the API key: the command line's, else $LAMINA_API_KEY, else the config's
-    json key_value = cfg.contains("api_key") ? cfg["api_key"] : json("");
-    bool key_given = cl.settings.contains("api_key");
-    if (!key_given)
-        if (const char* k = std::getenv("LAMINA_API_KEY")) {
-            key_value = k;
-            key_given = true;
-        }
-    if (key_given && key_value.is_string() && strip(key_value.get<std::string>()).empty()) {
-        log_err("an API key was given but it is empty: set a key, or leave it out");
-        throw Exit{2};
-    }
-    try {
-        so.api_key = api_key_of(key_value);
-    } catch (const std::invalid_argument& e) {
-        log_err(std::string(e.what()) + ": set a key, or leave it out");
-        throw Exit{2};
-    }
+    so.api_key = api_key_given(cfg, cl);
     so.loopback = loopback_host(so.host);
     if (!so.loopback && !truthy(so.api_key)) {
         log_err("a non-loopback bind requires an inference API key");
