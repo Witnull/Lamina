@@ -21,6 +21,8 @@
 
 namespace lamina::core {
 
+inline constexpr int kReadAheadThreads = 8;   ///< a load's reads of the file in flight (GgufLoader::read_ahead)
+
 struct CardLoader : GgufLoader {
     std::map<int, std::vector<Upload>> jobs;   ///< each device's uploads to send
     uint64_t bytes = 0;                        ///< the bytes placed so far
@@ -39,6 +41,22 @@ struct CardLoader : GgufLoader {
         w.d = d;
         bytes += lamina::tensor_payload_bytes(*t);
         return w;
+    }
+    /// The matrix in pinned RAM the GPUs map (`ram`), for a table a forward reads a row a token of: it stays off the
+    /// cards.  False, said, where the host does not pin that much (WSL2's budget): the table is then a card's.
+    bool pinned_table(const std::string& name, Mapped<uint8_t>& ram, Mat& w, const char* what) {
+        const lamina::TensorInfo* t = nullptr;
+        const uint8_t* src = host(name, &t);
+        const size_t n = lamina::tensor_payload_bytes(*t);
+        if (!ram.alloc(n, cudaHostAllocMapped | cudaHostAllocPortable)) {
+            std::fprintf(stderr, "lamina: %.2f GiB of pinned RAM refused: %s in VRAM\n", (double) n / lamina::kGiB,
+                         what);
+            return false;
+        }
+        std::memcpy(ram.h, src, n);
+        w = mat_shape(*t);
+        w.d = ram.d;
+        return true;
     }
     /// The tensor's values as floats on the current device
     const float* vec(const std::string& name) {

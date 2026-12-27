@@ -96,18 +96,9 @@ struct Model {
     int32_t image_pad = -1;         // <|image|>: a picture's cells in a prompt (the server writes one a row)
     lamina::core::ChatGrammar chat;   // the chat's messages, where a read takes the prompt cache's checkpoints
     double gib = 0;                   // the weights' GiB on the GPUs
-    // the layer split: each stage's GPU and the layer after its last, in order (one GPU: one stage); the last holds
-    // the embedding (the head's too), the final norm and the drafter
-    const std::vector<int>& devs() const { return stage_dev; }
-    std::vector<int> stage_dev;
-    std::vector<int> stage_end;
-    int chunk = 0;   // the prompt chunk's rows the plan kept room for
-    int stage_of(int64_t l) const {
-        int s = 0;
-        while (l >= stage_end[(size_t) s]) ++s;
-        return s;
-    }
-    int stage_begin(int s) const { return s == 0 ? 0 : stage_end[(size_t) s - 1]; }
+    const std::vector<int>& devs() const { return stages.dev; }
+    lamina::core::Stages stages;   // the layer split: the last has the embedding, the final norm and the drafter
+    int chunk = 0;                 // the prompt chunk's rows the plan kept room for
 };
 
 /// The model's file at `path` into `m`, its layers on `where`'s GPUs, and the drafter's at `drafter` (gemma4-assistant;

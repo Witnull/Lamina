@@ -203,7 +203,7 @@ struct Chunk {
     int T = 0, heads = 0;
 };
 
-/// A forward's rows on their way through the current card's layers (Engine::advance)
+/// A forward's rows on their way through the current card's layers (Engine::run_layers)
 struct Pass;
 struct StageRun;
 
@@ -291,7 +291,7 @@ struct Engine : Card,
     void part_body(int T, int heads);
     /// `p`'s T rows through the current card's layers, to the end (true), or with `pause` to the next layer whose
     /// experts other cards compute (false: under way there, the next call takes their sums)
-    bool advance(Pass& p, int T, int heads, bool pause);
+    bool run_layers(Pass& p, int T, int heads, bool pause);
     /// A forward of T rows at the position (at `at`) picks cells by the indexer: a row sees more than its top-k
     bool picks(int T) const { return shared_pass.on() ? shared_pass.cells() > m->g.idx_top_k : picks_at(pos, T); }
     bool picks_at(int64_t at, int T) const { return at + T > m->g.idx_top_k; }
@@ -443,9 +443,9 @@ struct Engine : Card,
     void run_chunks(const std::function<bool(Chunk&)>& next, const std::function<void(const Chunk&)>& enter,
                     const std::function<bool(const Chunk&)>& land);
     struct HalfRows;
-    /// Half h of chunk `c` through the current stage's layers as advance() has it, its streams from the stage before
+    /// Half h of chunk `c` through the current stage's layers as run_layers() has it, its streams from the stage before
     /// and on to the next
-    bool advance_half(Pass& p, const Chunk& c, int h);
+    bool run_half(Pass& p, const Chunk& c, int h);
     /// The current stage takes up chunk `c`; a step of its half h, true: the chunk is through
     void enter_chunk(StageRun& f, const Chunk& c);
     bool step_half(StageRun& f, const Chunk& c, int h);

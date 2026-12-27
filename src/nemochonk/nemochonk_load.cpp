@@ -16,6 +16,7 @@
 #include "lamina/core/gpu_select.hpp"
 #include "lamina/core/model_check.hpp"
 #include "lamina/core/run_owned.hpp"
+#include "lamina/core/split_start.hpp"
 #include "lamina/nemochonk/kernel_limits.hpp"
 #include "lamina/nemochonk/split.hpp"
 #include "lamina/platform/units.hpp"
@@ -38,7 +39,6 @@ namespace {
 
 using Loader = lamina::core::CardLoader;
 
-constexpr int kReadAheadThreads = 8;   // the file's reads in flight (GgufLoader::read_ahead)
 constexpr const char* kExpertsName = "Mistral 5 Nano's experts";
 
 bool is_experts(const std::string& n) { return n.ends_with("_exps.weight"); }
@@ -154,26 +154,6 @@ bool experts(Loader& L, const Geometry& g, int64_t l, Layer& y, lamina::core::Ma
                           y.gl.bytes - y.gl.down_off, y.ex, ram, kExpertsName, err);
 }
 
-/// The embedding in pinned RAM the GPU maps: a forward reads a row a token (3.3 KiB) across the bus, and its 0.8 GiB
-/// stay off the cards, as llama.cpp keeps it on the host; false where the host does not pin that much (WSL2's budget),
-/// the table then the first card's
-bool embedding_table(Loader& L, Model& m) {
-    const lamina::TensorInfo* t = nullptr;
-    const uint8_t* src = L.host("token_embd.weight", &t);
-    const size_t bytes = lamina::tensor_payload_bytes(*t);
-    if (!m.embd_host.alloc(bytes, cudaHostAllocMapped | cudaHostAllocPortable)) {
-        std::fprintf(stderr, "lamina: %.2f GiB of pinned RAM refused: the embedding in VRAM\n",
-                     (double) bytes / (double) lamina::kGiB);
-        return false;
-    }
-    std::memcpy(m.embd_host.h, src, bytes);
-    m.embd.d = m.embd_host.d;
-    m.embd.type = (int) t->type;
-    m.embd.n_in = (int) t->shape[0];
-    m.embd.n_out = (int) t->shape[1];
-    return true;
-}
-
 /// A layer split's bytes (RamSplit): each layer's weights and its sessions' cells or states, the last GPU's (the head,
 /// the logits, the MTP block, its buffers and its cells), each GPU's free VRAM less its reserve, the engine's buffers
 /// there at a context (Engine::card_bytes at a prompt chunk of `rows` rows); `split`: for a split by experts
@@ -238,13 +218,7 @@ lamina::core::RamSplit split_bytes(const lamina::GgufModel& gm, const lamina::Gg
     b.speed = where.speed;
     b.stream = where.ram_stream;
     b.buffers = [&m, chunk, split](int64_t cells) { return Engine::card_bytes(m, chunk, cells, split); };
-    for (size_t i = 0; i < devs.size(); ++i) {
-        CK(cudaSetDevice(devs[i]));
-        size_t fr = 0, tot = 0;
-        CK(lamina::core::device_mem_info(&fr, &tot));
-        b.room.push_back(fr > where.reserve[i] ? fr - where.reserve[i] : 0);
-    }
-    CK(cudaSetDevice(devs[0]));
+    b.room = lamina::core::free_rooms(devs, where.reserve);
     return b;
 }
 
@@ -449,7 +423,7 @@ bool read_experts(Loader& L, const Model& m, int64_t l, Layer& y, lamina::core::
     static const std::vector<int32_t> kNone;   // (the MTP block's stay on its card)
     const std::string p = lamina::block_prefix(l);
     const bool ok = L.read_ahead([&](const std::string& n) { return n.starts_with(p) && is_experts(n); },
-                                 kReadAheadThreads, false, err) &&
+                                 lamina::core::kReadAheadThreads, false, err) &&
                     experts(L, m.g, l, y, ram, m.expert_devs, l < m.g.n_layers ? m.expert_card : kNone, err);
     L.drop_ahead();
     return ok;
@@ -459,8 +433,8 @@ bool read_experts(Loader& L, const Model& m, int64_t l, Layer& y, lamina::core::
 bool head_block(const lamina::GgufModel& head, Model& m, uint64_t& bytes, std::string& err) {
     Loader H(head, m.weights);
     const std::string p = lamina::block_prefix(m.g.n_layers);
-    if (!H.read_ahead([&](const std::string& n) { return n.starts_with(p) && !is_experts(n); }, kReadAheadThreads,
-                      false, err))
+    if (!H.read_ahead([&](const std::string& n) { return n.starts_with(p) && !is_experts(n); },
+                      lamina::core::kReadAheadThreads, false, err))
         return false;
     mtp_block(H, m.g, m.mtp);
     if (!H.send("Mistral 5 Nano's MTP head", err)) return false;
@@ -497,11 +471,13 @@ bool load(const std::string& path, Model& m, const Placement& where, const MtpSo
     const auto first_pass = [&](const std::string& n) {   // (the MTP block's where it drafts)
         return !is_experts(n) && (own_mtp || lamina::block_layer(n) < g.n_layers);
     };
-    if (!L.read_ahead(first_pass, kReadAheadThreads, false, err)) return false;
+    if (!L.read_ahead(first_pass, lamina::core::kReadAheadThreads, false, err)) return false;
     std::vector<uint64_t> stage_bytes((size_t) S, 0);
     m.layers.resize((size_t) g.n_layers);
     CK(cudaSetDevice(m.stages.dev[0]));
-    const bool pinned = embedding_table(L, m);
+    // the embedding in pinned RAM: a forward reads a row a token (3.3 KiB) across the bus, and its 0.8 GiB stay off the
+    // cards, as llama.cpp keeps it on the host
+    const bool pinned = L.pinned_table("token_embd.weight", m.embd_host, m.embd, "the embedding");
     for (int s = 0; s < S; ++s) {   // each stage's layers on its GPU, the last's the head and the MTP block
         CK(cudaSetDevice(m.stages.dev[(size_t) s]));
         const uint64_t before = L.bytes;
@@ -536,10 +512,7 @@ bool load(const std::string& path, Model& m, const Placement& where, const MtpSo
     m.gib = (double) (L.bytes + head_bytes) / (double) lamina::kGiB;
     std::fprintf(stderr, "lamina: %s: %.2f GiB on the GPU%s in %.1f s\n", path.c_str(), m.gib,
                  m.devs().size() > 1 ? "s" : "", lamina::core::ms_since(t0) / 1000.0);
-    for (int s = 0; S > 1 && m.expert_devs.empty() && s < S; ++s)
-        std::fprintf(stderr, "lamina: layers %d-%d on GPU %d, %.2f GiB%s\n", m.stages.begin(s),
-                     m.stages.end[(size_t) s] - 1, m.stages.dev[(size_t) s],
-                     (double) stage_bytes[(size_t) s] / (double) lamina::kGiB, s + 1 == S ? " with the head" : "");
+    if (m.expert_devs.empty()) lamina::core::print_stages(m.stages, stage_bytes, " with the head");
     if (m.mtp.on())
         std::fprintf(stderr, "lamina: the MTP block drafts%s%s\n", head ? ", from " : " (the model file's)",
                      head ? mtp.head.c_str() : "");

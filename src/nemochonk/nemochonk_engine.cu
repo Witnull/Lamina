@@ -656,11 +656,11 @@ struct StageRun {
 void Engine::part_body(int T, int heads) {
     if (by_flags && cur > 0) homes[(size_t) cur - 1].hand.take(hs, T);
     Pass p;
-    (void) advance(p, T, heads, false);
+    (void) run_layers(p, T, heads, false);
     if (by_flags && !last_card()) home().hand.post(hs, T);
 }
 
-bool Engine::advance(Pass& p, int T, int heads, bool pause) {
+bool Engine::run_layers(Pass& p, int T, int heads, bool pause) {
     const Geometry& g = m->g;
     const int N = (int) g.n_embd;
     if (p.li < 0) {
@@ -748,7 +748,7 @@ struct Engine::HalfRows {
     HalfRows& operator=(const HalfRows&) = delete;
 };
 
-bool Engine::advance_half(Pass& p, const Chunk& c, int h) {
+bool Engine::run_half(Pass& p, const Chunk& c, int h) {
     const int rows = half_rows(c, h), r0 = h == 0 ? 0 : c.T - rows;
     const HalfRows view(*this, c, h, r0);
     lamina::core::StageHand* const from = cur > 0 ? &homes[(size_t) cur - 1].hand : nullptr;
@@ -756,7 +756,7 @@ bool Engine::advance_half(Pass& p, const Chunk& c, int h) {
         if (!last_card()) home().hand.clear(h);
         if (from != nullptr) from->receive(h, hs, rows);
     }
-    if (!advance(p, rows, r0 + rows == c.T ? c.heads : 0, true)) return false;
+    if (!run_layers(p, rows, r0 + rows == c.T ? c.heads : 0, true)) return false;
     if (!last_card()) home().hand.send(h, hs, rows);
     if (from != nullptr) from->through(h, last_card() ? st : home().hand.out());
     return true;
@@ -810,7 +810,7 @@ void Engine::enter_chunk(StageRun& f, const Chunk& c) {
 bool Engine::step_half(StageRun& f, const Chunk& c, int h) {
     StageRun::Half& at = f.half[h];
     at.served = false;
-    at.done = advance_half(at.pass, c, h);
+    at.done = run_half(at.pass, c, h);
     ++at.steps;
     const auto each = [&](auto what) { return std::all_of(std::begin(f.half), std::end(f.half), what); };
     if (each([](const StageRun::Half& i) { return i.steps > 0 || i.done; })) f.taken = f.begun;

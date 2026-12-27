@@ -97,7 +97,7 @@ int run_engine(int argc, char** argv, bool check_only) {
         return 1;
     }
     std::vector<uint64_t> reserve;   // (by stage: the GPUs the plan took, in where's order)
-    for (size_t s = 0; s < m.stage_dev.size(); ++s) reserve.push_back(where.reserve[s]);
+    for (int s = 0; s < m.stages.count(); ++s) reserve.push_back(where.reserve[(size_t) s]);
     Engine E;
     E.use_graphs = o.graphs;
     E.vision = o.vision || !o.gen.emb.empty();
@@ -110,10 +110,10 @@ int run_engine(int argc, char** argv, bool check_only) {
     E.init(m, std::min<int64_t>(o.split.max_ctx, m.g.n_ctx), m.chunk, o.prefill_max, reserve, o.split.sessions);
     E.drafts = m.drafter.on ? o.drafts : 0;
     lamina::core::GpuClocks clocks;
-    o.split.add_clocks(clocks, m.stage_dev);
+    o.split.add_clocks(clocks, m.stages.dev);
     if (o.serve) {
         lamina::core::WarmUp warm;
-        o.split.add_warm_up(warm, m.stage_dev, clocks);
+        o.split.add_warm_up(warm, m.stages.dev, clocks);
         lamina::program::SplitServe<Engine> sv(E, o.copt, o.draft, &warm);
         if (o.split.park_vram) sv.park_vram(reserve);
         sv.clocks = &clocks;

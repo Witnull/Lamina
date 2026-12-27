@@ -6,8 +6,8 @@
 #include "lamina/core/cuda_host.hpp"
 #include "lamina/core/device_memory.hpp"
 #include "lamina/core/expert_split.hpp"
-#include "lamina/core/peer_link.hpp"
 #include "lamina/core/row_buffers.hpp"
+#include "lamina/core/split_start.hpp"
 #include "lamina/core/state_copy.hpp"
 #include "lamina/kernels/iq_kernels.hpp"
 #include "lamina/kernels/native_mmvq.hpp"
@@ -67,20 +67,6 @@ std::vector<uint64_t> cell_cost(const Engine& e) {
     if (e.mtp()) c.back() += cell;
     for (uint64_t& b : c) b += card_cell_bytes(pass_rows(e.tmax, e.expert_split()));
     return c;
-}
-
-/// The context's cells beside what each card keeps: `asked` (--max-context's), else what the free VRAM above the
-/// reserves holds; one a card does not hold ends the run, said
-int64_t checked_context(Engine& e, int64_t asked, const std::vector<uint64_t>& keep,
-                        const std::vector<uint64_t>& reserve) {
-    std::vector<uint64_t> chunk = cell_cost(e);
-    for (uint64_t& b : chunk) b *= (uint64_t) kCellGrain;
-    std::string err;
-    const int64_t cells = lamina::core::start_context(
-        asked, e.m->g.n_ctx, {kCellGrain, e.n_sessions(), e.m->stages.dev, e.free_vram(), reserve, keep, chunk}, err);
-    if (cells > 0) return cells;
-    std::fprintf(stderr, "lamina: %s\n", err.c_str());
-    throw lamina::core::Fatal{1};
 }
 
 /// A DeltaProduct layer's state on the current card, `n` of them one after another
@@ -321,66 +307,149 @@ void Engine::start_homes(int rows) {
                                      stage_st[(size_t) s + 1], (int) (g.hc * g.n_embd), kMaxT, rows);
 }
 
+namespace {
+
+/// Each card's stream and its buffers of a fixed size; the head's on the last
+void card_buffers(Engine& e) {
+    const Geometry& g = e.m->g;
+    const Widths w = widths(g);
+    const int S = e.n_cards();
+    const size_t Kp = (size_t) std::max<int64_t>(1, g.top_k), parts = partials(g);
+    e.each_card([&](int s) {
+        e.st = lamina::core::stream_new();
+        if (S > 1) CK(cudaEventCreateWithFlags(&e.ev, cudaEventDisableTiming));
+        Engine::kernels_setup((int) g.n_embd);
+        e.pr.window = kMaxT;
+        e.pr.use_mmq = e.use_mmq;
+        CK(lamina::core::dmalloc(&e.pr.xil, K::native_q8_1_il_bytes((int) w.in, kMaxT)));
+        CK(lamina::core::dmalloc(&e.pr.xil2, K::native_q8_1_il_bytes((int) w.in, kMaxT)));
+        CK(lamina::core::dmalloc(&e.pr.xq2, K::native_q8_1_bytes((int) w.in, kMaxT)));
+        e.pr.branches.start();
+        e.n_groups = dzero<int32_t>(1);
+        CK(lamina::core::dmalloc(&e.escr, K::native_expert_scratch_bytes((int64_t) (kMaxT * Kp), w.ff_exp)));
+        e.tok_stage.alloc(e.tmax);
+        e.pacc = dzero<float>(parts * g.head_dim);
+        e.pm = dzero<float>(parts);
+        e.pl = dzero<float>(parts);
+        e.steps = dzero<int32_t>((size_t) kMaxT * K::kStepCount);
+        if (s + 1 == S) {
+            e.logits = dzero<float>((size_t) kMaxT * g.n_vocab);
+            e.pick = dzero<int32_t>(kMaxT);
+            e.argmax_scratch = dzero<uint8_t>(K::argmax_rows_scratch_bytes(kMaxT));
+            e.pick_prob = dzero<float>(1);
+            e.prob_scratch = dzero<uint8_t>(K::row_top_prob_scratch_bytes(1));
+        }
+        if (!e.use_mmq) return;
+        e.pr.mctx = std::make_unique<MMQ::Context>();
+        const int E = (int) g.n_expert + 1;   // (and a place for other cards': share_chunk)
+        e.rcnt = dzero<int32_t>((size_t) E);
+        e.rcur = dzero<int32_t>((size_t) E);
+        e.rbounds = dzero<int32_t>((size_t) E + 1);
+        e.rmax = dzero<int32_t>(1);
+        e.rrel = dzero<int32_t>((size_t) E + 1);
+    });
+}
+
+/// Card s's layers have a block of verify-window inputs, one more for each pass under way (Engine::window_inputs)
+bool pass_blocks(const Engine& e, int s) { return e.n_sessions() > 1 && e.overlaps() && s + 1 < e.n_cards(); }
+
+/// What each card keeps beside its cells: its rows' buffers, its sessions' states, the verify windows' inputs of the
+/// layers from `slots` on (Engine::window_slots) or its passes', the MTP block's buffers
+std::vector<uint64_t> kept_bytes(const Engine& e, std::vector<uint64_t> keep, size_t slots) {
+    const Geometry& g = e.m->g;
+    const int S = e.n_cards();
+    if (e.mtp()) keep.back() += mtp_buffer_bytes(g.n_embd, e.tmax);
+    for (size_t li = 0; li < e.m->layers.size(); ++li) {
+        const int s = e.m->stages.of((int64_t) li);
+        if (e.m->layers[li].attn) continue;
+        keep[(size_t) s] += layer_state_bytes(g) * (uint64_t) e.n_sessions();
+        if (e.expert_split() && s + 1 < S) keep[(size_t) s] += layer_state_bytes(g) * (uint64_t) S;   // (Home::kept)
+        if (pass_blocks(e, s)) keep[(size_t) s] += (uint64_t) (S + 1) * gdp_window_bytes(g);
+        else if (li >= slots) keep[(size_t) s] += gdp_window_bytes(g);
+    }
+    return keep;
+}
+
+/// Each DeltaProduct layer's verify-window inputs: in its card's block for the passes under way, in the prompt's MMQ
+/// image (the first `slots`), or a buffer of their own
+void window_buffers(Engine& e, size_t slots) {
+    const Geometry& g = e.m->g;
+    const lamina::core::Stages& stages = e.m->stages;
+    e.wins.resize(e.m->layers.size());
+    const size_t count = gdp_window_bytes(g) / sizeof(float);
+    e.each_card([&](int s) {
+        std::vector<size_t> recurrent;
+        for (int li = stages.begin(s); li < stages.end[(size_t) s]; ++li)
+            if (!e.m->layers[(size_t) li].attn) recurrent.push_back((size_t) li);
+        if (pass_blocks(e, s) && !recurrent.empty()) {
+            e.win_floats = recurrent.size() * count;
+            e.win_block = dzero<float>(e.win_floats);
+            e.win_passes = dzero<float>((size_t) stages.count() * e.win_floats);
+        }
+        float* at = e.win_block;
+        for (const size_t li : recurrent) {
+            float* const slot = static_cast<float*>(e.mq_hq) + li * count;
+            e.wins[li] = gdp_window(g, at != nullptr ? at : li < slots ? slot : dzero<float>(count));
+            if (at != nullptr) at += count;
+        }
+    });
+}
+
+/// An expert split's stages before the last: their layers' states as each chunk under way left them
+void kept_states(Engine& e) {
+    const lamina::core::Stages& stages = e.m->stages;
+    for (int s = 0; e.expert_split() && s + 1 < stages.count(); ++s) {
+        e.use_card(s);
+        e.home().kept.assign((size_t) stages.count(), std::vector<GdpState>(e.states.size()));
+        for (std::vector<GdpState>& k : e.home().kept)
+            for (int li = stages.begin(s); li < stages.end[(size_t) s]; ++li)
+                if (e.states[(size_t) li].s != nullptr) k[(size_t) li] = new_state(e.m->g);
+    }
+}
+
+/// The MTP block's buffers (split.hpp's mtp_buffer_bytes), on the last card
+void mtp_buffers(Engine& e) {
+    e.use_card(e.n_cards() - 1);
+    if (!e.mtp()) return;
+    const size_t N = (size_t) e.m->g.n_embd;
+    e.mcat = dzero<float>((size_t) e.tmax * 2 * N);
+    e.mx = dzero<float>((size_t) e.tmax * N);
+    e.hseed = dzero<float>(N);
+    e.mpos0 = dzero<int32_t>((size_t) kMaxT + 1);
+    e.mtok_stage.alloc(kMaxT);
+}
+
+/// Every GPU's free VRAM said, those that compute an expert split's experts alone after the stages'
+void print_rooms(Engine& e) {
+    std::vector<uint64_t> fr = e.free_vram();   // (every card's work done)
+    std::vector<int> devs = e.m->stages.dev;
+    for (const int d : e.m->expert_devs) {
+        if (std::find(devs.begin(), devs.end(), d) != devs.end()) continue;
+        const lamina::core::OnDevice on(d);
+        size_t left = 0, tot = 0;
+        CK(cudaDeviceSynchronize());
+        CK(lamina::core::device_mem_info(&left, &tot));
+        devs.push_back(d);
+        fr.push_back(left);
+    }
+    lamina::core::print_free(devs, fr);
+}
+
+}   // namespace
+
 void Engine::init(Model& model, int64_t max_ctx, int prefill, const std::vector<uint64_t>& reserve, int sessions) {
     m = &model;
     const Geometry& g = m->g;
     const int S = m->stages.count();
-    dev = m->stages.dev[0];
-    CK(cudaSetDevice(dev));   // (use_card sets none for the card already current)
-    if (S > 1) {              // (the current card's slot stays empty: use_card)
-        cards.resize((size_t) S);
-        for (int s = 1; s < S; ++s) cards[(size_t) s].dev = m->stages.dev[(size_t) s];
-    }
+    lamina::core::start_cards(*this, m->stages.dev);
     make_sessions(sessions);
     tmax = std::max(kMaxT, prefill);
     homes = std::vector<Home>(m->expert_devs.empty() ? 0 : (size_t) S);
     const int pass = pass_rows(tmax, expert_split());
     use_mmq = tmax > kMaxT && mmq_takes_experts(*m);
-    const Widths w = widths(g);
-    const size_t Kp = (size_t) std::max<int64_t>(1, g.top_k);
-    each_card([&](int s) {   // each card's stream and its buffers of a fixed size; the head's on the last
-        st = lamina::core::stream_new();
-        if (S > 1) CK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
-        kernels_setup((int) g.n_embd);
-        pr.window = kMaxT;
-        pr.use_mmq = use_mmq;
-        CK(lamina::core::dmalloc(&pr.xil, K::native_q8_1_il_bytes((int) w.in, kMaxT)));
-        CK(lamina::core::dmalloc(&pr.xil2, K::native_q8_1_il_bytes((int) w.in, kMaxT)));
-        CK(lamina::core::dmalloc(&pr.xq2, K::native_q8_1_bytes((int) w.in, kMaxT)));
-        pr.branches.start();
-        n_groups = dzero<int32_t>(1);
-        CK(lamina::core::dmalloc(&escr, K::native_expert_scratch_bytes((int64_t) (kMaxT * Kp), w.ff_exp)));
-        tok_stage.alloc(tmax);
-        const size_t parts = partials(g);
-        pacc = dzero<float>(parts * g.head_dim);
-        pm = dzero<float>(parts);
-        pl = dzero<float>(parts);
-        steps = dzero<int32_t>((size_t) kMaxT * K::kStepCount);
-        if (s + 1 == S) {
-            logits = dzero<float>((size_t) kMaxT * g.n_vocab);
-            pick = dzero<int32_t>(kMaxT);
-            argmax_scratch = dzero<uint8_t>(K::argmax_rows_scratch_bytes(kMaxT));
-            pick_prob = dzero<float>(1);
-            prob_scratch = dzero<uint8_t>(K::row_top_prob_scratch_bytes(1));
-        }
-        if (!use_mmq) return;
-        pr.mctx = std::make_unique<MMQ::Context>();
-        const int E = (int) g.n_expert + 1;   // (and a place for other cards': share_chunk)
-        rcnt = dzero<int32_t>((size_t) E);
-        rcur = dzero<int32_t>((size_t) E);
-        rbounds = dzero<int32_t>((size_t) E + 1);
-        rmax = dzero<int32_t>(1);
-        rrel = dzero<int32_t>((size_t) E + 1);
-    });
-    for (size_t li = 0; li < m->layers.size(); ++li)   // the layers' experts in RAM
-        if (m->layers[li].ex.split()) ram.add((int) li, m->stages.of((int64_t) li), m->layers[li].ex, m->layers[li].gl);
-    if (ram.on()) {
-        std::vector<cudaStream_t> streams;
-        each_card([&](int) { streams.push_back(st); });
-        ram.start(ram_opt, m->stages.dev, streams, (int) g.n_latent, (int) g.top_k, kMaxT);
-    }
-    // the context: --max-context's, else what each card's free VRAM above its reserve and its rows' buffers holds
-    // (the sessions' states, the verify windows' inputs, the MTP block's or the prompt lookup's; the drafts' buffers)
+    card_buffers(*this);
+    lamina::core::start_ram(*this, ram_opt, g.n_latent);
+    // the context: --max-context's, else what each card's free VRAM holds above its reserve and what it keeps
     // (the slack counts with the reserve: --max-context's may take it)
     std::vector<uint64_t> keep((size_t) S, 0), above = reserve;
     each_card([&](int s) {
@@ -390,18 +459,12 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, const std::vector<
         above[(size_t) s] += kCardSlack;
     });
     const size_t slots = use_mmq ? window_slots(g, pass) : 0;   // (else no such buffer)
-    const auto pass_blocks = [&](int s) { return n_sessions() > 1 && overlaps() && s + 1 < S; };
-    if (mtp()) keep.back() += mtp_buffer_bytes(g.n_embd, tmax);
-    for (size_t li = 0; li < m->layers.size(); ++li) {
-        const int s = m->stages.of((int64_t) li);
-        if (m->layers[li].attn) continue;
-        keep[(size_t) s] += layer_state_bytes(g) * (uint64_t) n_sessions();
-        if (expert_split() && s + 1 < S) keep[(size_t) s] += layer_state_bytes(g) * (uint64_t) S;   // (Home::kept)
-        if (pass_blocks(s)) keep[(size_t) s] += (uint64_t) (S + 1) * gdp_window_bytes(g);
-        else if (li >= slots) keep[(size_t) s] += gdp_window_bytes(g);
-    }
+    keep = kept_bytes(*this, std::move(keep), slots);
     if (expert_split()) start_homes(pass);
-    ctx = checked_context(*this, std::min(max_ctx, g.n_ctx), keep, above);
+    std::vector<uint64_t> chunk = cell_cost(*this);
+    for (uint64_t& b : chunk) b *= (uint64_t) kCellGrain;
+    ctx = lamina::core::context_or_end(std::min(max_ctx, g.n_ctx), g.n_ctx,
+                                       {kCellGrain, n_sessions(), m->stages.dev, free_vram(), above, keep, chunk});
     score_rows = held_score_rows(pass);
     attn_parts = (int) ((std::min(g.idx_top_k, ctx) + kAttnPer - 1) / kAttnPer);
     each_card([&](int) {
@@ -412,66 +475,15 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, const std::vector<
         if (use_mmq) MMQ::iota(ident, ident_rows, st);   // (after ident's zeros: dzero's landed)
     });
     each_session([&](int) { session_buffers(*this); });
-    wins.resize(m->layers.size());   // the verify windows' inputs
-    const size_t count = gdp_window_bytes(g) / sizeof(float);
-    each_card([&](int s) {
-        const int begin = m->stages.begin(s), end = m->stages.end[(size_t) s];
-        const auto recurrent = [&](int li) { return !m->layers[(size_t) li].attn; };
-        if (pass_blocks(s)) {
-            for (int li = begin; li < end; ++li) win_floats += recurrent(li) ? count : 0;
-            if (win_floats > 0) {
-                win_block = dzero<float>(win_floats);
-                win_passes = dzero<float>((size_t) S * win_floats);
-            }
-        }
-        float* at = win_block;
-        for (int li = begin; li < end; ++li) {
-            if (!recurrent(li)) continue;
-            float* const slot = static_cast<float*>(mq_hq) + (size_t) li * count;
-            wins[(size_t) li] = gdp_window(g, at != nullptr ? at : (size_t) li < slots ? slot : dzero<float>(count));
-            if (at != nullptr) at += count;
-        }
-        if (s > 0 && n_sessions() > 1 && overlaps()) {
-            hands.resize((size_t) S);
-            hands[(size_t) s].start(m->stages.dev[(size_t) s - 1], dev, (int) (g.hc * g.n_embd), kMaxT, S);
-        }
-    });
-    for (int s = 0; expert_split() && s + 1 < S; ++s) {
-        use_card(s);
-        home().kept.assign((size_t) S, std::vector<GdpState>(states.size()));
-        for (std::vector<GdpState>& k : home().kept)
-            for (int li = m->stages.begin(s); li < m->stages.end[(size_t) s]; ++li)
-                if (states[(size_t) li].s != nullptr) k[(size_t) li] = new_state(g);
-    }
-    if (mtp()) {   // the MTP block's buffers (split.hpp's mtp_buffer_bytes) with the last card
-        use_card(S - 1);
-        const size_t N = (size_t) g.n_embd, R = (size_t) kMaxT;
-        mcat = dzero<float>((size_t) tmax * 2 * N);
-        mx = dzero<float>((size_t) tmax * N);
-        hseed = dzero<float>(N);
-        mpos0 = dzero<int32_t>(R + 1);
-        mtok_stage.alloc(kMaxT);
-    }
-    use_card(S - 1);
-    std::vector<uint64_t> fr = free_vram();   // (every card's work done)
-    std::vector<int> on_devs = m->stages.dev;
-    for (const int d : m->expert_devs) {
-        if (std::find(on_devs.begin(), on_devs.end(), d) != on_devs.end()) continue;
-        const lamina::core::OnDevice on(d);
-        size_t left = 0, tot = 0;
-        CK(cudaDeviceSynchronize());
-        CK(lamina::core::device_mem_info(&left, &tot));
-        on_devs.push_back(d);
-        fr.push_back(left);
-    }
-    for (size_t s = 0; fr.size() > 1 && s < fr.size(); ++s)
-        std::fprintf(stderr, "lamina: GPU %d: %.2f GiB free\n", on_devs[s], (double) fr[s] / lamina::kGiB);
-    if (S > 1 && !expert_split()) {
-        std::vector<std::pair<int, int>> crossings;   // (the hand-offs' peer copies: the pairs' access by --p2p)
-        for (int s = 0; s + 1 < S; ++s)
-            crossings.emplace_back(m->stages.dev[(size_t) s], m->stages.dev[(size_t) s + 1]);
-        lamina::core::PeerLinks::get().setup(crossings, "the layer split's hand-offs between them");
-    }
+    window_buffers(*this, slots);
+    if (n_sessions() > 1 && overlaps()) hands.resize((size_t) S);
+    for (int s = 1; s < (int) hands.size(); ++s)
+        hands[(size_t) s].start(m->stages.dev[(size_t) s - 1], m->stages.dev[(size_t) s], (int) (g.hc * g.n_embd),
+                                kMaxT, S);
+    kept_states(*this);
+    mtp_buffers(*this);
+    print_rooms(*this);
+    if (!expert_split()) lamina::core::link_stages(m->stages.dev);
     if (tmax > kMaxT)
         std::fprintf(stderr, "lamina: prompt chunks of %d rows, their products on %s\n", tmax,
                      use_mmq ? "MMQ (int8)" : "the MMVQ (a format or width MMQ does not take)");

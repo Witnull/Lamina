@@ -4,8 +4,8 @@
 #include "gemma4_engine.hpp"
 
 #include "lamina/core/device_memory.hpp"
-#include "lamina/core/peer_link.hpp"
 #include "lamina/core/row_buffers.hpp"
+#include "lamina/core/split_start.hpp"
 #include "lamina/core/state_copy.hpp"
 #include "lamina/gemma4/pictures.hpp"
 #include "lamina/gemma4/split.hpp"
@@ -153,7 +153,6 @@ void card_buffers(Engine& e, const Widths& w) {
         e.st = lamina::core::stream_new();
         if (S > 1) CK(cudaEventCreateWithFlags(&e.ev, cudaEventDisableTiming));
         e.pr.window = kMaxT;
-        e.pr.steady = S == 1 && !e.ram.on();
         e.pr.use_mmq = e.use_mmq;
         CK(lamina::core::dmalloc(&e.pr.xil, K::native_q8_1_il_bytes((int) w.in, kMaxT)));
         e.pr.branches.start();
@@ -180,19 +179,6 @@ void card_buffers(Engine& e, const Widths& w) {
     });
 }
 
-/// The layers' experts in RAM: what they take on each card and in RAM
-void ram_experts(Engine& e) {
-    const Model& m = *e.m;
-    for (size_t li = 0; li < m.layers.size(); ++li)
-        if (m.layers[li].ex.split()) e.ram.add((int) li, m.stage_of((int64_t) li), m.layers[li].ex, m.layers[li].gl);
-    if (!e.ram.on()) return;
-    std::vector<cudaStream_t> streams;
-    e.each_card([&](int) { streams.push_back(e.st); });
-    lamina::core::RamOptions o = e.ram_opt;
-    o.stream = o.stream && !e.m->bf16_experts;   // (as the plan)
-    e.ram.start(o, m.stage_dev, streams, (int) m.g.n_embd, (int) m.g.top_k, kMaxT);
-}
-
 /// Each card's context bytes: every session's K and V of its full layers and the decode attention's partials a chunk
 /// of kChunkCells cells (`chunk`), its window layers' rings and their partials (`ring`)
 struct ContextBytes {
@@ -204,7 +190,7 @@ ContextBytes context_bytes(const Engine& e) {
     ContextBytes b{std::vector<uint64_t>(S, 0), std::vector<uint64_t>(S, 0)};
     for (size_t li = 0; li < m.layers.size(); ++li) {
         if (!e.own_cells(li)) continue;
-        const size_t s = (size_t) m.stage_of((int64_t) li);
+        const size_t s = (size_t) m.stages.of((int64_t) li);
         const uint64_t kv = 2 * kv_cell_bytes(m.g, (int64_t) li, m.kv_q8) * (uint64_t) e.n_sessions();
         if (m.layers[li].full) b.chunk[s] += kChunkCells * kv;
         else b.ring[s] += (uint64_t) e.ring * kv;
@@ -215,18 +201,6 @@ ContextBytes context_bytes(const Engine& e) {
         b.ring[s] += (uint64_t) e.chunks_swa * part;
     }
     return b;
-}
-
-/// The context's cells beside each card's rings: `asked` (--max-context's), else what the free VRAM above the reserves
-/// holds; one a card does not hold ends the run, said
-int64_t checked_context(Engine& e, int64_t asked, const ContextBytes& cb, const std::vector<uint64_t>& reserve) {
-    std::string err;
-    const int64_t cells = lamina::core::start_context(
-        asked, e.m->g.n_ctx, {kChunkCells, e.n_sessions(), e.m->stage_dev, e.free_vram(), reserve, cb.ring, cb.chunk},
-        err);
-    if (cells > 0) return cells;
-    std::fprintf(stderr, "lamina: %s\n", err.c_str());
-    throw lamina::core::Fatal{1};
 }
 
 /// The selected session's cells on each layer's card: a full layer's over the context, a window layer's ring; a shared
@@ -241,7 +215,7 @@ void layer_cells(Engine& e) {
             c = e.cells[(size_t) L.kv_layer];
             continue;
         }
-        e.use_card(m.stage_of((int64_t) li));
+        e.use_card(m.stages.of((int64_t) li));
         c.cap = (int) (L.full ? e.ctx : e.ring);
         c.ring = L.full ? 0 : (int) e.ring;
         c.q8 = q8_cells(m.g, (int64_t) li, m.kv_q8);
@@ -285,12 +259,8 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, int prefill_max, c
                   int sessions) {
     m = &model;
     const Geometry& g = m->g;
-    const int S = (int) m->stage_dev.size();
-    dev = m->stage_dev[0];
-    if (S > 1) {   // (the current card's slot stays empty: use_card)
-        cards.resize((size_t) S);
-        for (int s = 1; s < S; ++s) cards[(size_t) s].dev = m->stage_dev[(size_t) s];
-    }
+    const int S = m->stages.count();
+    lamina::core::start_cards(*this, m->stages.dev);
     make_sessions(sessions);
     tmax = std::max(kMaxT, prefill);   // (a picture's rows in one chunk: one more than --prefill's needs it raised)
     ring = ring_cells(g);
@@ -299,7 +269,10 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, int prefill_max, c
     each_card([&](int) { use_mmq = use_mmq && mmq_takes(*m); });   // (MMQ's tiles are each card's)
     const Widths w = widths(*m);
     card_buffers(*this, w);
-    ram_experts(*this);
+    lamina::core::RamOptions ro = ram_opt;
+    ro.stream = ro.stream && !m->bf16_experts;   // (as the plan)
+    lamina::core::start_ram(*this, ro, g.n_embd);
+    pr.steady = S == 1 && !ram.on();
     const ContextBytes cb = context_bytes(*this);
     // a prompt chunk's rows double up to prefill_max while each card's VRAM above its reserve still holds the whole
     // context (--max-context's, else the trained) beside their buffers: on cards the context leaves room on
@@ -345,7 +318,8 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, int prefill_max, c
             use_mmq ? "MMQ (int8)" : "the MMVQ (a format or width MMQ does not take)",
             m->float_mats || m->bf16_experts ? ", the F16 and BF16 weights' on the tensor cores in FP16 and BF16" : "");
     // the context: --max-context's, else what each card's free VRAM above its reserve holds, up to the trained context
-    ctx = checked_context(*this, max_ctx, cb, reserve);
+    ctx = lamina::core::context_or_end(
+        max_ctx, g.n_ctx, {kChunkCells, n_sessions(), m->stages.dev, free_vram(), reserve, cb.ring, cb.chunk});
     chunks_full = (int) (ctx / kChunkCells);
     // each card's map of a forward's pictures and the decode attention's partials: a window's rows' heads over the
     // most chunks
@@ -365,16 +339,8 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, int prefill_max, c
         hlast = dzero<float>((size_t) g.n_embd);
     });
     drafter_buffers(*this, reserve.back());
-    const std::vector<uint64_t> fr = free_vram();   // (every card's work done)
-    if (S > 1) {
-        for (int s = 0; s < S; ++s)
-            std::fprintf(stderr, "lamina: GPU %d: %.2f GiB free\n", m->stage_dev[(size_t) s],
-                         (double) fr[(size_t) s] / lamina::kGiB);
-        // (the hand-offs' peer copies: the pairs' access by --p2p)
-        std::vector<std::pair<int, int>> crossings{{m->stage_dev.back(), m->stage_dev.front()}};
-        for (int s = 0; s + 1 < S; ++s) crossings.emplace_back(m->stage_dev[(size_t) s], m->stage_dev[(size_t) s + 1]);
-        lamina::core::PeerLinks::get().setup(crossings, "the layer split's hand-offs between them");
-    }
+    lamina::core::print_free(m->stages.dev, free_vram());   // (every card's work done)
+    lamina::core::link_stages(m->stages.dev, true);         // (the last card's embedding goes to the first)
     std::fprintf(stderr, "lamina: %lld cells of context%s (the window layers' rings: %lld)\n", (long long) ctx,
                  lamina::core::sessions_note(n_sessions()).c_str(), (long long) ring);
 }
@@ -488,7 +454,7 @@ uint8_t* Engine::states_copy(uint8_t* host, bool to_host) {
     for (size_t li = 0; li < m->layers.size(); ++li) {
         const LayerCells& c = cells[li];
         if (!c.ring || !own_cells(li)) continue;
-        use_card(m->stage_of((int64_t) li));
+        use_card(m->stages.of((int64_t) li));
         const size_t n = (size_t) kv_cell_bytes(m->g, (int64_t) li, m->kv_q8) * (size_t) c.cap;
         copy(c.k, n);
         copy(c.v, n);
@@ -517,7 +483,7 @@ bool Engine::state_in(int64_t p_at, const uint8_t* host) {
 uint64_t Engine::kv_bytes(int64_t n, int card) const {
     uint64_t b = 0;
     for (size_t li = 0; li < m->layers.size(); ++li)
-        if (!cells[li].ring && own_cells(li) && (card < 0 || m->stage_of((int64_t) li) == card))
+        if (!cells[li].ring && own_cells(li) && (card < 0 || m->stages.of((int64_t) li) == card))
             b += 2 * kv_cell_bytes(m->g, (int64_t) li, m->kv_q8) * (uint64_t) n;
     return b;
 }
@@ -526,8 +492,8 @@ std::vector<lamina::core::KvSpan> Engine::kv_spans(int64_t lo, int64_t hi, int64
     std::vector<lamina::core::KvSpan> spans;
     for (size_t li = 0; li < m->layers.size(); ++li) {
         const LayerCells& c = cells[li];
-        if (c.ring || !own_cells(li) || (card >= 0 && m->stage_of((int64_t) li) != card)) continue;
-        use_card(m->stage_of((int64_t) li));
+        if (c.ring || !own_cells(li) || (card >= 0 && m->stages.of((int64_t) li) != card)) continue;
+        use_card(m->stages.of((int64_t) li));
         const Layer& L = m->layers[li];
         const size_t cell = c.row(L.hd);
         for (__half* d : {c.k, c.v})

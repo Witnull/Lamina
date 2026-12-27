@@ -417,7 +417,7 @@ void Engine::ffn(const Layer& L, int li, int T) {
     pr.branches.join(branch, st);
     const bool last = li + 1 == (int) m->layers.size();
     // the next layer's input norm: the next card's own after a split's hand-off (part_body)
-    const bool edge = !last && li + 1 == m->stage_end[(size_t) cur];
+    const bool edge = !last && li + 1 == m->stages.end[(size_t) cur];
     const float* w_next = last ? m->out_norm : edge ? nullptr : m->layers[(size_t) li + 1].attn_norm;
     float* h_next = last ? hfin : h;
     const bool ple = L.ple_gate.d != nullptr;   // (its block after the MLP's residual, the layer's scale after it)
@@ -472,7 +472,7 @@ void Engine::head(const float* hn, int rows, float* lg, int32_t* pk) {
 
 void Engine::part_body(int T, int heads) {
     const Geometry& g = m->g;
-    const int N = (int) g.n_embd, l0 = m->stage_begin(cur), l1 = m->stage_end[(size_t) cur];
+    const int N = (int) g.n_embd, l0 = m->stages.begin(cur), l1 = m->stages.end[(size_t) cur];
     if (l0 == 0) {   // (a split's embedding rows: the last card's, handed to this one by forward)
         if (cards.empty()) K::iq_embed_rows(m->embd.type, m->embd.d, m->embd_row, g.n_vocab, tok, T, g.n_embd, x, st);
         if (map_on) lamina::program::lay_picture_rows(*img, pos, T, x, N, st);
