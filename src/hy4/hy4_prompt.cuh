@@ -29,10 +29,10 @@ using lamina::kernels::mma16816;
 // ------------------------------------------------------------------------------------------------ the attention
 namespace fa32 = lamina::kernels::fa32;
 static_assert(kQRows == fa32::kRows, "a block's query rows (hy4_types.hpp): one tile's rows");
-constexpr int kTileCells = fa32::kCells;   // cells a tile
-constexpr int kPad = 584;                  // a query or cell row in shared memory, halves (1,168 bytes)
-constexpr int kAttnThreads = 256;          // the attention kernels' block: 8 warps, the tiles' layout
-constexpr int kCellChunks = kKvRow / 8;    // a cell's 16-byte chunks of halves
+static_assert(kTileCells == fa32::kCells, "a tile's cells");
+constexpr int kPad = 584;                 // a query or cell row in shared memory, halves (1,168 bytes)
+constexpr int kAttnThreads = 256;         // the attention kernels' block: 8 warps, the tiles' layout
+constexpr int kCellChunks = kKvRow / 8;   // a cell's 16-byte chunks of halves
 constexpr int kChunksPer = kTileCells * kCellChunks / kAttnThreads;   // a thread's of a tile
 static_assert(kTileCells * kCellChunks % kAttnThreads == 0, "a tile's chunks over the block");
 

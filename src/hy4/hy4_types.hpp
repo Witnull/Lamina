@@ -1,7 +1,7 @@
 // src/hy4/hy4_types.hpp - the constants and plain structs of Hy4-flash's kernels that the path's host code reads too
-// (hy4_kernels.cuh and hy4_prompt.cuh include it): the row kernels' threads, the latent attention's chunk, a
-// cached latent row's widths, iHC's slices, the MTP block's empty state, M-RoPE's table, the prompt attention's
-// rows.  No CUDA in it.
+// (hy4_kernels.cuh and hy4_prompt.cuh include it): the row kernels' threads, a cached latent
+// row's widths, iHC's slices, the MTP block's empty state, M-RoPE's table, the attention's tiles and splits.  No CUDA
+// in it.
 #pragma once
 
 #include "lamina/hy4/kernel_sizes.hpp"
@@ -15,7 +15,6 @@ constexpr int kThreads = 256;
 constexpr int kRowWarps = kThreads / 32;    // the warp-a-row kernels' warps a block
 constexpr int kRowThreads = 1024;           // the wide row kernels' block: a window's row in few loads a thread
 constexpr int kRowMaxN = sizes::kEmbdMax;   // the widest row they hold in shared memory
-constexpr int kAttnChunk = 32;              // cells a block of the latent attention takes (a warp's lanes)
 constexpr int kLatent = sizes::kLatent;
 constexpr int kRot = sizes::kRot;        // a head's rotated values (n_rot)
 constexpr int kKvRow = kLatent + kRot;   // halves of a cached latent row: the kernels' fixed width
@@ -38,6 +37,16 @@ struct MRope {
 }   // namespace hy4k
 
 namespace hy4p {
-/// Query rows of a prompt attention block: one row's head group (a layer's heads in whole groups)
+/// Query rows of an attention block: one row's head group (a layer's heads in whole groups)
 constexpr int kQRows = lamina::hy4::sizes::kHeadGroup;
+constexpr int kTileCells = 32;   // cells a tile
+/// The decode's attention over lists of up to `ld` cells (k_attn_dec): `n` splits of `per` cells, whole tiles
+struct AttnSplits {
+    int per, n;
+};
+constexpr AttnSplits attn_splits(int ld) {
+    constexpr int kMost = 16, kLeast = 2 * kTileCells;   // splits a list; cells a split
+    const int even = (ld / kMost + kTileCells - 1) / kTileCells * kTileCells, per = even > kLeast ? even : kLeast;
+    return {per, (ld + per - 1) / per};
+}
 }   // namespace hy4p

@@ -150,17 +150,15 @@ void Engine::attend(Layer& l, int T, bool xq_made, bool post_fused) {
                                                  hy4k::kKvRow, T);
     if (br) join(sb1, sb2);
     ph(4);
-    {   // on the tensor cores, the cells in splits of `per`
-        const int per = std::max(64, (ld / 16 + 31) / 32 * 32), n_split = (ld + per - 1) / per;
-        (l.kv_q8 ? hy4p::k_attn_dec<true>
-                 : hy4p::k_attn_dec<
-                       false>) <<<dim3(n_split, H / hy4p::kQRows, T), hy4p::kAttnThreads, sizeof(hy4p::AttnSmem), st>>>(
-            qabs, l.kv, cells, counts, ld, H, per, 1.0f / sqrtf((float) g.k_head), part, n_split);
-        if (fz)
-            hy4k::k_mla_merge<true>
-                <<<dim3(H, T), 128, 0, st>>>(part, l.sinks, reinterpret_cast<K::BlockQ8_1*>(attq), H, n_split);
-        else hy4k::k_mla_merge<false><<<dim3(H, T), 128, 0, st>>>(part, l.sinks, att, H, n_split);
-    }
+    const hy4p::AttnSplits sp = hy4p::attn_splits(ld);
+    (l.kv_q8 ? hy4p::k_attn_dec<true>
+             : hy4p::k_attn_dec<
+                   false>) <<<dim3(sp.n, H / hy4p::kQRows, T), hy4p::kAttnThreads, sizeof(hy4p::AttnSmem), st>>>(
+        qabs, l.kv, cells, counts, ld, H, sp.per, 1.0f / sqrtf((float) g.k_head), part, sp.n);
+    if (fz)
+        hy4k::k_mla_merge<true>
+            <<<dim3(H, T), 128, 0, st>>>(part, l.sinks, reinterpret_cast<K::BlockQ8_1*>(attq), H, sp.n);
+    else hy4k::k_mla_merge<false><<<dim3(H, T), 128, 0, st>>>(part, l.sinks, att, H, sp.n);
     ph(6);
     if (!fz) quant(att, (int64_t) T * H, hy4k::kLatent, attq);
     hy4k::k_head_q8_0<<<(unsigned) ((H * g.v_head + (2 * hy4k::kRowWarps - 1)) / (2 * hy4k::kRowWarps)), hy4k::kThreads,

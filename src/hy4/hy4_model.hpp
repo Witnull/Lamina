@@ -15,6 +15,7 @@
 
 #include <cuda_fp16.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -134,6 +135,12 @@ struct Model {
         int first_row = 1;   // the row that gives the first draft
         int max_drafts() const { return width - first_row; }
     } dfly;
+    /// The most heads a layer has, the MTP block's among them (DFly's have their trunk layers')
+    size_t max_heads() const {
+        int most = has_mtp ? mtp.H : 0;
+        for (const Layer& l : layers) most = std::max(most, l.H);
+        return (size_t) most;
+    }
     const uint8_t* embd = nullptr;
     int embd_type = -1;
     size_t embd_row = 0;

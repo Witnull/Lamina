@@ -307,7 +307,8 @@ struct Engine : CardSession, Session, lamina::core::Sessions<Engine, Session, Ca
     /// then zeroed
     void trace_print(const char* what);
 
-    int n_chunks_max() const;
+    /// The attention's partial sums a row takes at most: a layer's heads times its lists' splits
+    size_t attn_part_rows() const;
 
     void init(Model& model, int64_t max_ctx, int threads);
 

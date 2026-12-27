@@ -109,9 +109,16 @@ void Engine::trace_print(const char* what) {
     tr = Trace{};
 }
 
-int Engine::n_chunks_max() const {
-    const auto chunks = [](int64_t cells) { return (int) ((cells + hy4k::kAttnChunk - 1) / hy4k::kAttnChunk); };
-    return std::max({chunks(m->g.idx_top_k), chunks(m->g.n_swa), chunks(dfly_ld)});
+size_t Engine::attn_part_rows() const {
+    size_t most = 0;
+    const auto add = [&](const Layer& l, int64_t ld) {
+        most = std::max(most, (size_t) l.H * (size_t) hy4p::attn_splits((int) ld).n);
+    };
+    const auto& g = m->g;
+    for (const Layer& l : m->layers) add(l, l.swa ? g.n_swa : g.idx_top_k);
+    if (m->has_mtp) add(m->mtp, g.idx_top_k);
+    for (const Layer& l : m->dfly.layers) add(l, dfly_ld);
+    return most;
 }
 
 void Engine::init(Model& model, int64_t max_ctx, int threads) {
@@ -122,7 +129,7 @@ void Engine::init(Model& model, int64_t max_ctx, int threads) {
         kReserve = (size_t) lamina::core::gpu_default_reserve(dev);
     }
     if (m->dfly.on)
-        dfly_ld = (int) ((m->g.idx_top_k + m->dfly.width + hy4k::kAttnChunk - 1) / hy4k::kAttnChunk * hy4k::kAttnChunk);
+        dfly_ld = (int) ((m->g.idx_top_k + m->dfly.width + hy4p::kTileCells - 1) / hy4p::kTileCells * hy4p::kTileCells);
     const auto& g = m->g;
     ctx = (max_ctx + g.idx_pool - 1) / g.idx_pool * g.idx_pool;
     ring = lamina::core::ring_cells(g.n_swa, kMaxT, kRewind);
@@ -161,8 +168,7 @@ void Engine::make_streams() {
 void Engine::make_buffers() {
     const auto& g = m->g;
     const size_t T = kMaxT, N = (size_t) g.n_embd, hc = (size_t) g.hc;
-    size_t hmax = 0;
-    for (const Layer& ly : m->layers) hmax = std::max<size_t>(hmax, (size_t) ly.H);
+    const size_t hmax = m->max_heads();
     const size_t QH = hmax * (size_t) g.k_head, VH = hmax * (size_t) g.v_head;
     const size_t q81 = kQ8_1Bytes;
     const size_t widest = std::max<size_t>({N, (size_t) g.n_ff, QH, VH});
@@ -183,7 +189,7 @@ void Engine::make_buffers() {
     qabs = dalloc<float>(T * hmax * (size_t) hy4k::kKvRow);
     kva = dalloc<float>(T * (size_t) g.kv_row());
     gt = dalloc<float>(T * VH);
-    part = dalloc<float>(T * (size_t) n_chunks_max() * hmax * (hy4k::kLatent + 2));
+    part = dalloc<float>(T * attn_part_rows() * (hy4k::kLatent + 2));
     att = dalloc<float>(T * hmax * hy4k::kLatent);
     attq = dalloc<uint8_t>(T * hmax * hy4k::kLatent / 32 * q81);
     o = dalloc<float>(T * VH);
@@ -1448,8 +1454,7 @@ void Prompt::make_buffers() {
                  F = (size_t) g.n_ff_exp, Ex = (size_t) g.n_expert, K = (size_t) g.top_k;
     const size_t PR = (size_t) pass;     // a pass's rows: the streams' buffers and the MoE pass's
     const size_t W = later() ? PR : T;   // (the main GPU's of a pass are lent: pass_begin)
-    size_t hmax = 0;
-    for (const Layer& l : m->layers) hmax = std::max<size_t>(hmax, (size_t) l.H);
+    const size_t hmax = m->max_heads();
     lalloc(X, W * hc * N);
     lalloc(xh, T * N);
     lalloc(xn, T * N);
