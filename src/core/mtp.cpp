@@ -36,6 +36,7 @@
 #include "lamina/kernels/sampler.hpp"
 #include "lamina/kernels/shared_expert.hpp"
 #include "lamina/kernels/verify_kernels.hpp"
+#include "lamina/platform/env.hpp"
 #include "lamina/platform/slice_read.hpp"
 #include "lamina/platform/units.hpp"
 #include "lamina/platform/whole_file.hpp"
@@ -1174,10 +1175,7 @@ uint64_t MtpDrafter::tensor_bytes(const void* p) const {
 }
 
 void MtpDrafter::set_sampling(const lamina::kernels::SamplerParams& sp) {
-    static const bool on = [] {
-        const char* e = std::getenv("LAMINA_DRAFT_PASS");
-        return e == nullptr || std::atoi(e) != 0;
-    }();
+    static const bool on = lamina::platform::switch_on("LAMINA_DRAFT_PASS");
     const bool penalties =
         sp.penalty_last_n > 0 && (sp.penalty_repeat != 1.0f || sp.penalty_freq != 0.0f || sp.penalty_present != 0.0f);
     // a temperature the sampler takes for greedy (sample_tokens) draws nothing; penalties move the verifier's

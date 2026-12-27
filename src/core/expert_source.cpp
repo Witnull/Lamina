@@ -9,6 +9,7 @@
 #include "lamina/kernels/iq_kernels.hpp"
 #include "lamina/kernels/quantize_act.hpp"
 #include "lamina/platform/cpu_arch.hpp"
+#include "lamina/platform/env.hpp"
 #include "lamina/platform/memory.hpp"
 #include "lamina/platform/notice.hpp"
 #include "lamina/platform/slice_read.hpp"
@@ -407,7 +408,7 @@ void expert_prefetch_multi(ExpertDispatch& d, int64_t layer, const int32_t* ids,
     }
 }
 
-// =================================== THE RESIDENT ARENA ====================================
+// =================================== the resident arena ====================================
 
 namespace {
 using lamina::kernels::cpu::expert_slice;
@@ -626,10 +627,7 @@ bool ArenaExpertSource::index_kept(OpenState& st, std::string& err) {
 // LAMINA_PIN_AFTER_COPY=0 keeps the cudaHostAlloc blocks (the A/B arm)
 void ArenaExpertSource::map_anonymous(OpenState& st) {
 #if !defined(_WIN32)
-    static const bool pin_after = [] {
-        const char* v = std::getenv("LAMINA_PIN_AFTER_COPY");
-        return v == nullptr || std::atoi(v) != 0;
-    }();
+    static const bool pin_after = lamina::platform::switch_on("LAMINA_PIN_AFTER_COPY");
     if (!pin_after) return;
     constexpr uint64_t kAlign = 2ull << 20;
     std::vector<uint64_t> at;
@@ -798,10 +796,7 @@ void ArenaExpertSource::settle_anonymous(OpenState& st) {
 }
 
 bool ArenaExpertSource::load_verify() {
-    static const bool on = [] {
-        const char* v = std::getenv("LAMINA_LOAD_VERIFY");
-        return v != nullptr && std::atoi(v) != 0;
-    }();
+    static const bool on = lamina::platform::switch_set("LAMINA_LOAD_VERIFY");
     return on;
 }
 

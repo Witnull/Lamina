@@ -27,4 +27,7 @@ inline bool switch_on(const char* name) {
     return v == nullptr || std::atoi(v) != 0;
 }
 
+/// Whether the switch `name`, off by default, is on: where the environment sets it, to anything but 0
+inline bool switch_set(const char* name) { return std::getenv(name) != nullptr && switch_on(name); }
+
 }   // namespace lamina::platform

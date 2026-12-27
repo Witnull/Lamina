@@ -4,6 +4,7 @@
 #include "lamina/core/cuda_host.hpp"
 #include "lamina/core/gpu_select.hpp"
 #include "lamina/kernels/cpu/pool.hpp"
+#include "lamina/platform/env.hpp"
 #include "lamina/platform/workers.hpp"
 
 #include <algorithm>
@@ -130,10 +131,7 @@ bool kv_spans_queue(const std::vector<KvSpan>& spans, bool to_host) {
 }
 
 bool kv_spans_swap_ready(const std::vector<KvSpan>& spans) {
-    static const bool wanted = [] {
-        const char* v = std::getenv("LAMINA_KV_SWAP");
-        return v == nullptr || std::atoi(v) != 0;
-    }();
+    static const bool wanted = lamina::platform::switch_on("LAMINA_KV_SWAP");
     return wanted && !spans.empty() && std::all_of(spans.begin(), spans.end(), [](const KvSpan& s) {
                int engines = 0;
                return !gpu_wddm(s.dev) && soft(cudaDeviceGetAttribute(&engines, cudaDevAttrAsyncEngineCount, s.dev)) &&

@@ -21,6 +21,7 @@
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/kernels/quantize_act.hpp"
 #include "lamina/kernels/verify_kernels.hpp"
+#include "lamina/platform/env.hpp"
 #include "q8_0_scaled.cuh"
 
 #include <cuda_fp16.h>
@@ -445,10 +446,7 @@ void moe_grouped_s2(const unsigned long long* grp_ptr, const int32_t* grp_start,
     }
     // SwiGLU and the scaled Q8_0 quantize of its result in one kernel; LAMINA_S2_SWIGLU_Q8=0 keeps the
     // two launches
-    static const bool swiglu_q8 = [] {
-        const char* e = std::getenv("LAMINA_S2_SWIGLU_Q8");
-        return e == nullptr || e[0] != '0';
-    }();
+    static const bool swiglu_q8 = lamina::platform::switch_on("LAMINA_S2_SWIGLU_Q8");
     static_assert(FF % 32 == 0, "the fused SwiGLU + Q8_0 kernel works in whole 32-value blocks");
     const long long pairs = cap_entries * (long long) FF;
     if (swiglu_q8) {

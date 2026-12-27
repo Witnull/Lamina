@@ -37,6 +37,7 @@
 #include "lamina/kernels/shared_expert.hpp"
 #include "lamina/kernels/verify_kernels.hpp"
 #include "lamina/platform/cpu_arch.hpp"
+#include "lamina/platform/env.hpp"
 #include "lamina/platform/units.hpp"
 #include "verify_shared.hpp"
 
@@ -72,10 +73,7 @@ const bool g_dbg = std::getenv("LAMINA_VERIFY_DEBUG") != nullptr;
 
 // LAMINA_HEAD_LISTS=0 (an A/B): a split head's sampled windows draw from its whole rows, not from its top_k lists
 bool head_lists() {
-    static const bool on = [] {
-        const char* v = std::getenv("LAMINA_HEAD_LISTS");
-        return v == nullptr || std::atoi(v) != 0;
-    }();
+    static const bool on = lamina::platform::switch_on("LAMINA_HEAD_LISTS");
     return on;
 }
 
@@ -586,7 +584,7 @@ bool Verifier::upload_tables(std::string& err) {
     return true;
 }
 
-// ================================ THE WINDOW, AS CAPTURED ================================
+// ================================ the window, as captured ================================
 //
 // The split window: with two token groups (token_groups) the window's tokens are cut into A = [0, T/2 up) and
 // B = the rest, and the stream is ordered
@@ -1343,7 +1341,7 @@ void Verifier::record_commit(const RowStates& at, const int32_t* words) {
         copy_indexed(at.small(ss.ple.hist), hist_snap_ + (size_t) at.first * d.HS, d.HS, words + 1, d.HS, cs_);
 }
 
-// ================================ A WINDOW, RUN ================================
+// ================================ a window, run ================================
 //
 // The host's side of one window: its inputs staged and its graph launched; then ring by ring (a layer's token group,
 // its router done) the pool served, the PCIe and GPU tier shares published or left empty and the flags raised that the

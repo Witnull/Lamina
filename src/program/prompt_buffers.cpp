@@ -3,6 +3,7 @@
 #include "prompt_buffers.hpp"
 
 #include "lamina/core/cuda_owners.hpp"
+#include "lamina/platform/env.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -216,10 +217,7 @@ bool PromptBuffers::give_back_tiers(lamina::core::AdaptiveTier* t1, lamina::core
                                     lamina::core::AdaptiveTier* t3, const std::vector<uint32_t>* routed,
                                     lamina::core::ExpertSource& src, const std::function<double(int)>& gbps_of,
                                     std::string& err) {
-    static const bool by_window = [] {
-        const char* v = std::getenv("LAMINA_REFILL_BY_WINDOW");
-        return v == nullptr || std::atoi(v) != 0;
-    }();
+    static const bool by_window = lamina::platform::switch_on("LAMINA_REFILL_BY_WINDOW");
     std::vector<uint8_t> taken(loan.res ? loan.res->size() : loan2.res ? loan2.res->size() : 0, 0);
     for (const SlotLoan* l : {&loan, &loan2, &loan3})
         if (l->res != nullptr)

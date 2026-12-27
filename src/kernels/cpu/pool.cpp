@@ -5,6 +5,7 @@
 #include "lamina/platform/cgroup.hpp"
 #include "lamina/platform/cpu_arch.hpp"
 #include "lamina/platform/cpu_wait.hpp"
+#include "lamina/platform/env.hpp"
 #include "swiglu.hpp"
 
 #include <algorithm>
@@ -115,10 +116,7 @@ CoreList cores_and_classes() {
     CPU_ZERO(&set);
     std::vector<int> atom;
     for (const int i : cpu_list(first_line("/sys/devices/cpu_atom/cpus"))) atom.push_back(i);
-    static const bool ranked = [] {
-        const char* v = std::getenv("LAMINA_CORE_RANK");
-        return v == nullptr || std::atoi(v) != 0;
-    }();
+    static const bool ranked = lamina::platform::switch_on("LAMINA_CORE_RANK");
     auto class_of = [&](int i) {
         const std::string cpu = "/sys/devices/system/cpu/cpu" + std::to_string(i);
         int kind = std::find(atom.begin(), atom.end(), i) != atom.end() ? 0 : 1;
@@ -688,10 +686,7 @@ void ExpertPool::run_fused_native(const NativeFmt& f, ExpertJobMulti* jobs, int 
 }
 
 void ExpertPool::run_native(const NativeFmt& f, ExpertJobMulti* jobs, int n, void (*first)(void*), void* ctx) {
-    static const bool fused = [] {
-        const char* v = std::getenv("LAMINA_POOL_FUSED");
-        return v == nullptr || std::atoi(v) != 0;
-    }();
+    static const bool fused = lamina::platform::switch_on("LAMINA_POOL_FUSED");
     if (fused) run_fused_native(f, jobs, n, first, ctx);
     else run_split_multi_native(f, jobs, n, first, ctx);
 }

@@ -3,6 +3,7 @@
 // slots).  CPU only.
 #pragma once
 
+#include "lamina/platform/env.hpp"
 #include "lamina/program/serve_io.hpp"
 #include "lamina/program/serve_protocol.hpp"
 
@@ -110,10 +111,7 @@ private:
 };
 
 /// LAMINA_SHARED_PASSES=0: the slots in turns alone
-inline bool shared_passes_on() {
-    const char* v = std::getenv("LAMINA_SHARED_PASSES");
-    return v == nullptr || std::atoi(v) != 0;
-}
+inline bool shared_passes_on() { return lamina::platform::switch_on("LAMINA_SHARED_PASSES"); }
 
 /// Without a conversation cache, the session of engine `e` (lamina/core/sessions.hpp; `seq`: the tokens one holds) a
 /// request of `ids` takes: of those no slot decodes in (`busy`), the one whose tokens it goes on from, else the one

@@ -19,6 +19,7 @@
 #include "lamina/kernels/qsa_decode_attn.hpp"
 #include "lamina/kernels/qsa_select.hpp"
 #include "lamina/kernels/verify_kernels.hpp"
+#include "lamina/platform/env.hpp"
 #include "lamina/prefill/gemm.hpp"
 #include "lamina/prefill/kernels.hpp"
 #include "lamina/prefill/moe_mmq.hpp"
@@ -1143,10 +1144,7 @@ bool Prefill::ChunkRun::router(int64_t t0) {
 // one sub-chunk, whose experts there wait for it over this GPU's link (a longer chunk's trips run beside its dense
 // steps).  LAMINA_PREFILL_Q8_INPUT=0 (an A/B): in FP16
 bool Prefill::ChunkRun::rounds_input(int64_t l) const {
-    static const bool on = [] {
-        const char* v = std::getenv("LAMINA_PREFILL_Q8_INPUT");
-        return v == nullptr || std::atoi(v) != 0;
-    }();
+    static const bool on = lamina::platform::switch_on("LAMINA_PREFILL_Q8_INPUT");
     if (!on || b.mixed_q8 == nullptr || !m.local.rounds_input(l)) return false;
     if (m.offload && !m.offload->rounds_input(l)) return false;
     return std::all_of(m.helpers.begin(), m.helpers.end(), [&](const ExpertRunner* h) { return h->rounds_input(l); });
@@ -1158,10 +1156,7 @@ bool Prefill::ChunkRun::rounds_input(int64_t l) const {
 // read, which this GPU wrote after it had read the layer before's), else through host memory.  LAMINA_P2P_SHARE=0
 // (an A/B): through host memory, as without peer access
 void Prefill::ChunkRun::peer_runners() {
-    static const bool share_peer = [] {
-        const char* v = std::getenv("LAMINA_P2P_SHARE");
-        return v == nullptr || std::atoi(v) != 0;
-    }();
+    static const bool share_peer = lamina::platform::switch_on("LAMINA_P2P_SHARE");
     const core::PeerLinks& pl = core::PeerLinks::get();
     auto direct = [&](const ExpertRunner* r) {
         return share_peer && pl.maker(m.dev, r->device()) >= 0 && pl.maker(r->device(), m.dev) >= 0;

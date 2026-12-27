@@ -3,6 +3,7 @@
 #pragma once
 
 #include "lamina/core/session_rows.hpp"
+#include "lamina/platform/env.hpp"
 #include "lamina/program/batch_slots.hpp"
 
 #include <algorithm>
@@ -39,10 +40,7 @@ template <class Request, class PosOf> Pass<Request> joined_pass(std::vector<Requ
 }
 
 /// LAMINA_OVERLAPPED_PASSES=0: one pass at a time on a layer split
-inline bool overlapped_passes_on() {
-    const char* v = std::getenv("LAMINA_OVERLAPPED_PASSES");
-    return v == nullptr || std::atoi(v) != 0;
-}
+inline bool overlapped_passes_on() { return lamina::platform::switch_on("LAMINA_OVERLAPPED_PASSES"); }
 
 /// The answers in `slots` in as many passes as the split has cards.  An answer's next window needs its last one's
 /// picks, so each is in one pass at a time.

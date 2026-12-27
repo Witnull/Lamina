@@ -8,6 +8,7 @@
 #include "lamina/core/split_start.hpp"
 #include "lamina/core/warm_up.hpp"
 #include "lamina/core/weight_loan.hpp"
+#include "lamina/platform/env.hpp"
 #include "lamina/program/answer.hpp"
 #include "lamina/program/batch_slots.hpp"
 #include "lamina/program/encoder_loan.hpp"
@@ -202,11 +203,9 @@ struct Serve {
     std::vector<std::vector<float>> scale_sets;   // the adapters' scales requests came with: a conversation's tag
     // LAMINA_Q36_CKPT_CUT=1 (A/B): every checkpoint at a chunk's end, as where the cache has no buffer to give - a
     // turn's read is then two chunks - and none of a prompt's end: the same request again reads its last tokens
-    const bool ckpt_cut =
-        std::getenv("LAMINA_Q36_CKPT_CUT") != nullptr && std::string(std::getenv("LAMINA_Q36_CKPT_CUT")) != "0";
+    const bool ckpt_cut = lamina::platform::switch_set("LAMINA_Q36_CKPT_CUT");
     // LAMINA_Q36_CKPT_VIA=1 (a test's): every checkpoint through the engine's pinned buffer, as into a pageable one
-    const bool ckpt_via =
-        std::getenv("LAMINA_Q36_CKPT_VIA") != nullptr && std::string(std::getenv("LAMINA_Q36_CKPT_VIA")) != "0";
+    const bool ckpt_via = lamina::platform::switch_set("LAMINA_Q36_CKPT_VIA");
 
     /// A buffer of the cache's for a checkpoint the engine brings there itself (`end`: a prompt's end), and whether it
     /// is pinned; null: none.

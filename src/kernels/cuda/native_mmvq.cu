@@ -33,6 +33,7 @@
 #include "lamina/kernels/per_device.cuh"
 #include "lamina/kernels/q8_1_finite.hpp"
 #include "lamina/kernels/warp.cuh"
+#include "lamina/platform/env.hpp"
 #include "q8_1_il.cuh"
 #include "small_dot.cuh"
 #include "vecdotq.cuh"
@@ -1505,10 +1506,7 @@ void launch_il(int ggml_type, int r, const void* weights, const void* x_q8_1, co
 /// LAMINA_NATIVE_MMA=0: no products on the tensor cores, whose rounding differs from the dp4a kernels' a window of one
 /// token takes - for tests that compare a token's values in windows of any width
 bool mma_on() {
-    static const bool on = [] {
-        const char* e = std::getenv("LAMINA_NATIVE_MMA");
-        return e == nullptr || std::atoi(e) != 0;
-    }();
+    static const bool on = lamina::platform::switch_on("LAMINA_NATIVE_MMA");
     return on;
 }
 }   // namespace

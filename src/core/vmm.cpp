@@ -2,6 +2,7 @@
 
 #include "lamina/core/cuda_fault.hpp"
 #include "lamina/core/cuda_host.hpp"
+#include "lamina/platform/env.hpp"
 
 #include <cuda.h>
 #include <cuda_runtime.h>
@@ -75,10 +76,7 @@ Registry& registry() {
     return r;
 }
 bool peer_vmm() {
-    static const bool on = [] {
-        const char* v = std::getenv("LAMINA_P2P_VMM");
-        return v == nullptr || std::atoi(v) != 0;
-    }();
+    static const bool on = lamina::platform::switch_on("LAMINA_P2P_VMM");
     return on;
 }
 CUmemAccessDesc rw(int dev) {

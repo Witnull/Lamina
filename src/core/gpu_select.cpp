@@ -5,6 +5,7 @@
 #include "lamina/core/cuda_fault.hpp"
 #include "lamina/core/cuda_host.hpp"
 #include "lamina/core/cuda_owners.hpp"
+#include "lamina/platform/env.hpp"
 #include "lamina/platform/notice.hpp"
 #include "lamina/platform/nvml.hpp"
 #include "lamina/platform/text.hpp"
@@ -199,10 +200,7 @@ double gpu_speed(const std::string& bus_id) {
 double gpu_speed(int device) { return gpu_speed(info_of(device).bus_id); }
 
 bool gpu_shares_memory(int device) {
-    static const bool emulate = [] {
-        const char* v = std::getenv("LAMINA_EMULATE_UMA");
-        return v != nullptr && std::atoi(v) != 0;
-    }();
+    static const bool emulate = lamina::platform::switch_set("LAMINA_EMULATE_UMA");
     int v = 0;
     return emulate || (cudaDeviceGetAttribute(&v, cudaDevAttrIntegrated, device) == cudaSuccess && v != 0);
 }
