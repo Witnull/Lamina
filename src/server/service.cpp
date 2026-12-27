@@ -543,7 +543,6 @@ Service::Service(std::shared_ptr<Engine> engine_, const Tokenizer& tok_, std::sh
     started_at = now_s();
     instance_id = random_hex(32);
     totals.since = started_at;
-    opt.host_names = {"localhost", "127.0.0.1", "::1"};
 }
 
 Service::~Service() {
@@ -717,26 +716,29 @@ std::vector<double> Service::lora_for(const json& req) {
     return lora_scales_;
 }
 
-void Service::set_lora_models(const json& value) {
+json lora_models_of(const json& value, const std::string& model) {
     json out = json::object();
-    if (!value.is_null()) {
-        if (!value.is_object())
-            throw std::invalid_argument("lora_models: an object of model names, each a list of "
-                                        "{\"id\": N, \"scale\": X}");
-        for (auto it = value.begin(); it != value.end(); ++it) {
-            const std::string name(strip(it.key()));
-            if (name.empty() || name == model)
-                throw std::invalid_argument("lora_models: a name other than the model's own (" + model + ")");
-            bool ok = it.value().is_array();
-            for (const auto& e : ok ? it.value() : json::array())
-                ok = ok && e.is_object() && is_int(jget(e, "id")) && jget(e, "id").get<int64_t>() >= 0 &&
-                     jget(e, "scale").is_number();
-            if (!ok) throw std::invalid_argument("lora_models." + name + ": a list of {\"id\": N, \"scale\": X}");
-            out[name] = it.value();
-        }
+    if (value.is_null()) return out;
+    if (!value.is_object())
+        throw std::invalid_argument("lora_models: an object of model names, each a list of "
+                                    "{\"id\": N, \"scale\": X}");
+    for (auto it = value.begin(); it != value.end(); ++it) {
+        const std::string name(strip(it.key()));
+        if (name.empty() || name == model)
+            throw std::invalid_argument("lora_models: a name other than the model's own (" + model + ")");
+        bool ok = it.value().is_array();
+        for (const auto& e : ok ? it.value() : json::array())
+            ok = ok && e.is_object() && is_int(jget(e, "id")) && jget(e, "id").get<int64_t>() >= 0 &&
+                 jget(e, "scale").is_number();
+        if (!ok) throw std::invalid_argument("lora_models." + name + ": a list of {\"id\": N, \"scale\": X}");
+        out[name] = it.value();
     }
+    return out;
+}
+
+void Service::set_lora_models(json checked) {
     std::lock_guard<std::mutex> lk(live_mu_);
-    lora_models_ = std::move(out);
+    lora_models_ = std::move(checked);
 }
 
 json Service::lora_models_now() const {

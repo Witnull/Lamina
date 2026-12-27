@@ -1111,133 +1111,157 @@ int64_t slots_asked(const json& cfg) {
     return 1;
 }
 
-/// image generation (docs/USING.md, Image generation)
-void set_up_images(Service& svc, const json& cfg) {
-    if (!truthy(jget(cfg, "images"))) return;
-    json icfg = cfg["images"];
+/// What the config asks of the service
+struct ServiceSetup {
+    ServiceOptions opt;
+    json lora_models = json::object();
+    std::shared_ptr<images::ImageGen> images;   ///< image generation (docs/USING.md, Image generation), where asked for
+    bool prevent_sleep = false;
+};
+
+std::shared_ptr<images::ImageGen> image_generation(const json& cfg) {
+    if (!truthy(jget(cfg, "images"))) return nullptr;
+    json section = cfg["images"];
     for (const char* k : {"exe", "diffusion_model", "vae", "llm", "out_dir"})
-        if (jget(icfg, k).is_string()) icfg[k] = config_path(cfg, icfg[k].get<std::string>());
-    svc.images = std::make_shared<images::ImageGen>(icfg, jstr(cfg, "log"));
-    const std::vector<std::string> gone = svc.images->missing();
+        if (jget(section, k).is_string()) section[k] = config_path(cfg, section[k].get<std::string>());
+    return std::make_shared<images::ImageGen>(section, jstr(cfg, "log"));
+}
+
+/// "reasoning_loop_recovery": what ends a loop in the thinking ("" none, "stop", "recover")
+std::string loop_recovery(const json& cfg) {
+    const json& v = jget(cfg, "reasoning_loop_recovery");
+    if (v.is_null() || v == false) return "";
+    if (v == true) return "recover";
+    if (v != "stop" && v != "recover")
+        throw ConfigError("\"reasoning_loop_recovery\" must be false, \"stop\" or \"recover\", not " +
+                          py_repr_value(v));
+    return v.get<std::string>();
+}
+
+/// The service's settings read from the config, before the model's minutes of loading: ConfigError or
+/// std::invalid_argument for a value it refuses.  `model`: the name it answers to
+ServiceSetup service_setup(const json& cfg, const ServerOptions& so, const Tokenizer& tok, bool mock,
+                           const std::string& model) {
+    ServiceSetup s;
+    ServiceOptions& o = s.opt;
+    const auto on = [&](const char* key) { return jget(cfg, key) == true; };   // (opt-in)
+    const auto not_off = [&](const char* key) { return jget(cfg, key) != false; };
+    o.offline = on("offline");
+    if (!so.max_queue.is_null()) o.max_queue = so.max_queue.get<int64_t>();
+    if (!so.queue_timeout.is_null()) o.queue_timeout_s = so.queue_timeout.get<double>();
+    if (!mock) {   // the model card's sampling when nothing else is said
+        o.model_arch =
+            jstr(cfg, "arch").empty() ? family_key(tok.architecture, tok.embedding_length) : jstr(cfg, "arch");
+        o.requested_slots = slots_asked(cfg);
+    }
+    o.answer_room = not_off("answer_room");
+    o.literal_markers = not_off("literal_markers");
+    o.short_opening_tokens = config_count(cfg, "short_opening_tokens", o.short_opening_tokens);
+    o.repeat_stop_tokens = config_count(cfg, "repeat_stop_tokens", o.repeat_stop_tokens);   // (0: off)
+    o.codex_thread_titles = on("codex_thread_titles");
+    o.codex_compaction_cache = on("codex_compaction_cache");
+    o.tool_call_recovery = config_switch(cfg, "tool_call_recovery", false);
+    o.env_to_user = config_switch(cfg, "env_to_user", false);
+    s.images = image_generation(cfg);
+    s.prevent_sleep = config_switch(cfg, "prevent_sleep", false);
+    s.lora_models = lora_models_of(jget(cfg, "lora_models"), model);
+    // who may use the server: the API key, the web pages' origins, the host names
+    o.api_key = so.api_key;
+    o.cors_origins = origins_of(jget(cfg, "cors_origins"), "cors_origins", true);
+    o.trusted_origins = origins_of(jget(cfg, "trusted_origins"), "trusted_origins", false);
+    const char* const env_hosts = std::getenv("LAMINA_ALLOWED_HOSTS");
+    o.allowed_hosts = allowed_hosts_of(jget(cfg, "allowed_hosts"), env_hosts != nullptr ? env_hosts : "");
+    // what must be there or run before the engine loads
+    if (const json& mib = jget(cfg, "min_free_vram_mib"); mib.is_number()) o.min_free_vram_mib = mib.get<int64_t>();
+    if (truthy(jget(cfg, "before_load"))) o.before_load = cfg["before_load"];
+    if (const json& timeout = jget(cfg, "before_load_timeout_s"); timeout.is_number() && truthy(timeout))
+        o.before_load_timeout_s = timeout.get<double>();
+    o.before_load_ignore_failure = on("before_load_ignore_failure");
+    o.before_load_strict = on("before_load_strict");
+    // the thinking of requests that say nothing of it
+    o.reasoning_close_retry = on("reasoning_close_retry");
+    if (const json& effort = jget(cfg, "reasoning_effort"); !effort.is_null())
+        o.config_effort = jstr(clean_shared_defaults({{"reasoning_effort", effort}}), "reasoning_effort");
+    o.reasoning_loop_recovery = loop_recovery(cfg);
+    return s;
+}
+
+/// image generation, said as it is set up
+void say_images(const images::ImageGen& gen, const json& section) {
+    const std::vector<std::string> gone = gen.missing();
     if (!gone.empty())
         log_line("image generation: missing " + joined(gone, ", ") +
                  " - requests fail until the images section names files that are there");
-    log_line("image generation: " + py_str(svc.images->model) + " " + jstr(icfg, "quant") + " on " +
-             (jstr(icfg, "backend").empty() ? "?" : jstr(icfg, "backend")) +
-             " (POST /v1/images/generations; GPU policy " + svc.images->policy + ")");
+    log_line("image generation: " + py_str(gen.model) + " " + jstr(section, "quant") + " on " +
+             (jstr(section, "backend").empty() ? "?" : jstr(section, "backend")) +
+             " (POST /v1/images/generations; GPU policy " + gen.policy + ")");
 }
 
 /// the model's other names: aliases, and those that pick LoRA adapters
-void set_names(Service& svc, const json& cfg) {
+void set_names(Service& svc, const json& cfg, const json& lora_models) {
     svc.set_aliases(jget(cfg, "aliases"));
     if (!svc.aliases_now().empty()) log_line("model aliases: " + joined(svc.aliases_now(), ", "));
-    svc.set_lora_models(jget(cfg, "lora_models"));
+    svc.set_lora_models(lora_models);
     std::vector<std::string> names;
-    const json lora = svc.lora_models_now();
-    for (auto it = lora.begin(); it != lora.end(); ++it) names.push_back(it.key());
+    for (auto it = lora_models.begin(); it != lora_models.end(); ++it) names.push_back(it.key());
     if (!names.empty()) log_line("LoRA model names: " + joined(names, ", "));
 }
 
-/// who may use the server: the API key, the web pages' origins, the host names; and whether it keeps their requests
-void set_access(Service& svc, const json& cfg, const json& api_key) {
+/// who may use the server, said; and whether it keeps their requests
+void say_access(Service& svc, const json& cfg) {
     const auto any = [](const std::vector<std::string>& v) { return std::find(v.begin(), v.end(), "*") != v.end(); };
-    svc.opt.api_key = api_key;
-    const bool keyed = truthy(svc.opt.api_key);
+    const ServiceOptions& o = svc.opt;
+    const bool keyed = truthy(o.api_key);
     if (!keyed && cfg.contains("api_key"))   // written, but empty: a warning, not a stop
         say_err(
             "[lamina] the api_key in the config is empty: this server has no API key (anyone who can reach it can use "
             "it); set one, or leave api_key out");
-    svc.opt.cors_origins = origins_of(jget(cfg, "cors_origins"), "cors_origins", true);
-    svc.opt.trusted_origins = origins_of(jget(cfg, "trusted_origins"), "trusted_origins", false);
-    const char* env_hosts = std::getenv("LAMINA_ALLOWED_HOSTS");
-    svc.opt.allowed_hosts = allowed_hosts_of(jget(cfg, "allowed_hosts"), env_hosts != nullptr ? env_hosts : "");
-    if (!svc.opt.allowed_hosts.empty())
-        say(any(svc.opt.allowed_hosts) ? "[lamina] Host check off: any name reaches this server (allowed_hosts \"*\")"
-                                       : "[lamina] also answers to the host names " +
-                                             joined(svc.opt.allowed_hosts, ", ") + " (allowed_hosts)");
+    if (!o.allowed_hosts.empty())
+        say(any(o.allowed_hosts)
+                ? "[lamina] Host check off: any name reaches this server (allowed_hosts \"*\")"
+                : "[lamina] also answers to the host names " + joined(o.allowed_hosts, ", ") + " (allowed_hosts)");
     svc.api_monitor = jget(cfg, "api_monitor") == true;
     if (svc.api_monitor)
         log_line(std::string("API request monitor on (/api-monitor): the last ") + std::to_string(kApiMonitorKeep) +
                  " requests' prompts and answers are kept in memory" +
                  (keyed ? "" : "; anyone who can reach this server can read them (no API key)"));
-    if (!svc.opt.cors_origins.empty())
-        log_line(
-            "CORS on /v1/* for " + joined(svc.opt.cors_origins, ", ") +
-            (keyed || !any(svc.opt.cors_origins) ? "" : " - WARNING: any web page may use the model (no API key)"));
+    if (!o.cors_origins.empty())
+        log_line("CORS on /v1/* for " + joined(o.cors_origins, ", ") +
+                 (keyed || !any(o.cors_origins) ? "" : " - WARNING: any web page may use the model (no API key)"));
 }
 
-/// when the engine leaves the GPU, and what must be there or run before it loads
-void set_loading(Service& svc, const json& cfg) {
-    svc.idle_unload_s = jget(cfg, "idle_unload_s").is_number() ? cfg["idle_unload_s"].get<double>() : 0.0;
-    svc.opt.min_free_vram_mib =
-        jget(cfg, "min_free_vram_mib").is_number() ? cfg["min_free_vram_mib"].get<int64_t>() : 0;
-    svc.opt.before_load = truthy(jget(cfg, "before_load")) ? cfg["before_load"] : json(nullptr);
-    const json& timeout = jget(cfg, "before_load_timeout_s");
-    if (timeout.is_number() && truthy(timeout)) svc.opt.before_load_timeout_s = timeout.get<double>();
-    else if (truthy(timeout))
-        log_line("\"before_load_timeout_s\" in the config is not a number; using " +
-                 py_g(svc.opt.before_load_timeout_s) + " s");
-    svc.opt.before_load_ignore_failure = jget(cfg, "before_load_ignore_failure") == true;
-    svc.opt.before_load_strict = jget(cfg, "before_load_strict") == true;
-}
-
-/// the thinking of requests that say nothing of it: its level, its budget, what ends a loop
+/// the thinking of requests that say nothing of it: its level and its budget, said
 void set_thinking(Service& svc, const json& cfg) {
-    svc.opt.reasoning_close_retry = jget(cfg, "reasoning_close_retry") == true;   // opt-in
     svc.anthropic_think_unasked = jget(cfg, "anthropic_thinking") != "on_request";
-    if (!jget(cfg, "reasoning_effort").is_null()) {
-        svc.opt.config_effort =
-            jstr(clean_shared_defaults({{"reasoning_effort", cfg["reasoning_effort"]}}), "reasoning_effort");
-        if (!svc.opt.config_effort.empty())
-            log_line("thinking level: " + svc.opt.config_effort +
-                     " (reasoning_effort in the config; a request, or the Chat "
-                     "settings shared with other apps, can set its own)");
-    }
-    if (!jget(cfg, "reasoning_budget_tokens").is_null()) {
-        svc.set_reasoning_budget_tokens(cfg["reasoning_budget_tokens"]);
-        const auto budget = svc.reasoning_budget(json::object());
-        if (budget && *budget)
-            log_line("thinking budget: " + std::to_string(*budget) +
-                     " tokens (reasoning_budget_tokens; a request can set its own)");
-    }
-    json loop = cfg.contains("reasoning_loop_recovery") ? cfg["reasoning_loop_recovery"] : json(false);
-    if (loop == true) loop = "recover";
-    if (loop != false && loop != "stop" && loop != "recover")
-        throw ConfigError("\"reasoning_loop_recovery\" must be false, \"stop\" or \"recover\", not " +
-                          py_repr_value(loop));
-    svc.opt.reasoning_loop_recovery = loop.is_string() ? loop.get<std::string>() : "";
+    if (!svc.opt.config_effort.empty())
+        log_line("thinking level: " + svc.opt.config_effort +
+                 " (reasoning_effort in the config; a request, or the Chat "
+                 "settings shared with other apps, can set its own)");
+    if (jget(cfg, "reasoning_budget_tokens").is_null()) return;
+    svc.set_reasoning_budget_tokens(cfg["reasoning_budget_tokens"]);
+    const auto budget = svc.reasoning_budget(json::object());
+    if (budget && *budget)
+        log_line("thinking budget: " + std::to_string(*budget) +
+                 " tokens (reasoning_budget_tokens; a request can set its own)");
 }
 
-/// the service's settings from the config, past its constructor's: ConfigError or std::invalid_argument for a value
-/// it refuses
-void configure_service(Service& svc, const json& cfg, const ServerOptions& so, const Tokenizer& tok, bool mock,
-                       const Started& st) {
-    svc.opt.offline = jget(cfg, "offline") == true;
-    if (!so.max_queue.is_null()) svc.opt.max_queue = so.max_queue.get<int64_t>();
-    if (!so.queue_timeout.is_null()) svc.opt.queue_timeout_s = so.queue_timeout.get<double>();
-    if (!mock) {   // the model card's sampling when nothing else is said
-        svc.opt.model_arch =
-            jstr(cfg, "arch").empty() ? family_key(tok.architecture, tok.embedding_length) : jstr(cfg, "arch");
-        svc.opt.requested_slots = slots_asked(cfg);
-    }
-    svc.opt.answer_room = jget(cfg, "answer_room") != false;
-    svc.opt.literal_markers = jget(cfg, "literal_markers") != false;
-    svc.opt.short_opening_tokens = config_count(cfg, "short_opening_tokens", svc.opt.short_opening_tokens);
-    set_up_images(svc, cfg);
-    svc.keep_awake = KeepAwake::create(config_switch(cfg, "prevent_sleep", false));   // Windows only
-    svc.opt.codex_thread_titles = jget(cfg, "codex_thread_titles") == true;           // opt-in
-    svc.opt.codex_compaction_cache = jget(cfg, "codex_compaction_cache") == true;     // opt-in
-    set_names(svc, cfg);
-    set_access(svc, cfg, so.api_key);
-    set_loading(svc, cfg);
-    svc.opt.tool_call_recovery = config_switch(cfg, "tool_call_recovery", false);
-    svc.opt.env_to_user = config_switch(cfg, "env_to_user", false);
-    svc.opt.repeat_stop_tokens = config_count(cfg, "repeat_stop_tokens", svc.opt.repeat_stop_tokens);   // (0: off)
+/// The service set up as `s` says, and what a user should know of it said
+void configure_service(Service& svc, ServiceSetup s, const json& cfg, const Tokenizer& tok, const Started& st) {
+    svc.opt = std::move(s.opt);
     svc.opt.effort_end = st.effort_end.has_value();
-    set_thinking(svc, cfg);
     // the Monitor reads every card the engine uses, the first its own
     svc.opt.gpu_indices = st.monitor_gpus ? *st.monitor_gpus : engine_gpus(cfg, tok.architecture);
     svc.opt.gpu_index = svc.opt.gpu_indices.empty() ? 0 : svc.opt.gpu_indices[0];
+    svc.images = std::move(s.images);
+    if (svc.images != nullptr) say_images(*svc.images, cfg["images"]);
+    svc.keep_awake = KeepAwake::create(s.prevent_sleep);   // Windows only
+    set_names(svc, cfg, s.lora_models);
+    say_access(svc, cfg);
+    svc.idle_unload_s = jget(cfg, "idle_unload_s").is_number() ? cfg["idle_unload_s"].get<double>() : 0.0;
+    if (const json& timeout = jget(cfg, "before_load_timeout_s"); truthy(timeout) && !timeout.is_number())
+        log_line("\"before_load_timeout_s\" in the config is not a number; using " +
+                 py_g(svc.opt.before_load_timeout_s) + " s");
+    set_thinking(svc, cfg);
 }
 
 /// the Settings view's settings - this session's (the merged config), the preset's under the file's, the keys
@@ -1589,6 +1613,18 @@ int run(int argc, char** argv) {
         return 1;
     }
     refuse_offline(cfg, hub != nullptr);
+    if (!read_chat_template(cfg, *tok)) return 1;
+    const std::string model_name = default_model_name(cfg, family_key(tok->architecture, tok->embedding_length));
+    ServiceSetup setup;
+    try {
+        setup = service_setup(cfg, so, *tok, mock, model_name);
+    } catch (const ConfigError& e) {
+        log_err(std::string("config ") + e.what());
+        return 1;
+    } catch (const std::invalid_argument& e) {
+        log_err(std::string("config ") + e.what());
+        return 1;
+    }
     Started st;
     try {
         st = start_engine(cfg, file_cfg, so, *tok, gpus, lend_no, mock, cl.bench);
@@ -1599,20 +1635,10 @@ int run(int argc, char** argv) {
         log_err(e.what());
         return 1;
     }
-    if (!read_chat_template(cfg, *tok)) return 1;
-    auto tpl = std::make_shared<ChatTemplate>(tok->chat_template, tok->form);
-    const bool fit = jget(cfg, "fit_max_tokens") != false;
-    Service svc(st.engine, *tok, tpl, default_model_name(cfg, family_key(tok->architecture, tok->embedding_length)),
-                st.vision, st.sampling_defaults, fit);
-    try {
-        configure_service(svc, cfg, so, *tok, mock, st);
-    } catch (const ConfigError& e) {
-        log_err(std::string("config ") + e.what());
-        return 1;
-    } catch (const std::invalid_argument& e) {
-        log_err(std::string("config ") + e.what());
-        return 1;
-    }
+    const auto tpl = std::make_shared<ChatTemplate>(tok->chat_template, tok->form);
+    Service svc(st.engine, *tok, tpl, model_name, st.vision, st.sampling_defaults,
+                jget(cfg, "fit_max_tokens") != false);
+    configure_service(svc, std::move(setup), cfg, *tok, st);
     settings_view(svc, cfg, rc.preset_base, cl);
     if (hub != nullptr) {
         svc.mcp = hub;

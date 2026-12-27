@@ -118,7 +118,7 @@ struct Totals {
     json to_json() const;
 };
 
-/// the service's options, read once from the config at the start (main's configure_service; serve's host names)
+/// the service's options, read once from the config at the start (main's service_setup; serve's host names)
 /// before the server takes a request: the same for the service's life
 struct ServiceOptions {
     bool answer_room = true, reasoning_close_retry = false, literal_markers = true, codex_compaction_cache = false,
@@ -136,7 +136,7 @@ struct ServiceOptions {
     int64_t requested_slots = 0;    ///< the slots the config asked for (0: what the engine has)
     std::vector<int> gpu_indices;   ///< every card the engine uses (the Monitor's)
     int gpu_index = 0;              ///< the first of them
-    std::set<std::string> host_names;
+    std::set<std::string> host_names{"localhost", "127.0.0.1", "::1"};
     double before_load_timeout_s = 120, vram_free_wait_s = 15;
     int64_t min_free_vram_mib = 0;
     json before_load;   ///< a command: a string (shell) or a list
@@ -167,7 +167,7 @@ public:
             bool fit_max_tokens = true);
     ~Service();
 
-    // ---- configuration: the options read once at the start (main's configure_service), the same for the service's
+    // ---- configuration: the options read once at the start (main's service_setup), the same for the service's
     // life; the live settings the Settings view changes while requests run (apply_setting)
     ServiceOptions opt;
     std::atomic<bool> api_monitor{false}, anthropic_think_unasked{true}, fit_max_tokens{true};
@@ -259,7 +259,7 @@ public:
     /// in lora_models, else the server's; empty without adapters
     std::vector<double> lora_for(const json& req);
     /// the config's "lora_models": model names a request picks adapters by, {"NAME": [{"id": N, "scale": X}], ...}
-    void set_lora_models(const json& value);
+    void set_lora_models(json checked);   ///< (lora_models_of's)
     json lora_models_now() const;
     /// a Settings view key (runconfig::kEditable, one that applies while the server runs) set to `value` (null: its
     /// default) for the requests from now on
@@ -420,6 +420,8 @@ private:
 /// a request's sampling field of the wrong JSON type is a RequestError naming it (numbers sent as strings are read)
 void check_request_sampling(json& req);
 json clean_shared_defaults(const json& d);
+/// "lora_models", checked: model names other than `model`, each with a list of {"id", "scale"}; std::invalid_argument
+json lora_models_of(const json& value, const std::string& model);
 /// the config's "sampling" block; a bad value throws std::runtime_error (the server does not start)
 json sampling_defaults_from_config(const json& cfg);
 json model_card_sampling(const std::string& arch, bool thinking);

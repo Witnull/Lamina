@@ -678,8 +678,7 @@ ImageGen::ImageGen(const json& cfg_, std::string log_) : cfg(cfg_), log(std::mov
     for (const char* k : {"exe", "diffusion_model", "vae", "llm"}) {
         const json& v = jget(cfg, k);
         if (!v.is_string() || v.get_ref<const std::string&>().empty())
-            throw std::invalid_argument(std::string("the config's \"images\" section needs \"") + k +
-                                        "\" (docs/USING.md, Image generation)");
+            throw std::invalid_argument(std::string("images needs \"") + k + "\" (docs/USING.md, Image generation)");
     }
     policy = pol.get<std::string>();
     reload = rel.get<std::string>();
