@@ -13,8 +13,9 @@ from pathlib import Path
 SERVER = Path(__file__).resolve().parents[1] / "src" / "server"
 # a row of the table: {"--flag", "aliases", "key", K::Kind, ...
 ROW = re.compile(r'\{"(--[a-z0-9-]+)",\s*"([^"]*)",\s*"([a-z_.]+)",\s*K::(\w+)')
-# a key read from a config object: jget(cfg, "k"), jstr(cfg, "k"), cfg.contains("k"), cfg["k"], with the object's name
-READ = re.compile(r'(?:jget|jstr)\(\s*([a-z_]+(?:\["[a-z_]+"\])?)\s*,\s*"([a-zA-Z_]+)"|'
+# a key read from a config object: jget(cfg, "k") or another reader of it, cfg.contains("k"), cfg["k"], with the
+# object's name
+READ = re.compile(r'\w+\(\s*([a-z_]+(?:\["[a-z_]+"\])?)\s*,\s*"([a-zA-Z_]+)"|'
                   r'\b([a-z_]+)\.contains\("([a-zA-Z_]+)"\)|\b([a-z_]+)\["([a-zA-Z_]+)"\]')
 # the config objects of each file: the variable, and the section it holds ("": the top level)
 OBJECTS = {
@@ -23,7 +24,7 @@ OBJECTS = {
     "service.cpp": {"cfg": ""},
     "mcp.cpp": {"cfg": ""},
     "model_config.cpp": {"c": "", "cfg": ""},
-    "vision.cpp": {"cfg": "vision"},
+    "vision.cpp": {"cfg": "vision", "cfg_": "vision"},
     "images.cpp": {"cfg": "images"},
 }
 # a file whose other functions call other objects "cfg" (mcp.cpp's server entries): only these functions are read

@@ -1082,6 +1082,11 @@ Started start_engine(json& cfg, const json& file_cfg, const ServerOptions& so, c
     return st;
 }
 
+/// an option of a config's that only `true` turns on
+bool config_on(const json& cfg, const char* key) { return jget(cfg, key) == true; }
+/// ... and one that only `false` turns off
+bool config_not_off(const json& cfg, const char* key) { return jget(cfg, key) != false; }
+
 /// a config's true or false, `otherwise` where it names none; ConfigError for another value
 bool config_switch(const json& cfg, const char* key, bool otherwise) {
     const json& v = jget(cfg, key);
@@ -1144,9 +1149,7 @@ ServiceSetup service_setup(const json& cfg, const ServerOptions& so, const Token
                            const std::string& model) {
     ServiceSetup s;
     ServiceOptions& o = s.opt;
-    const auto on = [&](const char* key) { return jget(cfg, key) == true; };   // (opt-in)
-    const auto not_off = [&](const char* key) { return jget(cfg, key) != false; };
-    o.offline = on("offline");
+    o.offline = config_on(cfg, "offline");
     if (!so.max_queue.is_null()) o.max_queue = so.max_queue.get<int64_t>();
     if (!so.queue_timeout.is_null()) o.queue_timeout_s = so.queue_timeout.get<double>();
     if (!mock) {   // the model card's sampling when nothing else is said
@@ -1154,12 +1157,12 @@ ServiceSetup service_setup(const json& cfg, const ServerOptions& so, const Token
             jstr(cfg, "arch").empty() ? family_key(tok.architecture, tok.embedding_length) : jstr(cfg, "arch");
         o.requested_slots = slots_asked(cfg);
     }
-    o.answer_room = not_off("answer_room");
-    o.literal_markers = not_off("literal_markers");
+    o.answer_room = config_not_off(cfg, "answer_room");
+    o.literal_markers = config_not_off(cfg, "literal_markers");
     o.short_opening_tokens = config_count(cfg, "short_opening_tokens", o.short_opening_tokens);
     o.repeat_stop_tokens = config_count(cfg, "repeat_stop_tokens", o.repeat_stop_tokens);   // (0: off)
-    o.codex_thread_titles = on("codex_thread_titles");
-    o.codex_compaction_cache = on("codex_compaction_cache");
+    o.codex_thread_titles = config_on(cfg, "codex_thread_titles");
+    o.codex_compaction_cache = config_on(cfg, "codex_compaction_cache");
     o.tool_call_recovery = config_switch(cfg, "tool_call_recovery", false);
     o.env_to_user = config_switch(cfg, "env_to_user", false);
     s.images = image_generation(cfg);
@@ -1176,10 +1179,10 @@ ServiceSetup service_setup(const json& cfg, const ServerOptions& so, const Token
     if (truthy(jget(cfg, "before_load"))) o.before_load = cfg["before_load"];
     if (const json& timeout = jget(cfg, "before_load_timeout_s"); timeout.is_number() && truthy(timeout))
         o.before_load_timeout_s = timeout.get<double>();
-    o.before_load_ignore_failure = on("before_load_ignore_failure");
-    o.before_load_strict = on("before_load_strict");
+    o.before_load_ignore_failure = config_on(cfg, "before_load_ignore_failure");
+    o.before_load_strict = config_on(cfg, "before_load_strict");
     // the thinking of requests that say nothing of it
-    o.reasoning_close_retry = on("reasoning_close_retry");
+    o.reasoning_close_retry = config_on(cfg, "reasoning_close_retry");
     if (const json& effort = jget(cfg, "reasoning_effort"); !effort.is_null())
         o.config_effort = jstr(clean_shared_defaults({{"reasoning_effort", effort}}), "reasoning_effort");
     o.reasoning_loop_recovery = loop_recovery(cfg);

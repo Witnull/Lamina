@@ -205,18 +205,19 @@ struct Vision::Inputs {
     FfmpegTools ff;
 };
 namespace {
+/// a whole number of the vision section's (0: none given)
+int whole_number(const json& cfg, const char* key) {
+    const json& v = jget(cfg, key);
+    return v.is_number() ? (int) v.get<double>() : 0;
+}
 /// the encoder's parameters as the vision section `cfg` names them, but for its GPU
 vision::EncoderParams encoder_params(const json& cfg) {
-    const auto number = [&](const char* key) {
-        const json& v = jget(cfg, key);
-        return v.is_number() ? (int) v.get<double>() : 0;
-    };
     vision::EncoderParams p;
     p.mmproj = jstr(cfg, "mmproj");
     p.gpu = truthy(jget(cfg, "gpu"));
-    p.threads = number("threads");
-    p.max_tokens = number("max_tokens");
-    p.min_tokens = number("min_tokens");
+    p.threads = whole_number(cfg, "threads");
+    p.max_tokens = whole_number(cfg, "max_tokens");
+    p.min_tokens = whole_number(cfg, "min_tokens");
     p.q8_fp16 = lower(jstr(cfg, "q8")) == "fp16";
     return p;
 }
