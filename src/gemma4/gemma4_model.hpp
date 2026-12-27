@@ -110,11 +110,8 @@ struct Model {
     int stage_begin(int s) const { return s == 0 ? 0 : stage_end[(size_t) s - 1]; }
 };
 
-/// The model's file at `path` into `m`, its layers on `where`'s GPUs (`draft_bytes`: the drafter's file, which the
-/// last one takes too): false, with the reason in `err`
-bool load(const std::string& path, Model& m, const Placement& where, uint64_t draft_bytes, std::string& err);
-/// The drafter's file at `path` (gemma4-assistant) into m.drafter on the last stage's GPU, checked against the model:
-/// false, the reason in err
-bool load_drafter(const std::string& path, Model& m, std::string& err);
+/// The model's file at `path` into `m`, its layers on `where`'s GPUs, and the drafter's at `drafter` (gemma4-assistant;
+/// "": none) on the last one: false, with the reason in `err`.  Both files are checked before either is read.
+bool load(const std::string& path, Model& m, const Placement& where, const std::string& drafter, std::string& err);
 
 }   // namespace lamina::gemma4

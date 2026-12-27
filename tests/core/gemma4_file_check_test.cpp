@@ -2,8 +2,8 @@
 // engine's load and lamina check) on synthetic GGUFs, no model and no GPU: a small MoE file at the head widths the
 // path's kernels are built for passes, one whose full layers' heads are another width is refused, naming the limit;
 // the kernels' other limits (experts, picks, query heads a K/V head) on geometries alone; a drafter whose matrices the
-// products take passes, one with a matrix in F32 too (the products' F32 kernels); the routed experts' formats taken and
-// refused.
+// products take passes, one with a matrix in F32 too (the products' F32 kernels), one with its norms in Q4_0
+// or of another size's model is refused; the routed experts' formats taken and refused.
 // The geometry (lamina/gemma4/geometry.hpp): the shared K/V layers' cells, per-layer keys of one number or an array
 // (another count refused), the drafter's fit to the model (draft_fits), the shared layers' rules.
 #include "gguf_fixture.hpp"
@@ -93,9 +93,10 @@ struct Exps {
 };
 
 /// A table's tensors but the optional ones: 2-D ones `mat`, the experts `exps`, the rest F32; `f32` (a name, or
-/// empty) F32
+/// empty) F32, `odd` (a name, or empty) in a format no load reads as floats
 std::vector<fixture::Tensor> tensors_of(const std::vector<lamina::TensorWant>& want, uint32_t mat,
-                                        const std::string& f32 = "", const Exps& exps = {}) {
+                                        const std::string& f32 = "", const Exps& exps = {},
+                                        const std::string& odd = "") {
     std::vector<fixture::Tensor> ts;
     uint8_t seed = 1;
     for (const lamina::TensorWant& w : want) {
@@ -103,10 +104,11 @@ std::vector<fixture::Tensor> tensors_of(const std::vector<lamina::TensorWant>& w
         const bool experts = w.name.find("_exps") != std::string::npos,
                    matrix = w.shape.size() == 2 && w.name.find("ffn_gate_inp") == std::string::npos;
         const uint32_t expert_type = w.name.find("ffn_down_exps") != std::string::npos ? exps.down : exps.gate_up;
-        const uint32_t type = w.name == f32 ? (uint32_t) lamina::GgmlType::F32
-                              : experts     ? expert_type
-                              : matrix      ? mat
-                                            : (uint32_t) lamina::GgmlType::F32;
+        const uint32_t type = w.name == odd   ? (uint32_t) lamina::GgmlType::Q4_0
+                              : w.name == f32 ? (uint32_t) lamina::GgmlType::F32
+                              : experts       ? expert_type
+                              : matrix        ? mat
+                                              : (uint32_t) lamina::GgmlType::F32;
         ts.push_back({w.name, std::vector<uint64_t>(w.shape.begin(), w.shape.end()), type, seed++});
     }
     return ts;
@@ -155,8 +157,10 @@ std::string geometry_of(const fs::path& file, const std::vector<fixture::Kv>& kv
     return g4::read_geometry(lamina::GgufFile(file.string()), g);
 }
 
-/// gemma4_drafter_problem of a one-layer drafter (a full layer) for `g`, `f32` the name of a matrix in F32
-std::string drafter_problem(const fs::path& file, const Dims& d, const g4::Geometry& g, const std::string& f32) {
+/// gemma4_drafter_problem of a one-layer drafter (a full layer) for `g`, `f32` the name of a matrix in F32, `odd` of
+/// a norm in Q4_0
+std::string drafter_problem(const fs::path& file, const Dims& d, const g4::Geometry& g, const std::string& f32,
+                            const std::string& odd = "") {
     using namespace fixture;
     const std::string p = "gemma4-assistant.";
     std::vector<Kv> kv = {str("general.architecture", "gemma4-assistant"), u32(p + "block_count", 1),
@@ -169,7 +173,7 @@ std::string drafter_problem(const fs::path& file, const Dims& d, const g4::Geome
     g4::DraftGeometry dg;
     if (std::string e = g4::read_draft_geometry(lamina::GgufFile(meta.string()), dg); !e.empty())
         return "geometry: " + e;
-    write(file, kv, tensors_of(g4::draft_tensors(dg), lamina::GgmlType::Q8_0, f32));
+    write(file, kv, tensors_of(g4::draft_tensors(dg), lamina::GgmlType::Q8_0, f32, {}, odd));
     return lamina::core::gemma4_drafter_problem(lamina::GgufModel::open(file.string()), g);
 }
 }   // namespace
@@ -228,6 +232,22 @@ int main() {
         const std::string e = drafter_problem(dir.path / "mtp-f32.gguf", Dims{}, g, "blk.0.ffn_down.weight");
         check(e.empty(), "a drafter's layer matrix in F32: taken (the card products' F32 kernels)" +
                              (e.empty() ? "" : " (" + e + ")"));
+        for (const char* norm : {"output_norm.weight", "blk.0.attn_norm.weight", "blk.0.post_ffw_norm.weight"}) {
+            const std::string q = drafter_problem(dir.path / "mtp-q.gguf", Dims{}, g, "", norm);
+            check(q.find(std::string(norm) + " is ") != std::string::npos,
+                  std::string("a drafter's ") + norm + " in Q4_0: refused (" + q + ")");
+        }
+        // the two files by their paths, as lamina check reads them
+        const auto pair = [&](const char* drafter) {
+            return lamina::core::drafter_file_problem(file.string(), (dir.path / drafter).string());
+        };
+        Dims other;
+        other.embd = 2 * Dims{}.embd;
+        (void) drafter_problem(dir.path / "mtp-other.gguf", other, g, "");
+        const std::string wide = pair("mtp-other.gguf"), none = pair("mtp-none.gguf");
+        check(pair("mtp.gguf").empty(), "a model's file and its drafter's: taken");
+        check(wide.find("mtp-other.gguf: ") != std::string::npos, "another size's drafter: refused (" + wide + ")");
+        check(none.find("mtp-none.gguf") != std::string::npos, "a drafter that is not there: named (" + none + ")");
     }
     {   // the routed experts' formats: BF16 gate/up and down both, or a pair the expert kernels read at the geometry
         // (MXFP4's FP4 activations among them); NVFP4 (its activations need row scales), BF16 beside another format and

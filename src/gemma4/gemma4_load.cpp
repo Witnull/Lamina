@@ -24,6 +24,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <set>
 #include <vector>
 
@@ -232,14 +233,55 @@ std::vector<int32_t> end_ids(const lamina::GgufFile& f) {
     return {ids.begin(), ids.end()};
 }
 
+/// The drafter's file at `path` checked against m, its geometry into m.drafter: null with the reason in err
+std::unique_ptr<lamina::GgufModel> open_drafter(const std::string& path, Model& m, std::string& err) {
+    auto gm = std::make_unique<lamina::GgufModel>(lamina::GgufModel::open(path));
+    if (err = lamina::core::gemma4_drafter_problem(*gm, m.g); !err.empty()) return nullptr;
+    read_draft_geometry(gm->meta(), m.drafter.g);   // (its problems said above)
+    std::vector<TensorWant> want = draft_tensors(m.drafter.g);
+    if (err = check_tensor_table(*gm, want, "Gemma 4's drafter", true); !err.empty()) return nullptr;
+    return gm;
+}
+
+/// The drafter `gm` into m.drafter on the last stage's GPU: false, with the reason in err
+bool load_drafter(const lamina::GgufModel& gm, Model& m, std::string& err) {
+    CK(cudaSetDevice(m.stage_dev.back()));
+    Drafter& d = m.drafter;
+    Loader L(gm, m.weights);
+    d.pre = L.mat("nextn.pre_projection.weight");
+    d.post = L.mat("nextn.post_projection.weight");
+    d.head = L.mat("token_embd.weight");
+    d.out_norm = L.vec("output_norm.weight");
+    d.layers.resize((size_t) d.g.n_layers);
+    for (int64_t l = 0; l < d.g.n_layers; ++l) {
+        Layer& y = d.layers[(size_t) l];
+        attention(L, d.g, l, y);
+        if (y.full) y.rope_ff = m.rope_ff;
+        d.src.push_back((int) m.g.kv_layer(d.g.full(l) ? m.g.last_full() : m.g.last_swa()));
+    }
+    if (!L.send(kWeights, err)) return false;
+    d.on = true;
+    m.gib += (double) L.bytes / (double) lamina::kGiB;
+    std::fprintf(stderr, "lamina: %s: the drafter, %lld layers, %.2f GiB on the GPU\n", gm.meta().path().c_str(),
+                 (long long) d.g.n_layers, (double) L.bytes / (double) lamina::kGiB);
+    return true;
+}
+
 }   // namespace
 
-bool load(const std::string& path, Model& m, const Placement& where, uint64_t draft_bytes, std::string& err) {
+bool load(const std::string& path, Model& m, const Placement& where, const std::string& drafter, std::string& err) {
     const auto t0 = Clock::now();
     m.file = std::make_shared<lamina::GgufModel>(lamina::GgufModel::open(path));
     const lamina::GgufModel& gm = *m.file;
     if (err = lamina::core::gemma4_file_problem(gm); !err.empty()) return false;
     if (err = read_geometry(gm.meta(), m.g); !err.empty()) return false;
+    std::unique_ptr<lamina::GgufModel> draft;
+    if (!drafter.empty() && (draft = open_drafter(drafter, m, err)) == nullptr) return false;
+    uint64_t draft_bytes = 0;
+    if (draft)
+        for (size_t si = 0; si < draft->size(); ++si)
+            for (const lamina::TensorInfo& t : draft->shard(si).tensors())
+                draft_bytes += lamina::tensor_payload_bytes(t);
     float_formats(gm, m);
     if (!plan_stages(gm, m, where.within(m.g.n_ctx), draft_bytes, err)) return false;
     const Geometry& g = m.g;
@@ -323,36 +365,7 @@ bool load(const std::string& path, Model& m, const Placement& where, uint64_t dr
     if (m.ple_host.h != nullptr)
         std::fprintf(stderr, "lamina: the per-layer inputs' table in pinned RAM, %.2f GiB\n",
                      (double) m.ple.n_out * (double) m.ple_row / (double) lamina::kGiB);
-    return true;
-}
-
-bool load_drafter(const std::string& path, Model& m, std::string& err) {
-    CK(cudaSetDevice(m.stage_dev.back()));
-    auto file = std::make_shared<lamina::GgufModel>(lamina::GgufModel::open(path));
-    const lamina::GgufModel& gm = *file;
-    Drafter& d = m.drafter;
-    if (err = lamina::core::gemma4_drafter_problem(gm, m.g); !err.empty()) return false;
-    read_draft_geometry(gm.meta(), d.g);   // (its problems said above)
-    std::vector<TensorWant> want = draft_tensors(d.g);
-    if (err = check_tensor_table(gm, want, "Gemma 4's drafter", true); !err.empty()) return false;
-    Loader L(gm, m.weights);
-    d.pre = L.mat("nextn.pre_projection.weight");
-    d.post = L.mat("nextn.post_projection.weight");
-    d.head = L.mat("token_embd.weight");
-    d.out_norm = L.vec("output_norm.weight");
-    d.layers.resize((size_t) d.g.n_layers);
-    for (int64_t l = 0; l < d.g.n_layers; ++l) {
-        Layer& y = d.layers[(size_t) l];
-        attention(L, d.g, l, y);
-        if (y.full) y.rope_ff = m.rope_ff;
-        d.src.push_back((int) m.g.kv_layer(d.g.full(l) ? m.g.last_full() : m.g.last_swa()));
-    }
-    if (!L.send(kWeights, err)) return false;
-    d.on = true;
-    m.gib += (double) L.bytes / (double) lamina::kGiB;
-    std::fprintf(stderr, "lamina: %s: the drafter, %lld layers, %.2f GiB on the GPU\n", path.c_str(),
-                 (long long) d.g.n_layers, (double) L.bytes / (double) lamina::kGiB);
-    return true;
+    return draft == nullptr || load_drafter(*draft, m, err);
 }
 
 }   // namespace lamina::gemma4

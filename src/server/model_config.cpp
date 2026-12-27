@@ -1675,14 +1675,12 @@ ModelCheck check_model(const json& c, const std::vector<GpuInfo>& gpus) {
                    " shards (the Engram table's from --ple-gguf), "
              : std::to_string(m.shards.size()) + (m.shards.size() == 1 ? " file, " : " shards, ")) +
         gb((double) m.bytes));
-    if (m.unsupported.empty()) {
-        // what the engine's load refuses of the file, read from its headers as it reads them: the options the start
-        // would give it, the drafter found beside the model among them
-        json probe = c;
-        (void) resolve_draft_layer(probe, m.arch);
-        (void) resolve_drafter(probe, m.arch);
-        m.unsupported = core::model_file_problem(m.path, config_check_options(probe));
-    }
+    // what the engine's load refuses of the files, read from their headers as it reads them: the options the start
+    // would give it, the drafter found beside the model among them
+    json probe = c;
+    (void) resolve_draft_layer(probe, m.arch);
+    (void) resolve_drafter(probe, m.arch);
+    if (m.unsupported.empty()) m.unsupported = core::model_file_problem(m.path, config_check_options(probe));
     if (!m.unsupported.empty()) {   // (where it would run and what it would take: moot)
         out.refused = m.unsupported;
         out.stops.push_back("the engine does not read this file: " + m.unsupported);
@@ -1693,6 +1691,11 @@ ModelCheck check_model(const json& c, const std::vector<GpuInfo>& gpus) {
     } catch (const std::exception& e) {
         out.stops.push_back(std::string("its tokenizer: ") + e.what());
     }
+    const std::vector<std::string> pa = engine_args(probe);
+    const bool drafts = EngineArgs(pa).value("--drafts-per-step").value_or("") != "0";   // (else not read)
+    if (const std::string drafter = drafter_arg(pa); drafts && !drafter.empty())
+        if (const std::string e = core::drafter_file_problem(m.path, config_path(c, drafter)); !e.empty())
+            out.stops.push_back("its drafter: " + e);
     report_model(c, gpus, m, out.stops);
     return out;
 }

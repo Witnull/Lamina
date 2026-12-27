@@ -629,14 +629,20 @@ std::string gemma4_drafter_problem(const GgufModel& d, const gemma4::Geometry& g
     std::string e = gemma4::draft_fits(dg, g);
     if (e.empty()) e = gemma4::head_limits(dg);
     if (!e.empty()) return d.meta().path() + ": " + e;
-    // each matrix as load_drafter reads it (gemma4_load.cpp)
+    // each tensor as load_drafter reads it (gemma4_load.cpp)
     FirstProblem fp(d);
+    auto f32 = [&](const std::string& name) { fp.need(name, floats_problem); };
     auto mat = [&](const std::string& name) { fp.need(name, card_matrix_problem); };
+    f32("output_norm.weight");
     for (const char* n : {"nextn.pre_projection.weight", "nextn.post_projection.weight", "token_embd.weight"}) mat(n);
-    for (int64_t l = 0; l < dg.n_layers && fp.ok(); ++l)
+    for (int64_t l = 0; l < dg.n_layers && fp.ok(); ++l) {
+        for (const char* n : {"attn_norm.weight", "attn_q_norm.weight", "post_attention_norm.weight", "ffn_norm.weight",
+                              "post_ffw_norm.weight", "layer_output_scale.weight"})
+            f32(block_name(l, n));
         for (const char* n :
              {"attn_q.weight", "attn_output.weight", "ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"})
             mat(block_name(l, n));
+    }
     return fp.ok() ? std::string() : d.meta().path() + ": " + fp.problem();
 }
 
@@ -892,6 +898,27 @@ std::string nemochonk_mtp_problem(const GgufModel& m, const GgufModel* head, nem
         return at + e;
     g = joined;
     return {};
+}
+
+std::string drafter_file_problem(const std::string& model, const std::string& drafter) {
+    try {
+        const GgufModel m = GgufModel::open(model);
+        const ModelFamily family = model_family(m.meta());
+        if (family == ModelFamily::Gemma4) {
+            gemma4::Geometry g;
+            if (std::string e = gemma4::read_geometry(m.meta(), g); !e.empty()) return e;
+            return gemma4_drafter_problem(GgufModel::open(drafter), g);
+        }
+        if (family == ModelFamily::NemoChonk) {
+            nemochonk::Geometry g;
+            if (std::string e = nemochonk::read_geometry(m.meta(), g); !e.empty()) return e;
+            const GgufModel head = GgufModel::open(drafter);
+            return nemochonk_mtp_problem(m, &head, g);
+        }
+        return {};
+    } catch (const std::exception& e) {
+        return drafter + ": " + e.what();
+    }
 }
 
 std::string model_file_problem(const std::string& path, const FileCheckOptions& o) {

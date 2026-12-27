@@ -11,7 +11,6 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
-#include <filesystem>
 
 namespace lamina::gemma4 {
 
@@ -90,12 +89,10 @@ int run_engine(int argc, char** argv, bool check_only) {
     CK(cudaSetDevice(where.devs[0]));
     // the split's cards' peer copies checked before the model fills their memory (a process of its own)
     if (where.devs.size() > 1) lamina::core::PeerLinks::get().check(where.devs);
-    std::error_code ec;
-    const uint64_t draft_bytes = o.drafter.empty() ? 0 : (uint64_t) std::filesystem::file_size(o.drafter, ec);
     std::string err;
     Model m;
     m.kv_q8 = o.kv == "q8_0";
-    if (!load(o.model, m, where, draft_bytes, err) || (!o.drafter.empty() && !load_drafter(o.drafter, m, err))) {
+    if (!load(o.model, m, where, o.drafts > 0 ? o.drafter : std::string(), err)) {
         std::fprintf(stderr, "lamina: %s\n", err.c_str());
         return 1;
     }

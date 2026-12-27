@@ -71,6 +71,9 @@ std::string nemochonk_mtp_problem(const GgufModel& m, const GgufModel* head, nem
 /// Gemma 4's drafter `d` (gemma4-assistant) for the model of geometry `g`: its geometry, its heads on the kernels,
 /// its matrices' formats
 std::string gemma4_drafter_problem(const GgufModel& d, const gemma4::Geometry& g);
+/// Why the start refuses the file `drafter` for the model at `model`, from both files' headers: Gemma 4's drafter or
+/// NemoChonk's MTP head ("": taken, or another family's, which its engine checks alone)
+std::string drafter_file_problem(const std::string& model, const std::string& drafter);
 
 /// Why the Qwen3.6 / Qwen3.8-27B path refuses the LoRA adapter whose GGUF is `adapter` for the model `model` (its
 /// load calls this first, its words): the adapter's own rules (general.type adapter, adapter.type lora, no aLoRA,
