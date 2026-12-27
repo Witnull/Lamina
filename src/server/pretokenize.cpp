@@ -291,7 +291,8 @@ size_t match_cased(const Text& t, size_t p, size_t e, bool tekken) {
     if (q != 0) return q;
     if (t.cls[p] & kNum) {
         q = p + 1;
-        if (tekken) {   // the run's first digits up to its length's remainder of three (else three)
+        if (tekken) {   // the run's first digits up to its length's remainder of three (else three), then threes
+            if (p > 0 && (t.cls[p - 1] & kNum)) return std::min(p + 3, e);
             while (q < e && (t.cls[q] & kNum)) ++q;
             return p + (q - p - 1) % 3 + 1;
         }
