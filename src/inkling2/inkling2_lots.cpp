@@ -20,7 +20,7 @@ void Engine::image_keep(int l, const uint8_t* host) {
         const OnDevice dv(dev);
         size_t fr = 0, tot = 0;
         if (lamina::core::device_mem_info(&fr, &tot) != cudaSuccess) return false;
-        return fr > bytes + (dev == main_dev || dev < 0 ? reserve : m->sat_reserve) + (256ull << 20);
+        return fr > bytes + (dev == main_dev || dev < 0 ? reserve : m->sat_reserve) + kVramSlack;
     };
     auto none = [&](const char* why) {
         if (stage_log) std::fprintf(stderr, "lamina: parked: no state image for lot %d (%s)\n", l, why);

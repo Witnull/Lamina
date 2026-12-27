@@ -3,9 +3,7 @@
 // it).  No CUDA in it.
 #pragma once
 
-#include <algorithm>
 #include <cstdint>
-#include <iterator>
 #include <vector>
 
 namespace lamina::inkling2 {
@@ -14,9 +12,6 @@ namespace lamina::inkling2 {
 /// <|message_system|>, <|message_tool|> (-1: the vocabulary has none) and <|end_message|>
 struct MessageTokens {
     int32_t msg_start[4] = {-1, -1, -1, -1}, end_message = -1;
-    bool message_start(int32_t t) const {
-        return t >= 0 && std::find(std::begin(msg_start), std::end(msg_start), t) != std::end(msg_start);
-    }
 };
 
 /// Where a prompt's read takes a checkpoint besides a long prompt's periodic ones and its end (which stays in the

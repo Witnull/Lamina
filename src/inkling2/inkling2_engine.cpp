@@ -363,12 +363,12 @@ void Engine::chunk_set(int rows) {
                  // room_bytes counts the cells: without cell cards those of a conversation asked for lately too)
         size_t fr = 0, tot = 0;
         CK(lamina::core::device_mem_info(&fr, &tot));
-        bool room = fr >= reserve + chunk_bytes_here(rows) + (256ull << 20);
+        bool room = fr >= reserve + chunk_bytes_here(rows) + kVramSlack;
         if (room && sat && room_bytes(true) > 0) {
             const OnDevice dv(sat->dev);
             size_t fs = 0, ts = 0;
             CK(lamina::core::device_mem_info(&fs, &ts));
-            room = fs >= m->sat_reserve + chunk_bytes(rows) + (256ull << 20);
+            room = fs >= m->sat_reserve + chunk_bytes(rows) + kVramSlack;
         }
         if (room || !(image_give() || lot_give() || parked_room() || (cards.empty() && parked_room(true)))) break;
     }
@@ -417,7 +417,7 @@ void Engine::chunk_fit(int64_t left, bool whole) {
         int rows = std::max(chunk_cap, prefill);
         for (int r = prefill_max; r > rows; r /= 2)
             if (left >= 2 * (int64_t) r) rows = r;
-        if (rows > chunk_cap && ram_room(chunk_bytes(rows) - chunk_bytes(chunk_cap) + (256ull << 20))) chunk_set(rows);
+        if (rows > chunk_cap && ram_room(chunk_bytes(rows) - chunk_bytes(chunk_cap) + kVramSlack)) chunk_set(rows);
         return;
     }
     const int64_t p0 = pos();
@@ -431,11 +431,11 @@ void Engine::chunk_fit(int64_t left, bool whole) {
             size_t fs = 0, ts = 0;
             CK(lamina::core::device_mem_info(&fs, &ts));
             if ((int64_t) fs + (int64_t) room_bytes(true) <
-                need + (int64_t) m->sat_reserve + (more > 0 ? more + (256ll << 20) : more))
+                need + (int64_t) m->sat_reserve + (more > 0 ? more + (int64_t) kVramSlack : more))
                 return false;
         }
         const int64_t here = (int64_t) chunk_bytes_here(rows) - (int64_t) chunk_bytes_here(chunk_cap);
-        return cells_fit(n, here > 0 ? here + (256ll << 20) : here);
+        return cells_fit(n, here > 0 ? here + (int64_t) kVramSlack : here);
     };
     // The rows a chunk takes follow the part; buffers that hold more stay while the cells fit beside them (a
     // resize takes 100-200 ms, what 20K tokens gain: the next long part, or request, finds them made).
@@ -745,7 +745,7 @@ void Engine::make_ram_experts() {
         for (size_t x = 0; x < L.blob_h.size(); ++x) xbytes += L.blob_h[x] != nullptr ? L.stride : 0;
     const size_t xneed = xbytes + kWeightPad + (size_t) n_ent * (N * 8 + 64) +
                          K::native_expert_scratch_bytes((int64_t) n_ent, g.n_ff, float_experts(*m)) +
-                         (size_t) kMaxT * N * 5 + (256ull << 20);
+                         (size_t) kMaxT * N * 5 + kVramSlack;
     size_t xfree = 0, xtotal = 0;
     if (expert_gpu >= 0) {
         const OnDevice dv(expert_gpu);
@@ -754,7 +754,7 @@ void Engine::make_ram_experts() {
             std::fprintf(stderr,
                          "lamina: --expert-gpu %d: %.2f GiB free, the RAM experts' copies take %.2f: the CPU "
                          "computes their entries\n",
-                         expert_gpu, (double) xfree / (1 << 30), (double) xneed / (1 << 30));
+                         expert_gpu, (double) xfree / kGiB, (double) xneed / kGiB);
             expert_gpu = -1;
         }
     }
@@ -803,7 +803,7 @@ void Engine::make_ram_experts() {
         std::fprintf(stderr,
                      "lamina: the RAM experts' copies on GPU %d too: %.2f GiB, a decode forward's entries without "
                      "a slot computed there\n",
-                     xc->dev, (double) bytes / (1 << 30));
+                     xc->dev, (double) bytes / kGiB);
     }
     acts.resize((size_t) kMaxT * C::kNativeActBytes);
 }
@@ -1099,15 +1099,14 @@ int64_t Engine::size_context(int64_t max_ctx, bool grow_cells) {
         // The other has VRAM past its share of them: it holds older cells there, as a cell card does (all the
         // full visits', scored where they are) - less what a chunk's buffers grow by.
         // (and the buffers made after this: the cards' partial sums, the pinned rows' pages)
-        const uint64_t growth = elastic() ? chunk_bytes(prefill_max) - chunk_bytes(prefill) : 0,
-                       spare_mib = 256ull << 20;
+        const uint64_t growth = elastic() ? chunk_bytes(prefill_max) - chunk_bytes(prefill) : 0;
         uint64_t most_here = chunk_bytes_here(prefill);   // (this card's rows at their largest:
                                                           // two sets up to the staged size)
         for (int r = prefill; elastic() && r <= prefill_max; r *= 2)
             most_here = std::max(most_here, chunk_bytes_here(r));
         const uint64_t own_here =
-            (uint64_t) fits * per_pos + reserve + (most_here - chunk_bytes_here(prefill)) + spare_mib;
-        const uint64_t own_there = (uint64_t) fits * per_sat + m->sat_reserve + growth + spare_mib;
+            (uint64_t) fits * per_pos + reserve + (most_here - chunk_bytes_here(prefill)) + kVramSlack;
+        const uint64_t own_there = (uint64_t) fits * per_sat + m->sat_reserve + growth + kVramSlack;
         const uint64_t more_here = fr > own_here ? fr - own_here : 0,
                        more_there = sat_free > own_there ? sat_free - own_there : 0;
         if (std::max(more_here, more_there) >= (uint64_t) (4 * unit) * per_all)

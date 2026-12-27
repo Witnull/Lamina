@@ -1106,10 +1106,12 @@ struct Engine : CardState, Session, lamina::core::Sessions<Engine, Session, Card
     // card, given up to the cells and taken back
     bool elastic() const { return prefill > 0 && prefill_max > prefill; }
     int chunk_most() const { return elastic() ? prefill_max : prefill; }
-    /// VRAM a chunk's buffers take a row, as measured (896 MiB at 1,024 rows, the products' scratch and MMQ's
-    /// buffers among them: 0.753 MiB a row; with the drafter the rows' mixes of the target's states and their context
-    /// projections too)
-    uint64_t chunk_bytes(int rows) const { return (uint64_t) rows * ((771ull + (sp ? 52 : 0)) << 10); }
+    /// VRAM a chunk's buffers take a row in KiB, as measured with the products' scratch and MMQ's buffers; with the
+    /// drafter the rows' mixes of the target's states and their context projections too
+    static constexpr uint64_t kChunkRowKib = 771, kDraftRowKib = 52;
+    uint64_t chunk_bytes(int rows) const { return (uint64_t) rows * ((kChunkRowKib + (sp ? kDraftRowKib : 0)) << 10); }
+    /// VRAM kept beside the buffers a sizing counts: the pinned rows' pages, what is made after them
+    static constexpr uint64_t kVramSlack = 256ull << 20;
     static constexpr int kChunkLeast = 128;   // a chunk's fewest rows: under them the decode's forwards read
     static constexpr int kStageRows = 2048;   // the rows a staged stretch's chunk grows to at most,
     static constexpr int kStageChunks = 8;    // where the stretch has this many such chunks or more
