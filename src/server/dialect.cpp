@@ -144,7 +144,7 @@ std::string qwen_to_hy4(std::string_view s, const Hy4Tags& t) {
     return out;
 }
 
-json hy4_kwargs(const json& kwargs) {
+json hy4_kwargs(const json& kwargs, bool takes_low) {
     json out = kwargs.is_object() ? kwargs : json::object();
     out.erase("enable_thinking");
     if (thinking_off(kwargs)) {
@@ -154,7 +154,8 @@ json hy4_kwargs(const json& kwargs) {
     const json& e = jget(out, "reasoning_effort");
     if (e.is_string()) {
         const std::string v = e.get<std::string>();
-        if (v == "medium" || v == "xhigh") out["reasoning_effort"] = "high";   // Qwen's levels: Hy4 has low, high, max
+        // (Qwen's levels: Hy4 has low, high and max, some conversions of its template high alone)
+        if (v == "medium" || v == "xhigh" || (v == "low" && !takes_low)) out["reasoning_effort"] = "high";
     }
     return out;
 }
@@ -960,6 +961,8 @@ ChatForm ChatForm::of_template(std::string_view source) {
     if (std::optional<Hy4Tags> hy4_tags = Hy4Tags::from_template(source)) {
         f.kind_ = Kind::kHy4;
         f.hy4_ = std::move(*hy4_tags);
+        f.hy4_low_ = probe_generation_prompt(source, {{"reasoning_effort", "low"}}).has_value() ||
+                     !probe_generation_prompt(source, {{"reasoning_effort", "high"}});   // (neither: as it is)
     } else if (std::optional<BlockTags> block_tags = BlockTags::from_template(source)) {
         f.kind_ = Kind::kBlocks;
         f.blocks_ = std::move(*block_tags);
@@ -1020,7 +1023,7 @@ std::vector<std::string_view> ChatForm::stop_texts() const {
 
 json ChatForm::kwargs(const json& kwargs) const {
     switch (kind_) {
-        case Kind::kHy4: return hy4_kwargs(kwargs);
+        case Kind::kHy4: return hy4_kwargs(kwargs, hy4_low_);
         case Kind::kBlocks: return block_kwargs(kwargs);
         case Kind::kGemma4: return gemma4_kwargs(kwargs);
         case Kind::kMistral: return mistral_kwargs(kwargs);
