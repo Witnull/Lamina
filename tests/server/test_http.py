@@ -565,6 +565,114 @@ class MalformedCall(unittest.TestCase):
         self.next_is_answered(port)
 
 
+# an MCP server over stdio: add(a, b), fail(), whose result is an error, and wait(), which never answers; it writes the
+# calls given up into the file named
+MCP_SERVER = """
+import json
+import sys
+
+TOOLS = [{"name": "add", "description": "The sum", "inputSchema": {"type": "object", "properties": {
+              "a": {"type": "integer"}, "b": {"type": "integer"}}}},
+         {"name": "fail", "description": "Fails", "inputSchema": {"type": "object", "properties": {}}},
+         {"name": "wait", "description": "Waits", "inputSchema": {"type": "object", "properties": {}}}]
+
+
+def result(m):
+    if m["method"] == "initialize":
+        return {"protocolVersion": m["params"]["protocolVersion"], "capabilities": {"tools": {}},
+                "serverInfo": {"name": "sums", "version": "1"}}
+    if m["method"] == "tools/list":
+        return {"tools": TOOLS}
+    if m["params"]["name"] == "fail":
+        return {"content": [{"type": "text", "text": "no luck"}], "isError": True}
+    given = m["params"]["arguments"]
+    return {"content": [{"type": "text", "text": str(given["a"] + given["b"])}]}
+
+
+for line in sys.stdin:
+    message = json.loads(line)
+    if message["method"] == "notifications/cancelled":
+        with open(sys.argv[1], "a") as f:
+            f.write("given up")
+    if "id" in message and message.get("params", {}).get("name") != "wait":
+        print(json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": result(message)}), flush=True)
+"""
+
+
+@unittest.skipUnless(os.environ.get("LAMINA_TEST_GGUF"), "LAMINA_TEST_GGUF names no model file")
+class McpRounds(unittest.TestCase):
+    """The web app's opt-in: the model's calls of an MCP server's tools run between rounds of its answer."""
+    ADD = "<tool_call>\n<function=sums__add>\n<parameter=a>\n2\n</parameter>\n<parameter=b>\n3\n</parameter>\n</function>\n</tool_call>"
+    FAIL = "<tool_call>\n<function=sums__fail>\n</function>\n</tool_call>"
+    WEATHER = "<tool_call>\n<function=get_weather>\n<parameter=city>\nRome\n</parameter>\n</function>\n</tool_call>"
+
+    BODY = chat(lamina_mcp=True, stream=True, stream_options={"include_usage": True})
+
+    def serve(self, *scripts, **mcp):
+        server = Path(os.environ.get("TEMP", "/tmp")) / "lamina_http_test_mcp.py"
+        server.write_text(MCP_SERVER, encoding="utf-8")
+        self.given_up = server.with_suffix(".txt")
+        self.given_up.unlink(missing_ok=True)
+        command = {"command": sys.executable, "args": [str(server), str(self.given_up)]}
+        port, proc, log = mock_server(self, *sum((["--script", "</think>\n\n" + s] for s in scripts), []), "--config",
+                                      config_file(mcpServers={"sums": command}, mcp=mcp))
+        wait_ready(port, proc, "lamina", log)
+        return port
+
+    def rounds(self, *scripts, body=None, **mcp):
+        """The answer's "mcp" events (ids and times left out), its text and its last chunk's finish and usage."""
+        status, ctype, raw = call(self.serve(*scripts, **mcp), "POST", "/v1/chat/completions", {**self.BODY, **(body or {})}, {})
+        self.assertEqual(status, 200, raw)
+        chunks = [e["data"] for e in parse_body(ctype, raw) if isinstance(e.get("data"), dict)]
+        events = [{k: v for k, v in c["lamina_mcp"].items() if k not in ("id", "ms")} for c in chunks if "lamina_mcp" in c]
+        choices = [c["choices"][0] for c in chunks if c.get("choices")]
+        text = "".join(c["delta"].get("content") or "" for c in choices)
+        finish = [c["finish_reason"] for c in choices if c.get("finish_reason")]
+        return events, text, finish, next(c["usage"] for c in chunks if c.get("usage"))
+
+    def names(self, events):
+        return [(e["event"], e.get("name") or e.get("text")) for e in events]
+
+    def test_a_result_goes_back_to_the_model(self):
+        events, text, finish, usage = self.rounds("Adding. " + self.ADD, "It is 5.")
+        self.assertEqual(self.names(events), [("start", "sums__add"), ("call", "sums__add"), ("result", "5")])
+        self.assertEqual({k: events[1][k] for k in ("server", "tool", "arguments", "round")},
+                         {"server": "sums", "tool": "add", "arguments": {"a": 2, "b": 3}, "round": 1})
+        self.assertEqual((events[2]["ok"], events[2]["chars"], events[2]["truncated"]), (True, 1, False))
+        self.assertEqual((text.replace("\n", ""), finish), ("Adding. It is 5.", ["stop"]))
+        self.assertGreater(usage["completion_tokens"], 20)   # both rounds'
+
+    def test_a_failed_tool_is_told_to_the_model(self):
+        events, text, finish, _ = self.rounds(self.FAIL + "\n" + self.ADD, "Half of it.")
+        self.assertEqual([(e["event"], e.get("ok")) for e in events if e["event"] == "result"],
+                         [("result", False), ("result", True)])
+        self.assertEqual((text.strip(), finish), ("Half of it.", ["stop"]))
+
+    def test_the_rounds_end(self):
+        events, _, _, _ = self.rounds(self.ADD, self.ADD, "Never read.", max_rounds=1)
+        self.assertEqual([e["event"] for e in events], ["start", "call", "result", "start", "limit", "result"])
+        self.assertEqual((events[4]["max_rounds"], events[5]["skipped"], events[5]["ok"]), (1, True, False))
+
+    def test_a_turn_with_a_clients_call_is_the_clients(self):
+        events, _, finish, _ = self.rounds(self.ADD + "\n" + self.WEATHER, "Never read.", body={"tools": TOOLS})
+        self.assertEqual([(e["event"], e.get("skipped")) for e in events], [("start", None), ("result", True)])
+        self.assertEqual(finish, ["tool_calls"])
+
+    def test_a_client_that_leaves_stops_the_tool(self):
+        port = self.serve("<tool_call>\n<function=sums__wait>\n</function>\n</tool_call>", "Next.")
+        req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions", json.dumps(self.BODY).encode(),
+                                     {"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=60) as r:
+            while b'"event": "call"' not in r.readline().replace(b'":"', b'": "'):
+                pass
+        end = time.monotonic() + 20
+        while not self.given_up.exists() and time.monotonic() < end:
+            time.sleep(0.1)
+        self.assertTrue(self.given_up.exists(), "the tool was not told")
+        status, ctype, raw = call(port, "POST", "/v1/chat/completions", chat(), {})
+        self.assertEqual((status, parse_body(ctype, raw)["choices"][0]["message"].get("content")), (200, "Next."))
+
+
 @unittest.skipUnless(os.environ.get("LAMINA_TEST_GGUF"), "LAMINA_TEST_GGUF names no model file")
 class TemplateRefusal(unittest.TestCase):
     """The template's raise_exception is a 400 with its message, and the request gives its admission back."""

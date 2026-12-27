@@ -375,169 +375,204 @@ json anthropic_collect(const std::vector<std::pair<std::string, json>>& events) 
     return msg;
 }
 
-void run_with_mcp(Service& svc, const std::shared_ptr<McpHub>& hub, json messages, const json& tools, const json& kw,
-                  Prepared p, int64_t max_req, const json& sampling, const std::shared_ptr<Cancel>& cancel_owner,
-                  const std::set<std::string>& mcp_names, const Sink& sink) {
-    Cancel& cancel = *cancel_owner;
-    const int64_t max_rounds = hub->settings["max_rounds"].get<int64_t>();
-    int64_t total = 0, rounds = 0;
+namespace {
+
+/// One generation of run_with_mcp: what it wrote and the MCP calls to run, its events passed on to the client
+struct McpRound {
+    const std::set<std::string>& mcp_names;
+    const Sink& sink;
+    std::string text, reasoning;
+    std::vector<std::shared_ptr<ToolCall>> calls;   ///< of the MCP servers' tools
+    int client_calls = 0;                           ///< of the client's tools
+    bool gone = false;                              ///< the client left
     json done;
-    for (;;) {
-        std::string text, reasoning;
-        std::vector<std::shared_ptr<ToolCall>> calls;
-        int own_calls = 0;
-        bool gone = false;
-        svc.run(p, tools, sampling, cancel, std::nullopt, [&](SinkKind kind, const json& x, const Event* ev) -> bool {
-            if (kind == SinkKind::kDone) {
-                done = x;
-                return true;
-            }
-            if (kind == SinkKind::kEvent) {
-                if (ev->call != nullptr && mcp_names.count(ev->call->name)) {
-                    if (ev->kind == EventKind::kToolStart) {   // the model has started writing a call: said at once
-                        if (!sink(SinkKind::kMcp, {{"event", "start"}, {"id", ev->call->id}, {"name", ev->call->name}},
-                                  nullptr))
-                            return !(gone = true);
-                    } else if (ev->kind == EventKind::kToolCall) {
-                        calls.push_back(ev->call);
-                    }
-                    return true;   // its argument pieces are not streamed to the client
-                }
-                if (ev->kind == EventKind::kToolCall) ++own_calls;
-                else if (ev->kind == EventKind::kContent) text += ev->text;
-                else if (ev->kind == EventKind::kReasoning) reasoning += ev->text;
-            }
-            if (!sink(kind, x, ev)) return !(gone = true);
+
+    bool send(SinkKind kind, const json& x, const Event* ev) {
+        gone = !sink(kind, x, ev);
+        return !gone;
+    }
+    bool take(SinkKind kind, const json& x, const Event* ev) {
+        if (kind == SinkKind::kDone) {
+            done = x;
             return true;
-        });
-        if (gone || done.is_null()) return;
-        total += done["completion_tokens"].get<int64_t>();
-        bool run_them = !calls.empty() && !own_calls && jstr(done, "finish") == "stop" && !cancel.is_set();
-        if (run_them && rounds >= max_rounds) {
-            if (!sink(SinkKind::kMcp, {{"event", "limit"}, {"max_rounds", max_rounds}}, nullptr)) return;
-            run_them = false;
         }
-        if (!run_them) {
-            for (const auto& c : calls)   // announced, never run: closed in the client's view
-                if (!sink(SinkKind::kMcp,
-                          {{"event", "result"},
-                           {"id", c->id},
-                           {"ok", false},
-                           {"skipped", true},
-                           {"text", "not run"},
-                           {"chars", 0},
-                           {"truncated", false},
-                           {"ms", 0}},
-                          nullptr))
-                    return;
-            break;
+        if (kind != SinkKind::kEvent) return send(kind, x, ev);
+        if (ev->call != nullptr && mcp_names.count(ev->call->name)) {
+            if (ev->kind == EventKind::kToolCall) calls.push_back(ev->call);
+            // the model has started writing a call: said at once; its argument pieces are not streamed to the client
+            return ev->kind != EventKind::kToolStart ||
+                   send(SinkKind::kMcp, {{"event", "start"}, {"id", ev->call->id}, {"name", ev->call->name}}, nullptr);
         }
-        ++rounds;
-        std::vector<json> results;   // each tool message's content
-        const McpMedia media = [&svc](const json& m) { return tool_medium(svc, m); };
-        for (const auto& c : calls) {
-            const auto routes = hub->routes();
-            const auto it = routes.find(c->name);
-            const json server =
-                it != routes.end() && it->second.first != nullptr ? json(it->second.first->name) : json(nullptr);
-            const std::string tool = it != routes.end() ? it->second.second : c->name;
-            if (!sink(SinkKind::kMcp,
-                      {{"event", "call"},
-                       {"id", c->id},
-                       {"name", c->name},
-                       {"server", server},
-                       {"tool", tool},
-                       {"arguments", c->arguments},
-                       {"round", rounds}},
-                      nullptr))
-                return;
-            // the call runs on a thread while heartbeats go out: they reach the client as keep-alives, which is how a
-            // client that went away (the web app's Stop) is noticed during a slow tool
-            struct Box {
-                std::mutex mu;
-                std::condition_variable cv;
-                bool finished = false, cancelled = false;
-                json result;
-                std::string error;
-            };
-            auto box = std::make_shared<Box>();
-            std::thread([box, hub, name = c->name, args = c->arguments, cancel_owner, media] {
-                json r;
-                bool cancelled = false;
-                std::string error;
-                try {
-                    r = hub->call(name, args, cancel_owner.get(), media);
-                } catch (const McpCancelled&) {
-                    cancelled = true;
-                } catch (const std::exception& e) {
-                    error = e.what();
-                }
-                std::lock_guard<std::mutex> lk(box->mu);
-                box->result = std::move(r);
-                box->cancelled = cancelled;
-                box->error = std::move(error);
-                box->finished = true;
-                box->cv.notify_all();
-            }).detach();
-            for (;;) {
-                std::unique_lock<std::mutex> lk(box->mu);
-                if (box->cv.wait_for(lk, std::chrono::seconds(1), [&] { return box->finished; })) break;
-                lk.unlock();
-                if (!sink(SinkKind::kPing, nullptr, nullptr)) {
-                    cancel.set();   // the client is gone: the tool is stopped too
-                    std::unique_lock<std::mutex> wait(box->mu);
-                    box->cv.wait_for(wait, std::chrono::seconds(10), [&] { return box->finished; });
-                    return;
-                }
-            }
-            if (box->cancelled || !box->error.empty()) {
-                if (!box->error.empty()) throw std::runtime_error(box->error);
-                break;
-            }
-            const json& r = box->result;
-            char buf[64];
-            std::snprintf(buf, sizeof buf, "%.1f", r["ms"].get<double>() / 1000);
-            std::string chars = std::to_string(r["chars"].get<int64_t>());
-            for (int i = (int) chars.size() - 3; i > 0; i -= 3) chars.insert((size_t) i, ",");
-            int pictures = 0, videos = 0;
-            for (const auto& part : r.contains("content") ? r["content"] : json::array()) {
-                pictures += jstr(part, "type") == "image_url";
-                videos += jstr(part, "type") == "video_url";
-            }
-            log_line("tool " + c->name + ": " + (truthy(r["ok"]) ? "ok" : "error") + ", " + chars + " characters" +
-                     (pictures ? ", " + std::to_string(pictures) + (pictures > 1 ? " pictures" : " picture") : "") +
-                     (videos ? ", " + std::to_string(videos) + (videos > 1 ? " videos" : " video") : "") + " in " +
-                     buf + " s" + (truthy(r["truncated"]) ? " (truncated for the model)" : ""));
-            // the parts as a client's history brings them back (the web app sends the event's "content")
-            results.push_back(r.contains("content") ? parts_of(r["content"]) : r["text"]);
-            json ev = {{"event", "result"}, {"id", c->id}};
-            for (const char* k : {"ok", "text", "chars", "truncated", "ms", "content"})
-                if (r.contains(k)) ev[k] = r[k];
-            if (!sink(SinkKind::kMcp, ev, nullptr)) return;
-        }
-        if (cancel.is_set() || results.size() < calls.size()) {
-            done["finish"] = "cancel";
-            break;
-        }
-        json call_list = json::array();
-        for (const auto& c : calls)
-            call_list.push_back({{"function", {{"name", c->name}, {"arguments", c->arguments}}}});
-        json assistant = {{"role", "assistant"}, {"content", std::string(strip(text))}};
-        if (!reasoning.empty()) assistant["reasoning_content"] = std::string(strip(reasoning));
-        assistant["tool_calls"] = call_list;
-        messages.push_back(assistant);
-        for (const auto& r : results) messages.push_back({{"role", "tool"}, {"content", r}});
+        if (ev->kind == EventKind::kToolCall) ++client_calls;
+        else if (ev->kind == EventKind::kContent) text += ev->text;
+        else if (ev->kind == EventKind::kReasoning) reasoning += ev->text;
+        return send(kind, x, ev);
+    }
+    /// the assistant's turn with its calls, as a client's history brings it back
+    json message() const {
+        json list = json::array();
+        for (const auto& c : calls) list.push_back({{"function", {{"name", c->name}, {"arguments", c->arguments}}}});
+        json m = {{"role", "assistant"}, {"content", std::string(strip(text))}};
+        if (!reasoning.empty()) m["reasoning_content"] = std::string(strip(reasoning));
+        m["tool_calls"] = std::move(list);
+        return m;
+    }
+};
+
+/// The end of a tool's run
+struct McpOutcome {
+    enum class End { kResult, kCancelled, kClientGone };
+    End end = End::kResult;
+    json result;
+};
+
+/// A call on a thread of its own while heartbeats go out: they reach the client as keep-alives, which is how a client
+/// that went away (the web app's Stop) is noticed during a slow tool.  An error of the call is thrown
+McpOutcome run_tool(const std::shared_ptr<McpHub>& hub, const ToolCall& call, const std::shared_ptr<Cancel>& cancel,
+                    const McpMedia& media, const Sink& sink) {
+    using End = McpOutcome::End;
+    constexpr auto kBeat = std::chrono::seconds(1), kStopWait = std::chrono::seconds(10);
+    struct Box {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool finished = false;
+        McpOutcome out;
+        std::string error;
+    };
+    auto box = std::make_shared<Box>();
+    std::thread([box, hub, name = call.name, args = call.arguments, cancel, media] {
+        McpOutcome out;
+        std::string error;
         try {
-            p = svc.prepare(messages, tools, kw, max_req, std::nullopt, nullptr, &cancel);
+            out.result = hub->call(name, args, cancel.get(), media);
+        } catch (const McpCancelled&) {
+            out.end = End::kCancelled;
+        } catch (const std::exception& e) {
+            error = e.what();
+        }
+        std::lock_guard<std::mutex> lk(box->mu);
+        box->out = std::move(out);
+        box->error = std::move(error);
+        box->finished = true;
+        box->cv.notify_all();
+    }).detach();
+    const auto finished = [&] { return box->finished; };
+    std::unique_lock<std::mutex> lk(box->mu);
+    while (!box->cv.wait_for(lk, kBeat, finished)) {
+        lk.unlock();
+        const bool there = sink(SinkKind::kPing, nullptr, nullptr);
+        if (!there) cancel->set();   // the client is gone: the tool is stopped too
+        lk.lock();
+        if (there) continue;
+        box->cv.wait_for(lk, kStopWait, finished);
+        return {End::kClientGone, nullptr};
+    }
+    if (!box->error.empty()) throw std::runtime_error(box->error);
+    return std::move(box->out);
+}
+
+/// "1 picture", "2 pictures" after a comma; "": none
+std::string counted(int n, const char* what) {
+    return n == 0 ? "" : ", " + std::to_string(n) + " " + what + (n > 1 ? "s" : "");
+}
+
+void log_tool(const std::string& name, const json& r) {
+    char seconds[64];
+    std::snprintf(seconds, sizeof seconds, "%.1f", r["ms"].get<double>() / 1000);
+    std::string chars = std::to_string(r["chars"].get<int64_t>());
+    for (int i = (int) chars.size() - 3; i > 0; i -= 3) chars.insert((size_t) i, ",");
+    int pictures = 0, videos = 0;
+    for (const auto& part : r.contains("content") ? r["content"] : json::array()) {
+        pictures += jstr(part, "type") == "image_url";
+        videos += jstr(part, "type") == "video_url";
+    }
+    log_line("tool " + name + ": " + (truthy(r["ok"]) ? "ok" : "error") + ", " + chars + " characters" +
+             counted(pictures, "picture") + counted(videos, "video") + " in " + seconds + " s" +
+             (truthy(r["truncated"]) ? " (truncated for the model)" : ""));
+}
+
+/// A call's event before it runs: whose tool it is, under which name there
+json call_event(McpHub& hub, const ToolCall& call, int64_t round) {
+    const auto routes = hub.routes();
+    const auto it = routes.find(call.name);
+    const bool known = it != routes.end();
+    return {{"event", "call"},
+            {"id", call.id},
+            {"name", call.name},
+            {"server", known && it->second.first != nullptr ? json(it->second.first->name) : json(nullptr)},
+            {"tool", known ? it->second.second : call.name},
+            {"arguments", call.arguments},
+            {"round", round}};
+}
+
+/// A call announced and never run: closed in the client's view
+json skipped_event(const ToolCall& call) {
+    return {{"event", "result"}, {"id", call.id}, {"ok", false},        {"skipped", true},
+            {"text", "not run"}, {"chars", 0},    {"truncated", false}, {"ms", 0}};
+}
+
+json result_event(const ToolCall& call, const json& r) {
+    json ev = {{"event", "result"}, {"id", call.id}};
+    for (const char* k : {"ok", "text", "chars", "truncated", "ms", "content"})
+        if (r.contains(k)) ev[k] = r[k];
+    return ev;
+}
+
+}   // namespace
+
+void run_with_mcp(Service& svc, const std::shared_ptr<McpHub>& hub, json messages, const json& tools, const json& kw,
+                  Prepared p, int64_t max_req, const json& sampling, const std::shared_ptr<Cancel>& cancel,
+                  const std::set<std::string>& mcp_names, const Sink& sink) {
+    using End = McpOutcome::End;
+    const int64_t max_rounds = hub->settings["max_rounds"].get<int64_t>();
+    const McpMedia media = [&svc](const json& m) { return tool_medium(svc, m); };
+    const auto say = [&](const json& event) { return sink(SinkKind::kMcp, event, nullptr); };
+    int64_t total = 0;
+    json done;
+    for (int64_t round = 1;; ++round) {
+        McpRound r{mcp_names, sink};
+        svc.run(p, tools, sampling, *cancel, std::nullopt,
+                [&](SinkKind kind, const json& x, const Event* ev) { return r.take(kind, x, ev); });
+        if (r.gone || r.done.is_null()) return;
+        done = r.done;
+        total += done["completion_tokens"].get<int64_t>();
+        const bool to_run =
+            !r.calls.empty() && r.client_calls == 0 && jstr(done, "finish") == "stop" && !cancel->is_set();
+        if (to_run && round > max_rounds && !say({{"event", "limit"}, {"max_rounds", max_rounds}})) return;
+        if (!to_run || round > max_rounds) {
+            for (const auto& c : r.calls)
+                if (!say(skipped_event(*c))) return;
+            break;
+        }
+        messages.push_back(r.message());
+        bool cancelled = false;
+        for (const auto& c : r.calls) {
+            if (!say(call_event(*hub, *c, round))) return;
+            const McpOutcome out = run_tool(hub, *c, cancel, media, sink);
+            if (out.end == End::kClientGone) return;
+            cancelled = out.end == End::kCancelled;
+            if (cancelled) break;
+            log_tool(c->name, out.result);
+            // the parts as a client's history brings them back (the web app sends the event's "content")
+            const json& x = out.result;
+            messages.push_back(
+                {{"role", "tool"}, {"content", x.contains("content") ? parts_of(x["content"]) : x["text"]}});
+            if (!say(result_event(*c, x))) return;
+        }
+        cancelled |= cancel->is_set();
+        try {
+            if (!cancelled) p = svc.prepare(messages, tools, kw, max_req, std::nullopt, nullptr, cancel.get());
         } catch (const ClientGone&) {   // the client left while a picture was prepared
+            cancelled = true;
+        }
+        if (cancelled) {
             done["finish"] = "cancel";
             break;
         }
     }
-    json last = done;
-    last["completion_tokens"] = total;
-    last["prompt_tokens"] = p.ids.size();
-    sink(SinkKind::kDone, last, nullptr);
+    done["completion_tokens"] = total;
+    done["prompt_tokens"] = p.ids.size();
+    sink(SinkKind::kDone, done, nullptr);
 }
 
 void debug_request(const std::string& api, const json& req, const json& messages, const json& tools, int64_t max_new,
