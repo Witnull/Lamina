@@ -496,9 +496,10 @@ struct Engine {
     /// The adapters of a site - up to three products that read one input, x [T][ldx] of n_in (with u: SwiGLU(x, u), the
     /// down product's decode input) - added into the products' outputs, after them: a decode batch's launch pairs (the
     /// A stage, then the B stage), a prompt chunk's GEMMs.  `assign` (decode only): the outputs take the sum alone,
-    /// zeros where no pair is (the GDN alpha / beta deltas).  Nothing without an adapter in the pass.
+    /// zeros where no pair is (the GDN alpha / beta deltas).  `row`: the pass's row x's first one is (its scales).
+    /// Nothing without an adapter in the pass.
     void lora_site(const float* xin, const float* u, int ldx, int n_in, int T, std::initializer_list<LoraOut> outs,
-                   bool assign = false);
+                   bool assign = false, int row = 0);
     /// A prompt chunk's pairs as GEMMs (FP32 sums): t = A x per pair, then out += s B t; the scales of the table's
     /// first row (a prompt is one request's: every row holds them).
     void lora_gemms(const float* xin, int ldx, int n_in, int T, std::initializer_list<LoraOut> outs);
@@ -555,7 +556,7 @@ struct Engine {
     /// stage runs the next chunk while the one after it runs this one.
     void pass_chunk(int T, int64_t p0, int heads, int slot);
     /// logits [n][V] = W_out hn rows, and each row's greedy pick.
-    void head_rows(const float* hn, int n, float* lg, int32_t* pk);
+    void head_rows(const float* hn, int n, float* lg, int32_t* pk, int row = 0);
 
     /// The draft head: the MTP block's pick over --draft-vocab's subset of the vocabulary (its head on the last stage)
     /// or, as each session's text has it (Sess::vocab), over the whole of it
@@ -571,9 +572,9 @@ struct Engine {
     // step's drafts before it (0: every step makes --drafts-per-step drafts)
     float draft_min_p = 0.f;
     float* p_draft = nullptr;
-    /// ... after the block's output `hn`, over the subset or the whole vocabulary (`wide`): the pick and its
-    /// probability into place `to` of pick_m and p_draft
-    void head_draft(const float* hn, int to, bool wide);
+    /// ... after the block's output of the pass's row `row` (hmtp), over the subset or the whole vocabulary (`wide`):
+    /// the pick and its probability into place `to` of pick_m and p_draft
+    void head_draft(int row, int to, bool wide);
 
     /// The MTP block over T rows: row t reads token tok_m[t] at position p0 + t (also at *pos0_m; a window's rows
     /// theirs) and the seed hidden seeds[t] (the main model's normed hidden of the position before, or the block's own

@@ -290,7 +290,7 @@ void Engine::moe_end(int T, const int32_t* prow, const float* shared, const floa
 }
 
 void Engine::lora_site(const float* xin, const float* u, int ldx, int n_in, int T, std::initializer_list<LoraOut> outs,
-                       bool assign) {
+                       bool assign, int row) {
     if (!lora_live || T <= 0) return;
     bool any = false;
     for (const LoraOut& o : outs) any = any || o.lm != nullptr;
@@ -313,7 +313,7 @@ void Engine::lora_site(const float* xin, const float* u, int ldx, int n_in, int 
     s.ks = (n_in + kslice - 1) / kslice;
     s.T = T;
     s.n_ad = n_ad;
-    s.scale = d_lscale;
+    s.scale = d_lscale + (size_t) row * n_ad;
     s.part = l_part;
     auto launch = [&] {
         for (int m_ = 0; m_ < s.n_mem; ++m_) s.ob[m_ + 1] = s.ob[m_] + (s.n_out[m_] + 255) / 256;
@@ -700,22 +700,24 @@ void Engine::forward(int T, int64_t p0, int heads, bool graph_mode) {
     if (heads > 0 && l1 == m->layers.size()) head_rows(hmain + (size_t) (T - heads) * N, heads, logits, pick);
 }
 
-void Engine::head_rows(const float* hn, int n, float* lg, int32_t* pk) {
+void Engine::head_rows(const float* hn, int n, float* lg, int32_t* pk, int row) {
     const auto& g = m->g;
     mm(m->head, hn, lg, n);
-    lora_site(hn, nullptr, (int) g.n_embd, (int) g.n_embd, n, {{m->head.lora, lg, (int) g.n_vocab, (int) g.n_vocab}});
+    lora_site(hn, nullptr, (int) g.n_embd, (int) g.n_embd, n, {{m->head.lora, lg, (int) g.n_vocab, (int) g.n_vocab}},
+              false, row);
     k_argmax<<<dim3(kArgBlocks, n), kThreads, 0, st>>>(lg, (int) g.n_vocab, pk, amv, ami, false);
     k_argmax<<<dim3(1, n), kThreads, 0, st>>>(lg, kArgBlocks, pk, amv, ami, true);
 }
 
-void Engine::head_draft(const float* hn, int to, bool wide) {
+void Engine::head_draft(int row, int to, bool wide) {
     const auto& g = m->g;
     const int N = (int) g.n_embd;
+    const float* const hn = hmtp + (size_t) row * N;
     const Mat& hd = m->head;
     int32_t* const id = pick_m + to;
     float* const prob = p_draft + to;
     if (wide) {
-        head_rows(hn, 1, logits_m, id);
+        head_rows(hn, 1, logits_m, id, row);
         if (draft_min_p > 0.f) k_pmax<<<1, 1024, 0, st>>>(logits_m, (int) g.n_vocab, prob);
         return;
     }
@@ -727,7 +729,7 @@ void Engine::head_draft(const float* hn, int to, bool wide) {
     Mat sub = hd;   // the head's first vocab.n rows: the matrix is row-major, so they are its first bytes
     sub.n_out = vocab.n;
     apply(sub, hn, q8, logits_m, 1);
-    lora_site(hn, nullptr, N, N, 1, {{hd.lora, logits_m, vocab.n, vocab.n}});   // (B's first vocab.n rows)
+    lora_site(hn, nullptr, N, N, 1, {{hd.lora, logits_m, vocab.n, vocab.n}}, false, row);   // (B's first vocab.n rows)
     // the special tokens' rows after them (no adapter pairs), a pick there to its token's id
     const int n = vocab.n + (dtail.d != nullptr ? dtail.n_out : 0);
     if (dtail.d != nullptr) apply(dtail, hn, q8, logits_m + vocab.n, 1);

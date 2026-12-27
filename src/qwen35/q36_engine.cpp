@@ -1070,8 +1070,7 @@ void Engine::draft_step(const std::vector<int32_t>& rows, const std::vector<Sess
         forward_mtp(T, cells_of(of) - T, mtp_h, use_graph);
         for (int g = 0; g < G; ++g)
             if (heads[(size_t) g] != kNone)
-                head_draft(hmtp + (size_t) (of[(size_t) g].first + of[(size_t) g].rows - 1) * m->g.n_embd, g,
-                           heads[(size_t) g] == kWhole);
+                head_draft(of[(size_t) g].first + of[(size_t) g].rows - 1, g, heads[(size_t) g] == kWhole);
     });
     begin_rows({});
     if (std::all_of(heads.begin(), heads.end(), [](int h) { return h == kNone; })) return;
