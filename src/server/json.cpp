@@ -9,6 +9,8 @@
 #include <cstdlib>
 #include <random>
 #include <sstream>
+#include <unordered_map>
+#include <utility>
 
 namespace lamina {
 namespace {
@@ -177,6 +179,75 @@ char too_deep(std::string_view text) {
     return 0;
 }
 
+/// json::parse's value, an object's members appended as they come: the library's parser looks through all of them for
+/// each key.  A repeated key has its last value at its first place, as there.
+class Reader : public json::json_sax_t {
+public:
+    json out;
+    std::string error;
+
+    bool null() override { return value(nullptr); }
+    bool boolean(bool v) override { return value(v); }
+    bool number_integer(json::number_integer_t v) override { return value(v); }
+    bool number_unsigned(json::number_unsigned_t v) override { return value(v); }
+    bool number_float(json::number_float_t v, const json::string_t&) override { return value(v); }
+    bool string(json::string_t& v) override { return value(std::move(v)); }
+    bool binary(json::binary_t&) override { return false; }   // (none in a text)
+    bool start_object(size_t) override { return open(json::object()); }
+    bool start_array(size_t) override { return open(json::array()); }
+    bool key(json::string_t& k) override {
+        open_.back().key = std::move(k);
+        return true;
+    }
+    bool end_object() override {
+        merge_repeated(*open_.back().v.get_ptr<json::object_t*>());
+        return close();
+    }
+    bool end_array() override { return close(); }
+    bool parse_error(size_t, const std::string&, const json::exception& e) override {
+        error = e.what();
+        return false;
+    }
+
+private:
+    struct Open {
+        json v;
+        std::string key;   ///< its next member's
+    };
+    bool open(json v) {
+        open_.push_back({std::move(v), {}});
+        return true;
+    }
+    bool close() {
+        json v = std::move(open_.back().v);
+        open_.pop_back();
+        return value(std::move(v));
+    }
+    template <class T> bool value(T&& v) {
+        if (open_.empty()) {
+            out = std::forward<T>(v);
+        } else if (Open& o = open_.back(); o.v.is_array()) {
+            o.v.push_back(json(std::forward<T>(v)));
+        } else {
+            o.v.get_ref<json::object_t&>().emplace_back(std::move(o.key), json(std::forward<T>(v)));
+        }
+        return true;
+    }
+    static void merge_repeated(json::object_t& members) {
+        std::unordered_map<std::string_view, json*> first;
+        for (auto& [k, v] : members) first.try_emplace(k, &v);
+        if (first.size() == members.size()) return;
+        for (auto& [k, v] : members)   // (a repeated one's own value: null)
+            if (json* at = first.at(k); at != &v) *at = std::move(v);
+        json::object_t kept;
+        for (auto& [k, v] : members)
+            if (first.at(k) == &v) kept.emplace_back(k, std::move(v));
+        members = std::move(kept);
+    }
+
+    std::vector<Open> open_;
+};
+
 }   // namespace
 
 bool py_loads(std::string_view text, json& out, std::string* err) {
@@ -186,18 +257,17 @@ bool py_loads(std::string_view text, json& out, std::string* err) {
                    (c == '[' ? "array" : "object") + " from a unicode string";
         return false;
     }
-    try {
-        out = json::parse(text.begin(), text.end());
+    Reader reader;
+    if (json::sax_parse(text.begin(), text.end(), &reader)) {
+        out = std::move(reader.out);
         return true;
-    } catch (const std::exception& e) {
-        if (err != nullptr) {   // "[json.exception.parse_error.101] parse error
-                                // at line 1, column 3: ..." without its tag
-            *err = e.what();
-            const size_t tag = err->find("] ");
-            if (starts_with(*err, "[json.exception.") && tag != std::string::npos) err->erase(0, tag + 2);
-        }
-        return false;
     }
+    if (err != nullptr) {   // "[json.exception.parse_error.101] parse error at line 1, column 3: ..." without its tag
+        *err = std::move(reader.error);
+        const size_t tag = err->find("] ");
+        if (starts_with(*err, "[json.exception.") && tag != std::string::npos) err->erase(0, tag + 2);
+    }
+    return false;
 }
 
 std::string py_repr(double v) { return py_float_repr(v); }

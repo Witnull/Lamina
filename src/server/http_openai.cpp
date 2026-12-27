@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <set>
+#include <unordered_set>
 
 namespace lamina::http {
 namespace {
@@ -47,23 +48,24 @@ json normalize_bias(const json& value, int64_t vocab) {
         throw RequestError("logit_bias: expected an object or a list of [token_id, bias] pairs");
     }
     int64_t bans = 0;
+    std::unordered_set<int64_t> seen;
+    auto& members = out.get_ref<json::object_t&>();   // (appended: a look through them for each id is quadratic)
     for (auto& [token, bias] : entries) {
         std::string t = token.is_string()           ? token.get<std::string>()
                         : token.is_number_integer() ? std::to_string(token.get<int64_t>())
                                                     : "";
-        if (t.empty() || !std::all_of(t.begin(), t.end(), ::isdigit) || t.size() > 10)
-            throw RequestError("logit_bias: token IDs must be non-negative integers");
+        if (!digits(t) || t.size() > 10) throw RequestError("logit_bias: token IDs must be non-negative integers");
         const int64_t id = std::stoll(t);
         if (id > 2147483647 || (vocab > 0 && id >= vocab))
             throw RequestError("logit_bias: token ID outside the model vocabulary");
-        if (out.contains(std::to_string(id))) throw RequestError("logit_bias: duplicate token ID");
+        if (!seen.insert(id).second) throw RequestError("logit_bias: duplicate token ID");
         json b = bias;
         if (pairs && b.is_boolean() && !b.get<bool>()) b = -LaminaEngine::kBiasMax;
         if (b.is_boolean() || !b.is_number() || !std::isfinite(b.get<double>()) ||
             std::fabs(b.get<double>()) > LaminaEngine::kBiasMax)
             throw RequestError(
                 "logit_bias: biases must be finite numbers between -100 and 100; false is a pair-list ban");
-        out[std::to_string(id)] = b.get<double>();
+        members.emplace_back(std::to_string(id), b.get<double>());
         bans += b.get<double>() == -LaminaEngine::kBiasMax;
     }
     if (vocab > 0 && bans == vocab) throw RequestError("logit_bias: cannot ban the entire vocabulary");

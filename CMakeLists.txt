@@ -629,7 +629,7 @@ if(LAMINA_ENABLE_CUDA)
   lamina_kernel_test(gdn_parity tests/kernels/gdn_parity.cpp ARGS --selftest)
   lamina_kernel_test(sampler_parity tests/kernels/sampler_parity.cpp ARGS --selftest)
   set_tests_properties(sampler_parity PROPERTIES ENVIRONMENT "LAMINA_OLD_SAMPLER=0;LAMINA_SAMPLER_ONE_BLOCK=0")
-  # the same fixtures on the other two sampled paths: the one-block kernel and the 0.1.20 kernel
+  # the same fixtures on the other two sampled paths: the one-block kernel and LAMINA_OLD_SAMPLER's
   add_test(NAME sampler_parity_one_block COMMAND sampler_parity --selftest)
   set_tests_properties(sampler_parity_one_block PROPERTIES ENVIRONMENT "LAMINA_OLD_SAMPLER=0;LAMINA_SAMPLER_ONE_BLOCK=1")
   add_test(NAME sampler_parity_old COMMAND sampler_parity --selftest)
@@ -1350,6 +1350,10 @@ if(TARGET cpp-httplib AND TARGET ggml-base)
   add_executable(output_parser_test tests/server/output_parser_test.cpp)
   target_link_libraries(output_parser_test PRIVATE lamina_text)
   add_test(NAME output_parser_test COMMAND output_parser_test)
+  # JSON's and UTF-8's reading, integers of a request (CPU only)
+  add_executable(json_test tests/server/json_test.cpp)
+  target_link_libraries(json_test PRIVATE lamina_text)
+  add_test(NAME json_test COMMAND json_test)
   # the literal tags of a conversation's texts (CPU only)
   add_executable(literal_tags_test tests/server/literal_tags_test.cpp)
   target_link_libraries(literal_tags_test PRIVATE lamina_text)
@@ -1517,7 +1521,7 @@ endif()
 # The tests that need no GPU (nor a CUDA driver): `ctest -L cpu`, what CI runs (.github/workflows/build.yml)
 if(LAMINA_BUILD_TESTS)
   foreach(_t suffix_drafter_test accept_drafts_test gpu_cards_test bf16_bits_test prompt_plan_test chat_marks_test tool_args_test block_form_test
- qwen_form_test gemma4_form_test hy4_form_test mistral_form_test literal_tags_test output_parser_test jsonschema_suite pool_test pool_stress pool_placement iq_avx2_parity q8k_quant_parity draft_pass_test last_used_test
+ qwen_form_test gemma4_form_test hy4_form_test mistral_form_test json_test literal_tags_test output_parser_test jsonschema_suite pool_test pool_stress pool_placement iq_avx2_parity q8k_quant_parity draft_pass_test last_used_test
              adaptive_policy_test adaptive_guard_test transfer_policy_test split_stages_test gemma4_split_test state_ring_test expert_places_test expert_split_test gemma4_pictures_test gemm_plan_test expert_profile_save_test prompt_cache_spread_test prompt_cache_poison_test prompt_cache_room_test prompt_cache_ahead_test conversation_cache_test disk_tier_test
              layout_test gguf_loader_test gpu_select_test boot_cache_test native_dense_test
              control_vector_test hy4_file_check_test hy4_dfly_file_test hy4_entry_plan_test engram_reads_test inkling2_file_check_test qwen35_file_check_test gemma4_file_check_test nemochonk_file_check_test mtp_tensors_test inkling2_marks_test model_family_test gguf_reader_test pack_embed_test pack_hadamard_test
