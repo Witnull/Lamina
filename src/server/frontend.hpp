@@ -248,6 +248,18 @@ private:
     /// feed and finish, their events' texts with the marks (kPlainMark)
     std::vector<Event> read(std::string_view delta);
     std::vector<Event> end(std::string_view reason);
+    bool step(std::vector<Event>& out);
+    bool read_held_call(std::vector<Event>& out);
+    bool settle_held(std::vector<Event>& out);
+    bool read_reasoning(std::vector<Event>& out);
+    bool read_content(std::vector<Event>& out);
+    bool read_opener(size_t i, std::vector<Event>& out);
+    bool read_json_call(std::vector<Event>& out);
+    bool read_call(std::vector<Event>& out);
+    void say(EventKind kind, size_t n, std::vector<Event>& out);
+    size_t newlines_before(size_t p) const;
+    std::pair<long, std::optional<size_t>> call_extent();
+    void end_call(size_t i, std::vector<Event>& out);
     /// where buf_[p] stands: a call may open there (at the start of a line, outside a code fence and inline code), and
     /// whether it is in code
     struct Place {

@@ -1587,292 +1587,265 @@ std::vector<Event> QwenParser::feed(std::string_view delta) { return plain_texts
 
 std::vector<Event> QwenParser::finish(std::string_view reason) { return plain_texts(end(reason)); }
 
+namespace {
+void append(std::vector<Event>& out, std::vector<Event> more) {
+    for (Event& e : more) out.push_back(std::move(e));
+}
+}   // namespace
+
 std::vector<Event> QwenParser::read(std::string_view delta) {
     buf_ += delta;
     std::vector<Event> out;
-    auto append = [&](std::vector<Event> evs) {
-        for (auto& e : evs) out.push_back(std::move(e));
-    };
-    while (true) {
-        if (state_ == ParseState::kRcall) {
-            // a <tool_call> inside the reasoning, with tools declared: held whole until it ends; a declared
-            // name is then a tool call, anything else stays reasoning text
-            const std::string body = buf_.substr(kCallStart.size());
-            const long end = call_end(body);
-            const size_t think = body.find(kThinkEnd);
-            if (end >= 0 && (think == std::string::npos || think >= (size_t) end)) {
-                std::shared_ptr<ToolCall> call;
-                try {
-                    const std::string name = call_name(strip(std::string_view(body).substr(0, (size_t) end)));
-                    if (schemas_.contains(name))
-                        call = std::make_shared<ToolCall>(
-                            parse_tool_call(std::string_view(body).substr(0, (size_t) end), schemas_[name]));
-                } catch (const std::invalid_argument&) {}
-                const std::string raw = buf_.substr(0, kCallStart.size() + (size_t) end + kCallEnd.size());
-                if (call != nullptr || !pending_.empty()) {
-                    pending_.push_back({raw, call});   // settled by what follows it
-                } else {
-                    out.push_back({EventKind::kReasoning, track(raw), nullptr});
-                }
-                buf_ = body.substr(std::min(body.size(), (size_t) end + kCallEnd.size()));
-                state_ = ParseState::kReasoning;
-            } else if (think != std::string::npos) {   // the thinking ended inside it: it never was a call
-                append(release(false));
-                out.push_back({EventKind::kReasoning, track(buf_.substr(0, kCallStart.size() + think)), nullptr});
-                buf_ = body.substr(think);
-                state_ = ParseState::kReasoning;
-            } else if (utf8_len(body) > kRcallMax) {   // a tag in the prose that never closes
-                append(release(false));
-                out.push_back({EventKind::kReasoning, track(buf_), nullptr});
-                buf_.clear();
-                state_ = ParseState::kReasoning;
-            } else {
-                return out;
-            }
-        } else if (state_ == ParseState::kReasoning) {
-            if (!pending_.empty()) {
-                // calls wait for what follows: more calls or whitespace keep them, </think> makes them acts, any
-                // other text means they were quoted
-                const std::string_view stripped = lstrip(buf_);
-                if (stripped.size() < buf_.size()) {
-                    pending_.back().raw += buf_.substr(0, buf_.size() - stripped.size());
-                    buf_ = std::string(stripped);
-                }
-                if (buf_.empty()) return out;
-                if (starts_with(buf_, kCallStart)) {
-                    state_ = ParseState::kRcall;
-                } else if (starts_with(buf_, kThinkEnd)) {
-                    append(release(true));
-                } else if (starts_with(kCallStart, buf_) || starts_with(kThinkEnd, buf_)) {
-                    return out;
-                } else {
-                    append(release(false));
-                }
-                continue;
-            }
-            const size_t i = buf_.find(kThinkEnd);
-            const size_t tool = schemas_.empty() ? std::string::npos : buf_.find(kCallStart);
-            if (tool != std::string::npos && (i == std::string::npos || tool < i)) {
-                if (tool) out.push_back({EventKind::kReasoning, track(buf_.substr(0, tool)), nullptr});
-                if (opener_ok()) {
-                    buf_ = buf_.substr(tool);
-                    state_ = ParseState::kRcall;
-                } else {   // mid-sentence, in a fence or in inline code: a quote
-                    out.push_back({EventKind::kReasoning, track(std::string(kCallStart)), nullptr});
-                    buf_ = buf_.substr(tool + kCallStart.size());
-                }
-                continue;
-            }
-            if (i == std::string::npos) {
-                const size_t keep = schemas_.empty() ? hold(buf_, {kThinkEnd}) : hold(buf_, {kThinkEnd, kCallStart});
-                if (buf_.size() > keep) {
-                    out.push_back({EventKind::kReasoning, track(buf_.substr(0, buf_.size() - keep)), nullptr});
-                    buf_ = buf_.substr(buf_.size() - keep);
-                }
-                return out;
-            }
-            const std::optional<bool> quoted = quoted_think_end(i);
-            if (!quoted.has_value()) {   // held like a partial tag until the character after it is here
-                if (i) {
-                    out.push_back({EventKind::kReasoning, track(buf_.substr(0, i)), nullptr});
-                    buf_ = buf_.substr(i);
-                }
-                return out;
-            }
-            if (*quoted) {   // a quoted </think> is reasoning text
-                out.push_back({EventKind::kReasoning, track(buf_.substr(0, i + kThinkEnd.size())), nullptr});
-                buf_ = buf_.substr(i + kThinkEnd.size());
-                continue;
-            }
-            if (i) out.push_back({EventKind::kReasoning, track(buf_.substr(0, i)), nullptr});
-            buf_ = buf_.substr(i + kThinkEnd.size());
-            state_ = ParseState::kContent;
-            lead_ = true;
-            fence_.clear();   // the answer's own text starts here
-            line_.clear();
-            ticks_ = 0;
-        } else if (state_ == ParseState::kContent) {
-            if (lead_) {   // newlines right after </think> or a call
-                const std::string_view stripped = lstrip_chars(buf_, "\n");
-                if (stripped.empty()) {
-                    buf_.clear();
-                    return out;
-                }
-                buf_ = std::string(stripped);
-                lead_ = false;
-            }
-            // a request that declares no tools gets the model's text verbatim, tool-call tags included
-            const size_t i = schemas_.empty() ? std::string::npos : buf_.find(kCallStart);
-            const auto [b, decided] = recover_ && !schemas_.empty() ? bare_opener() : std::make_pair(-1L, false);
-            if (b >= 0 && (i == std::string::npos || (size_t) b < i)) {
-                // recover: <function=NAME> alone at the start of a line - the call without its <tool_call>
-                size_t j = (size_t) b;
-                while (j > 0 && buf_[j - 1] == '\n') --j;
-                if (j > 0) out.push_back({EventKind::kContent, track(buf_.substr(0, j)), nullptr});
-                if (!decided) {
-                    buf_ = buf_.substr(j);
-                    return out;
-                }
-                buf_ = buf_.substr((size_t) b);
-                state_ = ParseState::kCall;
-                bare_ = true;
-                continue;
-            }
-            if (i == std::string::npos) {
-                // hold a partial tag AND the newlines before it: if a call follows, they are dropped
-                size_t j = buf_.size() - (schemas_.empty() ? 0 : hold(buf_, {kCallStart}));
-                if (recover_ && !schemas_.empty()) {   // a line that may be becoming a bare <function=
-                    const size_t nl = buf_.rfind('\n');
-                    const size_t k = nl == std::string::npos ? 0 : nl + 1;
-                    const std::string_view tail = lstrip(std::string_view(buf_).substr(k));   // after its indent
-                    if (!tail.empty() && starts_with(kFuncStart, tail) && place_of(k).opener) j = std::min(j, k);
-                }
-                while (j > 0 && buf_[j - 1] == '\n') --j;
-                if (j > 0) {
-                    out.push_back({EventKind::kContent, track(buf_.substr(0, j)), nullptr});
-                    buf_ = buf_.substr(j);
-                }
-                return out;
-            }
-            // an opener inside a code fence or inline code is text (a quoted example), never a call
-            if (place_of(i).code) {
-                out.push_back({EventKind::kContent, track(buf_.substr(0, i + kCallStart.size())), nullptr});
-                buf_ = buf_.substr(i + kCallStart.size());
-                continue;
-            }
-            // a call is <tool_call> and then (after whitespace) <function=; the tag with anything else after it is
-            // prose that names the format; until its follower has arrived it is held, like a partial tag
-            std::string after(lstrip(std::string_view(buf_).substr(i + kCallStart.size())));
-            const Follower kind = recover_ ? follower(after) : Follower::kCall;
-            // the text before a call, the newlines right before it left out
-            const std::string before(rstrip_chars(std::string_view(buf_).substr(0, i), "\n"));
-            if (kind == Follower::kParam || kind == Follower::kJson) {
-                if (!before.empty()) out.push_back({EventKind::kContent, track(before), nullptr});
-                std::string rest = buf_.substr(i + kCallStart.size());
-                if (kind == Follower::kParam) {   // <parameter=NAME> as the opener: the call's <function=NAME>
-                    const size_t at = rest.size() - after.size();
-                    rest = rest.substr(0, at) + std::string(kFuncStart) + after.substr(kParamStart.size());
-                }
-                buf_ = rest;
-                state_ = kind == Follower::kParam ? ParseState::kCall : ParseState::kJson;
-                continue;
-            }
-            if (kind == Follower::kWait) after.clear();
-            if (!after.empty() && !starts_with(after, kFuncStart) && !starts_with(kFuncStart, after)) {
-                out.push_back({EventKind::kContent, track(buf_.substr(0, i + kCallStart.size())), nullptr});
-                buf_ = buf_.substr(i + kCallStart.size());
-                continue;
-            }
-            if (!starts_with(after, kFuncStart)) {
-                size_t j = i;
-                while (j > 0 && buf_[j - 1] == '\n') --j;
-                if (j > 0) {
-                    out.push_back({EventKind::kContent, track(buf_.substr(0, j)), nullptr});
-                    buf_ = buf_.substr(j);
-                }
-                return out;
-            }
-            if (!before.empty()) out.push_back({EventKind::kContent, track(before), nullptr});
-            buf_ = buf_.substr(i + kCallStart.size());
-            state_ = ParseState::kCall;
-        } else if (state_ == ParseState::kJson) {
-            // recover: {"name": ..., "arguments": {...}} inside the wrapper is the call once its </tool_call> has
-            // arrived and it names a declared tool; anything else is the text it is
-            const size_t i = buf_.find(kCallEnd);
-            if (i == std::string::npos) return out;
-            auto call = json_tool_call(strip(std::string_view(buf_).substr(0, i)), schemas_);
-            if (call == nullptr) {
-                out.push_back({EventKind::kContent,
-                               track(std::string(kCallStart) + buf_.substr(0, i + kCallEnd.size())), nullptr});
-            } else {
-                out.push_back({EventKind::kToolCall, "", call});
-            }
-            buf_ = buf_.substr(i + kCallEnd.size());
-            state_ = ParseState::kContent;
-            lead_ = call != nullptr;
+    while (step(out)) {}
+    return out;
+}
+
+/// The buffer read in the state it is in; false: more text must arrive first
+bool QwenParser::step(std::vector<Event>& out) {
+    switch (state_) {
+        case ParseState::kRcall: return read_held_call(out);
+        case ParseState::kReasoning: return pending_.empty() ? read_reasoning(out) : settle_held(out);
+        case ParseState::kContent: return read_content(out);
+        case ParseState::kJson: return read_json_call(out);
+        case ParseState::kCall: return read_call(out);
+    }
+    return false;
+}
+
+/// The buffer's first `n` bytes, as text of `kind`
+void QwenParser::say(EventKind kind, size_t n, std::vector<Event>& out) {
+    if (n == 0) return;
+    out.push_back({kind, track(buf_.substr(0, n)), nullptr});
+    buf_.erase(0, n);
+}
+
+/// The place of the newlines right before buf_[p] (p where there are none)
+size_t QwenParser::newlines_before(size_t p) const {
+    while (p > 0 && buf_[p - 1] == '\n') --p;
+    return p;
+}
+
+/// A <tool_call> inside the reasoning, with tools declared: held whole until it ends; a declared name is then a tool
+/// call, anything else stays reasoning text
+bool QwenParser::read_held_call(std::vector<Event>& out) {
+    const std::string body = buf_.substr(kCallStart.size());
+    const long end = call_end(body);
+    const size_t think = body.find(kThinkEnd);
+    if (end >= 0 && (think == std::string::npos || think >= (size_t) end)) {
+        const std::string_view text = std::string_view(body).substr(0, (size_t) end);
+        std::shared_ptr<ToolCall> call;
+        try {
+            const std::string name = call_name(strip(text));
+            if (schemas_.contains(name)) call = std::make_shared<ToolCall>(parse_tool_call(text, schemas_[name]));
+        } catch (const std::invalid_argument&) {}
+        const size_t whole = kCallStart.size() + (size_t) end + kCallEnd.size();
+        if (call != nullptr || !pending_.empty()) {
+            pending_.push_back({buf_.substr(0, whole), call});   // settled by what follows it
+            buf_.erase(0, whole);
         } else {
-            long i = -1;
-            std::optional<size_t> drop;
-            if (bare_) {   // no wrapper: the call ends at its </function>; a stray </tool_call> after it is dropped
-                i = function_end(buf_);
-                if (i >= 0) {
-                    const std::string_view after = lstrip(std::string_view(buf_).substr((size_t) i));
-                    if (starts_with(after, kCallEnd)) {
-                        drop = (buf_.size() - (size_t) i) - after.size() + kCallEnd.size();
-                    } else if (!after.empty() && !starts_with(kCallEnd, after)) {
-                        drop = 0;
-                    }
-                }
-            } else {
-                i = wrapped_call_end();
-                if (i >= 0) drop = kCallEnd.size();
-                if (recover_) {   // a batch in one wrapper: the next call follows this one's </function>
-                    const long f = function_end(buf_);
-                    std::string nxt = f >= 0 ? std::string(lstrip(std::string_view(buf_).substr((size_t) f))) : "";
-                    if (starts_with(nxt, kParamStart) && follower(nxt) == Follower::kParam) {
-                        const size_t at = buf_.size() - nxt.size();
-                        buf_ = buf_.substr(0, at) + std::string(kFuncStart) + nxt.substr(kParamStart.size());
-                        nxt = buf_.substr(at);
-                    }
-                    if (starts_with(nxt, kFuncStart)) {
-                        i = f;
-                        drop = 0;
-                        batch_ = true;
-                    }
-                }
-            }
-            if (stream_tools_) {
-                if (i >= 0) {
-                    const std::string whole = buf_;
-                    buf_ = buf_.substr(0, (size_t) i);   // scan only the body
-                    append(scan());
-                    append(close_scan());
-                    buf_ = whole;
-                } else {
-                    append(scan());
-                }
-            }
-            if (i < 0 || !drop.has_value()) return out;
-            const std::string body = buf_.substr(0, (size_t) i);
-            buf_ = buf_.substr(std::min(buf_.size(), (size_t) i + *drop));
-            const bool batch = batch_;
-            batch_ = false;
-            append(finish_call(body));
-            if (batch && !out.empty() && out.back().kind == EventKind::kToolCall) {
-                state_ = ParseState::kCall;
-                lead_ = false;
-            }
+            say(EventKind::kReasoning, whole, out);
+        }
+    } else if (think != std::string::npos || utf8_len(body) > kRcallMax) {
+        // the thinking ended inside it, or a tag in the prose never closes: it never was a call
+        append(out, release(false));
+        say(EventKind::kReasoning, think != std::string::npos ? kCallStart.size() + think : buf_.size(), out);
+    } else {
+        return false;
+    }
+    state_ = ParseState::kReasoning;
+    return true;
+}
+
+/// Calls inside the reasoning wait for what follows: more calls or whitespace keep them, </think> makes them acts, any
+/// other text means they were quoted
+bool QwenParser::settle_held(std::vector<Event>& out) {
+    const size_t space = buf_.size() - lstrip(buf_).size();
+    pending_.back().raw += buf_.substr(0, space);
+    buf_.erase(0, space);
+    if (buf_.empty()) return false;
+    if (starts_with(buf_, kCallStart)) state_ = ParseState::kRcall;
+    else if (starts_with(buf_, kThinkEnd)) append(out, release(true));
+    else if (starts_with(kCallStart, buf_) || starts_with(kThinkEnd, buf_)) return false;
+    else append(out, release(false));
+    return true;
+}
+
+bool QwenParser::read_reasoning(std::vector<Event>& out) {
+    const size_t i = buf_.find(kThinkEnd);
+    const size_t tool = schemas_.empty() ? std::string::npos : buf_.find(kCallStart);
+    if (tool != std::string::npos && (i == std::string::npos || tool < i)) {
+        say(EventKind::kReasoning, tool, out);
+        if (opener_ok()) state_ = ParseState::kRcall;
+        else
+            say(EventKind::kReasoning, kCallStart.size(), out);   // mid-sentence, in a fence or in inline code: a quote
+        return true;
+    }
+    if (i == std::string::npos) {
+        const size_t keep = schemas_.empty() ? hold(buf_, {kThinkEnd}) : hold(buf_, {kThinkEnd, kCallStart});
+        say(EventKind::kReasoning, buf_.size() - keep, out);
+        return false;
+    }
+    const std::optional<bool> quoted = quoted_think_end(i);
+    if (quoted.value_or(false)) {   // a quoted </think> is reasoning text
+        say(EventKind::kReasoning, i + kThinkEnd.size(), out);
+        return true;
+    }
+    say(EventKind::kReasoning, i, out);
+    if (!quoted.has_value()) return false;   // held like a partial tag until the character after it is here
+    buf_.erase(0, kThinkEnd.size());
+    state_ = ParseState::kContent;
+    lead_ = true;
+    fence_.clear();   // the answer's own text starts here
+    line_.clear();
+    ticks_ = 0;
+    return true;
+}
+
+bool QwenParser::read_content(std::vector<Event>& out) {
+    if (lead_) {   // newlines right after </think> or a call
+        buf_ = std::string(lstrip_chars(buf_, "\n"));
+        if (buf_.empty()) return false;
+        lead_ = false;
+    }
+    // a request that declares no tools gets the model's text verbatim, tool-call tags included
+    const bool calls = !schemas_.empty();
+    const size_t i = calls ? buf_.find(kCallStart) : std::string::npos;
+    const auto [b, decided] = recover_ && calls ? bare_opener() : std::make_pair(-1L, false);
+    if (b >= 0 && (i == std::string::npos || (size_t) b < i)) {
+        // recover: <function=NAME> alone at the start of a line - the call without its <tool_call>
+        const size_t text = newlines_before((size_t) b);
+        say(EventKind::kContent, text, out);
+        if (!decided) return false;
+        buf_.erase(0, (size_t) b - text);
+        state_ = ParseState::kCall;
+        bare_ = true;
+        return true;
+    }
+    if (i != std::string::npos) return read_opener(i, out);
+    // hold a partial tag and the newlines before it: if a call follows, they are dropped
+    size_t j = buf_.size() - (calls ? hold(buf_, {kCallStart}) : 0);
+    if (recover_ && calls) {   // a line that may be becoming a bare <function=
+        const size_t nl = buf_.rfind('\n');
+        const size_t k = nl == std::string::npos ? 0 : nl + 1;
+        const std::string_view tail = lstrip(std::string_view(buf_).substr(k));   // after its indent
+        if (!tail.empty() && starts_with(kFuncStart, tail) && place_of(k).opener) j = std::min(j, k);
+    }
+    say(EventKind::kContent, newlines_before(j), out);
+    return false;
+}
+
+/// The <tool_call> at buf_[i] of the answer: a call is the tag and then (after whitespace) <function=; the tag with
+/// anything else after it is prose that names the format; until its follower has arrived it is held, like a partial tag
+bool QwenParser::read_opener(size_t i, std::vector<Event>& out) {
+    const size_t tag_end = i + kCallStart.size();
+    std::string after(lstrip(std::string_view(buf_).substr(tag_end)));
+    const bool quoted = place_of(i).code;   // inside a code fence or inline code: an example, never a call
+    const Follower kind = recover_ && !quoted ? follower(after) : Follower::kCall;
+    const bool recovered = kind == Follower::kParam || kind == Follower::kJson;
+    if (kind == Follower::kWait) after.clear();
+    const bool call = recovered || starts_with(after, kFuncStart);
+    if (quoted || (!call && !after.empty() && !starts_with(kFuncStart, after))) {
+        say(EventKind::kContent, tag_end, out);
+        return true;
+    }
+    const size_t text = newlines_before(i);   // the newlines right before a call are not its text
+    say(EventKind::kContent, text, out);
+    if (!call) return false;
+    buf_.erase(0, tag_end - text);
+    if (kind == Follower::kParam)   // <parameter=NAME> as the opener: the call's <function=NAME>
+        buf_ = buf_.substr(0, buf_.size() - after.size()) + std::string(kFuncStart) + after.substr(kParamStart.size());
+    state_ = kind == Follower::kJson ? ParseState::kJson : ParseState::kCall;
+    return true;
+}
+
+/// recover: {"name": ..., "arguments": {...}} inside the wrapper is the call once its </tool_call> has arrived and it
+/// names a declared tool; anything else is the text it is
+bool QwenParser::read_json_call(std::vector<Event>& out) {
+    const size_t i = buf_.find(kCallEnd);
+    if (i == std::string::npos) return false;
+    const auto call = json_tool_call(strip(std::string_view(buf_).substr(0, i)), schemas_);
+    const size_t whole = i + kCallEnd.size();
+    if (call != nullptr) out.push_back({EventKind::kToolCall, "", call});
+    else out.push_back({EventKind::kContent, track(std::string(kCallStart) + buf_.substr(0, whole)), nullptr});
+    buf_.erase(0, whole);
+    state_ = ParseState::kContent;
+    lead_ = call != nullptr;
+    return true;
+}
+
+/// Where the call at the buffer's start ends, and the bytes of its closing tag, which are dropped: none yet where the
+/// tag may still follow
+std::pair<long, std::optional<size_t>> QwenParser::call_extent() {
+    if (bare_) {   // no wrapper: the call ends at its </function>; a stray </tool_call> after it is dropped
+        const long i = function_end(buf_);
+        if (i < 0) return {i, std::nullopt};
+        const std::string_view after = lstrip(std::string_view(buf_).substr((size_t) i));
+        if (starts_with(after, kCallEnd)) return {i, (buf_.size() - (size_t) i) - after.size() + kCallEnd.size()};
+        if (!after.empty() && !starts_with(kCallEnd, after)) return {i, 0};
+        return {i, std::nullopt};
+    }
+    if (recover_) {   // a batch in one wrapper: the next call follows this one's </function>
+        const long i = function_end(buf_);
+        std::string next = i >= 0 ? std::string(lstrip(std::string_view(buf_).substr((size_t) i))) : "";
+        if (starts_with(next, kParamStart) && follower(next) == Follower::kParam) {
+            const size_t at = buf_.size() - next.size();
+            buf_ = buf_.substr(0, at) + std::string(kFuncStart) + next.substr(kParamStart.size());
+            next = buf_.substr(at);
+        }
+        if (starts_with(next, kFuncStart)) {
+            batch_ = true;
+            return {i, 0};
         }
     }
+    const long i = wrapped_call_end();
+    return {i, i >= 0 ? std::optional<size_t>(kCallEnd.size()) : std::nullopt};
+}
+
+bool QwenParser::read_call(std::vector<Event>& out) {
+    const auto [i, drop] = call_extent();
+    if (stream_tools_ && i < 0) append(out, scan());
+    if (stream_tools_ && i >= 0) {
+        const std::string rest = buf_.substr((size_t) i);
+        buf_.resize((size_t) i);   // scan only the body
+        append(out, scan());
+        append(out, close_scan());
+        buf_ += rest;
+    }
+    if (i < 0 || !drop.has_value()) return false;
+    const std::string body = buf_.substr(0, (size_t) i);
+    buf_.erase(0, (size_t) i + *drop);
+    const bool batch = std::exchange(batch_, false);
+    append(out, finish_call(body));
+    if (batch && !out.empty() && out.back().kind == EventKind::kToolCall) {
+        state_ = ParseState::kCall;
+        lead_ = false;
+    }
+    return true;
+}
+
+/// The call whose </function> ends at buf_[i] though no closing tag came, and what text follows it
+void QwenParser::end_call(size_t i, std::vector<Event>& out) {
+    const std::string body = buf_.substr(0, i);
+    const std::string rest(strip(std::string_view(buf_).substr(i)));
+    buf_.clear();
+    append(out, finish_call(body));
+    if (!rest.empty() && !starts_with(kCallEnd, rest)) out.push_back({EventKind::kContent, track(rest), nullptr});
 }
 
 std::vector<Event> QwenParser::end(std::string_view reason) {
     std::vector<Event> out;
-    auto append = [&](std::vector<Event> evs) {
-        for (auto& e : evs) out.push_back(std::move(e));
-    };
     if (!pending_.empty())
-        append(release((reason.empty() || reason == "stop") && state_ == ParseState::kReasoning && buf_.empty()));
-    if (state_ == ParseState::kCall && bare_ && function_end(buf_) >= 0) {   // recover: a bare call is whole at its
-                                                                             // </function>
-        const long i = function_end(buf_);
-        const std::string body = buf_.substr(0, (size_t) i);
-        const std::string rest(strip(std::string_view(buf_).substr((size_t) i)));
-        buf_.clear();
-        append(finish_call(body));
-        if (!rest.empty() && !starts_with(kCallEnd, rest)) out.push_back({EventKind::kContent, track(rest), nullptr});
-        return out;
-    }
+        append(out, release((reason.empty() || reason == "stop") && state_ == ParseState::kReasoning && buf_.empty()));
+    if (state_ == ParseState::kCall && bare_)   // recover: a bare call is whole at its </function>
+        if (const long i = function_end(buf_); i >= 0) {
+            end_call((size_t) i, out);
+            return out;
+        }
     if (state_ == ParseState::kCall && stream_tools_ && scall_ != nullptr) {
-        append(scan());   // the output ended inside a call that was already announced
-        const long i = ss_ == Scan::kDone ? function_end(buf_) : -1;
-        if (i >= 0) {   // only its </tool_call> is missing: the call parsed (the streamed view holds no arguments)
-            const std::string body = buf_.substr(0, (size_t) i);
-            const std::string rest(strip(std::string_view(buf_).substr((size_t) i)));
-            buf_.clear();
-            append(finish_call(body));
-            if (!rest.empty() && !starts_with(kCallEnd, rest))
-                out.push_back({EventKind::kContent, track(rest), nullptr});
+        append(out, scan());   // the output ended inside a call that was already announced
+        // only its </tool_call> is missing: the call parsed (the streamed view holds no arguments)
+        if (const long i = ss_ == Scan::kDone ? function_end(buf_) : -1; i >= 0) {
+            end_call((size_t) i, out);
             return out;
         }
         buf_.clear();
