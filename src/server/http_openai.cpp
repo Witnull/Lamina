@@ -133,8 +133,10 @@ void post_openai(std::shared_ptr<Exchange> xp, json req) {
             StructuredBuffer buf(keep_validator.get(), captured);
             const ChunkSink in = buf.sink();
             bool gone = false;
-            openai_chunks(x.svc, req, p, tools, *x.cancel, nullptr, force,
-                          [&](const json* c) { return in(c) || !(gone = true); });
+            openai_chunks(x.svc, req, p, tools, *x.cancel, nullptr, force, [&](const json* c) {
+                gone = gone || !in(c);
+                return !gone;
+            });
             if (!gone) buf.finish();
         } else {
             openai_chunks(x.svc, req, p, tools, *x.cancel, use_mcp ? runner.get() : nullptr, force, captured);

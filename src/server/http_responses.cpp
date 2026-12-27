@@ -182,14 +182,15 @@ void post_responses(std::shared_ptr<Exchange> xp, json req) {
         json done;
         bool gone = false;
         x.svc.run(p, tools, req, *x.cancel, std::nullopt, [&](SinkKind kind, const json& v, const Event* ev) -> bool {
-            if (kind == SinkKind::kPing) return out(nullptr) || !(gone = true);
-            if (kind == SinkKind::kEvent) {
-                for (const auto& e : asm_->feed(*ev))
-                    if (!emit(e)) return !(gone = true);
+            if (kind == SinkKind::kPing) {
+                gone = gone || !out(nullptr);
+            } else if (kind == SinkKind::kEvent) {
+                const std::vector<json> events = asm_->feed(*ev);
+                gone = gone || !std::all_of(events.begin(), events.end(), emit);
             } else if (kind == SinkKind::kDone) {
                 done = v;
             }
-            return true;
+            return !gone;
         });
         if (gone) return;
         if (done.is_null() || jstr(done, "finish") == "cancel") throw ClientGone();
