@@ -144,6 +144,19 @@ void turned_jpeg_read(const Tools& t) {
     CHECK(p.w == kH && p.h == kW);
 }
 
+/// a GIF of a few KB whose header names a canvas of 15,000 x 15,000 pixels: refused before a frame is decoded
+void huge_canvas_refused(const Tools& t) {
+    const fs::path made = t.dir / "canvas.gif";
+    CHECK(t.run({"-f", "lavfi", "-i", kSource, "-frames:v", "5", u8_str(made)}));
+    std::string d = bytes_of(made);
+    write_file(made, d.replace(6, 4, "\x98\x3a\x98\x3a"));
+    const std::string why = refusal([&] { probe_video(t.ff, u8_str(made)); });
+    if (why.find("225000000 pixels) exceeds limit") == std::string::npos) {
+        std::fprintf(stderr, "  canvas: \"%s\"\n", why.c_str());
+        CHECK(!"a video's frame past the limit was taken");
+    }
+}
+
 }   // namespace
 
 int main() {
@@ -202,6 +215,7 @@ int main() {
         picture_read(t, ext, {});
     picture_read(t, "avif", {"-c:v", "libaom-av1", "-cpu-used", "8"});
     turned_jpeg_read(t);
+    huge_canvas_refused(t);
 
     std::error_code ec;
     fs::remove_all(t.dir, ec);

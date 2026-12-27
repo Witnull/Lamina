@@ -31,7 +31,8 @@ inline constexpr const char* kPrivateUrlsHint =
     "; this server fetches pictures and videos from such addresses only with --media-allow-private-urls (the "
     "config's \"media_allow_private_urls\")";
 
-/// the pixels a picture may have: Pillow's limit (twice Image.MAX_IMAGE_PIXELS), where it refuses a decompression bomb
+/// the pixels a picture or a video's frame may have: Pillow's limit (twice Image.MAX_IMAGE_PIXELS), where it refuses a
+/// decompression bomb
 inline constexpr uint64_t kImagePixelsMax = 178956970;
 /// why a w x h picture, over kImagePixelsMax, is refused (Pillow's words)
 std::string too_many_pixels(uint64_t w, uint64_t h);
@@ -126,7 +127,8 @@ struct VideoInfo {
 };
 /// whether ffmpeg's pixel format `pix_fmt` ("rgba", "bgra", "pal8", "yuva420p", "gbrap", "ya8", ...) has alpha
 bool pixel_format_alpha(const std::string& pix_fmt);
-/// std::invalid_argument when ffprobe cannot read it as a video, or is older than 5.1.  A WebP file is libwebp's: its
+/// std::invalid_argument when ffprobe cannot read it as a video, its frames have over kImagePixelsMax pixels, or it is
+/// older than 5.1.  A WebP file is libwebp's: its
 /// canvas and its frames' times as browsers show them (WebpFrames); a GIF's or APNG's frames' times are ffprobe's
 /// packets' (ffmpeg's GIF reader shows a delay under 0.02 s as 0.1 s, as browsers do).
 VideoInfo probe_video(const FfmpegTools& t, const std::string& path);

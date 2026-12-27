@@ -1011,15 +1011,20 @@ void Vision::read_video(VideoJob& job, Cancel* cancel) {
     std::vector<int64_t> distinct = job.frames;
     std::sort(distinct.begin(), distinct.end());
     distinct.erase(std::unique(distinct.begin(), distinct.end()), distinct.end());
-    // ffmpeg's frames at their stored size into a short queue, resized to the plan's by the workers as they come
+    // ffmpeg's frames at their stored size into a short queue, resized to the plan's by the workers as they come: two
+    // waiting for each worker, fewer where they are large (an 8K frame is 100 MB)
     std::vector<std::vector<uint8_t>> resized(distinct.size());
     std::mutex qm;
     std::condition_variable qcv;
     std::deque<std::pair<size_t, std::vector<uint8_t>>> queue;
+    size_t held = 0;   // the frames in the queue and at the workers
     bool done = false;
     std::string failed;
     const unsigned n_workers = std::max(1u, std::min(8u, std::thread::hardware_concurrency() / 2));
     const VideoInfo info = job.info;
+    constexpr size_t kHeldBytes = (size_t) 1 << 30;
+    const size_t frame_bytes = std::max<size_t>(1, (size_t) info.stored_w * (size_t) info.stored_h * 3);
+    const size_t held_max = std::clamp<size_t>(kHeldBytes / frame_bytes, 1, 3 * (size_t) n_workers);
     const int w = job.width, h = job.height;
     std::vector<std::thread> workers;
     for (unsigned i = 0; i < n_workers; ++i)
@@ -1033,7 +1038,6 @@ void Vision::read_video(VideoJob& job, Cancel* cancel) {
                     item = std::move(queue.front());
                     queue.pop_front();
                 }
-                qcv.notify_all();
                 try {
                     vision::Rgb src;
                     src.w = info.stored_w;
@@ -1044,6 +1048,11 @@ void Vision::read_video(VideoJob& job, Cancel* cancel) {
                     const std::lock_guard<std::mutex> lk(qm);
                     if (failed.empty()) failed = e.what();
                 }
+                {
+                    const std::lock_guard<std::mutex> lk(qm);
+                    --held;
+                }
+                qcv.notify_all();
             }
         });
     struct Join {   // the workers end however the reading ends
@@ -1064,7 +1073,8 @@ void Vision::read_video(VideoJob& job, Cancel* cancel) {
         inputs()->ff, job.file->path, info, job.first, distinct,
         [&](size_t k, std::vector<uint8_t>&& px) {
             std::unique_lock<std::mutex> lk(qm);
-            qcv.wait(lk, [&] { return queue.size() < 2 * (size_t) n_workers; });
+            qcv.wait(lk, [&] { return held < held_max; });
+            ++held;
             queue.emplace_back(k, std::move(px));
             lk.unlock();
             qcv.notify_all();

@@ -353,6 +353,14 @@ std::shared_ptr<VideoFile> open_video(const std::string& source, bool is_bytes, 
     return f;
 }
 
+namespace {
+/// a video's frame of w x h pixels: std::invalid_argument over a picture's limit
+void check_frame_size(int w, int h) {
+    if (w > 0 && h > 0 && (uint64_t) w * (uint64_t) h > kImagePixelsMax)
+        throw std::invalid_argument("the video could not be read: " + too_many_pixels((uint64_t) w, (uint64_t) h));
+}
+}   // namespace
+
 #if LAMINA_VISION
 namespace {
 /// a WebP file's bytes whole (std::invalid_argument when it cannot be read); "" when it is no WebP file
@@ -371,6 +379,8 @@ std::string webp_bytes(const std::string& path) {
 VideoInfo probe_video(const FfmpegTools& t, const std::string& path) {
 #if LAMINA_VISION
     if (const std::string bytes = webp_bytes(path); !bytes.empty()) {
+        if (int w = 0, h = 0; vision::webp_size((const uint8_t*) bytes.data(), bytes.size(), w, h))
+            check_frame_size(w, h);   // (before a canvas is made for it)
         vision::WebpFrames webp;
         std::string err;
         if (!webp.open((const uint8_t*) bytes.data(), bytes.size(), err))
@@ -412,6 +422,7 @@ VideoInfo probe_video(const FfmpegTools& t, const std::string& path) {
     v.alpha = pixel_format_alpha(jstr(s, "pix_fmt"));
     v.stored_w = (int) integer(jget(s, "width"));
     v.stored_h = (int) integer(jget(s, "height"));
+    check_frame_size(v.stored_w, v.stored_h);
     double duration = number(jget(s, "duration"));
     if (!(duration > 0)) duration = number(jget(jget(j, "format"), "duration"));
     // its first frame from the file's start, which ffmpeg's -ss counts from (the earliest stream's start_time: a TS

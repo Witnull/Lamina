@@ -14,6 +14,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -141,6 +144,25 @@ int main() {
         lamina::vision::WebpFrames still;
         CHECK(still.open(k_still_webp, sizeof k_still_webp, err) && still.durations() == std::vector<int>({0}));
         CHECK(!still.open(k_alpha_png, sizeof k_alpha_png, err));
+    }
+    {   // the same animation as a video; its header naming a canvas of 16,000 x 16,000 pixels: refused by it
+        const std::string path =
+            (std::filesystem::temp_directory_path() / ("lamina-formats-test-" + std::to_string(std::rand()) + ".webp"))
+                .string();
+        std::string file((const char*) k_anim_webp, sizeof k_anim_webp);
+        std::ofstream(path, std::ios::binary) << file;
+        const lamina::VideoInfo v = lamina::probe_video({}, path);
+        CHECK(v.webp && v.frames == 3 && v.stored_w == 4 && v.stored_h == 2);
+        file.replace(24, 6, std::string("\x7f\x3e\0\x7f\x3e\0", 6));   // (each side less one, in 3 bytes)
+        std::ofstream(path, std::ios::binary) << file;
+        std::string why;
+        try {
+            lamina::probe_video({}, path);
+        } catch (const std::invalid_argument& e) {
+            why = e.what();
+        }
+        CHECK(why.find("256000000 pixels) exceeds limit") != std::string::npos);
+        std::filesystem::remove(path);
     }
     {   // an animation as Qwen's processor takes it: red held 4 s, then 20 frames of 0.1 s.  By time, 12 frames at 2 a
         // second, 8 of them the held one, the pairs' times the animation's; by its frames' positions at their average
