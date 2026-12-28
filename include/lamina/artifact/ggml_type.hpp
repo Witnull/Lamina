@@ -93,63 +93,68 @@ struct GgmlType {
 constexpr bool is_trellis(int64_t t) noexcept { return t >= GgmlType::TQ2_T && t <= GgmlType::TQP7; }
 
 // The type's name as llama.cpp's tools print it, "?" for an id this engine does not know.
-inline const char* ggml_type_name(uint32_t t) {
-    switch (t) {
-        case GgmlType::F32: return "F32";
-        case GgmlType::F16: return "F16";
-        case GgmlType::Q4_0: return "Q4_0";
-        case GgmlType::Q4_1: return "Q4_1";
-        case GgmlType::Q5_0: return "Q5_0";
-        case GgmlType::Q5_1: return "Q5_1";
-        case GgmlType::Q8_0: return "Q8_0";
-        case GgmlType::Q8_1: return "Q8_1";
-        case GgmlType::Q2_K: return "Q2_K";
-        case GgmlType::Q3_K: return "Q3_K";
-        case GgmlType::Q4_K: return "Q4_K";
-        case GgmlType::Q5_K: return "Q5_K";
-        case GgmlType::Q6_K: return "Q6_K";
-        case GgmlType::Q8_K: return "Q8_K";
-        case GgmlType::IQ2_XXS: return "IQ2_XXS";
-        case GgmlType::IQ2_XS: return "IQ2_XS";
-        case GgmlType::IQ3_XXS: return "IQ3_XXS";
-        case GgmlType::IQ1_S: return "IQ1_S";
-        case GgmlType::IQ4_NL: return "IQ4_NL";
-        case GgmlType::IQ3_S: return "IQ3_S";
-        case GgmlType::IQ2_S: return "IQ2_S";
-        case GgmlType::IQ4_XS: return "IQ4_XS";
-        case GgmlType::I8: return "I8";
-        case GgmlType::I16: return "I16";
-        case GgmlType::I32: return "I32";
-        case GgmlType::I64: return "I64";
-        case GgmlType::F64: return "F64";
-        case GgmlType::IQ1_M: return "IQ1_M";
-        case GgmlType::BF16: return "BF16";
-        case GgmlType::TQ1_0: return "TQ1_0";
-        case GgmlType::TQ2_0: return "TQ2_0";
-        case GgmlType::MXFP4: return "MXFP4";
-        case GgmlType::NVFP4: return "NVFP4";
-        case GgmlType::Q1_0: return "Q1_0";
-        case GgmlType::Q2_0: return "Q2_0";
-        case GgmlType::F8_E4M3: return "F8_E4M3";
-        case GgmlType::MXFP8: return "MXFP8";
+constexpr const char* ggml_type_name(uint32_t t) noexcept {
+    constexpr struct {
+        uint32_t type;
+        const char* name;
+    } kNames[] = {
+        {GgmlType::F32, "F32"},
+        {GgmlType::F16, "F16"},
+        {GgmlType::Q4_0, "Q4_0"},
+        {GgmlType::Q4_1, "Q4_1"},
+        {GgmlType::Q5_0, "Q5_0"},
+        {GgmlType::Q5_1, "Q5_1"},
+        {GgmlType::Q8_0, "Q8_0"},
+        {GgmlType::Q8_1, "Q8_1"},
+        {GgmlType::Q2_K, "Q2_K"},
+        {GgmlType::Q3_K, "Q3_K"},
+        {GgmlType::Q4_K, "Q4_K"},
+        {GgmlType::Q5_K, "Q5_K"},
+        {GgmlType::Q6_K, "Q6_K"},
+        {GgmlType::Q8_K, "Q8_K"},
+        {GgmlType::IQ2_XXS, "IQ2_XXS"},
+        {GgmlType::IQ2_XS, "IQ2_XS"},
+        {GgmlType::IQ3_XXS, "IQ3_XXS"},
+        {GgmlType::IQ1_S, "IQ1_S"},
+        {GgmlType::IQ4_NL, "IQ4_NL"},
+        {GgmlType::IQ3_S, "IQ3_S"},
+        {GgmlType::IQ2_S, "IQ2_S"},
+        {GgmlType::IQ4_XS, "IQ4_XS"},
+        {GgmlType::I8, "I8"},
+        {GgmlType::I16, "I16"},
+        {GgmlType::I32, "I32"},
+        {GgmlType::I64, "I64"},
+        {GgmlType::F64, "F64"},
+        {GgmlType::IQ1_M, "IQ1_M"},
+        {GgmlType::BF16, "BF16"},
+        {GgmlType::TQ1_0, "TQ1_0"},
+        {GgmlType::TQ2_0, "TQ2_0"},
+        {GgmlType::MXFP4, "MXFP4"},
+        {GgmlType::NVFP4, "NVFP4"},
+        {GgmlType::Q1_0, "Q1_0"},
+        {GgmlType::Q2_0, "Q2_0"},
+        {GgmlType::F8_E4M3, "F8_E4M3"},
+        {GgmlType::MXFP8, "MXFP8"},
         // Agention's llama.cpp fork: the APR expert types
-        case GgmlType::PTQ1_0: return "PTQ1_0";
-        case GgmlType::TQ2_T: return "TQ2_T";
-        case GgmlType::TQK6: return "TQK6";
-        case GgmlType::TQK7: return "TQK7";
-        case GgmlType::TQP5: return "TQP5";
-        case GgmlType::TQP6: return "TQP6";
-        case GgmlType::TQP7: return "TQP7";
-        case GgmlType::Q4_2: return "Q4_2";
-        case GgmlType::Q4_3: return "Q4_3";
-        case GgmlType::Q4_0_4_4: return "Q4_0_4_4";
-        case GgmlType::Q4_0_4_8: return "Q4_0_4_8";
-        case GgmlType::Q4_0_8_8: return "Q4_0_8_8";
-        case GgmlType::IQ4_NL_4_4: return "IQ4_NL_4_4";
-        case GgmlType::IQ4_NL_4_8: return "IQ4_NL_4_8";
-        case GgmlType::IQ4_NL_8_8: return "IQ4_NL_8_8";
-        default: return "?";
-    }
+        {GgmlType::PTQ1_0, "PTQ1_0"},
+        {GgmlType::TQ2_T, "TQ2_T"},
+        {GgmlType::TQK6, "TQK6"},
+        {GgmlType::TQK7, "TQK7"},
+        {GgmlType::TQP5, "TQP5"},
+        {GgmlType::TQP6, "TQP6"},
+        {GgmlType::TQP7, "TQP7"},
+        {GgmlType::Q4_2, "Q4_2"},
+        {GgmlType::Q4_3, "Q4_3"},
+        {GgmlType::Q4_0_4_4, "Q4_0_4_4"},
+        {GgmlType::Q4_0_4_8, "Q4_0_4_8"},
+        {GgmlType::Q4_0_8_8, "Q4_0_8_8"},
+        {GgmlType::IQ4_NL_4_4, "IQ4_NL_4_4"},
+        {GgmlType::IQ4_NL_4_8, "IQ4_NL_4_8"},
+        {GgmlType::IQ4_NL_8_8, "IQ4_NL_8_8"},
+    };
+    for (const auto& n : kNames)
+        if (n.type == t) return n.name;
+    return "?";
 }
 
 // Block geometry: (elements per block, bytes per block). Q2_0 is 64/18 - proven from this artifact's
