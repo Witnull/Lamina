@@ -297,6 +297,20 @@ struct RamSplit {
     std::vector<int64_t> held;   // [layer]: its experts on its card (fill_ram; empty: every one)
     std::vector<int> placed;     // the stages fill_ram found (empty: every expert is on a card)
 
+    /// A model of `layers` layers and `n_expert` routed experts each (0: dense), none of its bytes counted yet
+    static RamSplit of(size_t layers, int64_t n_expert) {
+        RamSplit b;
+        b.weights.assign(layers, 0);
+        b.per_cell.assign(layers, 0);
+        b.experts.assign(layers, 0);
+        b.n_expert = std::max<int64_t>(1, n_expert);
+        return b;
+    }
+    /// Layer l's routed experts: tensors of `bytes`, which its weights hold, and what they take besides
+    void add_experts(size_t l, uint64_t bytes, uint64_t pad) {
+        weights[l] += pad;
+        experts[l] = bytes + pad;
+    }
     uint64_t blob(size_t l) const { return experts[l] / (uint64_t) n_expert; }
     /// Layer l's experts in RAM, and their bytes
     int64_t in_ram(size_t l) const { return held.empty() || experts[l] == 0 ? 0 : n_expert - held[l]; }

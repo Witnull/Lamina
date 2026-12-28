@@ -161,11 +161,7 @@ lamina::core::RamSplit split_bytes(const lamina::GgufModel& gm, const lamina::Gg
                                    const Placement& where, int rows, const std::vector<int>& devs, bool split) {
     const Geometry& g = m.g;
     const size_t nl = (size_t) g.n_layers;
-    lamina::core::RamSplit b;
-    b.weights.assign(nl, 0);
-    b.per_cell.assign(nl, 0);
-    b.experts.assign(nl, 0);
-    b.n_expert = std::max<int64_t>(1, g.n_expert);
+    lamina::core::RamSplit b = lamina::core::RamSplit::of(nl, g.n_expert);
     b.last_from = (int) nl - 1;
     b.last = (uint64_t) kMaxT * g.n_vocab * sizeof(float);   // (the logits)
     std::vector<lamina::core::ExpertTensors> exps(nl + 1);   // (the MTP block's after the layers')
@@ -209,9 +205,7 @@ lamina::core::RamSplit split_bytes(const lamina::GgufModel& gm, const lamina::Gg
         return l >= slots ? gdp_window_bytes(g) : 0;
     };
     for (size_t l = 0; l < nl; ++l) {
-        const uint64_t pad = exps[l].pad(b.n_expert);
-        b.weights[l] += pad;
-        b.experts[l] = exps[l].bytes + pad;
+        b.add_experts(l, exps[l].bytes, exps[l].pad(b.n_expert));
         if (g.attn((int64_t) l)) b.per_cell[l] = cell_bytes(g, m.kv_q8) * sessions;
         else b.weights[l] += layer_state_bytes(g) * sessions + window_bytes(l);
     }

@@ -111,11 +111,7 @@ RamSplit split_bytes(const lamina::GgufModel& gm, const Model& m, const Placemen
                      const std::vector<int>& devs, uint64_t draft_bytes) {
     const Geometry& g = m.g;
     const size_t nl = (size_t) g.n_layers;
-    RamSplit b;
-    b.weights.assign(nl, 0);
-    b.per_cell.assign(nl, 0);
-    b.experts.assign(nl, 0);
-    b.n_expert = std::max<int64_t>(1, g.n_expert);
+    RamSplit b = RamSplit::of(nl, g.n_expert);
     b.last = draft_bytes + (uint64_t) kMaxT * g.n_vocab * sizeof(float);   // (the logits too)
     std::vector<lamina::core::ExpertTensors> experts(nl);
     for (size_t si = 0; si < gm.size(); ++si)
@@ -129,9 +125,7 @@ RamSplit split_bytes(const lamina::GgufModel& gm, const Model& m, const Placemen
     for (size_t l = 0; l < nl; ++l) {
         (g.full((int64_t) l) ? b.per_cell : b.weights)[l] +=
             cell_bytes(g, (int64_t) l, m.kv_q8) * (uint64_t) where.sessions;
-        const uint64_t pad = experts[l].pad(b.n_expert);
-        b.weights[l] += pad;
-        b.experts[l] = experts[l].bytes + pad;
+        b.add_experts(l, experts[l].bytes, experts[l].pad(b.n_expert));
     }
     const int rows = std::max(kMaxT, chunk);
     if (devs.size() > 1) b.last += split_embed_bytes(g, rows);
