@@ -13,12 +13,12 @@ void Engine::tc_launch(const ik::TcIn& a, int n_seg, cudaStream_t s, int arch) {
     const dim3 grid((unsigned) ((a.T + 16 * nw - 1) / (16 * nw)), (unsigned) a.H, (unsigned) n_seg);
     if (tc_prods(arch, a.win > 0) > 0) {
         ik::attn_tc_kernel<8, true, 4><<<grid, 384, 0, s>>>(a);
+    } else if (!kv_q8) {   // (tc_warps: four on every card)
+        ik::attn_tc_kernel<4, false><<<grid, 128, 0, s>>>(a);
     } else if (nw == 8) {
-        if (kv_q8) ik::attn_tc_kernel<8, true><<<grid, 256, 0, s>>>(a);
-        else ik::attn_tc_kernel<8, false><<<grid, 256, 0, s>>>(a);
+        ik::attn_tc_kernel<8, true><<<grid, 256, 0, s>>>(a);
     } else {
-        if (kv_q8) ik::attn_tc_kernel<4, true><<<grid, 128, 0, s>>>(a);
-        else ik::attn_tc_kernel<4, false><<<grid, 128, 0, s>>>(a);
+        ik::attn_tc_kernel<4, true><<<grid, 128, 0, s>>>(a);
     }
 }
 
