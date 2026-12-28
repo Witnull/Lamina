@@ -687,6 +687,30 @@ __global__ void k_tail_store(const float* v, const float* gt, float* tail, const
     }
 }
 
+/// A group's pooled values kk (one a thread, [dim]) RMS-normed * norm, the last n_rot of them roped at position p, into
+/// pooled + grp * dim.  sh: block_sum's
+__device__ __forceinline__ void store_pooled(float* kk, float* sh, int dim, int grp, int p, const float* norm,
+                                             float eps, float theta_scale, int n_rot, float* pooled, const MRope& mr) {
+    const int c = threadIdx.x;
+    float s = c < dim ? kk[c] * kk[c] : 0.f;
+    s = block_sum(s, sh);
+    const float inv = rsqrtf(s / (float) dim + eps);
+    if (c < dim) kk[c] = kk[c] * inv * norm[c];
+    __syncthreads();
+    const int nope = dim - n_rot;
+    if (c < dim) {
+        float v = kk[c];
+        if (c >= nope) {
+            const int i = (c - nope) / 2;
+            const float theta = rope_pos(mr, p, i) * powf(theta_scale, (float) i);
+            const float cs = cosf(theta), sn = sinf(theta);
+            const float x0 = kk[nope + 2 * i], x1 = kk[nope + 2 * i + 1];
+            v = ((c - nope) & 1) == 0 ? x0 * cs - x1 * sn : x0 * sn + x1 * cs;
+        }
+        pooled[(size_t) grp * dim + c] = v;
+    }
+}
+
 /// Row t's group pooled when the row completes it ((pos + 1) % pool == 0): its cells' value and gate rows (p_m =
 /// softmax over the members of (gate_m + ape[m]) per channel, k = sum_m p_m value_m, RMS-normed * norm, its last n_rot
 /// values roped at its first cell's position) from the tail's cells of
@@ -710,23 +734,7 @@ __global__ void k_pool_rows(const float* tail, int n_tail, int dim, int pool, co
         }
         kk[c] = num / den;
     }
-    float s = c < dim ? kk[c] * kk[c] : 0.f;
-    s = block_sum(s, sh);
-    const float inv = rsqrtf(s / (float) dim + eps);
-    if (c < dim) kk[c] = kk[c] * inv * norm[c];
-    __syncthreads();
-    const int nope = dim - n_rot;
-    if (c < dim) {
-        float v = kk[c];
-        if (c >= nope) {
-            const int i = (c - nope) / 2;
-            const float theta = rope_pos(mr, grp * pool, i) * powf(theta_scale, (float) i);
-            const float cs = cosf(theta), sn = sinf(theta);
-            const float x0 = kk[nope + 2 * i], x1 = kk[nope + 2 * i + 1];
-            v = ((c - nope) & 1) == 0 ? x0 * cs - x1 * sn : x0 * sn + x1 * cs;
-        }
-        pooled[(size_t) grp * dim + c] = v;
-    }
+    store_pooled(kk, sh, dim, grp, grp * pool, norm, eps, theta_scale, n_rot, pooled, mr);
 }
 
 /// The rows' step records for lamina::kernels::topk_cells, the cells a sparse layer attends: row t's positions 0 .. p

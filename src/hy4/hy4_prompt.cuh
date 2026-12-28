@@ -371,23 +371,7 @@ __global__ void k_pool_chunk(const float* val, const float* gate, const float* t
         }
         kk[c] = num / den;
     }
-    float s = c < dim ? kk[c] * kk[c] : 0.f;
-    s = hy4k::block_sum(s, sh);
-    const float inv = rsqrtf(s / (float) dim + eps);
-    if (c < dim) kk[c] = kk[c] * inv * norm[c];
-    __syncthreads();
-    const int nope = dim - n_rot;
-    if (c < dim) {
-        float v = kk[c];
-        if (c >= nope) {
-            const int i = (c - nope) / 2;
-            const float theta = hy4k::rope_pos(mr, grp * pool, i) * powf(theta_scale, (float) i);
-            const float cs = cosf(theta), sn = sinf(theta);
-            const float x0 = kk[nope + 2 * i], x1 = kk[nope + 2 * i + 1];
-            v = ((c - nope) & 1) == 0 ? x0 * cs - x1 * sn : x0 * sn + x1 * cs;
-        }
-        pooled[(size_t) grp * dim + c] = v;
-    }
+    hy4k::store_pooled(kk, sh, dim, grp, grp * pool, norm, eps, theta_scale, n_rot, pooled, mr);
 }
 
 // ------------------------------------------------------------------------------------------------ the window's cells
