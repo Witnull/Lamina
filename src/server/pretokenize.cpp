@@ -239,6 +239,75 @@ size_t match_hy4_words(const Text& t, size_t p, size_t e) {
     return match_spaces(t, p, e);
 }
 
+/// A word by its letters' cases in the piece of `t` that ends at `e` (GPT-4o's first two alternatives, tekken's)
+class CasedWord {
+public:
+    CasedWord(const Text& t, size_t e, bool tekken)
+        : t_(t), e_(e), tekken_(tekken), not_upper_(tekken ? kCl : kLo), not_lower_(tekken ? kCu : kUp) {}
+
+    /// The end of the word at p, each alternative with its lead and then without (0: none starts there)
+    size_t match(size_t p) const {
+        const bool lead = !t_.nl(p) && !(t_.cls[p] & (kLet | kNum));
+        size_t q = lead ? upper_lower(p + 1) : 0;
+        if (q == 0) q = upper_lower(p);
+        if (q == 0 && lead) q = upper_then(p + 1);
+        return q != 0 ? q : upper_then(p);
+    }
+
+private:
+    bool letter(size_t i, uint16_t but) const {
+        const uint16_t k = i < e_ ? t_.cls[i] : (uint16_t) 0;
+        return (k & (kLet | kMrk)) && !(k & but);
+    }
+    bool upper(size_t i) const { return letter(i, not_upper_); }
+    bool lower(size_t i) const { return letter(i, not_lower_); }
+    bool is(size_t i, uint32_t c) const { return i < e_ && (t_.cp[i] == c || t_.cp[i] == c - 32); }   // either case
+    size_t contraction(size_t w) const {
+        if (tekken_ || w >= e_ || t_.cp[w] != '\'') return 0;
+        if (is(w + 1, 's') || is(w + 1, 't') || is(w + 1, 'm') || is(w + 1, 'd')) return 2;
+        const bool before_e = is(w + 1, 'r') || is(w + 1, 'v');
+        return (before_e && is(w + 2, 'e')) || (is(w + 1, 'l') && is(w + 2, 'l')) ? 3 : 0;
+    }
+    /// upper* lower+ from r: the upper run backtracks to the last place a lower one starts (0: none)
+    size_t upper_lower(size_t r) const {
+        size_t u = r;
+        while (upper(u)) ++u;
+        for (size_t s = u + 1; s-- > r;) {
+            if (!lower(s)) continue;
+            size_t w = s + 1;
+            while (lower(w)) ++w;
+            return w + contraction(w);
+        }
+        return 0;
+    }
+    /// upper+ lower* from r (0: none)
+    size_t upper_then(size_t r) const {
+        if (!upper(r)) return 0;
+        size_t w = r + 1;
+        while (upper(w)) ++w;
+        while (lower(w)) ++w;
+        return w + contraction(w);
+    }
+
+    const Text& t_;
+    size_t e_;
+    bool tekken_;
+    uint16_t not_upper_, not_lower_;
+};
+
+/// The digits at p, three at most: `tekken`'s count from the run's end, so that its first ones are the run's remainder
+size_t match_digits(const Text& t, size_t p, size_t e, bool tekken) {
+    const auto digit = [&](size_t i) { return i < e && (t.cls[i] & kNum); };
+    size_t q = p + 1;
+    if (tekken) {
+        if (p > 0 && (t.cls[p - 1] & kNum)) return std::min(p + 3, e);
+        while (digit(q)) ++q;
+        return p + (q - p - 1) % 3 + 1;
+    }
+    while (q - p < 3 && digit(q)) ++q;
+    return q;
+}
+
 /// GPT-4o's:
 /// [^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))*((?=[\p{L}\p{M}])([^A-Z]))+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|
 /// '[lL][lL]|'[dD])?|[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))+((?=[\p{L}\p{M}])([^A-Z]))*(?:'[sS]|'[tT]|'[rR][eE]|
@@ -250,64 +319,15 @@ size_t match_hy4_words(const Text& t, size_t p, size_t e) {
 /// \s*[\r\n]+|\s+(?!\S)|\s+
 /// (the same words by Unicode's cases, without contractions, a run of digits in threes from its end)
 size_t match_cased(const Text& t, size_t p, size_t e, bool tekken) {
-    auto at = [&](size_t i) -> uint16_t { return i < e ? t.cls[i] : 0; };
-    const uint16_t not_upper = tekken ? kCl : kLo, not_lower = tekken ? kCu : kUp;
-    auto upper = [&](size_t i) { return (at(i) & (kLet | kMrk)) && !(at(i) & not_upper); };
-    auto lower = [&](size_t i) { return (at(i) & (kLet | kMrk)) && !(at(i) & not_lower); };
-    auto is = [&](size_t i, uint32_t c) { return i < e && (t.cp[i] == c || t.cp[i] == c - 32); };   // either case
-    auto contraction = [&](size_t w) -> size_t {
-        if (tekken || w >= e || t.cp[w] != '\'') return 0;
-        if (is(w + 1, 's') || is(w + 1, 't') || is(w + 1, 'm') || is(w + 1, 'd')) return 2;
-        const bool e2 = is(w + 2, 'e');
-        if ((is(w + 1, 'r') && e2) || (is(w + 1, 'v') && e2) || (is(w + 1, 'l') && is(w + 2, 'l'))) return 3;
-        return 0;
-    };
-    // upper* lower+ from r: the upper run backtracks to the last place a lower one starts (0: none)
-    auto upper_lower = [&](size_t r) -> size_t {
-        size_t u = r;
-        while (upper(u)) ++u;
-        for (size_t s = u + 1; s-- > r;) {
-            if (!lower(s)) continue;
-            size_t w = s + 1;
-            while (lower(w)) ++w;
-            return w + contraction(w);
-        }
-        return 0;
-    };
-    // upper+ lower* from r (0: none)
-    auto upper_then = [&](size_t r) -> size_t {
-        if (!upper(r)) return 0;
-        size_t w = r + 1;
-        while (upper(w)) ++w;
-        while (lower(w)) ++w;
-        return w + contraction(w);
-    };
-    // the first two alternatives, each with its lead and then without
-    const bool lead = !t.nl(p) && !(t.cls[p] & (kLet | kNum));
-    size_t q = lead ? upper_lower(p + 1) : 0;
-    if (q == 0) q = upper_lower(p);
-    if (q == 0 && lead) q = upper_then(p + 1);
-    if (q == 0) q = upper_then(p);
-    if (q != 0) return q;
-    if (t.cls[p] & kNum) {
-        q = p + 1;
-        if (tekken) {   // the run's first digits up to its length's remainder of three (else three), then threes
-            if (p > 0 && (t.cls[p - 1] & kNum)) return std::min(p + 3, e);
-            while (q < e && (t.cls[q] & kNum)) ++q;
-            return p + (q - p - 1) % 3 + 1;
-        }
-        while (q < e && q - p < 3 && (t.cls[q] & kNum)) ++q;
-        return q;
-    }
-    auto other = [&](size_t i) { return i < e && !(t.cls[i] & (kWs | kLet | kNum)); };
+    if (const size_t q = CasedWord(t, e, tekken).match(p); q != 0) return q;
+    if (t.cls[p] & kNum) return match_digits(t, p, e, tekken);
+    const auto other = [&](size_t i) { return i < e && !(t.cls[i] & (kWs | kLet | kNum)); };
     const size_t r = t.cp[p] == ' ' && other(p + 1) ? p + 1 : p;
-    if (other(r)) {   // a space, a run of others, the line breaks and slashes after it
-        q = r + 1;
-        while (other(q)) ++q;
-        while (q < e && (t.nl(q) || t.cp[q] == '/')) ++q;
-        return q;
-    }
-    return match_spaces(t, p, e);
+    if (!other(r)) return match_spaces(t, p, e);
+    size_t q = r + 1;   // a space, a run of others, the line breaks and slashes after it
+    while (other(q)) ++q;
+    while (q < e && (t.nl(q) || t.cp[q] == '/')) ++q;
+    return q;
 }
 
 }   // namespace
