@@ -3,9 +3,9 @@
 #pragma once
 
 #include <cstddef>
+#include <span>
 #include <string>
 #include <string_view>
-#include <vector>
 
 namespace lamina::program {
 
@@ -24,7 +24,7 @@ struct OptionHelp {
 };
 
 /// Every option the engine's paths take, by section.
-const std::vector<OptionHelp>& engine_options();
+std::span<const OptionHelp> engine_options();
 
 /// A deprecated spelling the engine still takes: its value's form ("" for a switch) and what takes its place.
 struct DeprecatedOption {
@@ -34,7 +34,7 @@ struct DeprecatedOption {
 };
 
 /// The deprecated spellings, as --help-all lists them.
-const std::vector<DeprecatedOption>& deprecated_options();
+std::span<const DeprecatedOption> deprecated_options();
 
 /// The deprecated spelling `flag` is; nullptr for any other option.  lamina names the ones a start uses.
 const DeprecatedOption* deprecated_option(const char* flag);
