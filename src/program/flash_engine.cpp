@@ -505,93 +505,122 @@ int FlashEngine::read_model() {
     return 0;
 }
 
+// the elastic K/V (--kv-grow): set before the session and the drafter are sized.  With --serve (the CLI path does not
+// grow), a profiled cache that can give slots up, and every expert in RAM for the CPU to compute the ones it gives up.
+// The ranges are the main GPU's alone: nothing here reads another card's memory directly (the second GPU's tier gets
+// its rows through the host), so --second-gpu keeps it.
+void FlashEngine::choose_kv_growth() {
+    const char* ev = std::getenv("LAMINA_KV_GROW");
+    const bool asked = !o.no_kv_grow && (ev != nullptr && ev[0] != '\0' ? ev[0] != '0' : o.kv_grow);
+    kv_elastic = asked && o.serve && !o.expert_profile.empty() && rv.expert_cache != 0 && !o.disable_hit &&
+                 lamina::core::vmm_available();
+    if (asked && !kv_elastic)
+        std::fprintf(stderr, "lamina: --kv-grow is off here: it needs --serve, --expert-profile, an expert "
+                             "cache with GPU hits (not --disable-hit) and CUDA virtual memory\n");
+    // a K/V that cannot grow is allocated whole now: the option's default context, not a longer trained one
+    if (!kv_elastic) rv.max_context = std::min(rv.max_context, o.max_context);
+}
+
+namespace {
+
+/// The rope scaling's options, each by itself: 0, or the exit code with what is wrong on stderr
+int check_rope_options(const Options& o) {
+    for (const double v : {o.rope_scale, o.rope_freq_base, o.rope_freq_scale, o.yarn_orig_ctx, o.yarn_ext_factor,
+                           o.yarn_attn_factor, o.yarn_beta_fast, o.yarn_beta_slow})
+        if (!std::isfinite(v)) {
+            std::fprintf(stderr, "lamina: a rope scaling knob is not a finite number (%g)\n", v);
+            return 2;
+        }
+    if (o.rope_scale != 0 && o.rope_scale < 1.0) {
+        std::fprintf(stderr, "lamina: --rope-scale %g must be >= 1 (it extends the context)\n", o.rope_scale);
+        return 2;
+    }
+    if (o.rope_freq_base != 0 && o.rope_freq_base <= 1.0)
+        return refused("--rope-freq-base must be a base above 1 (0: the file's)");
+    if (o.rope_freq_scale < 0 || o.yarn_orig_ctx < 0 || o.yarn_ext_factor < -1.0 || o.yarn_attn_factor <= 0 ||
+        o.yarn_beta_fast <= 0 || o.yarn_beta_slow <= 0)
+        return refused("invalid rope scaling knob (see usage)");
+    return 0;
+}
+
+bool rope_type(const std::string& name, lamina::kernels::RopeScalingType& type) {
+    using Type = lamina::kernels::RopeScalingType;
+    if (name == "none") type = Type::None;
+    else if (name == "linear") type = Type::Linear;
+    else if (name == "yarn") type = Type::YaRN;
+    else return name.empty();   // (not given: as the configuration starts)
+    return true;
+}
+
+/// The rope scaling the options ask for over the file's base and trained context, validated as a whole (the captured
+/// graphs bake the rotation kernels' arguments): 0, or the exit code with what is wrong on stderr
+int read_rope_scaling(const Options& o, double file_base, double trained_ctx, lamina::kernels::RopeScaling& rope) {
+    const bool known = rope_type(o.rope_scaling, rope.type);
+    if (!known) return refused("--rope-scaling must be none, linear or yarn (got '" + o.rope_scaling + "')");
+    if (const int rc = check_rope_options(o); rc != 0) return rc;
+    if (o.rope_scale > 0) rope.factor = o.rope_scale;
+    rope.freq_base = o.rope_freq_base > 0 ? o.rope_freq_base : file_base;
+    rope.orig_ctx = o.yarn_orig_ctx > 0 ? o.yarn_orig_ctx : trained_ctx;
+    rope.freq_scale_in = o.rope_freq_scale;
+    const double ext_default = rope.type == lamina::kernels::RopeScalingType::YaRN ? 1.0 : 0.0;
+    rope.ext_factor = o.yarn_ext_factor >= 0 ? o.yarn_ext_factor : ext_default;
+    rope.attn_factor = o.yarn_attn_factor;
+    rope.beta_fast = o.yarn_beta_fast;
+    rope.beta_slow = o.yarn_beta_slow;
+    if (const char* why = lamina::kernels::rope_scaling_invalid(rope)) {
+        std::fprintf(stderr,
+                     "lamina: invalid rope scaling configuration: %s (factor %g, base %g, original context %g)\n", why,
+                     rope.factor, rope.freq_base, rope.orig_ctx);
+        return 2;
+    }
+    return 0;
+}
+
+void print_rope_scaling(const Options& o, const lamina::kernels::RopeScaling& rope, int64_t max_context) {
+    using Type = lamina::kernels::RopeScalingType;
+    if (rope.type != Type::None)
+        std::fprintf(stderr,
+                     "lamina: rope scaling %s, factor %.6g (freq_scale %.6g, mscale %.6f), "
+                     "--max-context %lld against a trained context of %.0f\n",
+                     rope.type == Type::YaRN ? "yarn" : "linear", rope.factor, rope.freq_scale(), rope.mscale(),
+                     (long long) max_context, rope.orig_ctx);
+    else if (o.rope_scale > 1.0 || o.rope_freq_scale > 0 || o.yarn_ext_factor > 0)
+        std::fprintf(stderr, "lamina: note: --rope-scaling none, so the scaling knobs have no effect\n");
+}
+
+lamina::core::KvFormat kv_format(const std::string& name) {
+    using lamina::core::KvFormat;
+    return name == "int8"   ? KvFormat::Int8
+           : name == "k8v4" ? KvFormat::K8V4
+           : name == "q4_0" ? KvFormat::Q4
+                            : KvFormat::F16;
+}
+
+}   // namespace
+
+// what the run gives the code it shares with the process, before the session and the drafter are sized
+void FlashEngine::share_settings(const lamina::kernels::RopeScaling& rope) const {
+    ProcessConfig pc;
+    pc.kv = kv_format(o.kv);
+    pc.kv_elastic = kv_elastic;
+    if (const char* iv = std::getenv("LAMINA_KV_GROW_INIT"); iv != nullptr && std::atoll(iv) > 0)
+        pc.kv_elastic_init = std::atoll(iv);
+    pc.sessions = o.serve && o.dump_draft_data.empty() ? o.sessions : 1;
+    pc.hc_q8 = o.hc_q8;
+    pc.rope = rope;
+    apply_process_config(pc);
+    if (pc.sessions > lamina::core::qsa_kv_sessions())
+        std::fprintf(stderr, "lamina: --batch %d: one session, since the K/V does not grow here (--kv-grow)\n",
+                     pc.sessions);
+}
+
 // the session: the elastic K/V, the rope scaling, the process-wide settings, the state and the main stream
 int FlashEngine::make_session() {
-    // ---- the elastic K/V (--kv-grow): set before the session and the drafter are sized.  With --serve (the CLI path
-    // does not grow), a profiled cache that can give slots up, and every expert in RAM for the CPU to compute the ones
-    // it gives up.  The ranges are the main GPU's alone: nothing here reads another card's memory directly (the
-    // second GPU's tier gets its rows through the host), so --second-gpu keeps it.
-    int64_t kv_elastic_init = 16384;
-    {
-        const char* ev = std::getenv("LAMINA_KV_GROW");
-        const bool asked = !o.no_kv_grow && (ev != nullptr && ev[0] != '\0' ? ev[0] != '0' : o.kv_grow);
-        kv_elastic = asked && o.serve && !o.expert_profile.empty() && rv.expert_cache != 0 && !o.disable_hit &&
-                     lamina::core::vmm_available();
-        if (asked && !kv_elastic)
-            std::fprintf(stderr, "lamina: --kv-grow is off here: it needs --serve, --expert-profile, an expert "
-                                 "cache with GPU hits (not --disable-hit) and CUDA virtual memory\n");
-        if (const char* iv = std::getenv("LAMINA_KV_GROW_INIT"); iv != nullptr && std::atoll(iv) > 0)
-            kv_elastic_init = std::atoll(iv);
-        // a K/V that cannot grow is allocated whole now: the option's default context, not a longer trained one
-        if (!kv_elastic) rv.max_context = std::min(rv.max_context, o.max_context);
-    }
-
-    // ---- the rope scaling, validated as a whole: the captured graphs bake the rotation kernels' arguments
-    lamina::kernels::RopeScaling rope_cfg;
-    {
-        using RST = lamina::kernels::RopeScalingType;
-        if (o.rope_scaling == "none") rope_cfg.type = RST::None;
-        else if (o.rope_scaling == "linear") rope_cfg.type = RST::Linear;
-        else if (o.rope_scaling == "yarn") rope_cfg.type = RST::YaRN;
-        else if (!o.rope_scaling.empty())
-            return refused("--rope-scaling must be none, linear or yarn (got '" + o.rope_scaling + "')");
-        for (const double v : {o.rope_scale, o.rope_freq_base, o.rope_freq_scale, o.yarn_orig_ctx, o.yarn_ext_factor,
-                               o.yarn_attn_factor, o.yarn_beta_fast, o.yarn_beta_slow})
-            if (!std::isfinite(v)) {
-                std::fprintf(stderr, "lamina: a rope scaling knob is not a finite number (%g)\n", v);
-                return 2;
-            }
-        if (o.rope_scale != 0 && o.rope_scale < 1.0) {
-            std::fprintf(stderr, "lamina: --rope-scale %g must be >= 1 (it extends the context)\n", o.rope_scale);
-            return 2;
-        }
-        if (o.rope_freq_base != 0 && o.rope_freq_base <= 1.0)
-            return refused("--rope-freq-base must be a base above 1 (0: the file's)");
-        if (o.rope_freq_scale < 0 || o.yarn_orig_ctx < 0 || o.yarn_ext_factor < -1.0 || o.yarn_attn_factor <= 0 ||
-            o.yarn_beta_fast <= 0 || o.yarn_beta_slow <= 0)
-            return refused("invalid rope scaling knob (see usage)");
-        if (o.rope_scale > 0) rope_cfg.factor = o.rope_scale;
-        rope_cfg.freq_base = o.rope_freq_base > 0 ? o.rope_freq_base : g.rope_base;
-        rope_cfg.orig_ctx = o.yarn_orig_ctx > 0 ? o.yarn_orig_ctx : (double) trained_ctx;
-        rope_cfg.freq_scale_in = o.rope_freq_scale;
-        rope_cfg.ext_factor = o.yarn_ext_factor >= 0 ? o.yarn_ext_factor : (rope_cfg.type == RST::YaRN ? 1.0 : 0.0);
-        rope_cfg.attn_factor = o.yarn_attn_factor;
-        rope_cfg.beta_fast = o.yarn_beta_fast;
-        rope_cfg.beta_slow = o.yarn_beta_slow;
-        if (const char* why = lamina::kernels::rope_scaling_invalid(rope_cfg)) {
-            std::fprintf(stderr,
-                         "lamina: invalid rope scaling configuration: %s (factor %g, base %g, "
-                         "original context %g)\n",
-                         why, rope_cfg.factor, rope_cfg.freq_base, rope_cfg.orig_ctx);
-            return 2;
-        }
-        if (rope_cfg.type != RST::None) {
-            const char* tn = rope_cfg.type == RST::YaRN ? "yarn" : "linear";
-            std::fprintf(stderr,
-                         "lamina: rope scaling %s, factor %.6g (freq_scale %.6g, mscale %.6f), "
-                         "--max-context %lld against a trained context of %.0f\n",
-                         tn, rope_cfg.factor, rope_cfg.freq_scale(), rope_cfg.mscale(), (long long) rv.max_context,
-                         rope_cfg.orig_ctx);
-        } else if (o.rope_scale > 1.0 || o.rope_freq_scale > 0 || o.yarn_ext_factor > 0) {
-            std::fprintf(stderr, "lamina: note: --rope-scaling none, so the scaling knobs have no effect\n");
-        }
-    }
-    {   // what the run gives the code it shares with the process, before the session and the drafter are sized
-        ProcessConfig pc;
-        pc.kv = o.kv == "int8"   ? lamina::core::KvFormat::Int8
-                : o.kv == "k8v4" ? lamina::core::KvFormat::K8V4
-                : o.kv == "q4_0" ? lamina::core::KvFormat::Q4
-                                 : lamina::core::KvFormat::F16;
-        pc.kv_elastic = kv_elastic;
-        pc.kv_elastic_init = kv_elastic_init;
-        pc.sessions = o.serve && o.dump_draft_data.empty() ? o.sessions : 1;
-        pc.hc_q8 = o.hc_q8;
-        pc.rope = rope_cfg;
-        apply_process_config(pc);
-        if (pc.sessions > lamina::core::qsa_kv_sessions())
-            std::fprintf(stderr, "lamina: --batch %d: one session, since the K/V does not grow here (--kv-grow)\n",
-                         pc.sessions);
-    }
+    choose_kv_growth();
+    lamina::kernels::RopeScaling rope;
+    if (const int rc = read_rope_scaling(o, g.rope_base, (double) trained_ctx, rope); rc != 0) return rc;
+    print_rope_scaling(o, rope, rv.max_context);
+    share_settings(rope);
     if (!sbuf.alloc(lamina::core::session_bytes(g, rv.max_context))) return failed("session state allocation failed");
     kv_pools.emplace();
     ss_free.emplace(SessionFree{ss});

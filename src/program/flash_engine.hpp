@@ -232,6 +232,8 @@ private:
     int fit_context();
     int lay_out_experts();
     int load_weights();
+    void choose_kv_growth();
+    void share_settings(const lamina::kernels::RopeScaling& rope) const;
     int make_session();    ///< the session: the elastic K/V, the rope scaling, the process-wide settings, the state and
                            ///< the main stream
     int open_ple();        ///< the PLE
