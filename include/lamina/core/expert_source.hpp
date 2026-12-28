@@ -85,13 +85,14 @@ enum class PcieMode : int { Dma, Direct, Kernel };
 constexpr int kPcieShareBits = 8;
 constexpr int kPcieShareOne = 1 << kPcieShareBits;
 
+/// The GPU tiers' list's header (GpuPlanSink::gpu2_list): the entries' count, then each tier's end
+constexpr int kTierListHeader = 1 + kMaxGpuTiers;
+
 /// The PCIe share of a verify window's layer - missed experts the main GPU reads over PCIe - written by
 /// the pool (mapped host memory) right after the ring and published before the CPU starts its own share.  (The
 /// experts in its VRAM tier the window decides itself, from the residency the pool reads too.)  Groups of entries
 /// that share a blob: `ptr2[q]` is staging slot q (DMA) or the arena's device alias, its entries dst/tok
 /// [start2[q], start2[q + 1]).  counts[1] = entries, counts[2] = groups.
-/// The GPU tiers' list's header (GpuPlanSink::gpu2_list): the entries' count, then each tier's end
-constexpr int kTierListHeader = 1 + kMaxGpuTiers;
 struct GpuPlanSink {
     int32_t* counts = nullptr;
     int32_t* dst = nullptr;               ///< cap: the entry's row of parts (token * k + j)
