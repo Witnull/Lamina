@@ -144,76 +144,48 @@ __device__ __forceinline__ void down_groups(const float4 (*xs)[DNF], int lane, D
     }
 }
 
-// The down projection and the injection of TT tokens.  Block (s, g): warp w takes rows g DRB + w DR + [0, DR) of
-// [w_down; w_inject] over the slice's DCS columns, a lane 8 columns a step, each activation chunk loaded once for its
-// DR rows.  The slice's R' = R + bo_prev * 2 sigmoid(inj_prev / hc) times w_norm is staged in shared memory split into
-// the halves of the 8-column chunks (conflict-free 16-byte reads), and the sums of squares of R' go to the scratch:
-// a slice lies in one stream, so the stream's 1/rms multiplies the slice sums later.  The group's last block (a
-// counter) adds each row's partials in slice order, per stream times the stream's 1/rms, and writes lo = silu(y / hc)
-// or the injection; group 0's also writes rs.  Every token's arithmetic is the same whatever its place in the window
-// and the window's size.
-template <int SH, int TT>
-__global__ void __launch_bounds__(Gr<SH>::DTH) gr_down_split_kernel(GrMulti m, float* __restrict__ scratch) {
-    using G = Gr<SH>;
-    constexpr int N = G::N, HC = G::HC, D = G::D, LR = G::LR, NR = G::NR, DS = G::DS, DW = G::DW, DR = G::DR;
-    constexpr int DTH = G::DTH, DRB = G::DRB, DCS = G::DCS, DSPC = G::DSPC, DSTEPS = G::DSTEPS, DNF = G::DNF;
-    constexpr int SC_CTR = G::SC_CTR, SC_SSP = G::SC_SSP, SC_PART = G::SC_PART;
-    static_assert(TT >= 1 && TT <= DT, "tokens a launch");
-    __shared__ __align__(16) float4 xs[TT][DNF];
-    __shared__ float ssw[TT][DW];
-    __shared__ float s_rs[TT][HC];
-    __shared__ bool s_last;
-    unsigned* ctr = reinterpret_cast<unsigned*>(scratch + SC_CTR);
-    float* ssp = scratch + SC_SSP;
-    float* part = scratch + SC_PART;
-    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
-    const int s = blockIdx.x, g = blockIdx.y;
-    const int c = s / DSPC, col0 = s * DCS;
-    const bool has_inj = m.a[0].w_inject != nullptr;
-    const int rb0 = g * DRB + warp * DR;
-    // the staging loads first, then the weights
-    float4 pr[TT], pb[TT], pw = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    if (t < DNF) {
-        pw = *reinterpret_cast<const float4*>(m.a[0].w_norm + col0 + 4 * t);
+// A block's part of the staged input: its slice of each token's R (and bo_prev) and of w_norm, a float4 a thread
+template <int SH, int TT> struct SliceIn {
+    float4 r[TT], b[TT], w = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+    __device__ __forceinline__ SliceIn(const GrMulti& m, int col0, int stream0, int t) {
+        if (t >= Gr<SH>::DNF) return;
+        w = *reinterpret_cast<const float4*>(m.a[0].w_norm + col0 + 4 * t);
 #pragma unroll
         for (int k = 0; k < TT; ++k) {
             const FusedGrArgs& a = m.a[k];
-            pr[k] = *reinterpret_cast<const float4*>(a.R + col0 + 4 * t);
-            if (a.apply) pb[k] = *reinterpret_cast<const float4*>(a.bo_prev + col0 - c * N + 4 * t);
+            r[k] = *reinterpret_cast<const float4*>(a.R + col0 + 4 * t);
+            if (a.apply) b[k] = *reinterpret_cast<const float4*>(a.bo_prev + stream0 + 4 * t);
         }
     }
-    uint4 w[DR][DSTEPS];
-    auto load_rows = [&] {
-#pragma unroll
-        for (int i = 0; i < DR; ++i) {
-            const int rb = rb0 + i;
-            const bool ok = rb < LR || has_inj;
-            const uint16_t* base =
-                rb < LR ? m.a[0].w_down + (size_t) rb * D : m.a[0].w_inject + (size_t) (ok ? rb - LR : 0) * D;
-            const uint4* w4 = reinterpret_cast<const uint4*>(base + col0) + lane;
-#pragma unroll
-            for (int j = 0; j < DSTEPS; ++j) w[i][j] = ok ? __ldg(w4 + j * 32) : make_uint4(0, 0, 0, 0);
-        }
-    };
-    load_rows();
+};
+
+// The slice's R' = R + bo_prev * 2 sigmoid(inj_prev / hc) times w_norm into shared memory (xs), split into the halves
+// of the 8-column chunks (conflict-free 16-byte reads), and the sums of squares of R' to the scratch (ssp): a slice
+// lies in one stream c, so the stream's 1/rms multiplies the slice sums later
+template <int SH, int TT>
+__device__ __forceinline__ void stage_slice(const GrMulti& m, const SliceIn<SH, TT>& in, int c,
+                                            float4 (*xs)[Gr<SH>::DNF], float (*ssw)[Gr<SH>::DW], float* ssp) {
+    constexpr int DNF = Gr<SH>::DNF;
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
 #pragma unroll
     for (int k = 0; k < TT; ++k) {
         const FusedGrArgs& a = m.a[k];
-        const float gw = a.apply ? 2.0f * sigmoid_rn(a.inj_prev[c] / (float) HC) : 0.0f;
+        const float gw = a.apply ? 2.0f * sigmoid_rn(a.inj_prev[c] / (float) Gr<SH>::HC) : 0.0f;
         float sq = 0.0f;
         if (t < DNF) {
-            float4 r = pr[k];
+            float4 r = in.r[k];
             if (a.apply) {
-                r.x = fmaf(pb[k].x, gw, r.x);
-                r.y = fmaf(pb[k].y, gw, r.y);
-                r.z = fmaf(pb[k].z, gw, r.z);
-                r.w = fmaf(pb[k].w, gw, r.w);
+                r.x = fmaf(in.b[k].x, gw, r.x);
+                r.y = fmaf(in.b[k].y, gw, r.y);
+                r.z = fmaf(in.b[k].z, gw, r.z);
+                r.w = fmaf(in.b[k].w, gw, r.w);
             }
             sq = fmaf(r.x, r.x, sq);
             sq = fmaf(r.y, r.y, sq);
             sq = fmaf(r.z, r.z, sq);
             sq = fmaf(r.w, r.w, sq);
-            xs[k][(t & 1) * (DNF / 2) + (t >> 1)] = make_float4(r.x * pw.x, r.y * pw.y, r.z * pw.z, r.w * pw.w);
+            xs[k][(t & 1) * (DNF / 2) + (t >> 1)] = make_float4(r.x * in.w.x, r.y * in.w.y, r.z * in.w.z, r.w * in.w.w);
         }
         sq = warp_sum(sq);
         if (lane == 0) ssw[k][warp] = sq;
@@ -222,18 +194,24 @@ __global__ void __launch_bounds__(Gr<SH>::DTH) gr_down_split_kernel(GrMulti m, f
     if (t < TT) {
         float sq = 0.0f;
 #pragma unroll
-        for (int q = 0; q < DW; ++q) sq += ssw[t][q];
-        ssp[(g * DS + s) * DT + t] = sq;
+        for (int q = 0; q < Gr<SH>::DW; ++q) sq += ssw[t][q];
+        ssp[t] = sq;
     }
-    down_groups<TT, DR, DSTEPS, DNF>(
-        xs, lane, [&](int i, int j, float4 x0, float4 x1, float a) { return a + dot8h(w[i][j], x0, x1); },
-        [&](int i, int k, float sum) {
-            const int rb = rb0 + i;
-            if (rb < LR || has_inj) part[(s * DT + k) * NR + rb] = sum;
-        },
-        load_rows);
-    // the group's last block: thread 0's release of the block's writes (the barrier's) before its count, and its
-    // acquire of the other blocks' (the PTX memory model's patterns, as cooperative_groups' grid sync has them)
+}
+
+// The group's last block (a counter) adds each row's partials in slice order, per stream times the stream's 1/rms, and
+// writes lo = silu(y / hc) or the injection; group 0's also writes rs.  `GR` rows a group, row_of(r) the r-th
+template <int SH, int TT, int GR, typename Row>
+__device__ __forceinline__ void end_group(const GrMulti& m, float* scratch, bool has_inj, bool& s_last,
+                                          float (*s_rs)[Gr<SH>::HC], Row row_of) {
+    using G = Gr<SH>;
+    constexpr int HC = G::HC, LR = G::LR, NR = G::NR, DS = G::DS, DSPC = G::DSPC;
+    unsigned* ctr = reinterpret_cast<unsigned*>(scratch + G::SC_CTR);
+    const float* ssp = scratch + G::SC_SSP;
+    const float* part = scratch + G::SC_PART;
+    const int t = threadIdx.x, g = blockIdx.y;
+    // thread 0's release of the block's writes (the barrier's) before its count, and its acquire of the other blocks'
+    // (the PTX memory model's patterns, as cooperative_groups' grid sync has them)
     __syncthreads();
     if (t == 0) {
         __threadfence();
@@ -247,11 +225,11 @@ __global__ void __launch_bounds__(Gr<SH>::DTH) gr_down_split_kernel(GrMulti m, f
         float sq = 0.0f;
 #pragma unroll
         for (int q = 0; q < DSPC; ++q) sq += __ldcg(ssp + (g * DS + cc * DSPC + q) * DT + k);
-        s_rs[k][cc] = rsqrtf(sq / (float) N + m.a[0].eps);
+        s_rs[k][cc] = rsqrtf(sq / (float) G::N + m.a[0].eps);
     }
     __syncthreads();
-    for (int e = t; e < TT * DRB; e += DTH) {
-        const int k = e / DRB, r = e - k * DRB, rb = g * DRB + r;
+    for (int e = t; e < TT * GR; e += G::DTH) {
+        const int k = e / GR, rb = row_of(e - k * GR);
         if (rb >= LR && !has_inj) continue;
         float y = 0.0f;
 #pragma unroll
@@ -271,38 +249,69 @@ __global__ void __launch_bounds__(Gr<SH>::DTH) gr_down_split_kernel(GrMulti m, f
     if (t == 0) ctr[g] = 0u;
 }
 
-// The down projection in 8 bits: the BF16 kernel's slices, staging, sums of squares and reduction; a group's rows of
-// q_down go to warps 0 .. DQW - 1 (Flash-Next's 80 to warps 0-7, ten each), a lane 8 codes a step with their 32-column
-// block's scale, and its injection row (BF16) to warp DQW.
+// The down projection and the injection of TT tokens.  Block (s, g): warp w takes rows g DRB + w DR + [0, DR) of
+// [w_down; w_inject] over the slice's DCS columns, a lane 8 columns a step, each activation chunk loaded once for its
+// DR rows.  Every token's arithmetic is the same whatever its place in the window and the window's size.
+template <int SH, int TT>
+__global__ void __launch_bounds__(Gr<SH>::DTH) gr_down_split_kernel(GrMulti m, float* __restrict__ scratch) {
+    using G = Gr<SH>;
+    constexpr int D = G::D, LR = G::LR, NR = G::NR, DR = G::DR, DRB = G::DRB, DSTEPS = G::DSTEPS, DNF = G::DNF;
+    static_assert(TT >= 1 && TT <= DT, "tokens a launch");
+    __shared__ __align__(16) float4 xs[TT][DNF];
+    __shared__ float ssw[TT][G::DW];
+    __shared__ float s_rs[TT][G::HC];
+    __shared__ bool s_last;
+    float* part = scratch + G::SC_PART;
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int s = blockIdx.x, g = blockIdx.y;
+    const int c = s / G::DSPC, col0 = s * G::DCS;
+    const bool has_inj = m.a[0].w_inject != nullptr;
+    const int rb0 = g * DRB + warp * DR;
+    // the staging loads first, then the weights
+    const SliceIn<SH, TT> in(m, col0, col0 - c * G::N, t);
+    uint4 w[DR][DSTEPS];
+    auto load_rows = [&] {
+#pragma unroll
+        for (int i = 0; i < DR; ++i) {
+            const int rb = rb0 + i;
+            const bool ok = rb < LR || has_inj;
+            const uint16_t* base =
+                rb < LR ? m.a[0].w_down + (size_t) rb * D : m.a[0].w_inject + (size_t) (ok ? rb - LR : 0) * D;
+            const uint4* w4 = reinterpret_cast<const uint4*>(base + col0) + lane;
+#pragma unroll
+            for (int j = 0; j < DSTEPS; ++j) w[i][j] = ok ? __ldg(w4 + j * 32) : make_uint4(0, 0, 0, 0);
+        }
+    };
+    load_rows();
+    stage_slice<SH, TT>(m, in, c, xs, ssw, scratch + G::SC_SSP + (g * G::DS + s) * DT);
+    down_groups<TT, DR, DSTEPS, DNF>(
+        xs, lane, [&](int i, int j, float4 x0, float4 x1, float a) { return a + dot8h(w[i][j], x0, x1); },
+        [&](int i, int k, float sum) {
+            const int rb = rb0 + i;
+            if (rb < LR || has_inj) part[(s * DT + k) * NR + rb] = sum;
+        },
+        load_rows);
+    end_group<SH, TT, DRB>(m, scratch, has_inj, s_last, s_rs, [&](int r) { return g * DRB + r; });
+}
+
+// The down projection in 8 bits: a group's rows of q_down go to warps 0 .. DQW - 1 (Flash-Next's 80 to warps 0-7, ten
+// each), a lane 8 codes a step with their 32-column block's scale, and its injection row (BF16) to warp DQW.
 template <int SH, int TT>
 __global__ void __launch_bounds__(Gr<SH>::DTH) gr_down_q8_split_kernel(GrMulti m, float* __restrict__ scratch) {
     using G = Gr<SH>;
-    constexpr int N = G::N, HC = G::HC, D = G::D, LR = G::LR, NR = G::NR, DS = G::DS, DW = G::DW, DTH = G::DTH;
-    constexpr int DCS = G::DCS, DSPC = G::DSPC, DSTEPS = G::DSTEPS, DNF = G::DNF, DQW = G::DQW, DQR = G::DQR;
-    constexpr int SC_CTR = G::SC_CTR, SC_SSP = G::SC_SSP, SC_PART = G::SC_PART;
+    constexpr int D = G::D, LR = G::LR, NR = G::NR, DSTEPS = G::DSTEPS, DNF = G::DNF, DQW = G::DQW, DQR = G::DQR;
     static_assert(TT >= 1 && TT <= DT, "tokens a launch");
     __shared__ __align__(16) float4 xs[TT][DNF];
-    __shared__ float ssw[TT][DW];
-    __shared__ float s_rs[TT][HC];
+    __shared__ float ssw[TT][G::DW];
+    __shared__ float s_rs[TT][G::HC];
     __shared__ bool s_last;
-    unsigned* ctr = reinterpret_cast<unsigned*>(scratch + SC_CTR);
-    float* ssp = scratch + SC_SSP;
-    float* part = scratch + SC_PART;
+    float* part = scratch + G::SC_PART;
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int s = blockIdx.x, g = blockIdx.y;
-    const int c = s / DSPC, col0 = s * DCS;
+    const int c = s / G::DSPC, col0 = s * G::DCS;
     const bool inj_warp = warp == DQW, has_inj = m.a[0].w_inject != nullptr;
     const int rq0 = g * (DQW * DQR) + warp * DQR;   // the warp's first code row
-    float4 pr[TT], pb[TT], pw = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    if (t < DNF) {
-        pw = *reinterpret_cast<const float4*>(m.a[0].w_norm + col0 + 4 * t);
-#pragma unroll
-        for (int k = 0; k < TT; ++k) {
-            const FusedGrArgs& a = m.a[k];
-            pr[k] = *reinterpret_cast<const float4*>(a.R + col0 + 4 * t);
-            if (a.apply) pb[k] = *reinterpret_cast<const float4*>(a.bo_prev + col0 - c * N + 4 * t);
-        }
-    }
+    const SliceIn<SH, TT> in(m, col0, col0 - c * G::N, t);
     uint2 w[DQR][DSTEPS];
     float sc[DQR][DSTEPS];
     uint4 wi[DSTEPS];
@@ -326,35 +335,7 @@ __global__ void __launch_bounds__(Gr<SH>::DTH) gr_down_q8_split_kernel(GrMulti m
 #pragma unroll
         for (int j = 0; j < DSTEPS; ++j) wi[j] = has_inj ? __ldg(w4 + j * 32) : make_uint4(0, 0, 0, 0);
     }
-#pragma unroll
-    for (int k = 0; k < TT; ++k) {
-        const FusedGrArgs& a = m.a[k];
-        const float gw = a.apply ? 2.0f * sigmoid_rn(a.inj_prev[c] / (float) HC) : 0.0f;
-        float sq = 0.0f;
-        if (t < DNF) {
-            float4 r = pr[k];
-            if (a.apply) {
-                r.x = fmaf(pb[k].x, gw, r.x);
-                r.y = fmaf(pb[k].y, gw, r.y);
-                r.z = fmaf(pb[k].z, gw, r.z);
-                r.w = fmaf(pb[k].w, gw, r.w);
-            }
-            sq = fmaf(r.x, r.x, sq);
-            sq = fmaf(r.y, r.y, sq);
-            sq = fmaf(r.z, r.z, sq);
-            sq = fmaf(r.w, r.w, sq);
-            xs[k][(t & 1) * (DNF / 2) + (t >> 1)] = make_float4(r.x * pw.x, r.y * pw.y, r.z * pw.z, r.w * pw.w);
-        }
-        sq = warp_sum(sq);
-        if (lane == 0) ssw[k][warp] = sq;
-    }
-    __syncthreads();
-    if (t < TT) {
-        float sq = 0.0f;
-#pragma unroll
-        for (int q = 0; q < DW; ++q) sq += ssw[t][q];
-        ssp[(g * DS + s) * DT + t] = sq;
-    }
+    stage_slice<SH, TT>(m, in, c, xs, ssw, scratch + G::SC_SSP + (g * G::DS + s) * DT);
     if (!inj_warp) {
         down_groups<TT, DQR, DSTEPS, DNF>(
             xs, lane,
@@ -371,55 +352,66 @@ __global__ void __launch_bounds__(Gr<SH>::DTH) gr_down_q8_split_kernel(GrMulti m
         auto emit = [=](int k, float sum) { part[(s * DT + k) * NR + LR + g] = sum; };
         reduce_chunks<TT, 0, TT>(acc, lane, emit);
     }
-    // the group's last block: thread 0's release of the block's writes (the barrier's) before its count, and its
-    // acquire of the other blocks' (the PTX memory model's patterns, as cooperative_groups' grid sync has them)
-    __syncthreads();
-    if (t == 0) {
-        __threadfence();
-        s_last = atomicAdd(ctr + g, 1u) == (unsigned) (DS - 1);
-        if (s_last) __threadfence();
-    }
-    __syncthreads();
-    if (!s_last) return;
-    if (t < TT * HC) {
-        const int k = t / HC, cc = t - k * HC;
-        float sq = 0.0f;
-#pragma unroll
-        for (int q = 0; q < DSPC; ++q) sq += __ldcg(ssp + (g * DS + cc * DSPC + q) * DT + k);
-        s_rs[k][cc] = rsqrtf(sq / (float) N + m.a[0].eps);
-    }
-    __syncthreads();
-    constexpr int GR = DQW * DQR + 1;   // a group's rows: its code rows, then its injection row
-    for (int e = t; e < TT * GR; e += DTH) {
-        const int k = e / GR, r = e - k * GR, rb = r < GR - 1 ? g * (GR - 1) + r : LR + g;
-        if (rb >= LR && !has_inj) continue;
-        float y = 0.0f;
-#pragma unroll
-        for (int cc = 0; cc < HC; ++cc) {
-            float p = 0.0f;
-#pragma unroll
-            for (int q = 0; q < DSPC; ++q) p += __ldcg(part + ((cc * DSPC + q) * DT + k) * NR + rb);
-            y = fmaf(s_rs[k][cc], p, y);
-        }
-        if (rb >= LR) {
-            m.a[k].inject_out[rb - LR] = y;
-        } else {
-            m.a[k].lo[rb] = silu_rn(y / (float) HC);
-        }
-    }
-    if (g == 0 && t < TT * HC) m.a[t / HC].rs[t % HC] = s_rs[t / HC][t % HC];
-    if (t == 0) ctr[g] = 0u;
+    // (a group's rows: its code rows, then its injection row)
+    constexpr int CODES = DQW * DQR;
+    end_group<SH, TT, CODES + 1>(m, scratch, has_inj, s_last, s_rs,
+                                 [&](int r) { return r < CODES ? g * CODES + r : LR + g; });
 }
 
-// The up projection of TT tokens: each row of w_up read once, RW rows a warp at a time; the TT x RW dots of those rows
-// summed by one xor tree (xor_scatter) and every (row, token) epilogue on the lane holding its sum, its inputs fetched
-// while the dots run: R <- R' for this block's columns (when apply), mixed[d] = mean_c xn[c,d] * sigmoid(u[c,d]), the
-// gates' running average (when gate_ema) and the other read's estimate (when est_norm).  The lo vectors are staged
-// split into chunk halves.  The shape's numbers are template arguments: as local constants they moved two of
-// Flash-Next's registers on sm_86 (another PTX order of two moves).
-template <int SH, int TT, int N = Gr<SH>::N, int HC = Gr<SH>::HC, int LR = Gr<SH>::LR, int UPM_ROWS = Gr<SH>::UPM_ROWS>
-__global__ void __launch_bounds__(THREADS) gr_up_multi_kernel(GrMulti m) {
-    constexpr int RW = TT <= 4 ? 4 : 2;
+// RW rows of w_up on a lane: 8 values, and 8 more on the first lanes of a row of over 256
+template <int RW, int LR> struct UpRows {
+    uint4 a[RW], b[RW];
+    __device__ __forceinline__ void load(const FusedGrArgs& m, int q, int row, int lane) {
+        const uint4* w4 = reinterpret_cast<const uint4*>(m.w_up + (size_t) row * LR);
+        a[q] = __ldg(w4 + lane);
+        b[q] = lane < LR / 8 - 32 ? __ldg(w4 + 32 + lane) : make_uint4(0, 0, 0, 0);
+    }
+    __device__ __forceinline__ float dot(int q, const float4 (*lo)[LR / 8], int lane) const {
+        float acc = dot8h(a[q], lo[0][lane], lo[1][lane]);
+        if (lane < LR / 8 - 32) acc += dot8h(b[q], lo[0][32 + lane], lo[1][32 + lane]);
+        return acc;
+    }
+};
+// ... in 8 bits, each 8 codes with their 32-column block's scale
+template <int RW, int LR> struct UpRowsQ8 {
+    uint2 a[RW], b[RW];
+    float sa[RW], sb[RW];
+    __device__ __forceinline__ void load(const FusedGrArgs& m, int q, int row, int lane) {
+        const uint2* w2 = reinterpret_cast<const uint2*>(m.q_up + (size_t) row * LR);
+        const uint16_t* srow = m.s_up + (size_t) row * (LR / 32);
+        a[q] = __ldg(w2 + lane);
+        sa[q] = f16f(__ldg(srow + lane / 4));
+        const bool two = lane < LR / 8 - 32;
+        b[q] = two ? __ldg(w2 + 32 + lane) : make_uint2(0, 0);
+        sb[q] = two ? f16f(__ldg(srow + (32 + lane) / 4)) : 0.0f;
+    }
+    __device__ __forceinline__ float dot(int q, const float4 (*lo)[LR / 8], int lane) const {
+        float acc = sa[q] * dot8q(a[q], lo[0][lane], lo[1][lane]);
+        if (lane < LR / 8 - 32) acc = fmaf(sb[q], dot8q(b[q], lo[0][32 + lane], lo[1][32 + lane]), acc);
+        return acc;
+    }
+};
+
+// The streams' mean of the block's columns: out[column] for token k
+template <int TT, int HC, typename Out>
+__device__ __forceinline__ void mean_streams(const float (*v)[HC][UPM_COLS], Out out) {
+    for (int i = threadIdx.x; i < TT * UPM_COLS; i += THREADS) {
+        const int k = i / UPM_COLS, col = i - k * UPM_COLS;
+        float s = 0.0f;
+#pragma unroll
+        for (int c = 0; c < HC; ++c) s += v[k][c][col];
+        out(k, col, s / (float) HC);
+    }
+}
+
+// The up projection of TT tokens: each row of w_up (Rows: BF16 or 8 bits) read once, RW rows a warp at a time; the
+// TT x RW dots of those rows summed by one xor tree (xor_scatter) and every (row, token) epilogue on the lane holding
+// its sum, its inputs fetched while the dots run: R <- R' for this block's columns (when apply), mixed[d] = mean_c
+// xn[c,d] * sigmoid(u[c,d]), the gates' running average (when gate_ema) and the other read's estimate (when est_norm).
+// The lo vectors are staged split into chunk halves.  The shape's numbers are template arguments: as local constants
+// they moved two of Flash-Next's registers on sm_86 (another PTX order of two moves).
+template <int TT, int RW, typename Rows, int N, int HC, int LR, int UPM_ROWS>
+__device__ __forceinline__ void up_multi(const GrMulti& m) {
     constexpr int NV = pow2_at_least(TT * RW);   // sums a lane reduces, zero-padded
     constexpr int LPV = 32 / NV;                 // lanes that end up holding each sum
     __shared__ __align__(16) float4 lo4[TT][2][LR / 8];
@@ -438,13 +430,11 @@ __global__ void __launch_bounds__(THREADS) gr_up_multi_kernel(GrMulti m) {
     const int vq = vi / TT, vk = vi - vq * TT;
     const bool epi = (lane & (LPV - 1)) == 0 && vi < TT * RW;
     for (int r0 = warp * UPM_ROWS; r0 < (warp + 1) * UPM_ROWS; r0 += RW) {
-        uint4 wa[RW], wb[RW];
+        Rows w;
 #pragma unroll
         for (int q = 0; q < RW; ++q) {
-            const int r = r0 + q, c = r / UPM_COLS, dd = r - c * UPM_COLS, i = c * N + d0 + dd;
-            const uint4* w4 = reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) i * LR);
-            wa[q] = __ldg(w4 + lane);
-            wb[q] = lane < LR / 8 - 32 ? __ldg(w4 + 32 + lane) : make_uint4(0, 0, 0, 0);
+            const int r = r0 + q, c = r / UPM_COLS, dd = r - c * UPM_COLS;
+            w.load(m.a[0], q, c * N + d0 + dd, lane);
         }
         const int er = r0 + vq, ec = er / UPM_COLS, edd = er - ec * UPM_COLS, ei = ec * N + d0 + edd;
         float rv = 0.0f, wn = 0.0f, rsc = 0.0f, bo = 0.0f, ip = 0.0f, en = 0.0f, eg = 0.0f;
@@ -468,11 +458,7 @@ __global__ void __launch_bounds__(THREADS) gr_up_multi_kernel(GrMulti m) {
 #pragma unroll
         for (int q = 0; q < RW; ++q)
 #pragma unroll
-            for (int k = 0; k < TT; ++k) {
-                float acc = dot8h(wa[q], lo4[k][0][lane], lo4[k][1][lane]);
-                if (lane < LR / 8 - 32) acc += dot8h(wb[q], lo4[k][0][32 + lane], lo4[k][1][32 + lane]);
-                v[q * TT + k] = acc;
-            }
+            for (int k = 0; k < TT; ++k) v[q * TT + k] = w.dot(q, lo4[k], lane);
 #pragma unroll
         for (int e = TT * RW; e < NV; ++e) v[e] = 0.0f;
         xor_scatter<NV>(v, lane);
@@ -490,21 +476,8 @@ __global__ void __launch_bounds__(THREADS) gr_up_multi_kernel(GrMulti m) {
         }
     }
     __syncthreads();
-    for (int i = t; i < TT * UPM_COLS; i += THREADS) {
-        const int k = i / UPM_COLS, col = i - k * UPM_COLS;
-        float s = 0.0f;
-#pragma unroll
-        for (int c = 0; c < HC; ++c) s += g[k][c][col];
-        m.a[k].mixed[d0 + col] = s / (float) HC;
-    }
-    if (est)
-        for (int i = t; i < TT * UPM_COLS; i += THREADS) {
-            const int k = i / UPM_COLS, col = i - k * UPM_COLS;
-            float s = 0.0f;
-#pragma unroll
-            for (int c = 0; c < HC; ++c) s += ge[k][c][col];
-            m.a[k].est[d0 + col] = s / (float) HC;
-        }
+    mean_streams<TT, HC>(g, [&](int k, int col, float x) { m.a[k].mixed[d0 + col] = x; });
+    if (est) mean_streams<TT, HC>(ge, [&](int k, int col, float x) { m.a[k].est[d0 + col] = x; });
     if (m.a[0].gate_ema != nullptr && t < HC * UPM_COLS) {
         const int c = t / UPM_COLS, col = t - c * UPM_COLS;
         float s = 0.0f;
@@ -515,111 +488,17 @@ __global__ void __launch_bounds__(THREADS) gr_up_multi_kernel(GrMulti m) {
     }
 }
 
-// The up projection in 8 bits: the BF16 kernel with each row's hc_lr codes read 8 a lane (Flash-Next's 320: lanes 0-7
-// twice), each 8 with their 32-column block's scale, 4 rows a step at any token count (the BF16 kernel takes 2 from 5
-// tokens: each is the faster so).
+template <int SH, int TT, int N = Gr<SH>::N, int HC = Gr<SH>::HC, int LR = Gr<SH>::LR, int UPM_ROWS = Gr<SH>::UPM_ROWS>
+__global__ void __launch_bounds__(THREADS) gr_up_multi_kernel(GrMulti m) {
+    constexpr int RW = TT <= 4 ? 4 : 2;
+    up_multi<TT, RW, UpRows<RW, LR>, N, HC, LR, UPM_ROWS>(m);
+}
+
+// ... in 8 bits: 4 rows a step at any token count (the BF16 kernel takes 2 from 5 tokens: each is the faster so)
 template <int SH, int TT, int N = Gr<SH>::N, int HC = Gr<SH>::HC, int LR = Gr<SH>::LR, int UPM_ROWS = Gr<SH>::UPM_ROWS>
 __global__ void __launch_bounds__(THREADS) gr_up_q8_multi_kernel(GrMulti m) {
     constexpr int RW = 4;
-    constexpr int NV = pow2_at_least(TT * RW);
-    constexpr int LPV = 32 / NV;
-    __shared__ __align__(16) float4 lo4[TT][2][LR / 8];
-    __shared__ float g[TT][HC][UPM_COLS];
-    __shared__ float gs[TT][HC][UPM_COLS];
-    __shared__ float ge[TT][HC][UPM_COLS];
-    const bool est = m.a[0].est_norm != nullptr;
-    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
-    const int d0 = blockIdx.x * UPM_COLS;
-    for (int i = t; i < TT * LR / 4; i += THREADS) {
-        const int k = i / (LR / 4), f = i - k * (LR / 4);
-        lo4[k][f & 1][f >> 1] = reinterpret_cast<const float4*>(m.a[k].lo)[f];
-    }
-    __syncthreads();
-    const int vi = xor_scatter_index<NV>(lane);
-    const int vq = vi / TT, vk = vi - vq * TT;
-    const bool epi = (lane & (LPV - 1)) == 0 && vi < TT * RW;
-    for (int r0 = warp * UPM_ROWS; r0 < (warp + 1) * UPM_ROWS; r0 += RW) {
-        uint2 wa[RW], wb[RW];
-        float sa[RW], sb[RW];
-#pragma unroll
-        for (int q = 0; q < RW; ++q) {
-            const int r = r0 + q, c = r / UPM_COLS, dd = r - c * UPM_COLS, i = c * N + d0 + dd;
-            const uint2* w2 = reinterpret_cast<const uint2*>(m.a[0].q_up + (size_t) i * LR);
-            const uint16_t* srow = m.a[0].s_up + (size_t) i * (LR / 32);
-            wa[q] = __ldg(w2 + lane);
-            sa[q] = f16f(__ldg(srow + lane / 4));
-            const bool two = lane < LR / 8 - 32;
-            wb[q] = two ? __ldg(w2 + 32 + lane) : make_uint2(0, 0);
-            sb[q] = two ? f16f(__ldg(srow + (32 + lane) / 4)) : 0.0f;
-        }
-        const int er = r0 + vq, ec = er / UPM_COLS, edd = er - ec * UPM_COLS, ei = ec * N + d0 + edd;
-        float rv = 0.0f, wn = 0.0f, rsc = 0.0f, bo = 0.0f, ip = 0.0f, en = 0.0f, eg = 0.0f;
-        bool apply = false;
-        if (epi) {
-            const FusedGrArgs& a = m.a[vk];
-            rv = a.R[ei];
-            wn = a.w_norm[ei];
-            rsc = a.rs[ec];
-            apply = a.apply;
-            if (apply) {
-                bo = a.bo_prev[d0 + edd];
-                ip = a.inj_prev[ec];
-            }
-            if (est) {
-                en = a.est_norm[ei];
-                eg = a.est_gates[ei];
-            }
-        }
-        float v[NV];
-#pragma unroll
-        for (int q = 0; q < RW; ++q)
-#pragma unroll
-            for (int k = 0; k < TT; ++k) {
-                float acc = sa[q] * dot8q(wa[q], lo4[k][0][lane], lo4[k][1][lane]);
-                if (lane < LR / 8 - 32)
-                    acc = fmaf(sb[q], dot8q(wb[q], lo4[k][0][32 + lane], lo4[k][1][32 + lane]), acc);
-                v[q * TT + k] = acc;
-            }
-#pragma unroll
-        for (int e = TT * RW; e < NV; ++e) v[e] = 0.0f;
-        xor_scatter<NV>(v, lane);
-        if (epi) {
-            float x = rv;
-            if (apply) {
-                x = fmaf(bo, 2.0f * sigmoid_rn(ip / (float) HC), x);
-                m.a[vk].R_out[ei] = x;
-            }
-            const float y = x * wn * rsc;
-            const float gate = sigmoid_rn(v[0]);
-            g[vk][ec][edd] = y * gate;
-            gs[vk][ec][edd] = gate;
-            ge[vk][ec][edd] = x * rsc * en * eg;
-        }
-    }
-    __syncthreads();
-    for (int i = t; i < TT * UPM_COLS; i += THREADS) {
-        const int k = i / UPM_COLS, col = i - k * UPM_COLS;
-        float s = 0.0f;
-#pragma unroll
-        for (int c = 0; c < HC; ++c) s += g[k][c][col];
-        m.a[k].mixed[d0 + col] = s / (float) HC;
-    }
-    if (est)
-        for (int i = t; i < TT * UPM_COLS; i += THREADS) {
-            const int k = i / UPM_COLS, col = i - k * UPM_COLS;
-            float s = 0.0f;
-#pragma unroll
-            for (int c = 0; c < HC; ++c) s += ge[k][c][col];
-            m.a[k].est[d0 + col] = s / (float) HC;
-        }
-    if (m.a[0].gate_ema != nullptr && t < HC * UPM_COLS) {
-        const int c = t / UPM_COLS, col = t - c * UPM_COLS;
-        float s = 0.0f;
-#pragma unroll
-        for (int k = 0; k < TT; ++k) s += gs[k][c][col];
-        float* e = m.a[0].gate_ema + (size_t) c * N + d0 + col;
-        *e += kGateEmaRate * (s / (float) TT - *e);
-    }
+    up_multi<TT, RW, UpRowsQ8<RW, LR>, N, HC, LR, UPM_ROWS>(m);
 }
 
 // the largest scratch of the compiled shapes: one size whichever shape a read takes
