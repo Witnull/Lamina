@@ -88,30 +88,26 @@ struct Geometry {
     int64_t q_width() const { return n_head * head_dim; }
 };
 
-/// Fills `g` from the metadata shard; "" or the first problem.  The checks are llama.cpp's (load_arch_hparams): the
-/// shapes its graph takes, else the file is refused.
-inline std::string read_geometry(const GgufFile& f, Geometry& g) {
-    const MetaValue* arch = f.get("general.architecture");
-    if (!arch || arch->s != kArch) return "not a NemoChonk model";
-    g = Geometry{};
-    const std::string p = std::string(kArch) + ".";
-    MetaNumbers M{f, p, {}};
-    std::string& err = M.err;
-    int64_t block_count = 0, n_shared = 0, gating = 0, dt_rank = 0, kv_len = 0, v_len = 0;
-    M.i64("block_count", block_count);
+/// The header's numbers into `g`, and those that only the checks read
+struct HeaderNumbers {
+    int64_t block_count = 0, n_shared = 0, gating = 0, dt_rank = 0, v_len = 0;
+};
+inline HeaderNumbers read_numbers(MetaNumbers& M, Geometry& g) {
+    HeaderNumbers n;
+    M.i64("block_count", n.block_count);
     M.i64("nextn_predict_layers", g.n_mtp, false);
     M.i64("embedding_length", g.n_embd);
     M.i64("context_length", g.n_ctx);
     M.real("attention.layer_norm_rms_epsilon", g.eps);
     M.real("attention.layer_norm_epsilon", g.eps_ln);
     M.i64("attention.head_count", g.n_head);
-    M.i64("attention.key_length", kv_len);
-    M.i64("attention.value_length", v_len);
+    M.i64("attention.key_length", g.head_dim);
+    M.i64("attention.value_length", n.v_len);
     M.i64("attention.indexer.head_count", g.idx_heads);
     M.i64("attention.indexer.key_length", g.idx_dim);
     M.i64("attention.indexer.top_k", g.idx_top_k);
     M.i64("ssm.group_count", g.ssm_heads);
-    M.i64("ssm.time_step_rank", dt_rank);
+    M.i64("ssm.time_step_rank", n.dt_rank);
     M.i64("ssm.state_size", g.ssm_state);
     M.i64("ssm.inner_size", g.ssm_inner);
     M.i64("ssm.conv_kernel", g.ssm_conv);
@@ -119,50 +115,72 @@ inline std::string read_geometry(const GgufFile& f, Geometry& g) {
     M.i64("hyper_connection.count", g.hc);
     M.i64("expert_count", g.n_expert);
     M.i64("expert_used_count", g.top_k);
-    M.i64("expert_shared_count", n_shared);
+    M.i64("expert_shared_count", n.n_shared);
     M.i64("moe_latent_size", g.n_latent);
     M.real("expert_weights_scale", g.w_scale);
-    M.i64("expert_gating_func", gating);
+    M.i64("expert_gating_func", n.gating);
     if (const MetaValue* v = M.num("expert_weights_norm", true)) g.w_norm = v->u != 0;
-    if (!err.empty()) return err;
-    const MetaValue* space = f.get(p + "router_bias_space");
+    return n;
+}
+
+/// The layers' K/V heads and FFN widths into `g`; "" or what is wrong with the lists
+inline std::string read_layers(const MetaNumbers& M, size_t blocks, Geometry& g) {
+    const std::pair<const char*, std::vector<int64_t>*> lists[] = {{"attention.head_count_kv", &g.n_head_kv},
+                                                                   {"feed_forward_length", &g.n_ff},
+                                                                   {"expert_feed_forward_length", &g.n_ff_exp}};
+    for (const auto& [key, out] : lists) {
+        std::vector<uint64_t> v;
+        if (std::string e = M.f.numbers_or_one(M.prefix + key, blocks, v); !e.empty()) return e;
+        out->assign(v.begin(), v.begin() + (std::ptrdiff_t) blocks);
+    }
+    return {};
+}
+
+/// Whether the configuration is one llama.cpp's graph (load_arch_hparams) and the kernels here are written for
+inline bool configuration_runs(const Geometry& g, const HeaderNumbers& n) {
+    return g.ssm_state == sizes::kSsmState && n.dt_rank == g.ssm_heads && g.ssm_heads > 0 && g.ssm_heads <= 256 &&
+           g.ssm_inner == sizes::kSsmV * g.ssm_heads && g.ssm_conv == 4 && g.hc == sizes::kStreams && n.gating == 2 &&
+           n.n_shared == 1;
+}
+
+/// "" or what is wrong with block l
+inline std::string layer_problem(const Geometry& g, int64_t l) {
+    if (g.n_head_kv[(size_t) l] > 1) return "attention.head_count_kv above 1 (multi-query attention)";
+    for (const int64_t width : {g.n_ff[(size_t) l], g.n_ff_exp[(size_t) l]})
+        if (width < 0 || width % 32) return "an FFN width that is not whole blocks of 32";
+    if (l >= g.n_layers && (!g.attn(l) || !g.moe(l) || g.n_ff[(size_t) l] != 0))
+        return "the MTP block is not an attention and MoE layer";
+    return {};
+}
+
+/// Fills `g` from the metadata shard; "" or the first problem.  The checks are llama.cpp's (load_arch_hparams): the
+/// shapes its graph takes, else the file is refused.
+inline std::string read_geometry(const GgufFile& f, Geometry& g) {
+    const MetaValue* arch = f.get("general.architecture");
+    if (!arch || arch->s != kArch) return "not a NemoChonk model";
+    g = Geometry{};
+    MetaNumbers M{f, std::string(kArch) + ".", {}};
+    const HeaderNumbers n = read_numbers(M, g);
+    if (!M.err.empty()) return M.err;
+    const MetaValue* space = f.get(M.prefix + "router_bias_space");
     if (!space || (space->s != "score" && space->s != "logit"))
-        return p + "router_bias_space is missing, or neither score nor logit";
+        return M.prefix + "router_bias_space is missing, or neither score nor logit";
     g.bias_on_logits = space->s == "logit";
     if (const MetaValue* v = f.get("tokenizer.ggml.tokens"); v && v->type == MetaType::ARRAY)
         g.n_vocab = (int64_t) v->count;
 
-    auto bad = [&](const std::string& what) { return f.path() + ": " + what; };
-    g.n_layers = block_count - g.n_mtp;
+    const auto bad = [&](const std::string& what) { return f.path() + ": " + what; };
+    g.n_layers = n.block_count - g.n_mtp;
     if (g.n_layers <= 0 || g.n_mtp < 0 || g.n_mtp > 1) return bad("block_count / nextn_predict_layers out of range");
-    const size_t nb = (size_t) block_count;
-    std::vector<uint64_t> kv, ff, ffx;
-    for (auto [key, out] : {std::pair{"attention.head_count_kv", &kv}, std::pair{"feed_forward_length", &ff},
-                            std::pair{"expert_feed_forward_length", &ffx}})
-        if (std::string e = f.numbers_or_one(p + key, nb, *out); !e.empty()) return bad(e);
-    for (size_t l = 0; l < nb; ++l) {
-        g.n_head_kv.push_back((int64_t) kv[l]);
-        g.n_ff.push_back((int64_t) ff[l]);
-        g.n_ff_exp.push_back((int64_t) ffx[l]);
-    }
-    g.head_dim = kv_len;
-    if (g.n_embd <= 0 || g.n_embd % 256 || g.n_head <= 0 || kv_len <= 0 || kv_len != v_len || g.idx_heads <= 0 ||
-        g.idx_dim <= 0 || g.idx_top_k <= 0 || g.n_vocab <= 0 || g.n_ctx <= 0)
+    if (const std::string e = read_layers(M, (size_t) n.block_count, g); !e.empty()) return bad(e);
+    if (g.n_embd <= 0 || g.n_embd % 256 || g.n_head <= 0 || g.head_dim <= 0 || g.head_dim != n.v_len ||
+        g.idx_heads <= 0 || g.idx_dim <= 0 || g.idx_top_k <= 0 || g.n_vocab <= 0 || g.n_ctx <= 0)
         return bad("a geometry key is zero or out of range");
-    // llama.cpp's checks (load_arch_hparams): the shapes its graph is written for, and the kernels here
-    if (g.ssm_state != sizes::kSsmState || dt_rank != g.ssm_heads || g.ssm_heads <= 0 || g.ssm_heads > 256 ||
-        g.ssm_inner != sizes::kSsmV * g.ssm_heads || g.ssm_conv != 4 || g.hc != sizes::kStreams || gating != 2 ||
-        n_shared != 1)
-        return bad("an unsupported NemoChonk configuration (llama.cpp's checks)");
+    if (!configuration_runs(g, n)) return bad("an unsupported NemoChonk configuration (llama.cpp's checks)");
     if (g.decay_min > 0.f) return bad("ssm.decay_min is positive");
     bool any_moe = false;
-    for (int64_t l = 0; l < block_count; ++l) {
-        const std::string at = "layer " + std::to_string(l) + ": ";
-        if (g.n_head_kv[(size_t) l] > 1) return bad(at + "attention.head_count_kv above 1 (multi-query attention)");
-        for (const int64_t width : {g.n_ff[(size_t) l], g.n_ff_exp[(size_t) l]})
-            if (width < 0 || width % 32) return bad(at + "an FFN width that is not whole blocks of 32");
-        if (l >= g.n_layers && (!g.attn(l) || !g.moe(l) || g.n_ff[(size_t) l] != 0))
-            return bad(at + "the MTP block is not an attention and MoE layer");
+    for (int64_t l = 0; l < g.n_blocks(); ++l) {
+        if (const std::string e = layer_problem(g, l); !e.empty()) return bad("layer " + std::to_string(l) + ": " + e);
         any_moe = any_moe || g.moe(l);
     }
     if (any_moe && (g.n_expert <= 0 || g.top_k <= 0 || g.top_k > g.n_expert || g.n_latent <= 0 || g.n_latent % 256))

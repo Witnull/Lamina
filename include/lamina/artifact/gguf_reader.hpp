@@ -999,162 +999,216 @@ inline std::string imrope_sections_problem(const GgufFile& f, const std::string&
            std::to_string(want[3]) + " over at most " + std::to_string(pairs);
 }
 
+/// qwen4exp's keys, read into a geometry one group at a time.  Each reader returns "" or the group's first problem, and
+/// a key the file does not carry keeps the compiled value unless it is `required`
+class Qwen4Header {
+public:
+    Qwen4Header(const GgufFile& f, core::ModelGeometry& g) : f_(f), g_(g) {}
+
+    std::string counts();
+    std::string trunk();
+    std::string widths();
+    std::string table_layer();
+    std::string reals();
+    std::string kernels_take() const;
+    std::string compress_ratios();
+
+private:
+    std::string integer(const char* key, int64_t& out, bool required) const;
+    std::string real(const char* key, double above, const char* what, double& out) const;
+    std::string ratio_problem(int64_t l, int64_t ratio, int64_t block) const;
+
+    const GgufFile& f_;
+    core::ModelGeometry& g_;
+    const std::string p_ = "qwen4exp.";
+    int64_t block_count_ = 0;   // the trunk's layers and the MTP block's
+};
+
+/// An integer key into `out`: present and positive, or absent and not `required`
+inline std::string Qwen4Header::integer(const char* key, int64_t& out, bool required) const {
+    const MetaValue* v = f_.get(p_ + key);
+    if (!v) return required ? "missing " + p_ + key : std::string();
+    if (!v->is_num() || v->type == MetaType::F32 || v->type == MetaType::F64 || v->type == MetaType::BOOL)
+        return p_ + key + " is not an integer";
+    if ((int64_t) v->u <= 0) return p_ + key + " = " + std::to_string((int64_t) v->u) + ", it must be positive";
+    out = (int64_t) v->u;
+    return {};
+}
+
+/// A number key into `out`, if the file has it: above `above`, else "must be `what`"
+inline std::string Qwen4Header::real(const char* key, double above, const char* what, double& out) const {
+    const MetaValue* v = f_.get(p_ + key);
+    if (!v) return {};
+    if (!v->is_num() || !(v->num() > above)) return p_ + key + " must be " + what;
+    out = v->num();
+    return {};
+}
+
+inline std::string Qwen4Header::counts() {
+    using Shape = core::ModelGeometry;
+    struct Key {
+        const char* key;
+        int64_t Shape::* field;
+        bool required;
+    };
+    static constexpr Key kKeys[] = {
+        {"block_count", &Shape::n_layers, true},
+        {"embedding_length", &Shape::n_embd, true},
+        {"expert_count", &Shape::n_expert, true},
+        {"expert_used_count", &Shape::n_expert_used, true},
+        {"attention.head_count", &Shape::n_head, true},
+        {"attention.head_count_kv", &Shape::n_head_kv, true},
+        {"full_attention_interval", &Shape::qsa_interval, false},
+        {"ssm.state_size", &Shape::ssm_state_size, false},
+        {"ssm.group_count", &Shape::ssm_k_heads, false},
+        {"ssm.time_step_rank", &Shape::ssm_v_heads, false},
+        {"ssm.conv_kernel", &Shape::ssm_d_conv, false},
+        {"ssm.inner_size", &Shape::ssm_value_dim, false},
+        {"attention.key_length", &Shape::head_dim, false},
+        {"rope.dimension_count", &Shape::n_rot, false},
+        {"attention.indexer.head_count", &Shape::idx_q_heads, false},
+        {"attention.indexer.key_length", &Shape::idx_key_dim, false},
+        {"attention.indexer.top_k", &Shape::idx_top_k, false},
+        {"hyper_connection.count", &Shape::hc, false},
+        {"hyper_connection.low_rank", &Shape::hc_lr, false},
+        {"expert_feed_forward_length", &Shape::n_ff, false},
+    };
+    for (const Key& k : kKeys)
+        if (std::string e = integer(k.key, g_.*k.field, k.required); !e.empty()) return e;
+    return {};
+}
+
+/// The trunk's layers without an MTP block inside the file, after the trunk (nextn_predict_layers, which block_count
+/// counts, as llama.cpp writes it): the drafter reads that one (core/mtp.hpp)
+inline std::string Qwen4Header::trunk() {
+    block_count_ = g_.n_layers;
+    const MetaValue* v = f_.get(p_ + "nextn_predict_layers");
+    if (!v) return {};
+    if (!v->is_int() || (int64_t) v->u < 0 || (int64_t) v->u >= block_count_)
+        return p_ + "nextn_predict_layers is not a count of layers below block_count";
+    g_.n_mtp_layers = (int64_t) v->u;
+    g_.n_layers = block_count_ - g_.n_mtp_layers;
+    return {};
+}
+
+/// The widths the file says twice: a head's as key and value, an expert's as routed and shared
+inline std::string Qwen4Header::widths() {
+    int64_t value_length = g_.head_dim, ff_shexp = g_.n_ff;
+    if (std::string e = integer("attention.value_length", value_length, false); !e.empty()) return e;
+    if (std::string e = integer("expert_shared_feed_forward_length", ff_shexp, false); !e.empty()) return e;
+    if (value_length != g_.head_dim)
+        return p_ + "attention.value_length = " + std::to_string(value_length) +
+               " and attention.key_length = " + std::to_string(g_.head_dim) +
+               ": the attention kernels use one head width for both";
+    if (ff_shexp != g_.n_ff)
+        return p_ + "expert_shared_feed_forward_length = " + std::to_string(ff_shexp) +
+               " and expert_feed_forward_length = " + std::to_string(g_.n_ff) +
+               ": the shared expert is read with the routed experts' width";
+    g_.n_ff_shexp = ff_shexp;
+    return {};
+}
+
+/// The PLE block's layer: one, of the trunk's linear-attention layers (llama.cpp's reading takes one alone)
+inline std::string Qwen4Header::table_layer() {
+    if (f_.get(p_ + "ple.layers") == nullptr) return {};
+    std::vector<uint64_t> layers;
+    if (!f_.numbers(p_ + "ple.layers", &layers) || layers.size() != 1 || layers[0] >= (uint64_t) g_.n_layers ||
+        core::is_qsa_layer(g_, (int64_t) layers[0]))
+        return p_ + "ple.layers must name one linear-attention layer of the trunk";
+    g_.ple_layer = (int64_t) layers[0];
+    return {};
+}
+
+/// The norms' epsilon, the rotation's base and the vocabulary's size
+inline std::string Qwen4Header::reals() {
+    if (std::string e = real("attention.layer_norm_rms_epsilon", 0, "a positive number", g_.rms_eps); !e.empty())
+        return e;
+    if (std::string e = real("rope.freq_base", 1, "a number above 1", g_.rope_base); !e.empty()) return e;
+    if (const MetaValue* v = f_.get("tokenizer.ggml.tokens")) {
+        if (v->type != MetaType::ARRAY || v->count == 0) return "tokenizer.ggml.tokens is not a list of tokens";
+        g_.n_vocab = (int64_t) v->count;
+    }
+    return {};
+}
+
+/// What the kernels ask of the numbers together
+inline std::string Qwen4Header::kernels_take() const {
+    if (g_.n_head % g_.n_head_kv != 0)
+        return p_ + "attention.head_count = " + std::to_string(g_.n_head) +
+               " is not a multiple of head_count_kv = " + std::to_string(g_.n_head_kv);
+    // GDN's value heads are as wide as its key heads (the state is square)
+    if (g_.ssm_value_dim != g_.ssm_state_size * g_.ssm_v_heads)
+        return p_ + "ssm.inner_size = " + std::to_string(g_.ssm_value_dim) +
+               ", but ssm.state_size x ssm.time_step_rank = " + std::to_string(g_.ssm_state_size * g_.ssm_v_heads) +
+               ": the GDN kernels take square heads";
+    if (g_.n_expert_used > g_.n_expert || g_.n_expert_used > 64)
+        return p_ + "expert_used_count = " + std::to_string(g_.n_expert_used) + ", the router takes 1.." +
+               std::to_string(std::min<int64_t>(g_.n_expert, 64)) + " of " + std::to_string(g_.n_expert) + " experts";
+    if (g_.n_rot > g_.head_dim || g_.n_rot > g_.idx_key_dim || g_.n_rot % 2)
+        return p_ + "rope.dimension_count = " + std::to_string(g_.n_rot) + " is not an even slice of the head widths";
+    return imrope_sections_problem(f_, p_, g_.n_rot);
+}
+
+/// "" when layer l's ratio is that of its kind, `block` (0: none yet) being the full-attention layers' so far
+inline std::string Qwen4Header::ratio_problem(int64_t l, int64_t ratio, int64_t block) const {
+    const bool full = core::is_qsa_layer(g_, l);
+    if ((ratio != 0) == full && ratio >= 0 && (!block || !ratio || ratio == block)) return {};
+    return p_ + "attention.compress_ratios[" + std::to_string(l) + "] = " + std::to_string(ratio) +
+           ", but full_attention_interval = " + std::to_string(g_.qsa_interval) + " makes layer " + std::to_string(l) +
+           (full ? " full attention" : " linear attention") +
+           (block && ratio ? " (and the other full-attention layers pool " + std::to_string(block) + ")" : "");
+}
+
+/// The layer split a second time, after the interval: a ratio a layer that is non-zero (the indexer's pooling block)
+/// exactly on the full-attention layers
+inline std::string Qwen4Header::compress_ratios() {
+    const MetaValue* v = f_.get(p_ + "attention.compress_ratios");
+    if (!v) return {};
+    // (an integer each: a float entry's MetaValue::u is 0, which would read as the placeholder below)
+    if (v->type != MetaType::ARRAY || !meta_type_is_int(v->elem) || v->count != (uint64_t) block_count_ ||
+        v->items.size() != v->count)
+        return p_ + "attention.compress_ratios must list one integer for each of the " + std::to_string(block_count_) +
+               " layers";
+    // A list of zeros only is a converter's placeholder, not a layer split (orcarouter's Qwen3.8-Flash-Next-Uncensored
+    // GGUFs carry 48 zeros): it is treated as absent and the compiled pooling block is used.  A list with any non-zero
+    // entry is checked in full below.
+    if (std::all_of(v->items.begin(), v->items.begin() + (std::ptrdiff_t) g_.n_layers,
+                    [](const MetaValue& r) { return r.u == 0; })) {
+        static std::atomic<bool> said{false};   // the guard runs several times in one process: one line
+        if (!said.exchange(true))
+            std::fprintf(stderr,
+                         "lamina: %sattention.compress_ratios is all zeros (a converter's placeholder): using the "
+                         "compiled pooling block of %lld cells\n",
+                         p_.c_str(), (long long) g_.idx_block);
+        return {};
+    }
+    int64_t block = 0;
+    for (int64_t l = 0; l < g_.n_layers; ++l) {
+        const int64_t ratio = (int64_t) v->items[(size_t) l].u;
+        if (std::string e = ratio_problem(l, ratio, block); !e.empty()) return e;
+        if (ratio) block = ratio;
+    }
+    if (block) g_.idx_block = block;
+    return {};
+}
+
 /// Fills `g` from the metadata shard `f`.  Returns "" or the first problem.  Another architecture is refused by
-/// name first: its keys carry another prefix, and "missing qwen4exp.block_count" would hide what is wrong.  The six
-/// keys every qwen4exp file has carried since the first guard are required; any other key the file does not carry
-/// keeps the compiled value.  The keys that describe one thing twice (the interval and `compress_ratios`, the key
-/// and value head widths, the routed and shared expert widths) must agree.  An MTP block inside the file
-/// (nextn_predict_layers) is counted in n_mtp_layers, not in the trunk's n_layers.
+/// name first: its keys carry another prefix, and "missing qwen4exp.block_count" would hide what is wrong.  The keys
+/// that describe one thing twice (the interval and `compress_ratios`, the key and value head widths, the routed and
+/// shared expert widths) must agree.  An MTP block inside the file is counted in n_mtp_layers, not in the trunk's
+/// n_layers.
 inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
     g = core::kCompiledGeometry;
     const MetaValue* arch = f.get("general.architecture");
     if (!arch) return "missing general.architecture";
     if (arch->s != "qwen4exp") return "architecture is '" + arch->s + "', this engine requires 'qwen4exp'";
-    const std::string p = "qwen4exp.";
-    std::string err;
-    // an integer key into `out`: present and positive, or absent and not `required`
-    auto read_int = [&](const char* key, int64_t& out, bool required) {
-        const MetaValue* v = f.get(p + key);
-        if (!v) {
-            if (required) err = "missing " + p + key;
-            return !required;
-        }
-        if (!v->is_num() || v->type == MetaType::F32 || v->type == MetaType::F64 || v->type == MetaType::BOOL) {
-            err = p + key + " is not an integer";
-            return false;
-        }
-        if ((int64_t) v->u <= 0) {
-            err = p + key + " = " + std::to_string((int64_t) v->u) + ", it must be positive";
-            return false;
-        }
-        out = (int64_t) v->u;
-        return true;
-    };
-    struct Key {
-        const char* key;
-        int64_t core::ModelGeometry::* field;
-        bool required;
-    };
-    const Key keys[] = {
-        {"block_count", &core::ModelGeometry::n_layers, true},
-        {"embedding_length", &core::ModelGeometry::n_embd, true},
-        {"expert_count", &core::ModelGeometry::n_expert, true},
-        {"expert_used_count", &core::ModelGeometry::n_expert_used, true},
-        {"attention.head_count", &core::ModelGeometry::n_head, true},
-        {"attention.head_count_kv", &core::ModelGeometry::n_head_kv, true},
-        {"full_attention_interval", &core::ModelGeometry::qsa_interval, false},
-        {"ssm.state_size", &core::ModelGeometry::ssm_state_size, false},
-        {"ssm.group_count", &core::ModelGeometry::ssm_k_heads, false},
-        {"ssm.time_step_rank", &core::ModelGeometry::ssm_v_heads, false},
-        {"ssm.conv_kernel", &core::ModelGeometry::ssm_d_conv, false},
-        {"ssm.inner_size", &core::ModelGeometry::ssm_value_dim, false},
-        {"attention.key_length", &core::ModelGeometry::head_dim, false},
-        {"rope.dimension_count", &core::ModelGeometry::n_rot, false},
-        {"attention.indexer.head_count", &core::ModelGeometry::idx_q_heads, false},
-        {"attention.indexer.key_length", &core::ModelGeometry::idx_key_dim, false},
-        {"attention.indexer.top_k", &core::ModelGeometry::idx_top_k, false},
-        {"hyper_connection.count", &core::ModelGeometry::hc, false},
-        {"hyper_connection.low_rank", &core::ModelGeometry::hc_lr, false},
-        {"expert_feed_forward_length", &core::ModelGeometry::n_ff, false},
-    };
-    for (const Key& k : keys)
-        if (!read_int(k.key, g.*k.field, k.required)) return err;
-    // an MTP block inside the file, after the trunk (nextn_predict_layers, which block_count counts, as llama.cpp
-    // writes it): not one of the trunk's layers (the drafter reads it: core/mtp.hpp)
-    const int64_t block_count = g.n_layers;
-    if (const MetaValue* v = f.get(p + "nextn_predict_layers")) {
-        if (!v->is_int() || (int64_t) v->u < 0 || (int64_t) v->u >= block_count)
-            return p + "nextn_predict_layers is not a count of layers below block_count";
-        g.n_mtp_layers = (int64_t) v->u;
-        g.n_layers = block_count - g.n_mtp_layers;
-    }
-
-    int64_t value_length = g.head_dim, ff_shexp = g.n_ff;
-    if (!read_int("attention.value_length", value_length, false) ||
-        !read_int("expert_shared_feed_forward_length", ff_shexp, false))
-        return err;
-    if (value_length != g.head_dim)
-        return p + "attention.value_length = " + std::to_string(value_length) +
-               " and attention.key_length = " + std::to_string(g.head_dim) +
-               ": the attention kernels use one head width for both";
-    if (ff_shexp != g.n_ff)
-        return p + "expert_shared_feed_forward_length = " + std::to_string(ff_shexp) +
-               " and expert_feed_forward_length = " + std::to_string(g.n_ff) +
-               ": the shared expert is read with the routed experts' width";
-    g.n_ff_shexp = ff_shexp;
-    // the PLE block's layer: one, of the trunk's linear-attention layers (llama.cpp's reading takes one alone)
-    if (f.get(p + "ple.layers") != nullptr) {
-        std::vector<uint64_t> layers;
-        if (!f.numbers(p + "ple.layers", &layers) || layers.size() != 1 || layers[0] >= (uint64_t) g.n_layers ||
-            core::is_qsa_layer(g, (int64_t) layers[0]))
-            return p + "ple.layers must name one linear-attention layer of the trunk";
-        g.ple_layer = (int64_t) layers[0];
-    }
-    if (const MetaValue* v = f.get(p + "attention.layer_norm_rms_epsilon")) {
-        if (!v->is_num() || !(v->num() > 0)) return p + "attention.layer_norm_rms_epsilon must be a positive number";
-        g.rms_eps = v->num();
-    }
-    if (const MetaValue* v = f.get(p + "rope.freq_base")) {
-        if (!v->is_num() || !(v->num() > 1)) return p + "rope.freq_base must be a number above 1";
-        g.rope_base = v->num();
-    }
-    if (const MetaValue* v = f.get("tokenizer.ggml.tokens")) {
-        if (v->type != MetaType::ARRAY || v->count == 0) return "tokenizer.ggml.tokens is not a list of tokens";
-        g.n_vocab = (int64_t) v->count;
-    }
-
-    if (g.n_head % g.n_head_kv != 0)
-        return p + "attention.head_count = " + std::to_string(g.n_head) +
-               " is not a multiple of head_count_kv = " + std::to_string(g.n_head_kv);
-    // GDN's value heads are as wide as its key heads (the state is square)
-    if (g.ssm_value_dim != g.ssm_state_size * g.ssm_v_heads)
-        return p + "ssm.inner_size = " + std::to_string(g.ssm_value_dim) +
-               ", but ssm.state_size x ssm.time_step_rank = " + std::to_string(g.ssm_state_size * g.ssm_v_heads) +
-               ": the GDN kernels take square heads";
+    Qwen4Header h(f, g);
+    for (const auto part : {&Qwen4Header::counts, &Qwen4Header::trunk, &Qwen4Header::widths, &Qwen4Header::table_layer,
+                            &Qwen4Header::reals})
+        if (std::string e = (h.*part)(); !e.empty()) return e;
+    if (std::string e = h.kernels_take(); !e.empty()) return e;
     g.ssm_conv_channels = 2 * g.ssm_state_size * g.ssm_k_heads + g.ssm_value_dim;
-    if (g.n_expert_used > g.n_expert || g.n_expert_used > 64)
-        return p + "expert_used_count = " + std::to_string(g.n_expert_used) + ", the router takes 1.." +
-               std::to_string(std::min<int64_t>(g.n_expert, 64)) + " of " + std::to_string(g.n_expert) + " experts";
-    if (g.n_rot > g.head_dim || g.n_rot > g.idx_key_dim || g.n_rot % 2)
-        return p + "rope.dimension_count = " + std::to_string(g.n_rot) + " is not an even slice of the head widths";
-    if (std::string e = imrope_sections_problem(f, p, g.n_rot); !e.empty()) return e;
-
-    // The layer split, twice over: the interval, and a ratio per layer that is non-zero (the indexer's pooling
-    // block) exactly on the full-attention layers.
-    if (const MetaValue* v = f.get(p + "attention.compress_ratios")) {
-        // (an integer each: a float entry's MetaValue::u is 0, which would read as the placeholder below)
-        if (v->type != MetaType::ARRAY || !meta_type_is_int(v->elem) || v->count != (uint64_t) block_count ||
-            v->items.size() != v->count)
-            return p + "attention.compress_ratios must list one integer for each of the " +
-                   std::to_string(block_count) + " layers";
-        // A list of zeros only is a converter's placeholder, not a layer split (orcarouter's
-        // Qwen3.8-Flash-Next-Uncensored GGUFs carry 48 zeros): it is treated as absent
-        // and the compiled pooling block is used.  A list with any non-zero entry is checked in full below.
-        bool given = false;
-        for (int64_t l = 0; l < g.n_layers && !given; ++l) given = v->items[(size_t) l].u != 0;
-        if (!given) {
-            static std::atomic<bool> said{false};   // the guard runs several times in one process: one line
-            if (!said.exchange(true)) {
-                std::fprintf(stderr,
-                             "lamina: %sattention.compress_ratios is all zeros (a converter's placeholder): "
-                             "using the compiled pooling block of %lld cells\n",
-                             p.c_str(), (long long) g.idx_block);
-            }
-            return {};
-        }
-        int64_t block = 0;
-        for (int64_t l = 0; l < g.n_layers; ++l) {
-            const int64_t r = (int64_t) v->items[(size_t) l].u;
-            if ((r != 0) != core::is_qsa_layer(g, l) || r < 0 || (block && r && r != block))
-                return p + "attention.compress_ratios[" + std::to_string(l) + "] = " + std::to_string(r) +
-                       ", but full_attention_interval = " + std::to_string(g.qsa_interval) + " makes layer " +
-                       std::to_string(l) + (core::is_qsa_layer(g, l) ? " full attention" : " linear attention") +
-                       (block && r ? " (and the other full-attention layers pool " + std::to_string(block) + ")" : "");
-            if (r) block = r;
-        }
-        if (block) g.idx_block = block;
-    }
-    return {};
+    return h.compress_ratios();
 }
 
 /// Returns "" when the compiled kernels can run `g` (its dimensions one of core::kCompiledShapes'), else the first

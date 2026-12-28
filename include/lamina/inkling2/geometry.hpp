@@ -104,23 +104,19 @@ struct Geometry {
     int64_t conv_channels() const { return 2 * kv_width() + 2 * n_embd; }
 };
 
-/// Fills `g` from the metadata shard; "" or the first problem.
-inline std::string read_geometry(const GgufFile& f, Geometry& g) {
-    if (std::string e = check_architecture_inkling2(f); !e.empty()) return e;
-    g = Geometry{};
-    g.arch = f.get("general.architecture")->s;
-    g.mainline = g.arch == "inkling2_loop";
-    const std::string p = g.arch + ".";
-    MetaNumbers M{f, p, {}};
-    std::string& err = M.err;
-    int64_t block_count = 0, key = 0, value = 0;
-    M.i64("block_count", block_count);
+/// The header's numbers into `g`, and those that only the checks read
+struct HeaderNumbers {
+    int64_t block_count = 0, key = 0, value = 0;   // attention.key_length, attention.value_length
+};
+inline HeaderNumbers read_numbers(MetaNumbers& M, Geometry& g) {
+    HeaderNumbers n;
+    M.i64("block_count", n.block_count);
     M.i64("embedding_length", g.n_embd);
     M.i64("vocab_size", g.n_vocab_padded);
     M.i64("vocab_size_unpadded", g.n_vocab);
     M.real("attention.layer_norm_rms_epsilon", g.eps);
-    M.i64("attention.key_length", key);
-    M.i64("attention.value_length", value);
+    M.i64("attention.key_length", n.key);
+    M.i64("attention.value_length", n.value);
     M.i64("attention.sliding_window", g.n_swa);
     M.i64("attention.relative_length", g.n_rel);
     M.i64("attention.relative_extent", g.rel_extent);
@@ -137,15 +133,19 @@ inline std::string read_geometry(const GgufFile& f, Geometry& g) {
     M.real("activation.situ_beta", g.situ_beta);
     M.real("activation.situ_linear_beta", g.situ_lbeta);
     M.real("final_logit_softcapping", g.softcap, false);
-    // the loop, by the layout's keys: mainline's are required, an unsloth file without num_loops has none
+    return n;
+}
+
+/// The loop into `g`, by the layout's keys: mainline's are required, an unsloth file without num_loops has none
+inline void read_loop(MetaNumbers& M, Geometry& g) {
     if (g.mainline) {
         M.i64("loop.count", g.n_pass);
         M.i64("loop.start", g.loop_start);
         M.i64("loop.end", g.loop_end);
         M.i64("loop.gate_rank", g.gate_rank);
-        if (const MetaValue* v = M.num("loop.varying", false); v && v->u != 0 && err.empty())
-            err = p + "loop.varying: a model of a varying number of passes, which this engine does not run";
-    } else if (f.get(p + "num_loops")) {
+        if (const MetaValue* v = M.num("loop.varying", false); v && v->u != 0 && M.err.empty())
+            M.err = M.prefix + "loop.varying: a model of a varying number of passes, which this engine does not run";
+    } else if (M.f.get(M.prefix + "num_loops")) {
         M.i64("num_loops", g.n_pass);
         if (g.n_pass > 1) {
             M.i64("loop.core_start", g.loop_start);
@@ -153,54 +153,84 @@ inline std::string read_geometry(const GgufFile& f, Geometry& g) {
             M.i64("loop.gate_rank", g.gate_rank);
         }
     }
-    if (!err.empty()) return err;
+}
 
-    auto bad = [&](const std::string& what) { return f.path() + ": " + what; };
-    if (g.n_pass < 1) return bad("the loop's pass count is under 1");
+/// g's layers by its loop (unsloth's block_count is the visits, mainline's the layers): "" or what is wrong with them
+inline std::string place_loop(int64_t block_count, Geometry& g) {
+    if (g.n_pass < 1) return "the loop's pass count is under 1";
     if (g.n_pass == 1) g.loop_start = g.loop_end = g.gate_rank = 0;
-    // unsloth's block_count is the visits, mainline's the layers
     g.n_layers = g.mainline ? block_count : block_count - (g.n_pass - 1) * (g.loop_end - g.loop_start);
-    if (g.n_layers <= 0 || g.n_layers > 4096) return bad("block_count out of range");
+    if (g.n_layers <= 0 || g.n_layers > 4096) return "block_count out of range";
     if (g.n_pass > 1 &&
         (g.loop_start <= 0 || g.loop_start >= g.loop_end || g.loop_end > g.n_layers || g.gate_rank <= 0 ||
          g.res_block <= 0 || g.loop_start % g.res_block || g.loop_end % g.res_block))
-        return bad("the loop's bounds do not lie on block boundaries inside the layers");
+        return "the loop's bounds do not lie on block boundaries inside the layers";
+    return {};
+}
 
-    // the per-layer arrays: one value a layer (mainline) or a visit (unsloth), or a single number
-    const size_t n_file = (size_t) (g.mainline ? g.n_layers : g.n_visits());
-    auto per_layer = [&](const std::string& k, std::vector<uint64_t>& out) -> std::string {
-        std::vector<uint64_t> raw;
-        if (std::string e = f.numbers_or_one(p + k, n_file, raw); !e.empty()) return bad(e);
-        out.resize((size_t) g.n_layers);
-        for (int64_t l = 0; l < g.n_layers; ++l) out[(size_t) l] = raw[(size_t) (g.mainline ? l : g.first_visit(l))];
-        // a looped layer is one layer: its visits say the same
-        if (!g.mainline)
-            for (int64_t v = 0; v < g.n_visits(); ++v)
-                if (raw[(size_t) v] != out[(size_t) g.visit_layer(v)]) return bad(p + k + ": a layer's visits differ");
-        return {};
-    };
+/// The list `k` as a value a layer: the file has one a layer (mainline) or a visit (unsloth), or a single number
+inline std::string per_layer(const MetaNumbers& M, const Geometry& g, const std::string& k,
+                             std::vector<uint64_t>& out) {
+    std::vector<uint64_t> raw;
+    if (std::string e = M.f.numbers_or_one(M.prefix + k, (size_t) (g.mainline ? g.n_layers : g.n_visits()), raw);
+        !e.empty())
+        return e;
+    out.resize((size_t) g.n_layers);
+    for (int64_t l = 0; l < g.n_layers; ++l) out[(size_t) l] = raw[(size_t) (g.mainline ? l : g.first_visit(l))];
+    if (!g.mainline)   // a looped layer is one layer: its visits say the same
+        for (int64_t v = 0; v < g.n_visits(); ++v)
+            if (raw[(size_t) v] != out[(size_t) g.visit_layer(v)]) return M.prefix + k + ": a layer's visits differ";
+    return {};
+}
+
+/// The layers' heads and windows into `g`: "" or what is wrong with them
+inline std::string read_layers(const MetaNumbers& M, Geometry& g) {
     std::vector<uint64_t> heads, heads_kv, swa;
-    if (std::string e = per_layer("attention.head_count", heads); !e.empty()) return e;
-    if (std::string e = per_layer("attention.head_count_kv", heads_kv); !e.empty()) return e;
-    if (std::string e = per_layer("attention.sliding_window_pattern", swa); !e.empty()) return e;
+    if (std::string e = per_layer(M, g, "attention.head_count", heads); !e.empty()) return e;
+    if (std::string e = per_layer(M, g, "attention.head_count_kv", heads_kv); !e.empty()) return e;
+    if (std::string e = per_layer(M, g, "attention.sliding_window_pattern", swa); !e.empty()) return e;
     g.n_head = (int64_t) heads[0];
     g.n_head_kv = (int64_t) heads_kv[0];
     for (int64_t l = 0; l < g.n_layers; ++l) {
         if ((int64_t) heads[(size_t) l] != g.n_head || (int64_t) heads_kv[(size_t) l] != g.n_head_kv)
-            return bad("the layers' head counts differ, which this engine does not run");
+            return "the layers' head counts differ, which this engine does not run";
         g.swa.push_back(swa[(size_t) l] ? 1 : 0);
     }
-    g.head_dim = key;
-    if (key != value) return bad("attention.key_length and value_length differ");
+    return {};
+}
+
+/// Whether the attention's sizes are ones the kernels run, and the rest's
+inline bool attention_runs(const Geometry& g) {
+    return g.n_embd > 0 && g.n_embd % 32 == 0 && g.n_head > 0 && g.n_head_kv > 0 && g.n_head % g.n_head_kv == 0 &&
+           g.head_dim > 0 && g.head_dim % 32 == 0 && g.n_swa > 0 && g.n_rel > 0 && g.rel_extent > 0 && g.n_conv >= 2 &&
+           g.log_floor > 0 && g.qk_clip > 0 && g.rel_clip > 0 && !(g.log_alpha < 0);
+}
+inline bool ffn_runs(const Geometry& g) {
+    return g.res_block > 0 && g.n_expert > 0 && g.top_k > 0 && g.top_k <= g.n_expert && g.n_ff > 0 &&
+           g.n_ff % 32 == 0 && g.n_vocab > 0 && g.n_vocab <= g.n_vocab_padded && g.situ_beta > 0 && g.situ_lbeta > 0 &&
+           g.eps > 0;
+}
+
+/// Fills `g` from the metadata shard; "" or the first problem.
+inline std::string read_geometry(const GgufFile& f, Geometry& g) {
+    if (std::string e = check_architecture_inkling2(f); !e.empty()) return e;
+    g = Geometry{};
+    g.arch = f.get("general.architecture")->s;
+    g.mainline = g.arch == "inkling2_loop";
+    MetaNumbers M{f, g.arch + ".", {}};
+    const HeaderNumbers n = read_numbers(M, g);
+    read_loop(M, g);
+    if (!M.err.empty()) return M.err;
+
+    const auto bad = [&](const std::string& what) { return f.path() + ": " + what; };
+    if (const std::string e = place_loop(n.block_count, g); !e.empty()) return bad(e);
+    if (const std::string e = read_layers(M, g); !e.empty()) return bad(e);
+    g.head_dim = n.key;
+    if (n.key != n.value) return bad("attention.key_length and value_length differ");
     if (const MetaValue* v = f.get("tokenizer.ggml.tokens");
         v && v->type == MetaType::ARRAY && (int64_t) v->count != g.n_vocab)
         return bad("the tokenizer's size is not vocab_size_unpadded");
-    if (g.n_embd <= 0 || g.n_embd % 32 || g.n_head <= 0 || g.n_head_kv <= 0 || g.n_head % g.n_head_kv ||
-        g.head_dim <= 0 || g.head_dim % 32 || g.n_swa <= 0 || g.n_rel <= 0 || g.rel_extent <= 0 || g.n_conv < 2 ||
-        g.res_block <= 0 || g.n_expert <= 0 || g.top_k <= 0 || g.top_k > g.n_expert || g.n_ff <= 0 || g.n_ff % 32 ||
-        g.n_vocab <= 0 || g.n_vocab > g.n_vocab_padded || g.log_floor <= 0 || !(g.qk_clip > 0) || !(g.rel_clip > 0) ||
-        !(g.situ_beta > 0) || !(g.situ_lbeta > 0) || !(g.eps > 0) || g.log_alpha < 0)
-        return bad("a geometry key is zero or out of range");
+    if (!attention_runs(g) || !ffn_runs(g)) return bad("a geometry key is zero or out of range");
     return {};
 }
 

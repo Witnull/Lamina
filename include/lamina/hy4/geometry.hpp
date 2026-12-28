@@ -104,20 +104,16 @@ inline constexpr char kVideoPadToken[] = "<\xEF\xBD\x9Chy_video\xE2\x96\x81pad";
 /// The Engram table's tensor
 inline constexpr char kEngramTensor[] = "per_layer_token_embd.weight";
 
-/// Fills `g` from the metadata shard; "" or the first problem.
-inline std::string read_geometry(const GgufFile& f, Geometry& g) {
-    if (std::string e = check_architecture_hy4(f); !e.empty()) return e;
-    g = Geometry{};
-    const std::string p = "hy_v4_flash.";
-    MetaNumbers M{f, p, {}};
-    std::string& err = M.err;
-    int64_t block_count = 0;
-    M.i64("block_count", block_count);
+/// The header's numbers into `g`, and those that only the checks read
+struct HeaderNumbers {
+    int64_t block_count = 0, gating = 0;   // expert_gating_func
+};
+inline HeaderNumbers read_numbers(MetaNumbers& M, Geometry& g) {
+    HeaderNumbers n;
+    M.i64("block_count", n.block_count);
     M.i64("nextn_predict_layers", g.n_mtp, false);
     M.i64("embedding_length", g.n_embd);
-    double d = 0;
-    M.real("attention.layer_norm_rms_epsilon", d);
-    g.eps = (float) d;
+    M.real("attention.layer_norm_rms_epsilon", g.eps);
     M.i64("attention.q_lora_rank", g.q_lora);
     M.i64("attention.kv_lora_rank", g.kv_lora);
     M.i64("attention.key_length_mla", g.k_head);
@@ -132,10 +128,8 @@ inline std::string read_geometry(const GgufFile& f, Geometry& g) {
     M.i64("attention.indexer.kpool", g.idx_pool);
     if (const MetaValue* v = M.num("attention.indexer.kpool_select_tail", false)) g.idx_tail = v->u != 0;
     M.i64("hyper_connection.count", g.hc);
-    M.real("hyper_connection.epsilon", d);
-    g.hc_eps = (float) d;
-    M.real("hyper_connection.magnitude", d);
-    g.hc_mag = (float) d;
+    M.real("hyper_connection.epsilon", g.hc_eps);
+    M.real("hyper_connection.magnitude", g.hc_mag);
     M.i64("leading_dense_block_count", g.n_dense);
     M.i64("feed_forward_length", g.n_ff);
     M.i64("expert_count", g.n_expert);
@@ -143,87 +137,122 @@ inline std::string read_geometry(const GgufFile& f, Geometry& g) {
     M.i64("expert_feed_forward_length", g.n_ff_exp);
     M.i64("expert_latent_length", g.n_latent);
     M.i64("expert_shared_count", g.n_shared);
-    M.real("expert_weights_scale", d);
-    g.w_scale = (float) d;
+    M.real("expert_weights_scale", g.w_scale);
     if (const MetaValue* v = M.num("expert_weights_norm", true)) g.w_norm = v->u != 0;
-    int64_t gating = 0;
-    M.i64("expert_gating_func", gating);
+    M.i64("expert_gating_func", n.gating);
     M.i64("ple.ngram_size", g.ngram);
     M.i64("ple.heads_per_ngram", g.heads_per_ngram);
     M.i64("embedding_length_per_layer_input", g.eng_dim);
     M.i64("engram.pad_token_id", g.eng_pad);
-    if (!err.empty()) return err;
+    return n;
+}
 
-    auto ints = [&](const char* k, std::vector<uint64_t>& out) {
-        if (!f.numbers(p + k, &out) && err.empty()) err = p + k + ": not an array of numbers";
-    };
+/// The header's lists as the file has them: a value a layer, Engram's layers and token map
+struct HeaderLists {
     std::vector<uint64_t> heads, swa, idx, layers, map;
     std::vector<double> limits;
-    ints("attention.head_count", heads);
-    ints("attention.sliding_window_pattern", swa);
-    ints("attention.indexer.types", idx);
-    ints("ple.layers", layers);
-    ints("ple.layer_multipliers", g.eng_mult);
-    ints("ple.head_offsets", g.eng_off);
-    ints("ple.head_vocab_sizes", g.eng_prime);
-    ints("engram.token_map", map);
-    if (!f.numbers(p + "swiglu_clamp_exp", nullptr, &limits) && err.empty()) err = p + "swiglu_clamp_exp: not an array";
-    if (std::vector<uint64_t> sec; f.get(p + "rope.dimension_sections") != nullptr) {
-        if (!f.numbers(p + "rope.dimension_sections", &sec) || sec.size() < 3) {
-            if (err.empty()) err = p + "rope.dimension_sections: not three numbers or more";
-        } else {
+};
+/// ... read, Engram's multipliers, offsets, primes and the M-RoPE sections into `g`; M.err: the first problem
+inline HeaderLists read_lists(MetaNumbers& M, Geometry& g) {
+    HeaderLists h;
+    const auto no = [&](const std::string& what) {
+        if (M.err.empty()) M.err = M.prefix + what;
+    };
+    const std::pair<const char*, std::vector<uint64_t>*> lists[] = {
+        {"attention.head_count", &h.heads},     {"attention.sliding_window_pattern", &h.swa},
+        {"attention.indexer.types", &h.idx},    {"ple.layers", &h.layers},
+        {"ple.layer_multipliers", &g.eng_mult}, {"ple.head_offsets", &g.eng_off},
+        {"ple.head_vocab_sizes", &g.eng_prime}, {"engram.token_map", &h.map}};
+    for (const auto& [k, out] : lists)
+        if (!M.f.numbers(M.prefix + k, out)) no(std::string(k) + ": not an array of numbers");
+    if (!M.f.numbers(M.prefix + "swiglu_clamp_exp", nullptr, &h.limits)) no("swiglu_clamp_exp: not an array");
+    constexpr const char* kSections = "rope.dimension_sections";
+    if (std::vector<uint64_t> sec; M.f.get(M.prefix + kSections) != nullptr) {
+        if (!M.f.numbers(M.prefix + kSections, &sec) || sec.size() < 3)
+            no(std::string(kSections) + ": not three numbers or more");
+        else
             for (int k = 0; k < 3; ++k) g.mrope[k] = (int64_t) sec[(size_t) k];
-        }
     }
-    if (!err.empty()) return err;
-    if (const MetaValue* v = f.get("tokenizer.ggml.tokens"); v && v->type == MetaType::ARRAY)
-        g.n_vocab = (int64_t) v->count;
+    return h;
+}
 
-    auto bad = [&](const std::string& what) { return f.path() + ": " + what; };
-    g.n_layers = block_count - g.n_mtp;
-    const size_t nb = (size_t) block_count;
-    if (g.n_layers <= 0 || g.n_mtp < 0 || g.n_mtp > 1) return bad("block_count / nextn_predict_layers out of range");
-    if (heads.size() != nb || swa.size() != nb || limits.size() != nb)
-        return bad("attention.head_count, sliding_window_pattern and swiglu_clamp_exp need block_count values");
-    if (idx.size() != (size_t) g.n_layers) return bad("attention.indexer.types needs a value per trunk layer");
-    for (size_t l = 0; l < nb; ++l) {
-        g.n_head.push_back((int64_t) heads[l]);
-        g.swa.push_back(swa[l] ? 1 : 0);
-        g.swiglu_limit.push_back((float) limits[l]);
+/// The layers' heads, windows, indexers and limits from the lists into `g`: "" or what is wrong with them
+inline std::string read_layers(const HeaderLists& h, size_t blocks, Geometry& g) {
+    if (h.heads.size() != blocks || h.swa.size() != blocks || h.limits.size() != blocks)
+        return "attention.head_count, sliding_window_pattern and swiglu_clamp_exp need block_count values";
+    if (h.idx.size() != (size_t) g.n_layers) return "attention.indexer.types needs a value per trunk layer";
+    for (size_t l = 0; l < blocks; ++l) {
+        g.n_head.push_back((int64_t) h.heads[l]);
+        g.swa.push_back(h.swa[l] ? 1 : 0);
+        g.swiglu_limit.push_back((float) h.limits[l]);
     }
-    for (uint64_t v : idx) g.idx.push_back(v ? 1 : 0);
-    if (g.n_mtp && g.swa.back()) return bad("the MTP block is a window layer");
+    for (const uint64_t v : h.idx) g.idx.push_back(v ? 1 : 0);
+    if (g.n_mtp && g.swa.back()) return "the MTP block is a window layer";
     for (int64_t l = 0; l < g.n_layers; ++l)
         if (g.idx[(size_t) l] && g.swa[(size_t) l])
-            return bad("layer " + std::to_string(l) + ": a window layer with an indexer");
-    for (int64_t h : g.n_head)
-        if (h <= 0) return bad("a layer of no heads");
-    if (const MetaValue* kv = f.get(p + "attention.head_count_kv"); kv->u != 1)
-        return bad("attention.head_count_kv is not 1 (MLA)");
-    if (g.n_embd <= 0 || g.q_lora <= 0 || g.kv_lora <= 0 || g.n_rot <= 0 || g.k_head <= g.n_rot || g.v_head <= 0 ||
-        g.n_swa <= 0 || g.idx_heads <= 0 || g.idx_dim <= g.n_rot || g.idx_pool < 2 || g.idx_top_k % g.idx_pool ||
-        (g.idx_tail && g.idx_top_k / g.idx_pool < 2) || g.hc <= 0 || g.n_dense < 0 || g.n_ff <= 0 || g.n_expert <= 0 ||
-        g.top_k <= 0 || g.top_k > g.n_expert || g.n_ff_exp <= 0 || g.n_latent <= 0 || g.n_shared != 1 || g.n_vocab <= 0)
-        return bad("a geometry key is zero or out of range");
-    if (gating != 2) return bad("expert_gating_func is not 2 (sigmoid)");
-    // Engram: multipliers [module][ngram], offsets and primes [module][head]
-    const size_t n_e = layers.size(), n_h = (size_t) g.eng_heads();
+            return "layer " + std::to_string(l) + ": a window layer with an indexer";
+    for (const int64_t n : g.n_head)
+        if (n <= 0) return "a layer of no heads";
+    return {};
+}
+
+/// Whether the attention's, the indexer's and the FFNs' sizes are ones the kernels run
+inline bool attention_runs(const Geometry& g) {
+    return g.n_embd > 0 && g.q_lora > 0 && g.kv_lora > 0 && g.n_rot > 0 && g.k_head > g.n_rot && g.v_head > 0 &&
+           g.n_swa > 0;
+}
+inline bool indexer_runs(const Geometry& g) {
+    return g.idx_heads > 0 && g.idx_dim > g.n_rot && g.idx_pool >= 2 && g.idx_top_k % g.idx_pool == 0 &&
+           (!g.idx_tail || g.idx_top_k / g.idx_pool >= 2);
+}
+inline bool ffn_runs(const Geometry& g) {
+    return g.hc > 0 && g.n_dense >= 0 && g.n_ff > 0 && g.n_expert > 0 && g.top_k > 0 && g.top_k <= g.n_expert &&
+           g.n_ff_exp > 0 && g.n_latent > 0 && g.n_shared == 1 && g.n_vocab > 0;
+}
+
+/// Engram's modules from the lists into `g`, their multipliers [module][ngram], offsets and primes [module][head]
+/// checked: "" or what is wrong with them
+inline std::string read_engram(const HeaderLists& h, Geometry& g) {
+    const size_t n_e = h.layers.size(), n_h = (size_t) g.eng_heads();
     if (n_e == 0 || g.ngram < 2 || g.ngram > Geometry::kMaxNgram || g.heads_per_ngram <= 0 || g.eng_dim <= 0 ||
         g.eng_mult.size() != n_e * (size_t) g.ngram || g.eng_off.size() != n_e * n_h ||
-        g.eng_prime.size() != n_e * n_h || map.size() != (size_t) g.n_vocab || g.eng_pad < 0 ||
-        g.eng_pad >= (int64_t) map.size())
-        return bad("the Engram metadata is inconsistent");
+        g.eng_prime.size() != n_e * n_h || h.map.size() != (size_t) g.n_vocab || g.eng_pad < 0 ||
+        g.eng_pad >= (int64_t) h.map.size())
+        return "the Engram metadata is inconsistent";
     for (size_t e = 0; e < n_e; ++e) {
-        if ((int64_t) layers[e] >= g.n_layers || (e > 0 && layers[e] <= layers[e - 1]))
-            return bad("an Engram layer out of range or out of order");
-        g.eng_layers.push_back((int64_t) layers[e]);
+        if ((int64_t) h.layers[e] >= g.n_layers || (e > 0 && h.layers[e] <= h.layers[e - 1]))
+            return "an Engram layer out of range or out of order";
+        g.eng_layers.push_back((int64_t) h.layers[e]);
     }
     for (size_t c = 0; c < g.eng_off.size(); ++c) {
         if (g.eng_prime[c] < 2 || g.eng_off[c] + g.eng_prime[c] > (uint64_t) INT32_MAX)
-            return bad("an Engram head's rows out of range");
+            return "an Engram head's rows out of range";
         g.eng_rows = std::max(g.eng_rows, g.eng_off[c] + g.eng_prime[c]);
     }
-    for (uint64_t v : map) g.eng_map.push_back((int32_t) v);
+    for (const uint64_t v : h.map) g.eng_map.push_back((int32_t) v);
+    return {};
+}
+
+/// Fills `g` from the metadata shard; "" or the first problem.
+inline std::string read_geometry(const GgufFile& f, Geometry& g) {
+    if (std::string e = check_architecture_hy4(f); !e.empty()) return e;
+    g = Geometry{};
+    MetaNumbers M{f, "hy_v4_flash.", {}};
+    const HeaderNumbers n = read_numbers(M, g);
+    if (!M.err.empty()) return M.err;
+    const HeaderLists lists = read_lists(M, g);
+    if (!M.err.empty()) return M.err;
+    if (const MetaValue* v = f.get("tokenizer.ggml.tokens"); v && v->type == MetaType::ARRAY)
+        g.n_vocab = (int64_t) v->count;
+
+    const auto bad = [&](const std::string& what) { return f.path() + ": " + what; };
+    g.n_layers = n.block_count - g.n_mtp;
+    if (g.n_layers <= 0 || g.n_mtp < 0 || g.n_mtp > 1) return bad("block_count / nextn_predict_layers out of range");
+    if (const std::string e = read_layers(lists, (size_t) n.block_count, g); !e.empty()) return bad(e);
+    if (f.get(M.prefix + "attention.head_count_kv")->u != 1) return bad("attention.head_count_kv is not 1 (MLA)");
+    if (!attention_runs(g) || !indexer_runs(g) || !ffn_runs(g)) return bad("a geometry key is zero or out of range");
+    if (n.gating != 2) return bad("expert_gating_func is not 2 (sigmoid)");
+    if (const std::string e = read_engram(lists, g); !e.empty()) return bad(e);
     return {};
 }
 
