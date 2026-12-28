@@ -441,6 +441,16 @@ __global__ void conv_state_kernel(float* __restrict__ state, const float* __rest
     if (i < n) conv_shift(raw, state, T, n, i, C);
 }
 
+/// Channel c of a visit's 2 KV + 2 N: its convolution (K's, V's, the attention output's, the MoE's), the convolution's
+/// channels and those of the convolutions before it
+struct ConvPlace {
+    int which, n, before;
+};
+__device__ __forceinline__ ConvPlace conv_place(int c, int KV, int N) {
+    if (c < 2 * KV) return c < KV ? ConvPlace{0, KV, 0} : ConvPlace{1, KV, KV};
+    return c < 2 * KV + N ? ConvPlace{2, N, 2 * KV} : ConvPlace{3, N, 2 * KV + N};
+}
+
 /// Every visit's states after the rows first .. first + rows - 1 of a decode forward: conv_state_kernel's for each of
 /// a visit's four convolutions, from the rows the forward left the visit (`raw`: [visits][K's | V's | the attention's
 /// output | the MoE's], `cap` rows each; `state` as
@@ -449,18 +459,10 @@ __global__ void __launch_bounds__(kTB) conv_commit_kernel(float* __restrict__ st
                                                           int KV, int N, int C, int first, int rows, int cap) {
     const int v = blockIdx.y, c = blockIdx.x * kTB + threadIdx.x, per = 2 * KV + 2 * N;
     if (c >= per) return;
-    int n, i, before;   // the convolution's width, the channel in it, the channels of the convolutions before it
-    if (c < 2 * KV) {
-        n = KV;
-        before = c < KV ? 0 : KV;
-    } else {
-        n = N;
-        before = c < 2 * KV + N ? 2 * KV : 2 * KV + N;
-    }
-    i = c - before;
-    float* st = state + (size_t) v * (C - 1) * per + (size_t) (C - 1) * before;
-    const float* rw = raw + (size_t) v * cap * per + (size_t) cap * before + (size_t) first * n;
-    conv_shift(rw, st, rows, n, i, C);
+    const ConvPlace at = conv_place(c, KV, N);
+    float* st = state + (size_t) v * (C - 1) * per + (size_t) (C - 1) * at.before;
+    const float* rw = raw + (size_t) v * cap * per + (size_t) cap * at.before + (size_t) first * at.n;
+    conv_shift(rw, st, rows, at.n, c - at.before, C);
 }
 
 /// K and V of T rows from their projections: y = (x + sum over lags of w[C - 1 - lag] x(t - lag) [+ the row's own taps
@@ -1202,12 +1204,10 @@ __global__ void __launch_bounds__(kTB) conv_at_kernel(float* __restrict__ out, c
                                                       const float* __restrict__ fraw, int KV, int N, int C, int r) {
     const int c = blockIdx.x * kTB + threadIdx.x;
     if (c >= 2 * KV + 2 * N) return;
-    const int which = c < KV ? 0 : c < 2 * KV ? 1 : c < 2 * KV + N ? 2 : 3;
-    const int before = which == 0 ? 0 : which == 1 ? KV : which == 2 ? 2 * KV : 2 * KV + N, n = which < 2 ? KV : N;
-    const float* const raw = which == 0 ? kraw : which == 1 ? vraw : which == 2 ? oraw : fraw;
-    const int i = c - before;
-    float* const st = out + (size_t) (C - 1) * before;
-    conv_shift(raw, st, r, n, i, C);
+    const ConvPlace at = conv_place(c, KV, N);
+    const float* const raw = at.which == 0 ? kraw : at.which == 1 ? vraw : at.which == 2 ? oraw : fraw;
+    float* const st = out + (size_t) (C - 1) * at.before;
+    conv_shift(raw, st, r, at.n, c - at.before, C);
 }
 
 /// T rows' experts picked, a warp a row, as pick_plan_kernel picks them: ids, w [T][top_k].
