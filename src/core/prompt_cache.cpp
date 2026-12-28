@@ -1,6 +1,7 @@
 // src/core/prompt_cache.cpp - the --serve prompt cache (see include/lamina/core/prompt_cache.hpp).
 #include "lamina/core/prompt_cache.hpp"
 
+#include "lamina/core/flag_number.hpp"
 #include "lamina/kernels/qsa.hpp"
 #include "lamina/platform/memory.hpp"
 #include "lamina/platform/spill.hpp"
@@ -1218,8 +1219,8 @@ SequenceCache::State SequenceCache::state() const {
 }
 
 bool CacheOptions::parse(const std::string& a, const std::function<std::string()>& next, bool tail) {
-    auto i64 = [&](int64_t lo) { return std::max<int64_t>(lo, std::atoll(next().c_str())); };
-    if (a == "--prompt-cache") chain = std::max(0, std::atoi(next().c_str()));
+    const auto i64 = [&](double least) { return flag_number<int64_t>(a, next(), least); };
+    if (a == "--prompt-cache") chain = flag_number<int>(a, next(), 0);
     else if (a == "--prompt-cache-every") every = i64(1);
     else if (a == "--conversation-cache-mib") park_mib = i64(0);
     else if (a == "--conversation-cache-slots") park_slots = i64(0);
@@ -1227,7 +1228,7 @@ bool CacheOptions::parse(const std::string& a, const std::function<std::string()
     else if (a == "--ram-reserve-mib") ram_reserve_mib = i64(0);
     else if (a == "--conversation-spill-dir") spill_dir = next();
     else if (a == "--conversation-spill-mib") spill_mib = i64(0);
-    else if (tail && a == "--tail-role-token") tail_role = std::atoll(next().c_str());
+    else if (tail && a == "--tail-role-token") tail_role = i64(-HUGE_VAL);
     else return false;
     return true;
 }

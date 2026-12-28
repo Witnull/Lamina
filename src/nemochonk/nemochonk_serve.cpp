@@ -39,33 +39,36 @@ struct Args {
     lamina::core::CacheOptions copt;
 };
 
+constexpr lamina::program::SwitchFlag<Args> kSwitches[] = {
+    {"serve", &Args::serve}, {"graph", &Args::graphs}, {"vision", &Args::vision}};
+constexpr lamina::program::TextFlag<Args> kTexts[] = {
+    {"--native", &Args::model}, {"--model", &Args::model}, {"--kv", &Args::kv}};
+const lamina::program::NumberFlag<Args> kNumbers[] = {{"--draft-vocab", &Args::draft_vocab, {}, 0},
+                                                      {"--spec-min-p", &Args::spec_min_p, {}, 0, 1}};
+const lamina::program::FlagTables<Args> kFlags{kSwitches, kTexts, kNumbers};
+
 int parse_args(int argc, char** argv, Args& o) {
     o.copt.every = kCheckpointCells;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
-        auto next = [&] { return lamina::program::flag_value(argc, argv, i); };
-        if (a == "--native" || a == "--model") o.model = next();
-        else if (o.split.parse(a, next) || o.gen.parse(a, next) || o.draft.parse(a, next)) {
-        } else if (a == "--prefill") {   // (auto: the default)
+        const auto next = [&] { return std::string(lamina::program::flag_value(argc, argv, i)); };
+        if (kFlags.take(a, next, o) || o.split.parse(a, next) || o.gen.parse(a, next) || o.draft.parse(a, next) ||
+            o.copt.parse(a, next, false))
+            continue;
+        if (a == "--prefill") {   // (auto: the default)
             const std::string v = next();
             const bool fixed = v != "auto";
-            o.prefill = fixed ? std::max(0, std::atoi(v.c_str())) : kPrefillRows;
-            o.prefill_ram = fixed ? o.prefill : kPrefillRamRows;
-            o.prefill_experts = fixed ? o.prefill : kPrefillExpertRows;
+            const int rows = fixed ? lamina::core::flag_number<int>(a, v, 0, HUGE_VAL, /*or_auto=*/true) : 0;
+            o.prefill = fixed ? rows : kPrefillRows;
+            o.prefill_ram = fixed ? rows : kPrefillRamRows;
+            o.prefill_experts = fixed ? rows : kPrefillExpertRows;
         } else if (a == "--expert-split") {
             o.by = lamina::core::split_by(next());
         } else if (a == "--drafts-per-step") {
-            o.drafts = o.drafts_ram = std::clamp(std::atoi(next()), 0, kMaxT - 1);
-        } else if (a == "--draft-vocab") o.draft_vocab = std::max(0, std::atoi(next()));
-        else if (a == "--spec-min-p") o.spec_min_p = std::clamp((float) std::atof(next()), 0.f, 1.f);
-        else if (lamina::is_drafter_flag(a, i + 1 < argc ? argv[i + 1] : "")) {
+            o.drafts = o.drafts_ram = lamina::core::flag_number<int>(a, next(), 0, kMaxT - 1);
+        } else if (lamina::is_drafter_flag(a, i + 1 < argc ? argv[i + 1] : "")) {
             o.drafter_flag = a;
             o.drafter = next();
-        } else if (a == "--serve") o.serve = true;
-        else if (a == "--vision") o.vision = true;
-        else if (a == "--kv") o.kv = next();
-        else if (a == "--no-graph") o.graphs = false;
-        else if (o.copt.parse(a, [&] { return std::string(next()); }, false)) {
         } else {
             return refused("Mistral 5 Nano's path does not take " + a);
         }

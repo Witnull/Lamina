@@ -7,6 +7,8 @@
 #include "lamina/core/prompt_cache.hpp"
 #include "lamina/program/batch_slots.hpp"
 #include "lamina/program/encoder_loan.hpp"
+#include "lamina/program/flag_tables.hpp"
+#include "lamina/program/gpu_cards.hpp"
 #include "lamina/program/passes.hpp"
 #include "lamina/program/read_share.hpp"
 #include "lamina/spec/accept_drafts.hpp"
@@ -949,6 +951,8 @@ struct Serve {
     }
 };
 
+constexpr int kPrefillRows = 1024;   // --prefill auto, the default
+
 /// The engine's command line (run_engine's parse: lamina-engine's flag names where they mean the same thing)
 struct Args {
     std::string model, kv = "fp16";
@@ -958,7 +962,7 @@ struct Args {
     int threads = 8;
     int sessions = 1;   // --batch: the sessions, each with a conversation
     bool serve = false, file_cache = true, kv_grow = true, graphs = true;
-    int prefill = 1024, prefill_max = -1, park_vram = -1;
+    int prefill = kPrefillRows, prefill_max = -1, park_vram = -1;
     std::optional<uint64_t> reserve;
     std::vector<CellCard> cells;
     std::string layer_split, split_clocks, main_clocks;
@@ -981,114 +985,132 @@ struct Args {
     int split_dev = -1, split_a = 0, split_b = -1;   // --layer-split DEV:A-B
 };
 
-/// The command line into `o`: 0, else the exit code with the reason on stderr
-int parse_args(int argc, char** argv, Args& o) {
-    std::vector<int> cell_gpus;   // (a card's place in the three lists is one)
-    std::vector<std::optional<uint64_t>> cell_keep;
-    std::vector<std::string> cell_clocks;
-    for (int i = 1; i < argc; ++i) {
-        const std::string a = argv[i];
-        auto next = [&] { return lamina::program::flag_value(argc, argv, i); };
-        if (a == "--native" || a == "--model") o.model = next();
-        else if (a == "--no-graph") o.graphs = false;   // every launch issued each forward
-        else if (a == "--prefill")
-            o.prefill = std::max(0, std::atoi(next()));   // rows a prompt chunk (0: the decode's forwards)
-        else if (a == "--prefill-max")
-            o.prefill_max = std::max(0, std::atoi(next()));   // rows it grows to while VRAM is free
-        else if (a == "--park-vram")
-            o.park_vram = std::atoi(next()) != 0;   // a parked conversation's cells left in place
-        else if (a == "--max-context") o.max_ctx = std::atoll(next());
-        else if (o.gen.parse(a, next)) {
-        } else if (a == "--serve") o.serve = true;
-        else if (a == "--batch" || a == "--slots") o.sessions = lamina::core::session_count(next());
-        else if (a == "--vision") o.vision = true;   // pictures: GENI requests (their rows the image encoder's)
-        else if (a == "--kv") o.kv = next();         // the cells: fp16 or q8_0
-        else if (a == "--kv-grow") o.kv_grow = true;
-        else if (a == "--no-kv-grow") o.kv_grow = false;   // the full visits' cells allocated whole at the start
-        else if (a == "--file-cache") o.file_cache = true;
-        else if (a == "--no-file-cache") o.file_cache = false;   // the model file read past the OS file cache
-        else if (a == "--load-threads") o.threads = std::max(1, std::atoi(next()));
-        else if (a == "--vram-reserve-mib") o.reserve = (uint64_t) std::max(0, std::atoi(next())) << 20;
-        else if (a == "--cell-gpus")
-            cell_gpus = lamina::program::number_list_flag(a, next());   // cards for the full visits' cells (CUDA
-                                                                        // ordinals)
-        else if (a == "--expert-gpu")
-            o.expert_gpu = std::atoi(next());                    // a card for the RAM experts' entries (a CUDA ordinal)
-        else if (a == "--layer-split") o.layer_split = next();   // DEV:A-B: the layers A .. B on card DEV
-        else if (a == "--layer-split-back")
-            o.split_back = std::max<int64_t>(0, std::atoll(next()));   // the loop's last applications here
-        else if (a == "--layer-split-clocks")
-            o.split_clocks = next();   // that card's clocks locked while a request runs
-        else if (a == "--layer-split-reserve-mib")
-            o.split_keep = (uint64_t) std::max(0, std::atoi(next())) << 20;   // the VRAM it leaves free
-        else if (a == "--main-gpu-clocks") o.main_clocks = next();   // this card's clocks locked while a request runs
-        else if (a == "--cell-gpu-clocks")
-            cell_clocks = lamina::program::clocks_list(next());   // their clocks locked while a request runs
-        else if (a == "--cell-gpu-reserve-mib")
-            cell_keep = lamina::program::mib_list_flag(a, next());   // the VRAM each leaves free ("-": by its use)
-        else if (a == "--warm-ms") o.warm_ms = std::max(0, std::atoi(next()));
-        else if (a == "--clocks-hold") {   // a time with its unit (1s, 500ms)
-            std::string e;
-            if (!lamina::program::parse_seconds(next(), o.clocks_hold, e)) return refused("--clocks-hold " + e);
-        } else if (a == "--main-cells")
-            o.main_cells = std::max<int64_t>(0, std::atoll(next()));   // (tests: fewer on this card)
-        else if (a == "--cell-spread") o.cell_spread = std::max<int64_t>(0, std::atoll(next()));
-        else if (a == "--spec-lookup") o.lookup = std::max(0, std::atoi(next()));   // prompt lookup's match (0: none)
-        else if (a == "--drafter" || a == "--dspark" || a == "--mtp" || a == "--dfly") {
-            // the model's block drafter (dspark-*.gguf or mtp.safetensors)
-            o.dspark_flag = a;
-            o.dspark = next();
-            if (!lamina::is_drafter_flag(a, o.dspark)) {   // --mtp N: another path's earlier draft count
-                return refused(a + " " + o.dspark + " is no file: Inkling 2's drafts a window are --drafts-per-step N");
-            }
-        } else if (a == "--expert-vram")
-            o.expert_vram = (uint64_t) (std::max(0.0, std::atof(next())) * kGiB);   // (in GiB, as the hy4 path's)
-        else if (a == "--expert-cache") {                                           // the experts' VRAM at most:
-                                                                                    // auto (what the card has),
-                                                                                    // or a size (6G, 9500M)
-            const std::string v = next();
-            std::string e;
-            if (v != "auto" && (!lamina::program::parse_size(v, o.expert_vram, e) || o.expert_vram == 0))
-                return refused("--expert-cache takes auto or a size above 0 (6G, 9500M) on this path");
-        } else if (a == "--expert-profile") o.expert_profile = next();   // the ranking the experts are placed by
-        else if (a == "--expert-profile-save") o.expert_save = next();   // what the routing made of it, written there
-        else if (a == "--expert-profile-save-every")
-            o.expert_save_every = std::max(0.0, std::atof(next()));   // minutes (0: at the end)
-        else if (a == "--cpu-threads" || a == "--pool-workers") o.cpu_threads = std::max(0, std::atoi(next()));
-        else if (a == "--drafts-per-step") o.drafts = std::max(0, std::min(kMaxT - 1, std::atoi(next())));
-        else if (a == "--spec-min-p") o.spec_min_p = (float) std::atof(next());
-        else if (a == "--dspark-reach")
-            o.dspark_reach = std::max<int64_t>(0, std::atoll(next()));   // context cells the
-                                                                         // drafter's layer
-                                                                         // without a window
-                                                                         // keeps
-        else if (a == "--temperature") o.gen_smp.temperature = (float) std::atof(next());
-        else if (a == "--top-p") o.gen_smp.top_p = (float) std::atof(next());
-        else if (a == "--top-k") o.gen_smp.top_k = std::atoi(next());
-        else if (a == "--min-p") o.gen_smp.min_p = (float) std::atof(next());
-        else if (a == "--seed") o.gen_smp.seed = std::strtoull(next(), nullptr, 10);
-        else if (o.copt.parse(a, [&] { return std::string(next()); }, false)) {   // the prompt cache's flags
-        } else {
-            return refused("Inkling 2's path does not take " + a);
-        }
+constexpr lamina::program::SwitchFlag<Args> kSwitches[] = {
+    {"serve", &Args::serve},           {"graph", &Args::graphs},   // (without them: every launch issued each forward)
+    {"vision", &Args::vision},     // pictures: GENI requests (their rows the image encoder's)
+    {"kv-grow", &Args::kv_grow},   // (without: the full visits' cells allocated whole at the start)
+    {"file-cache", &Args::file_cache},
+};
+constexpr lamina::program::TextFlag<Args> kTexts[] = {
+    {"--native", &Args::model},
+    {"--model", &Args::model},
+    {"--kv", &Args::kv},                             // the cells: fp16 or q8_0
+    {"--layer-split", &Args::layer_split},           // DEV:A-B: the layers A .. B on card DEV
+    {"--layer-split-clocks", &Args::split_clocks},   // that card's clocks locked while a request runs
+    {"--main-gpu-clocks", &Args::main_clocks},       // this card's
+    {"--expert-profile", &Args::expert_profile},     // the ranking the experts are placed by
+    {"--expert-profile-save", &Args::expert_save},   // what the routing made of it, written there
+};
+const lamina::program::NumberFlag<Args> kNumbers[] = {
+    {"--max-context", &Args::max_ctx, 0},
+    {"--prefill", &Args::prefill, kPrefillRows, 0},   // rows a prompt chunk (0: the decode's forwards)
+    {"--prefill-max", &Args::prefill_max, {}, 0},     // rows it grows to while VRAM is free
+    {"--park-vram", &Args::park_vram, {}, 0, 1},      // a parked conversation's cells left in place
+    {"--load-threads", &Args::threads, {}, 1},
+    {"--expert-gpu", &Args::expert_gpu},                // a card for the RAM experts' entries (a CUDA ordinal)
+    {"--layer-split-back", &Args::split_back, {}, 0},   // the loop's last applications here
+    {"--warm-ms", &Args::warm_ms, {}, 0},
+    {"--main-cells", &Args::main_cells, {}, 0},   // (tests: fewer on this card)
+    {"--cell-spread", &Args::cell_spread, {}, 0},
+    {"--spec-lookup", &Args::lookup, {}, 0},                            // prompt lookup's match (0: none)
+    {"--expert-profile-save-every", &Args::expert_save_every, {}, 0},   // minutes (0: at the end)
+    {"--cpu-threads", &Args::cpu_threads, {}, 0},
+    {"--pool-workers", &Args::cpu_threads, {}, 0},
+    {"--drafts-per-step", &Args::drafts, {}, 0, kMaxT - 1},
+    {"--spec-min-p", &Args::spec_min_p},
+    {"--dspark-reach", &Args::dspark_reach, {}, 0},   // context cells the drafter's layer without a window keeps
+};
+const lamina::program::FlagTables<Args> kFlags{kSwitches, kTexts, kNumbers};
+
+const lamina::program::NumberFlag<lamina::program::Sampling> kSamplingNumbers[] = {
+    {"--temperature", &lamina::program::Sampling::temperature},
+    {"--top-p", &lamina::program::Sampling::top_p},
+    {"--top-k", &lamina::program::Sampling::top_k},
+    {"--min-p", &lamina::program::Sampling::min_p},
+};
+const lamina::program::FlagTables<lamina::program::Sampling> kSamplingFlags{{}, {}, kSamplingNumbers};
+
+/// The cards of the full visits' cells, a card's place in the lists one: the CUDA ordinals, the VRAM each leaves free
+/// ("-": by its use) and the clocks each is locked at while a request runs
+struct CellFlags {
+    std::vector<int> gpus;
+    std::vector<std::optional<uint64_t>> keep;
+    std::vector<std::string> clocks;
+
+    template <class Next> bool take(const std::string& a, Next&& next) {
+        if (a == "--cell-gpus") gpus = lamina::program::number_list_flag(a, next());
+        else if (a == "--cell-gpu-clocks") clocks = lamina::program::clocks_list(next());
+        else if (a == "--cell-gpu-reserve-mib") keep = lamina::program::mib_list_flag(a, next());
+        else return false;
+        return true;
     }
-    for (size_t i = 0; i < cell_gpus.size(); ++i) {   // (the last clocks: every card's after it)
-        const std::optional<uint64_t> keep = i < cell_keep.size() ? cell_keep[i] : std::nullopt;
-        o.cells.push_back(
-            {cell_gpus[i], keep, cell_clocks.empty() ? "" : cell_clocks[std::min(i, cell_clocks.size() - 1)]});
+    /// (the last clocks: every card's after it)
+    std::vector<CellCard> cards() const {
+        std::vector<CellCard> out;
+        for (size_t i = 0; i < gpus.size(); ++i)
+            out.push_back({gpus[i], i < keep.size() ? keep[i] : std::nullopt,
+                           clocks.empty() ? "" : clocks[std::min(i, clocks.size() - 1)]});
+        return out;
     }
-    if (const std::string e = lamina::program::options_problem("--native MODEL", o.model, o.kv); !e.empty())
-        return refused(e);
-    if (o.max_ctx < 0) return refused("--max-context takes a number of tokens");
+};
+
+/// The model's block drafter (dspark-*.gguf or mtp.safetensors)
+template <class Next> bool take_drafter(const std::string& a, Next&& next, Args& o) {
+    if (!lamina::is_drafter_name(a)) return false;
+    o.dspark_flag = a;
+    o.dspark = next();
+    if (!lamina::is_drafter_flag(a, o.dspark))   // --mtp N: another path's earlier draft count
+        lamina::core::refuse_flag(a, o.dspark + " is no file: Inkling 2's drafts a window are --drafts-per-step N");
+    return true;
+}
+
+/// The flags of sizes and times, the sessions and generate mode's seed
+template <class Next> bool take_other(const std::string& a, Next&& next, Args& o) {
+    const auto mib = [&] { return (uint64_t) lamina::core::flag_number<int>(a, next(), 0) << 20; };
+    std::string e;
+    if (a == "--batch" || a == "--slots") o.sessions = lamina::core::sessions_flag(a, next());
+    else if (a == "--vram-reserve-mib") o.reserve = mib();
+    else if (a == "--layer-split-reserve-mib") o.split_keep = mib();   // the VRAM that card leaves free
+    else if (a == "--clocks-hold") {                                   // a time with its unit (1s, 500ms)
+        if (!lamina::program::parse_seconds(next(), o.clocks_hold, e)) lamina::core::refuse_flag(a, e);
+    } else if (a == "--expert-vram") {   // (in GiB, as the hy4 path's)
+        o.expert_vram = (uint64_t) (lamina::core::flag_number<double>(a, next(), 0) * kGiB);
+    } else if (a == "--expert-cache") {   // the experts' VRAM at most: auto (what the card has), or a size (6G, 9500M)
+        const std::string v = next();
+        if (v != "auto" && (!lamina::program::parse_size(v, o.expert_vram, e) || o.expert_vram == 0))
+            lamina::core::refuse_flag(a, "takes auto or a size above 0 (6G, 9500M) on this path");
+    } else if (a == "--seed") o.gen_smp.seed = lamina::core::flag_seed(a, next());
+    else return false;
+    return true;
+}
+
+/// "" or what the whole line says that this path does not take; --layer-split's card and layers into `o`
+std::string line_problem(Args& o) {
+    if (std::string e = lamina::program::options_problem("--native MODEL", o.model, o.kv); !e.empty()) return e;
+    if (o.max_ctx < 0) return "--max-context takes a number of tokens";
     if (!o.dspark.empty() && o.drafts != 0)   // a file that is not there, or another model's drafter: said as that
-        if (const std::string e =
-                lamina::drafter_mismatch(o.dspark_flag, o.dspark, lamina::DrafterKind::DSpark, "Inkling 2",
-                                         "DSpark, a dspark-*.gguf or the checkpoint's mtp.safetensors");
+        if (std::string e = lamina::drafter_mismatch(o.dspark_flag, o.dspark, lamina::DrafterKind::DSpark, "Inkling 2",
+                                                     "DSpark, a dspark-*.gguf or the checkpoint's mtp.safetensors");
             !e.empty())
-            return refused(e);
+            return e;
     if (!o.layer_split.empty() && o.layer_split != "0" &&
         (std::sscanf(o.layer_split.c_str(), "%d:%d-%d", &o.split_dev, &o.split_a, &o.split_b) != 3 || o.split_dev < 0))
-        return refused("--layer-split takes DEV:A-B, a card's CUDA ordinal and its layers");
+        return "--layer-split takes DEV:A-B, a card's CUDA ordinal and its layers";
+    return {};
+}
+
+/// The command line into `o`: 0, else the exit code with the reason on stderr
+int parse_args(int argc, char** argv, Args& o) {
+    CellFlags cells;
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        const auto next = [&] { return std::string(lamina::program::flag_value(argc, argv, i)); };
+        if (!take_drafter(a, next, o) && !kFlags.take(a, next, o) && !cells.take(a, next) && !take_other(a, next, o) &&
+            !kSamplingFlags.take(a, next, o.gen_smp) && !o.gen.parse(a, next) && !o.copt.parse(a, next, false))
+            return refused("Inkling 2's path does not take " + a);
+    }
+    o.cells = cells.cards();
+    if (const std::string e = line_problem(o); !e.empty()) return refused(e);
     return 0;
 }
 

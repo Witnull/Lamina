@@ -78,8 +78,8 @@ const std::vector<OptionHelp>& engine_options() {
          "Flash-Next: how that share reaches the main GPU: a copy kernel in the window's graph (the default), the "
          "copy engine, or the expert kernels reading the RAM"},
         {"--pool-workers", "N", S,
-         "CPU expert workers (default 0: one per physical core, minus Flash-Next's GPU-driving core; --cpu-threads "
-         "on the other paths)"},
+         "CPU expert workers (default 0: one per physical core, minus Flash-Next's GPU-driving core); "
+         "--cpu-threads is the same"},
         {"--expert-split", "auto|0|1", S,
          "Mistral 5 Nano on several cards: each layer's routed experts over all of them (1), the layers' other parts on "
          "the fastest or by --layer-split's counts, or whole layers a card (0); auto (the default): the experts where "
@@ -98,7 +98,8 @@ const std::vector<OptionHelp>& engine_options() {
         {"", "", 0, "The context"},
         {"--max-context", "N|auto", C | S,
          "context length in tokens; auto chooses the model's trained limit or the longest that fits, depending on "
-         "the engine. An explicit value that cannot fit is refused (--ctx on Qwen3.6 and Qwen3.8-27B)"},
+         "the engine (Hy4-flash takes a number alone). An explicit value that cannot fit is refused (--ctx on Qwen3.6 "
+         "and Qwen3.8-27B)"},
         {"--kv", "FORMAT", C | S,
          "K/V cache format. Smaller formats use less VRAM and trade some precision: Flash-Next supports fp16, int8, "
          "k8v4 and q4_0; other engines support fp16 and q8_0"},

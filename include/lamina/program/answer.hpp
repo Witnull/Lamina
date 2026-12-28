@@ -4,6 +4,7 @@
 // (the state's tokens), st, logits, sampler; window(rows), keep_rows(rows, n, first), draft(x, n) and step(token).
 #pragma once
 
+#include "lamina/core/flag_number.hpp"
 #include "lamina/program/head_sampler.hpp"
 #include "lamina/spec/accept_drafts.hpp"
 #include "lamina/spec/suffix_drafter.hpp"
@@ -24,7 +25,7 @@ struct DraftArgs {
     static constexpr int kLookupMin = 16;   // (matches of 8 tokens drafted wrongly on thinking text, of 16 never)
     int lookup = kLookupMin;
     template <class Next> bool parse(const std::string& a, Next next) {
-        if (a == "--spec-lookup") lookup = std::max(0, std::atoi(std::string(next()).c_str()));
+        if (a == "--spec-lookup") lookup = lamina::core::flag_number<int>(a, next(), 0);
         else return false;
         return true;
     }

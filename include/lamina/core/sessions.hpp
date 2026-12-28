@@ -3,6 +3,8 @@
 // others' in their slots.  With lamina/core/split_cards.hpp, whose cards each hold a part.
 #pragma once
 
+#include "lamina/core/flag_number.hpp"
+
 #include <algorithm>
 #include <cstdlib>
 #include <string>
@@ -14,6 +16,10 @@ namespace lamina::core {
 /// The sessions a count flag's value asks for (--batch, the server's "parallel"), kMostSessions at most
 inline constexpr int kMostSessions = 8;
 inline int session_count(const std::string& n) { return std::clamp(std::atoi(n.c_str()), 1, kMostSessions); }
+/// ... of the engine's flag `flag`; a value that is no number ends the run
+inline int sessions_flag(const std::string& flag, const std::string& n) {
+    return flag_number<int>(flag, n, 1, kMostSessions);
+}
 
 /// " in each of <n> sessions", for the start's context line ("": one session)
 inline std::string sessions_note(int n) {

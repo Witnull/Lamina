@@ -5,11 +5,13 @@
 #include "lamina/artifact/drafter.hpp"
 #include "lamina/core/control_vector.hpp"
 #include "lamina/core/expert_cache.hpp"
+#include "lamina/core/flag_number.hpp"
 #include "lamina/core/geometry.hpp"
 #include "lamina/core/sessions.hpp"
 #include "lamina/kernels/rope_scaling.hpp"
 #include "lamina/platform/units.hpp"
 #include "lamina/program/engine.hpp"
+#include "lamina/program/flag_tables.hpp"
 #include "lamina/program/gpu_cards.hpp"
 #include "lamina/program/options.hpp"
 #include "lamina/program/serve_io.hpp"
@@ -104,93 +106,79 @@ struct Refused {
     bool usage = false;   // ... and the options after it
 };
 
-/// A switch, also as --no-<name>; a negative one (--no-warmup) as --<name> too (--warmup): the later wins
-struct Switch {
-    std::string_view name;
-    bool Options::* field;
-    bool negative = false;   // the field is the --no- form's
-};
-constexpr Switch kSwitches[] = {{"hc-q8", &Options::hc_q8},
-                                {"arena-place", &Options::arena_place},
-                                {"file-cache", &Options::no_file_cache, true},
-                                {"prefill-borrow", &Options::no_prefill_borrow, true},
-                                {"warmup", &Options::no_warmup, true},
-                                {"tier-adapt", &Options::no_second_gpu_adapt, true},
-                                {"second-gpu-adapt", &Options::no_second_gpu_adapt, true},
-                                {"disable-hit", &Options::disable_hit},
-                                {"deterministic-adapt", &Options::deterministic_adapt},
-                                {"stop-eos", &Options::stop_eos},
-                                {"spec-split", &Options::spec_split},
-                                {"window-profile", &Options::window_profile},
-                                {"prefill-profile", &Options::prefill_profile},
-                                {"serve", &Options::serve},
-                                {"vision", &Options::vision},
-                                {"stats", &Options::stats}};
+constexpr lamina::program::SwitchFlag<Options> kSwitches[] = {{"hc-q8", &Options::hc_q8},
+                                                              {"arena-place", &Options::arena_place},
+                                                              {"file-cache", &Options::no_file_cache, true},
+                                                              {"prefill-borrow", &Options::no_prefill_borrow, true},
+                                                              {"warmup", &Options::no_warmup, true},
+                                                              {"tier-adapt", &Options::no_second_gpu_adapt, true},
+                                                              {"second-gpu-adapt", &Options::no_second_gpu_adapt, true},
+                                                              {"disable-hit", &Options::disable_hit},
+                                                              {"deterministic-adapt", &Options::deterministic_adapt},
+                                                              {"stop-eos", &Options::stop_eos},
+                                                              {"spec-split", &Options::spec_split},
+                                                              {"window-profile", &Options::window_profile},
+                                                              {"prefill-profile", &Options::prefill_profile},
+                                                              {"serve", &Options::serve},
+                                                              {"vision", &Options::vision},
+                                                              {"stats", &Options::stats}};
 
-/// A flag of one text
-struct Text {
-    std::string_view flag;
-    std::string Options::* field;
-};
-constexpr Text kTexts[] = {{"--dump-draft-data", &Options::dump_draft_data},
-                           {"--dump-routing", &Options::dump_routing},
-                           {"--expert-math", &Options::expert_math},
-                           {"--expert-profile", &Options::expert_profile},
-                           {"--expert-profile-save", &Options::expert_profile_save},
-                           {"--kv", &Options::kv},
-                           {"--native", &Options::native_preset},
-                           {"--pcie-mode", &Options::pcie_mode},
-                           {"--ple-gguf", &Options::ple_gguf},
-                           {"--ple-io", &Options::ple_io},
-                           {"--rope-scaling", &Options::rope_scaling},
-                           {"--spec-follow", &Options::spec_follow},
-                           {"--window-hashes", &Options::window_hashes},
-                           {"--window-logits", &Options::window_logits}};
+constexpr lamina::program::TextFlag<Options> kTexts[] = {{"--dump-draft-data", &Options::dump_draft_data},
+                                                         {"--dump-routing", &Options::dump_routing},
+                                                         {"--expert-math", &Options::expert_math},
+                                                         {"--expert-profile", &Options::expert_profile},
+                                                         {"--expert-profile-save", &Options::expert_profile_save},
+                                                         {"--kv", &Options::kv},
+                                                         {"--native", &Options::native_preset},
+                                                         {"--pcie-mode", &Options::pcie_mode},
+                                                         {"--ple-gguf", &Options::ple_gguf},
+                                                         {"--ple-io", &Options::ple_io},
+                                                         {"--rope-scaling", &Options::rope_scaling},
+                                                         {"--spec-follow", &Options::spec_follow},
+                                                         {"--window-hashes", &Options::window_hashes},
+                                                         {"--window-logits", &Options::window_logits}};
 
-/// A flag of one number: what "auto" stands for, where it may be given, and the bounds the value is brought within
-struct Number {
-    std::string_view flag;
-    std::variant<int Options::*, int64_t Options::*, float Options::*, double Options::*> field;
-    std::optional<double> automatic = {};
-    double least = -HUGE_VAL, most = HUGE_VAL;
-};
 constexpr double kAutoChunk = 16384;   // --prefill auto: halved until its buffers fit the lendable slots
-const Number kNumbers[] = {{"--adapt-decay", &Options::adapt_decay},
-                           {"--adapt-every", &Options::adapt_every},
-                           {"--adapt-swaps", &Options::adapt_swaps},
-                           {"--expert-cache", &Options::expert_cache, -1},
-                           {"--expert-profile-save-every", &Options::expert_profile_save_min},
-                           {"--feed-max", &Options::feed_max, -1, 0},       // auto: by the setup
-                           {"--head-split", &Options::head_split, -1, 0},   // auto: by the cards' memory bandwidth
-                           {"--max-context", &Options::max_context, 0},
-                           {"--max-new", &Options::max_new},
-                           {"--min-p", &Options::min_p},
-                           {"--mtp-window", &Options::mtp_window},
-                           {"--pcie-frac", &Options::pcie_frac, -1, 0, 1},   // auto: by the main GPU's link
-                           {"--pool-workers", &Options::pool_workers},
-                           {"--prefill", &Options::prefill_chunk, kAutoChunk},
-                           {"--prompt-shift", &Options::prompt_shift},
-                           {"--prompt-split-from", &Options::prompt_split_from},
-                           {"--prompt-tiers", &Options::prompt_tiers},
-                           {"--rope-freq-base", &Options::rope_freq_base},
-                           {"--rope-freq-scale", &Options::rope_freq_scale},
-                           {"--rope-scale", &Options::rope_scale},
-                           {"--second-gpu-clocks-hold", &Options::clocks_hold},
-                           {"--second-gpu-clocks-lead", &Options::clocks_lead},
-                           {"--second-gpu-min-mb", &Options::second_gpu_min_mb},
-                           {"--second-gpu-pin-gib", &Options::second_gpu_pin_gib},
-                           {"--spec-lookup", &Options::spec_lookup, {}, 0},
-                           {"--spec-min-p", &Options::spec_min_p},
-                           {"--temperature", &Options::temperature},
-                           {"--top-k", &Options::top_k},
-                           {"--top-p", &Options::top_p},
-                           {"--vram-pin-gib", &Options::vram_pin_gib},
-                           {"--vram-reserve-mib", &Options::vram_reserve_mib, -1, -1},   // auto: the main card's
-                           {"--yarn-attn-factor", &Options::yarn_attn_factor},
-                           {"--yarn-beta-fast", &Options::yarn_beta_fast},
-                           {"--yarn-beta-slow", &Options::yarn_beta_slow},
-                           {"--yarn-ext-factor", &Options::yarn_ext_factor},
-                           {"--yarn-orig-ctx", &Options::yarn_orig_ctx}};
+const lamina::program::NumberFlag<Options> kNumbers[] = {
+    {"--adapt-decay", &Options::adapt_decay},
+    {"--adapt-every", &Options::adapt_every},
+    {"--adapt-swaps", &Options::adapt_swaps},
+    {"--expert-cache", &Options::expert_cache, -1},
+    {"--expert-profile-save-every", &Options::expert_profile_save_min},
+    {"--feed-max", &Options::feed_max, -1, 0},       // auto: by the setup
+    {"--head-split", &Options::head_split, -1, 0},   // auto: by the cards' memory bandwidth
+    {"--max-context", &Options::max_context, 0},
+    {"--max-new", &Options::max_new},
+    {"--min-p", &Options::min_p},
+    {"--mtp-window", &Options::mtp_window},
+    {"--pcie-frac", &Options::pcie_frac, -1, 0, 1},   // auto: by the main GPU's link
+    {"--pool-workers", &Options::pool_workers},
+    {"--cpu-threads", &Options::pool_workers},
+    {"--prefill", &Options::prefill_chunk, kAutoChunk},
+    {"--prompt-shift", &Options::prompt_shift},
+    {"--prompt-split-from", &Options::prompt_split_from},
+    {"--prompt-tiers", &Options::prompt_tiers},
+    {"--rope-freq-base", &Options::rope_freq_base},
+    {"--rope-freq-scale", &Options::rope_freq_scale},
+    {"--rope-scale", &Options::rope_scale},
+    {"--second-gpu-clocks-hold", &Options::clocks_hold},
+    {"--second-gpu-clocks-lead", &Options::clocks_lead},
+    {"--second-gpu-min-mb", &Options::second_gpu_min_mb},
+    {"--second-gpu-pin-gib", &Options::second_gpu_pin_gib},
+    {"--spec-lookup", &Options::spec_lookup, {}, 0},
+    {"--spec-min-p", &Options::spec_min_p},
+    {"--temperature", &Options::temperature},
+    {"--top-k", &Options::top_k},
+    {"--top-p", &Options::top_p},
+    {"--vram-pin-gib", &Options::vram_pin_gib},
+    {"--vram-reserve-mib", &Options::vram_reserve_mib, -1, -1},   // auto: the main card's
+    {"--yarn-attn-factor", &Options::yarn_attn_factor},
+    {"--yarn-beta-fast", &Options::yarn_beta_fast},
+    {"--yarn-beta-slow", &Options::yarn_beta_slow},
+    {"--yarn-ext-factor", &Options::yarn_ext_factor},
+    {"--yarn-orig-ctx", &Options::yarn_orig_ctx}};
+
+const lamina::program::FlagTables<Options> kFlags{kSwitches, kTexts, kNumbers};
 
 /// A flag of numbers, one a tier
 struct Numbers {
@@ -201,27 +189,6 @@ constexpr Numbers kTierNumbers[] = {{"--second-gpu-gib", &Options::second_gpu_gi
                                     {"--second-gpu-prefetch-mb", &Options::second_gpu_prefetch_mb},
                                     {"--second-gpu-reserve-mib", &Options::second_gpu_reserve_mib},
                                     {"--second-gpu-sleep-us", &Options::second_gpu_sleep_us}};
-
-std::optional<double> number(std::string_view text) {
-    const std::string s(text);
-    char* end = nullptr;
-    const double v = std::strtod(s.c_str(), &end);
-    return s.empty() || *end != '\0' || std::isnan(v) ? std::nullopt : std::optional(v);
-}
-
-/// `v` as a field of type T holds it; none for a part of a whole number, or past its range
-template <class T> std::optional<T> as(double v) {
-    if constexpr (std::is_integral_v<T>) {
-        constexpr double kEnd = -(double) std::numeric_limits<T>::min();   // 2^31, 2^63
-        if (v != std::floor(v) || v < -kEnd || v >= kEnd) return std::nullopt;
-    }
-    return (T) v;
-}
-
-template <class Table> const auto* find_flag(const Table& table, std::string_view flag) {
-    const auto at = std::find_if(std::begin(table), std::end(table), [&](const auto& f) { return f.flag == flag; });
-    return at == std::end(table) ? nullptr : &*at;
-}
 
 /// The line into the options, a flag at a time: each take_ reads the flags it knows (false for another), with their
 /// values.  Throws Refused.
@@ -237,8 +204,9 @@ public:
                 help = true;
                 return;
             }
-            if (take_switch(flag) || take_value(flag) || take_gpus(flag) || take_time_or_size(flag) ||
-                take_tokens(flag) || take_drafts(flag) || take_shared(flag))
+            const auto next = [&] { return value(flag); };
+            if (take_switch(flag) || kFlags.take(flag, next, o_) || take_value(flag) || take_gpus(flag) ||
+                take_time_or_size(flag) || take_tokens(flag) || take_drafts(flag) || take_shared(flag))
                 continue;
             if (flag.starts_with("--lora"))
                 throw Refused{flag + ": LoRA adapters run on the engine path of Qwen3.6-35B-A3B and Qwen3.8-27B only"};
@@ -255,10 +223,10 @@ private:
         return argv_[++at_];
     }
     [[noreturn]] static void refuse(std::string_view flag, const std::string& why) {
-        throw Refused{std::string(flag) + " " + why};
+        lamina::core::refuse_flag(std::string(flag), why);
     }
 
-    bool take_switch(std::string_view flag) {
+    bool take_switch(std::string_view flag) {   // the switches of more than one option
         if (!flag.starts_with("--")) return false;
         const bool no = flag.starts_with("--no-");
         const std::string_view name = flag.substr(no ? 5 : 2);
@@ -275,58 +243,27 @@ private:
             o_.no_mtp = true;
             return true;
         }
-        for (const Switch& s : kSwitches)
-            if (name == s.name) {
-                o_.*s.field = no == s.negative;
-                return true;
-            }
         return false;
     }
 
-    bool take_value(std::string_view flag) {
-        if (const Text* const f = find_flag(kTexts, flag)) {
-            o_.*f->field = value(flag);
-            return true;
-        }
-        if (const Number* const f = find_flag(kNumbers, flag)) {
-            take_number(*f);
-            return true;
-        }
-        if (const Numbers* const f = find_flag(kTierNumbers, flag)) {
-            const std::string text = value(flag);
-            (o_.*f->field).clear();
-            for (const std::string_view item : lamina::program::list_items(text)) {
-                const std::optional<double> v = number(item);
-                if (!v) refuse(flag, "takes a number or a comma-separated list, not '" + text + "'");
-                (o_.*f->field).push_back(*v);
-            }
-            if ((o_.*f->field).empty()) refuse(flag, "takes a number or a comma-separated list");
-            return true;
-        }
+    bool take_value(const std::string& flag) {
         if (flag == "--seed") {
-            const std::string text = value(flag);
-            char* end = nullptr;
-            o_.seed = std::strtoull(text.c_str(), &end, 10);
-            if (text.empty() || *end != '\0') refuse(flag, "takes a whole number, not '" + text + "'");
+            o_.seed = lamina::core::flag_seed(flag, value(flag));
             return true;
         }
-        return false;
-    }
-
-    void take_number(const Number& f) {
-        const std::string text = value(f.flag);
-        const std::optional<double> v = f.automatic && text == "auto" ? f.automatic : number(text);
-        std::visit(
-            [&](const auto field) {
-                using T = std::remove_reference_t<decltype(o_.*field)>;
-                const bool is_auto = f.automatic && text == "auto";
-                const std::optional<T> fits = v ? as<T>(is_auto ? *v : std::clamp(*v, f.least, f.most)) : std::nullopt;
-                if (!fits)
-                    refuse(f.flag, std::string("takes a ") + (std::is_integral_v<T> ? "whole number" : "number") +
-                                       (f.automatic ? " or auto" : "") + ", not '" + text + "'");
-                o_.*field = *fits;
-            },
-            f.field);
+        const auto f = std::find_if(std::begin(kTierNumbers), std::end(kTierNumbers),
+                                    [&](const Numbers& n) { return n.flag == flag; });
+        if (f == std::end(kTierNumbers)) return false;
+        const std::string text = value(flag);
+        std::vector<double>& numbers = o_.*f->field;
+        numbers.clear();
+        for (const std::string_view item : lamina::program::list_items(text)) {
+            const std::optional<double> v = lamina::core::number_of(std::string(item));
+            if (!v) refuse(flag, "takes a number or a comma-separated list, not '" + text + "'");
+            numbers.push_back(*v);
+        }
+        if (numbers.empty()) refuse(flag, "takes a number or a comma-separated list");
+        return true;
     }
 
     bool take_gpus(std::string_view flag) {
@@ -395,9 +332,9 @@ private:
 
     bool take_drafts(std::string_view flag) {
         if (flag == "--spec") {
-            take_number({flag, &Options::spec});
+            lamina::program::set_number({flag, &Options::spec}, value(flag), o_);
             spec_given_ = true;
-        } else if (flag == "--drafter" || flag == "--mtp" || flag == "--dspark" || flag == "--dfly") {
+        } else if (lamina::is_drafter_name(std::string(flag))) {
             o_.mtp_flag = flag;
             o_.mtp = value(flag);
             if (!lamina::is_drafter_flag(o_.mtp_flag, o_.mtp))   // --mtp N: the other paths' earlier draft count
@@ -409,7 +346,7 @@ private:
     bool take_shared(const std::string& flag) {   // the flags every path reads by the same functions
         const auto next = [&] { return value(flag); };
         if (flag == "--batch" || flag == "--slots") {
-            o_.sessions = lamina::core::session_count(value(flag));
+            o_.sessions = lamina::core::sessions_flag(flag, value(flag));
             return true;
         }
         if (flag == "--prompt-split") {   // a layer, or two
@@ -418,8 +355,8 @@ private:
             int64_t at[2] = {0, 0};
             bool ok = !layers.empty() && layers.size() <= 2;
             for (size_t i = 0; ok && i < layers.size(); ++i) {
-                const std::optional<double> v = number(layers[i]);
-                const std::optional<int64_t> layer = v ? as<int64_t>(*v) : std::nullopt;
+                const std::optional<double> v = lamina::core::number_of(std::string(layers[i]));
+                const std::optional<int64_t> layer = v ? lamina::core::number_as<int64_t>(*v) : std::nullopt;
                 ok = layer.has_value();
                 at[i] = layer.value_or(0);
             }
@@ -491,6 +428,8 @@ int lamina::program::parse_options(int argc, char** argv, Options& o, bool& help
         if (!r.why.empty()) std::fprintf(stderr, "lamina: %s\n", r.why.c_str());
         if (r.usage && usage_on_error) usage(false);
         return 2;
+    } catch (const lamina::core::Fatal& end) {   // (said where it was thrown)
+        return end.code;
     }
 }
 

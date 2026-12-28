@@ -9,6 +9,8 @@
 #include "lamina/core/prompt_cache.hpp"
 #include "lamina/program/batch_slots.hpp"
 #include "lamina/program/encoder_loan.hpp"
+#include "lamina/program/flag_tables.hpp"
+#include "lamina/program/gpu_cards.hpp"
 #include "lamina/program/read_share.hpp"
 
 using lamina::program::failed;
@@ -659,6 +661,8 @@ struct Serve {
     }
 };
 
+constexpr int kPrefillRows = 4096;   // --prefill auto, the default
+
 /// The engine's command line (run_engine's parse: lamina-engine's flag names where they mean the same thing)
 struct Args {
     std::string model;
@@ -673,7 +677,7 @@ struct Args {
     std::string profile, profile_save;
     double save_every = 1.0;
     bool graphs = true;
-    int prefill = 4096, prefill_min = 24, prefill_pass = 16384;
+    int prefill = kPrefillRows, prefill_min = 24, prefill_pass = 16384;
     double arena_pin = -1;             // --arena-pin: GiB pinned at most (-1: by the RAM, run())
     lamina::core::CacheOptions copt;   // the conversation cache's flags (the other paths')
     bool kv_grow = true;
@@ -698,101 +702,107 @@ struct Args {
 /// A part of fewer tokens reads slower in two stages: the weights' way across, and one stage idle at each end
 constexpr int64_t kSplitFrom = 40960;
 
-/// The command line into `o`, DFly's file read now (its config and the shard's header): 0, else the exit code
-/// with the reason on stderr
+constexpr lamina::program::SwitchFlag<Args> kSwitches[] = {
+    {"serve", &Args::serve},
+    {"graph", &Args::graphs},
+    {"kv-grow", &Args::kv_grow},
+    {"file-cache", &Args::file_cache},
+    {"arena-place", &Args::arena_place},   // the pinned places timed, the CPU's experts in the fast ones
+    {"ssd-keepalive", &Args::ssd_keepalive},
+    {"mtp", &Args::use_mtp},                   // the MTP block loaded (without it: no drafts)
+    {"tier-doorbell", &Args::tier_doorbell},   // the tiers' shares queued behind doorbells
+    {"vision", &Args::vision},                 // pictures: GENI requests, --emb (the rows lamina-vision's)
+};
+constexpr lamina::program::TextFlag<Args> kTexts[] = {
+    {"--native", &Args::model},
+    {"--model", &Args::model},
+    {"--ple-gguf", &Args::table_file},
+    {"--expert-profile", &Args::profile},
+    {"--expert-profile-save", &Args::profile_save},
+    {"--kv", &Args::kv},   // the sparse layers' K / V: fp16 or q8_0
+};
+const lamina::program::NumberFlag<Args> kNumbers[] = {
+    {"--max-context", &Args::max_ctx},
+    {"--cpu-threads", &Args::threads},
+    {"--pool-workers", &Args::threads},
+    {"--expert-vram", &Args::expert_vram},
+    {"--expert-profile-save-every", &Args::save_every},
+    {"--prefill", &Args::prefill, kPrefillRows, 0},   // rows a prompt chunk (0: the decode's forwards)
+    {"--prefill-min", &Args::prefill_min},            // a shorter prompt part: the decode's forwards
+    {"--prefill-pass", &Args::prefill_pass},          // rows of a long part's chunks (0: none)
+    {"--prefill-lend", &Args::prefill_lend, {}, 0},   // the prompt buffers lent after N tokens
+    {"--arena-pin", &Args::arena_pin, -1, 0},
+    {"--drafts-per-step", &Args::drafts, {}, 0, kMaxT - 1},
+    {"--spec-min-p", &Args::spec_min_p},
+    {"--spec-lookup", &Args::lookup, {}, 0},   // prompt lookup's match (0: none)
+    {"--warm-ms", &Args::warm_ms, {}, 0},      // a request after a pause: the cards kept running
+    {"--prompt-split-from", &Args::split_from, {}, 0},
+};
+const lamina::program::FlagTables<Args> kFlags{kSwitches, kTexts, kNumbers};
+
+/// DFly's drafts (the checkpoint's last shard) in place of the MTP block
+template <class Next> bool take_drafter(const std::string& a, Next&& next, Args& o) {
+    if (!lamina::is_drafter_name(a)) return false;
+    const std::string v = next();
+    if (lamina::is_drafter_flag(a, v)) {
+        o.dfly_flag = a;
+        o.dfly_path = v;
+    } else {
+        o.drafts = std::min(kMaxT - 1, lamina::program::earlier_draft_count(v));
+    }
+    return true;
+}
+
+/// The flags of more than a text or a number
+template <class Next> bool take_other(const std::string& a, Next&& next, Args& o) {
+    if (a == "--batch" || a == "--slots") o.sessions = lamina::core::sessions_flag(a, next());
+    else if (a == "--park-mib")
+        o.copt.park_mib = lamina::core::flag_number<int64_t>(a, next(), 0);   // (its older name)
+    else if (a == "--adapt-every")
+        o.adapt = lamina::core::flag_number<int>(a, next()) != 0;   // 0: the start's placement stays (Engine::adapt)
+    else if (a == "--tier-gpus") o.tier_devs = lamina::program::number_list_flag(a, next());   // CUDA ordinals
+    else if (a == "--prompt-split") {   // prompts in two stages, from this layer on a tier
+        const std::string v = next();
+        if (v.find(',') != std::string::npos)
+            lamina::core::refuse_flag(a, "takes one layer on Hy4-flash's path (two stages)");
+        o.split = lamina::core::flag_number<int>(a, v);
+    } else return false;
+    return true;
+}
+
+/// DFly's file read now, its config and the shard's header: "" or why it is not taken
+std::string dfly_problem(const Args& o) {
+    if (o.dfly_path.empty()) return {};
+    if (std::string e = lamina::drafter_mismatch(
+            o.dfly_flag, o.dfly_path, lamina::DrafterKind::DFly2, "Hy4-flash",
+            "DFly2 or DFly2.1, the last shard of the tencent/Hy4-flash or Hy4.1-flash checkpoint with its config.json "
+            "beside it (the model file's MTP block without one)");
+        !e.empty())
+        return e;
+    std::string err;
+    lamina::hy4::DFlyConfig c;
+    lamina::SafeTensors st;
+    if (!lamina::hy4::read_dfly_config(std::filesystem::path(o.dfly_path).parent_path().string(), c, err) ||
+        !st.open(o.dfly_path, err))
+        return err;
+    return {};
+}
+
+/// The command line into `o`, DFly's file checked: 0, else the exit code with the reason on stderr
 int parse_args(int argc, char** argv, Args& o) {
     o.copt.every = 8192;   // (this path's read: a checkpoint at each multiple of 8,192 cells)
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
-        auto next = [&] { return lamina::program::flag_value(argc, argv, i); };
-        if (a == "--native" || a == "--model") o.model = next();
-        else if (a == "--ple-gguf") o.table_file = next();
-        else if (a == "--max-context") o.max_ctx = std::atoll(next());
-        else if (o.gen.parse(a, next)) {
-        } else if (a == "--cpu-threads" || a == "--pool-workers") o.threads = std::atoi(next());
-        else if (a == "--serve") o.serve = true;
-        else if (a == "--batch" || a == "--slots") o.sessions = lamina::core::session_count(next());
-        else if (a == "--expert-vram") o.expert_vram = std::atof(next());
-        else if (a == "--expert-profile") o.profile = next();
-        else if (a == "--expert-profile-save") o.profile_save = next();
-        else if (a == "--expert-profile-save-every") o.save_every = std::atof(next());
-        else if (a == "--no-graph") o.graphs = false;
-        else if (a == "--prefill") o.prefill = std::atoi(next());   // rows a prompt chunk (0: the decode's forwards)
-        else if (a == "--prefill-min")
-            o.prefill_min = std::atoi(next());                                // a shorter prompt part:
-                                                                              // the decode's forwards
-        else if (a == "--prefill-pass") o.prefill_pass = std::atoi(next());   // rows of a long part's chunks (0: none)
-        else if (a == "--arena-pin") {   // GiB of the arena in pinned memory at most (auto: by the RAM)
-            const std::string v = next();
-            o.arena_pin = v == "auto" ? -1.0 : std::max(0.0, std::atof(v.c_str()));
-        } else if (a == "--park-mib") o.copt.park_mib = std::max<int64_t>(0, std::atoll(next()));   // (its older name)
-        else if (o.copt.parse(a, [&] { return std::string(next()); }, false)) {
-        } else if (a == "--no-kv-grow") o.kv_grow = false;
-        else if (a == "--file-cache") o.file_cache = true;
-        else if (a == "--arena-place")
-            o.arena_place = true;   // the pinned places timed, the CPU's experts in the fast ones
-        else if (a == "--no-arena-place") o.arena_place = false;
-        else if (a == "--no-file-cache") o.file_cache = false;
-        else if (a == "--ssd-keepalive") o.ssd_keepalive = true;
-        else if (a == "--no-ssd-keepalive") o.ssd_keepalive = false;
-        else if (a == "--kv") o.kv = next();           // the sparse layers' K / V: fp16 or q8_0
-        else if (a == "--no-mtp") o.use_mtp = false;   // the MTP block not loaded (no drafts)
-        else if (a == "--drafter" || a == "--dfly" || a == "--mtp" || a == "--dspark") {
-            // DFly's drafts (the checkpoint's last shard) in place of the MTP block; --mtp N, a number, is the earlier
-            // releases' --drafts-per-step, taken with a warning so their configs still start
-            const std::string v = next();
-            if (!lamina::is_drafter_flag(a, v)) {
-                o.drafts = std::max(0, std::min(kMaxT - 1, std::atoi(v.c_str())));
-                std::fprintf(stderr,
-                             "lamina: --mtp %s is --drafts-per-step %s on this path (--drafter names a drafter "
-                             "file)\n",
-                             v.c_str(), v.c_str());
-            } else {
-                o.dfly_flag = a;
-                o.dfly_path = v;
-            }
-        } else if (a == "--drafts-per-step") o.drafts = std::max(0, std::min(kMaxT - 1, std::atoi(next())));
-        else if (a == "--spec-min-p") o.spec_min_p = (float) std::atof(next());
-        else if (a == "--spec-lookup") o.lookup = std::max(0, std::atoi(next()));   // prompt lookup's match (0: none)
-        else if (a == "--warm-ms")
-            o.warm_ms = std::max(0, std::atoi(next()));   // a request after a pause: the cards kept running
-        else if (a == "--prefill-lend")
-            o.prefill_lend = std::max(0, std::atoi(next()));   // the prompt buffers lent after N tokens
-        else if (a == "--adapt-every")
-            o.adapt = std::atoi(next()) != 0;   // 0: the start's placement stays (Engine::adapt)
-        else if (a == "--prompt-split") {       // prompts in two stages, from this layer on a tier
-            const std::string v = next();
-            if (v.find(',') != std::string::npos)
-                return refused("--prompt-split takes one layer on Hy4-flash's path (two stages)");
-            o.split = std::atoi(v.c_str());
-        } else if (a == "--prompt-split-from") o.split_from = std::max<int64_t>(0, std::atoll(next()));
-        else if (a == "--tier-doorbell") o.tier_doorbell = true;   // the tiers' shares queued behind doorbells
-        else if (a == "--kv-grow") o.kv_grow = true;
-        else if (a == "--vision") o.vision = true;   // pictures: GENI requests, --emb (the rows lamina-vision's)
-        else if (a == "--tier-gpus") {               // the expert tiers' GPUs (CUDA ordinals, the family switch's)
-            for (const int32_t d : lamina::program::parse_ids(next())) o.tier_devs.push_back((int) d);
-        } else {
+        const auto next = [&] { return std::string(lamina::program::flag_value(argc, argv, i)); };
+        if (!take_drafter(a, next, o) && !kFlags.take(a, next, o) && !take_other(a, next, o) && !o.gen.parse(a, next) &&
+            !o.copt.parse(a, next, false))
             return refused("Hy4-flash's path does not take " + a);
-        }
     }
     if (const std::string e = lamina::program::options_problem("--native MODEL", o.model, o.kv); !e.empty())
         return refused(e);
     // --serve starts from the ranking built into the programs where none is named (a learned one still comes first)
     if (o.serve && o.profile.empty()) o.profile = lamina::core::kBuiltinExpertProfile;
-    std::string err;
-    if (!o.dfly_path.empty()) {   // DFly's file read now: its config and the shard's header
-        if (const std::string e = lamina::drafter_mismatch(
-                o.dfly_flag, o.dfly_path, lamina::DrafterKind::DFly2, "Hy4-flash",
-                "DFly2 or DFly2.1, the last shard of the tencent/Hy4-flash or Hy4.1-flash checkpoint with its config.json "
-                "beside it (the model file's MTP block without one)");
-            !e.empty())
-            return refused(e);
-        lamina::hy4::DFlyConfig c;
-        lamina::SafeTensors st;
-        if (!lamina::hy4::read_dfly_config(std::filesystem::path(o.dfly_path).parent_path().string(), c, err) ||
-            !st.open(o.dfly_path, err))
-            return refused(err);
-    }
+    if (const std::string e = dfly_problem(o); !e.empty()) return refused(e);
     return 0;
 }
 

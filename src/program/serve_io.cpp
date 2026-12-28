@@ -1,5 +1,7 @@
 #include "lamina/program/serve_io.hpp"
+
 #include "lamina/core/fatal.hpp"
+#include "lamina/core/flag_number.hpp"
 #include "lamina/core/hash.hpp"
 
 #include <algorithm>
@@ -434,7 +436,7 @@ bool GenModeArgs::parse(const std::string& a, const std::function<std::string()>
             std::fprintf(stderr, "lamina: %s\n", e.c_str());
             throw core::Fatal{2};
         }
-    } else if (a == "--n") n_gen = std::atoi(next().c_str());
+    } else if (a == "--n") n_gen = core::flag_number<int>(a, next());
     else if (a == "--force") force = next();
     else if (a == "--dump-full-logits") dump_full = next();
     else if (a == "--emb") emb = next();

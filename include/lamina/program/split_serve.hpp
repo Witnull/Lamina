@@ -30,6 +30,7 @@
 #include "lamina/program/answer.hpp"
 #include "lamina/program/batch_slots.hpp"
 #include "lamina/program/encoder_loan.hpp"
+#include "lamina/program/flag_tables.hpp"
 #include "lamina/program/gpu_cards.hpp"
 #include "lamina/program/head_sampler.hpp"
 #include "lamina/program/passes.hpp"
@@ -79,16 +80,16 @@ struct SplitArgs {
 
     /// flag `a` read (its value by next()), or false for another
     template <class Next> bool parse(const std::string& a, Next next) {
-        if (a == "--max-context") max_ctx = std::max<int64_t>(0, std::atoll(next()));
-        else if (a == "--vram-reserve-mib") reserve = (uint64_t) std::max(0, std::atoi(next())) << 20;
+        if (a == "--max-context") lamina::program::set_number({a, &SplitArgs::max_ctx, 0, 0}, next(), *this);
+        else if (a == "--vram-reserve-mib") reserve = (uint64_t) lamina::core::flag_number<int>(a, next(), 0) << 20;
         else if (a == "--stage-gpus") stage_gpus = number_list_flag(a, next());
         else if (a == "--layer-split") layer_split = number_list_flag(a, next());
         else if (a == "--stage-reserve-mib") stage_reserve = mib_list_flag(a, next());
         else if (a == "--stage-clocks") stage_clocks = clocks_list(next());
         else if (a == "--clocks-hold") clocks_hold = seconds_flag(a, next());
-        else if (a == "--warm-ms") warm_ms = std::max(0, std::atoi(next()));
-        else if (a == "--batch" || a == "--slots") sessions = lamina::core::session_count(next());
-        else if (a == "--park-vram") park_vram = std::atoi(next()) != 0;
+        else if (a == "--warm-ms") warm_ms = lamina::core::flag_number<int>(a, next(), 0);
+        else if (a == "--batch" || a == "--slots") sessions = lamina::core::sessions_flag(a, next());
+        else if (a == "--park-vram") park_vram = lamina::core::flag_number<int>(a, next()) != 0;
         else return parse_ram_flag(ram, a, next);
         return true;
     }

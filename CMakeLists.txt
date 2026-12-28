@@ -703,6 +703,8 @@ lamina_test(accept_drafts_test tests/spec/accept_drafts_test.cpp CPU INCLUDES in
 add_library(lamina_cards STATIC src/program/gpu_cards.cpp src/program/card_flags.cpp src/program/options.cpp)
 target_include_directories(lamina_cards PUBLIC include)
 lamina_test(gpu_cards_test tests/core/gpu_cards_test.cpp CPU LIBS lamina_cards)
+# a path's command-line flags in tables (header-only)
+lamina_test(flag_tables_test tests/core/flag_tables_test.cpp CPU INCLUDES include)
 if(LAMINA_BUILD_TESTS)
   # the f32 -> bf16 rounding against ggml's, NaN included, over every f32 bit pattern (header-only)
   lamina_test(bf16_bits_test tests/kernels/bf16_bits_test.cpp CPU INCLUDES include)
@@ -1080,7 +1082,7 @@ if(LAMINA_ENABLE_CUDA)
                      SOURCES src/hy4/hy4_engine.cu src/hy4/hy4_engine.cpp src/hy4/hy4_slots.cpp src/hy4/hy4_serve.cpp
                              src/hy4/hy4_load.cpp src/hy4/hy4_dfly_file.cpp src/hy4/engram_reads.cpp src/hy4/hy4_stage.cpp
                      LIBS lamina_core lamina_kernels lamina_kernels_cpu lamina_serve_io lamina_spec lamina_engine
-                          lamina_mmq lamina_safetensors nlohmann)
+                          lamina_mmq lamina_safetensors lamina_cards nlohmann)
 
   # Inkling 2 (GGUF architectures inkling2 and inkling2_loop)
   lamina_engine_path(INKLING2 lamina_inkling2 lamina-inkling2 src/inkling2/inkling2_main.cpp FAST_MATH

@@ -1076,8 +1076,7 @@ void apply_engine_options(json& cfg, std::vector<EngineOption> opts) {
         // out), which are no one option's two forms
         const auto on = after_prefix(o[0], "--no-");
         const std::string other = on ? "--" + std::string(*on) : "--no-" + o[0].substr(2);
-        const auto& names = lamina::drafter_flags();
-        if (!file && std::find(names.begin(), names.end(), other) == names.end()) drop.insert(other);
+        if (!file && !lamina::is_drafter_name(other)) drop.insert(other);
     }
     const std::vector<std::string> args = args_of(cfg);
     json out = json::array();

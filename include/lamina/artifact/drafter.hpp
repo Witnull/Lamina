@@ -27,15 +27,18 @@ inline const std::vector<std::string>& drafter_flags() {
     static const std::vector<std::string> names{"--drafter", "--mtp", "--dspark", "--dfly"};
     return names;
 }
+/// Whether `flag` is one of them
+inline bool is_drafter_name(const std::string& flag) {
+    const std::vector<std::string>& names = drafter_flags();
+    return std::find(names.begin(), names.end(), flag) != names.end();
+}
 /// Whether `flag` with `value` names a drafter file: --drafter or one of its earlier names; not --mtp N (digits alone),
 /// the Qwen3.6 and Qwen3.8-27B path's earlier draft count (--drafts-per-step N)
 inline bool is_drafter_flag(const std::string& flag, const std::string& value) {
     if (flag == "--mtp")
         return value.empty() ||
                !std::all_of(value.begin(), value.end(), [](unsigned char c) { return std::isdigit(c); });
-    for (const std::string& n : drafter_flags())
-        if (flag == n) return true;
-    return false;
+    return is_drafter_name(flag);
 }
 /// The value of `args`' last drafter flag (the engines take the last one), "" where none names one; `at`: its flag's
 /// index

@@ -12,6 +12,7 @@
 #include "lamina/program/answer.hpp"
 #include "lamina/program/batch_slots.hpp"
 #include "lamina/program/encoder_loan.hpp"
+#include "lamina/program/flag_tables.hpp"
 #include "lamina/program/gpu_cards.hpp"
 #include "lamina/program/passes.hpp"
 #include "lamina/program/ram_flags.hpp"
@@ -914,131 +915,143 @@ struct Args {
     CacheOpts cache_opts;
 };
 
-/// The command line into `o`, the adapters' headers read now: 0, else the exit code with the reason on stderr
+constexpr lamina::program::SwitchFlag<Args> kSwitches[] = {
+    {"serve", &Args::serve_mode},
+    {"graph", &Args::graph},
+    {"token-graph", &Args::graph},   // (lamina-engine's name)
+    {"warmup", &Args::warm},
+    {"vision", &Args::vision},                           // pictures (GENI): the encoder is lamina-vision's
+    {"lora-init-without-apply", &Args::lora_no_apply},   // loaded at scale 0: a request names its own
+};
+constexpr lamina::program::TextFlag<Args> kTexts[] = {
+    {"--model", &Args::model},
+    {"--native", &Args::model},
+    {"--kv", &Args::kv},   // the K / V cache's format: fp16 or q8_0
+};
+const lamina::program::NumberFlag<Args> kNumbers[] = {
+    {"--chunk", &Args::chunk, 0},          {"--prefill", &Args::chunk, 0},
+    {"--bench-pp", &Args::bench_pp},       {"--bench-tg", &Args::bench_tg},
+    {"--warm-ms", &Args::warm_ms, {}, 0},  {"--drafts-per-step", &Args::mtp_d},   // the GGUF's own MTP block's drafts
+    {"--draft-vocab", &Args::draft_vocab},   // the MTP drafts pick among the first N token ids
+    {"--spec-min-p", &Args::spec_min_p},     // drafts while this sure (0: all of them)
+};
+const lamina::program::FlagTables<Args> kFlags{kSwitches, kTexts, kNumbers};
+
+/// The flags of a run without --serve
+template <class Next> bool take_generate(const std::string& a, Next&& next, Args& o) {
+    if (a == "--max-new") o.gen.n_gen = lamina::core::flag_number<int>(a, next());
+    else if (a == "--spec-follow") {
+        if (const std::string e = lamina::program::read_tokens_file(next(), o.follow); !e.empty())
+            lamina::core::refuse_flag(a + ":", e);
+    } else return o.gen.parse(a, next);
+    return true;
+}
+
+/// Where the layers and the experts go
+template <class Next> bool take_placement(const std::string& a, Next&& next, Args& o) {
+    if (a == "--stage-gpus")   // CUDA ordinals: the family switch's --second-gpu
+        o.stage_gpus = lamina::program::number_list_flag(a, next());
+    else if (a == "--layer-split")   // a layer count per GPU (default: fill the first)
+        o.layer_split = lamina::program::number_list_flag(a, next());
+    else if (a == "--stage-reserve-mib")   // the cards' reserve=, in --stage-gpus' order
+        o.stage_reserve = lamina::program::mib_list_flag(a, next());
+    else if (a == "--expert-vram")   // GiB for the routed experts
+        o.experts.vram_gib = lamina::core::flag_number<double>(a, next());
+    else if (a == "--expert-slots") o.experts.slots = lamina::core::flag_number<int>(a, next());
+    else return lamina::program::parse_ram_flag(o.experts.ram, a, next);
+    return true;
+}
+
+/// The flags this path leaves unread: lamina-engine's, applied before the switch to it (--gpu) or the way it runs
+/// anyway (--greedy), those of earlier configs, and a drafter file, for which this family has no use
+template <class Next> bool take_unread(const std::string& a, Next&& next, Args& o) {
+    if (a == "--gpu") (void) next();
+    else if (a == "--greedy" || a == "--batch-mtp") return true;
+    else if (a == "--hybrid-rows") {
+        (void) next();
+        std::fprintf(stderr, "lamina: --hybrid-rows is ignored: every prompt chunk divides its experts in RAM "
+                             "between the CPU and the GPU by their speeds\n");
+    } else if (lamina::is_drafter_name(a)) {
+        const std::string v = next();
+        if (!lamina::is_drafter_flag(a, v)) o.mtp_d = lamina::program::earlier_draft_count(v);
+        else
+            std::fprintf(stderr,
+                         "lamina: ignoring %s %s (this family drafts with the GGUF's own MTP block: "
+                         "--drafts-per-step N)\n",
+                         a.c_str(), v.c_str());
+    } else return false;
+    return true;
+}
+
+/// llama.cpp's --lora F[,F] at scale 1 and --lora-scaled F:S[,F:S] (the scale after the last ':', so that a drive's
+/// colon stays the path's)
+template <class Next> bool take_adapters(const std::string& a, Next&& next, Args& o) {
+    const bool scaled = a == "--lora-scaled";
+    if (!scaled && a != "--lora") return false;
+    const std::string list = next();
+    for (const std::string_view item : lamina::program::list_items(list)) {
+        if (item.empty()) continue;
+        LoraSpec sp;
+        sp.path = item;
+        if (scaled) {
+            const size_t c = item.rfind(':');
+            const std::optional<double> scale = c == std::string_view::npos || c == 0
+                                                    ? std::nullopt
+                                                    : lamina::core::number_of(std::string(item.substr(c + 1)));
+            if (!scale || !std::isfinite((float) *scale))
+                lamina::core::refuse_flag(a, "takes FNAME:SCALE[,FNAME:SCALE], not '" + std::string(item) + "'");
+            sp.path = item.substr(0, c);
+            sp.scale = (float) *scale;
+        }
+        o.extras.loras.push_back(sp);
+    }
+    return true;
+}
+
+/// The sessions, the context and the flags every path reads by the same functions
+template <class Next> bool take_shared(const std::string& a, Next&& next, Args& o) {
+    if (a == "--batch" || a == "--slots") o.sessions = lamina::core::sessions_flag(a, next());
+    else if (a == "--max-context" || a == "--ctx") {
+        const std::string v = next();
+        o.ctx_auto = v == "auto";
+        o.ctx = o.ctx_auto ? kCtxDefault : lamina::core::flag_number<int>(a, v, -HUGE_VAL, HUGE_VAL, true);
+    } else if (std::string e; lamina::core::parse_control_vector_flag(a, next, o.extras.cvec, e)) {
+        if (!e.empty()) throw lamina::core::Fatal{refused(e)};
+    } else return o.draft.parse(a, next) || o.cache_opts.parse(a, next);
+    return true;
+}
+
+/// An adapter's header read now (no GPU yet), so that a wrong file fails a check too: "" or why it is not taken
+std::string adapter_problem(const LoraSpec& sp) {
+    std::string why;
+    try {
+        why = lamina::core::lora_file_problem(lamina::GgufFile(sp.path));
+    } catch (const std::exception& ex) {
+        why = ex.what();
+    }
+    return why.empty() ? why : "--lora " + sp.path + ": " + why;
+}
+
+/// The command line into `o`: 0, else the exit code with the reason on stderr
 int parse_args(int argc, char** argv, Args& o) {
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
-        auto next = [&]() -> std::string { return lamina::program::flag_value(argc, argv, i); };
-        // lamina-engine's names where they mean the same thing (the family switch passes its command line on)
-        if (a == "--model" || a == "--native") o.model = next();
-        else if (a == "--max-new") o.gen.n_gen = std::atoi(next().c_str());
-        else if (a == "--no-token-graph") o.graph = false;
-        else if (lamina::program::parse_ram_flag(o.experts.ram, a, next)) {
-        } else if (a == "--gpu")
-            (void) next();   // applied by lamina-engine before the switch (CUDA/HIP_VISIBLE_DEVICES)
-        else if (a == "--greedy") {
-        }   // --tokens decodes greedily here anyway
-        else if (a == "--serve")
-            o.serve_mode = true;
-        else if (a == "--max-context" || a == "--ctx") {
-            const std::string v = next();
-            o.ctx_auto = v == "auto";
-            o.ctx = o.ctx_auto ? kCtxDefault : std::atoi(v.c_str());
-        } else if (a == "--chunk" || a == "--prefill") {
-            const std::string v = next();
-            o.chunk = v == "auto" ? 0 : std::atoi(v.c_str());
-        } else if (o.gen.parse(a, next)) {
-        } else if (a == "--spec-follow") {
-            if (const std::string e = lamina::program::read_tokens_file(next(), o.follow); !e.empty())
-                return refused("--spec-follow: " + e);
-        } else if (a == "--bench-pp") o.bench_pp = std::atoi(next().c_str());
-        else if (a == "--bench-tg") o.bench_tg = std::atoi(next().c_str());
-        else if (a == "--no-graph") o.graph = false;
-        else if (a == "--no-warmup") o.warm = false;
-        else if (a == "--warm-ms") o.warm_ms = std::max(0, std::atoi(next().c_str()));
-        else if (a == "--drafts-per-step") o.mtp_d = std::atoi(next().c_str());   // the GGUF's own MTP block's drafts
-        else if (a == "--drafter" || a == "--mtp" || a == "--dspark" || a == "--dfly") {
-            // a drafter file, which this family has no use for; --mtp N, a number, is the earlier releases'
-            // --drafts-per-step, taken with a warning so their configs still start
-            const std::string v = next();
-            if (!lamina::is_drafter_flag(a, v)) {
-                o.mtp_d = std::atoi(v.c_str());
-                std::fprintf(stderr,
-                             "lamina: --mtp %s is --drafts-per-step %s on this path (--drafter names a drafter "
-                             "file)\n",
-                             v.c_str(), v.c_str());
-            } else {
-                std::fprintf(stderr,
-                             "lamina: ignoring %s %s (this family drafts with the GGUF's own MTP block: "
-                             "--drafts-per-step N)\n",
-                             a.c_str(), v.c_str());
-            }
-        } else if (a == "--draft-vocab")
-            o.draft_vocab = std::atoi(next().c_str());   // the MTP drafts pick among the first N token ids
-        else if (a == "--kv") o.kv = next();             // the K / V cache's format: fp16 or q8_0
-        else if (a == "--spec-min-p")
-            o.spec_min_p = (float) std::atof(next().c_str());   // drafts while this sure (0: all of them)
-        else if (o.draft.parse(a, next)) {
-        } else if (a == "--vision")
-            o.vision = true;   // pictures (GENI): the
-                               // encoder is lamina-vision's
-        else if (a == "--batch" || a == "--slots")
-            o.sessions = lamina::core::session_count(next().c_str());   // sessions decoding together
-        else if (a == "--batch-mtp") {   // (ignored: every slot's windows have its drafts)
-        } else if (a == "--expert-vram") o.experts.vram_gib = std::atof(next().c_str());   // GiB for the routed experts
-        else if (a == "--cpu-threads") o.experts.ram.workers = std::max(0, std::atoi(next().c_str()));
-        else if (a == "--expert-slots") o.experts.slots = std::atoi(next().c_str());
-        else if (a == "--stage-gpus")   // CUDA ordinals: the family switch's --second-gpu
-            o.stage_gpus = lamina::program::number_list_flag(a, next());
-        else if (a == "--layer-split")   // a layer count per GPU (default: fill the first)
-            o.layer_split = lamina::program::number_list_flag(a, next());
-        else if (a == "--stage-reserve-mib")   // the cards' reserve=, in --stage-gpus' order
-            o.stage_reserve = lamina::program::mib_list_flag(a, next());
-        else if (a == "--hybrid-rows") {   // (an earlier config's)
-            (void) next();
-            std::fprintf(stderr, "lamina: --hybrid-rows is ignored: every prompt chunk divides its experts in RAM "
-                                 "between the CPU and the GPU by their speeds\n");
-        } else if (a == "--lora" || a == "--lora-scaled") {
-            // llama.cpp's: --lora F[,F] at scale 1, --lora-scaled F:S[,F:S] (the scale after the last ':', so that a
-            // drive's colon stays the path's)
-            const std::string v = next();
-            for (size_t at = 0; at <= v.size();) {
-                const size_t comma = std::min(v.find(',', at), v.size());
-                const std::string item = v.substr(at, comma - at);
-                at = comma + 1;
-                if (item.empty()) continue;
-                LoraSpec sp;
-                sp.path = item;
-                if (a == "--lora-scaled") {
-                    const size_t c = item.rfind(':');
-                    char* e = nullptr;
-                    const float s_ = c == std::string::npos ? 0.f : std::strtof(item.c_str() + c + 1, &e);
-                    if (c == std::string::npos || c == 0 || e == item.c_str() + c + 1 || *e != '\0' ||
-                        !std::isfinite(s_))
-                        return refused("--lora-scaled takes FNAME:SCALE[,FNAME:SCALE], not '" + item + "'");
-                    sp.path = item.substr(0, c);
-                    sp.scale = s_;
-                }
-                o.extras.loras.push_back(sp);
-            }
-        } else if (a == "--lora-init-without-apply")
-            o.lora_no_apply = true;               // loaded at scale 0: a request names its own
-        else if (o.cache_opts.parse(a, next)) {   // --serve's prompt cache (every path's flags)
-        } else if (std::string e; lamina::core::parse_control_vector_flag(a, next, o.extras.cvec, e)) {
-            if (!e.empty()) return refused(e);
-        } else {   // under --serve too: a flag this path does not have is refused, not skipped
-            std::fprintf(stderr, "lamina: unknown argument for Qwen3.6-35B-A3B and Qwen3.8-27B: %s\n", a.c_str());
-            std::fprintf(stderr,
-                         "usage: lamina-q36 --model GGUF [--max-context 32768|auto] [--chunk 512] [--no-graph]\n"
-                         "       (--serve | --tokens IDS [--n 64] [--force IDS] [--dump-full-logits F] | --bench-pp N "
-                         "--bench-tg N)\n");
-            return 2;
-        }
+        const auto next = [&] { return std::string(lamina::program::flag_value(argc, argv, i)); };
+        if (take_unread(a, next, o) || kFlags.take(a, next, o) || take_generate(a, next, o) ||
+            take_placement(a, next, o) || take_adapters(a, next, o) || take_shared(a, next, o))
+            continue;
+        // under --serve too: a flag this path does not have is refused, not skipped
+        std::fprintf(stderr, "lamina: unknown argument for Qwen3.6-35B-A3B and Qwen3.8-27B: %s\n", a.c_str());
+        std::fprintf(stderr, "usage: lamina-q36 --model GGUF [--max-context 32768|auto] [--chunk 512] [--no-graph]\n"
+                             "       (--serve | --tokens IDS [--n 64] [--force IDS] [--dump-full-logits F] | "
+                             "--bench-pp N --bench-tg N)\n");
+        return 2;
     }
     if (const std::string e = lamina::program::options_problem("--model", o.model, o.kv); !e.empty()) return refused(e);
     if (o.mtp_d < 0 || o.mtp_d > 7) return refused("--drafts-per-step takes 0 .. 7");
     if (o.chunk < 0 || o.chunk > 4096 || o.ctx < 256) return refused("bad --chunk / --max-context");
-    for (const LoraSpec& sp : o.extras.loras) {   // the adapters' headers now (no GPU yet): a wrong file fails a check
-                                                  // too
-        try {
-            const lamina::GgufFile f(sp.path);
-            if (const std::string pe = lamina::core::lora_file_problem(f); !pe.empty())
-                return refused("--lora " + sp.path + ": " + pe);
-        } catch (const std::exception& ex) {
-            std::fprintf(stderr, "lamina: --lora %s: %s\n", sp.path.c_str(), ex.what());
-            return 2;
-        }
-    }
+    for (const LoraSpec& sp : o.extras.loras)
+        if (const std::string e = adapter_problem(sp); !e.empty()) return refused(e);
     return 0;
 }
 
