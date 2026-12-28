@@ -694,110 +694,108 @@ __device__ __forceinline__ void query_barrier(unsigned* arrived, unsigned target
     __syncthreads();
 }
 
+/// A thread block's chunk c of A of a query's blocks: the complete ones [b0, e1), in nrows rows of MT_T, and in the
+/// last chunk the tail's cells, with the thread's keys (the first MT_ROWS rows')
+struct MtChunk {
+    int c, A, nrows, tail_w;
+    int64_t n_bid, width, b0, e1;
+    const float* sc;
+    uint32_t key[MT_ROWS], tkey;
+    __device__ __forceinline__ int64_t block(int row) const { return b0 + (int64_t) row * MT_T + threadIdx.x; }
+};
+/// What a thread block's warps share
+struct MtShared {
+    int whist[MT_W][256], hist[256];
+    int g[MT_W], e[MT_W];   // a warp's cells above the threshold, and at it
+    int digit, above;       // take_digit's: the digit it takes, the cells above it
+    int gt0, eq0, last;     // the cells of the chunks before this one; whether it is the query's last one out
+};
+
+/// Radix select: the largest key thr with (cells with key >= thr) >= width, and the cells above it
 template <int C>
-__global__ void __launch_bounds__(MT_T) block_topk_multi_kernel(const float* __restrict__ scores,
-                                                                const int32_t* __restrict__ steps, int64_t max_blocks,
-                                                                int64_t cap, int32_t* __restrict__ ids) {
-    __shared__ int whist[MT_W][256];
-    __shared__ int hist[256];
-    __shared__ int s_g[MT_W], s_e[MT_W];
-    __shared__ int s_digit, s_above, s_gt0, s_eq0, s_last;
-    const int q = blockIdx.y, c = blockIdx.x, t = threadIdx.x, lane = t & 31, warp = t >> 5;
-    const int32_t* st = steps + (int64_t) q * kStepCount;
-    const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid], width = st[kStepWidth];
-    int32_t* out = ids + (int64_t) q * cap;
-    if (n_kv <= width) {   // everything is selected: the identity, ascending
-        for (int64_t j = (int64_t) c * MT_T + t; j < n_kv; j += (int64_t) gridDim.x * MT_T) out[j] = (int32_t) j;
-        return;
-    }
-    const int64_t nb = n_bid + 1;   // with the tail block
-    const int A = (int) min((int64_t) gridDim.x, (nb + MT_CHUNK - 1) / MT_CHUNK);
-    if (c >= A) return;
-    TopkSync& sy = g_topk_sync[q];
-    const int64_t b0 = nb * c / A, b1 = nb * (c + 1) / A, e1 = b1 < n_bid ? b1 : n_bid;   // complete blocks [b0, e1)
-    const int tail_w = c == A - 1 ? (int) (n_kv - n_bid * C) : 0;                         // block n_bid's cells
-    const int nrows = (int) ((e1 - b0 + MT_T - 1) / MT_T);
-    const float* sc = scores + (int64_t) q * max_blocks;
-    uint32_t key[MT_ROWS];
-#pragma unroll
-    for (int i = 0; i < MT_ROWS; ++i) {
-        const int64_t b = b0 + (int64_t) i * MT_T + t;
-        key[i] = b < e1 ? canonical_order_key(sc[b]) : 0u;
-    }
-    const uint32_t tkey = tail_w > 0 ? canonical_order_key(sc[n_bid]) : 0u;
-    // ---- radix select: the largest key thr with (cells with key >= thr) >= width
+__device__ __forceinline__ uint32_t mt_threshold(const MtChunk& k, TopkSync& sy, MtShared& sm, int& above) {
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     uint32_t prefix = 0;
-    int above = 0;
+    above = 0;
     for (int p = 0; p < 4; ++p) {
         const int shift = 24 - 8 * p;
-        for (int i = lane; i < 256; i += 32) whist[warp][i] = 0;
+        for (int i = lane; i < 256; i += 32) sm.whist[warp][i] = 0;
         __syncwarp();
-        count_digits<C, MT_ROWS, MT_T>(key, sc, b0, e1, nrows, t, tkey, tail_w, prefix, shift, whist[warp]);
+        count_digits<C, MT_ROWS, MT_T>(k.key, k.sc, k.b0, k.e1, k.nrows, t, k.tkey, k.tail_w, prefix, shift,
+                                       sm.whist[warp]);
         __syncthreads();
         int s = 0;
 #pragma unroll
-        for (int w = 0; w < MT_W; ++w) s += whist[w][t];
-        if (A > 1) {
+        for (int w = 0; w < MT_W; ++w) s += sm.whist[w][t];
+        if (k.A > 1) {
             if (s != 0) atomicAdd(&sy.hist[p][t], s);
-            query_barrier(&sy.arrived, (unsigned) A * (unsigned) (p + 1));
+            query_barrier(&sy.arrived, (unsigned) k.A * (unsigned) (p + 1));
             s = __ldcg(&sy.hist[p][t]);
         }
-        hist[t] = s;
+        sm.hist[t] = s;
         __syncthreads();
-        take_digit(hist, width, warp, lane, shift, s_digit, s_above, prefix, above);
+        take_digit(sm.hist, k.width, warp, lane, shift, sm.digit, sm.above, prefix, above);
     }
-    const uint32_t thr = prefix;
-    const int budget = (int) (width - above);   // cells equal to thr that fit, lowest index first
-    // ---- the chunk's cells above and at thr; the chunks' before it
+    return prefix;
+}
+
+/// The chunk's cells above and at thr, by warp (sm.g, sm.e)
+template <int C> __device__ __forceinline__ void mt_count(const MtChunk& k, uint32_t thr, MtShared& sm) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     int gt = 0, eq = 0;
 #pragma unroll
     for (int i = 0; i < MT_ROWS; ++i)
-        if (b0 + (int64_t) i * MT_T + t < e1) {
-            gt += key[i] > thr ? C : 0;
-            eq += key[i] == thr ? C : 0;
+        if (k.block(i) < k.e1) {
+            gt += k.key[i] > thr ? C : 0;
+            eq += k.key[i] == thr ? C : 0;
         }
-    for (int i = MT_ROWS; i < nrows; ++i) {
-        const int64_t b = b0 + (int64_t) i * MT_T + t;
-        if (b < e1) {
-            const uint32_t k = canonical_order_key(sc[b]);
-            gt += k > thr ? C : 0;
-            eq += k == thr ? C : 0;
+    for (int i = MT_ROWS; i < k.nrows; ++i) {
+        const int64_t b = k.block(i);
+        if (b < k.e1) {
+            const uint32_t v = canonical_order_key(k.sc[b]);
+            gt += v > thr ? C : 0;
+            eq += v == thr ? C : 0;
         }
     }
     gt = warp_sum(gt);
     eq = warp_sum(eq);
     if (lane == 0) {
-        s_g[warp] = gt;
-        s_e[warp] = eq;
+        sm.g[warp] = gt;
+        sm.e[warp] = eq;
     }
     __syncthreads();
-    if (A > 1) {
+}
+
+/// The cells of the chunks before this one (sm.gt0, sm.eq0), by way of the query's counts
+__device__ __forceinline__ void mt_place(const MtChunk& k, uint32_t thr, TopkSync& sy, MtShared& sm) {
+    const int t = threadIdx.x;
+    if (k.A > 1) {
         if (t == 0) {
             int g = 0, e = 0;
             for (int w = 0; w < MT_W; ++w) {
-                g += s_g[w];
-                e += s_e[w];
+                g += sm.g[w];
+                e += sm.e[w];
             }
-            if (tail_w > 0) {
-                g += tkey > thr ? tail_w : 0;
-                e += tkey == thr ? tail_w : 0;
+            if (k.tail_w > 0) {
+                g += k.tkey > thr ? k.tail_w : 0;
+                e += k.tkey == thr ? k.tail_w : 0;
             }
-            sy.cnt[c][0] = g;
-            sy.cnt[c][1] = e;
+            sy.cnt[k.c][0] = g;
+            sy.cnt[k.c][1] = e;
         }
-        query_barrier(&sy.arrived, (unsigned) A * 5u);
+        query_barrier(&sy.arrived, (unsigned) k.A * 5u);
         if (t == 0) {
             int g0 = 0, e0 = 0;
-            for (int k = 0; k < c; ++k) {
-                g0 += __ldcg(&sy.cnt[k][0]);
-                e0 += __ldcg(&sy.cnt[k][1]);
+            for (int i = 0; i < k.c; ++i) {
+                g0 += __ldcg(&sy.cnt[i][0]);
+                e0 += __ldcg(&sy.cnt[i][1]);
             }
-            s_gt0 = g0;
-            s_eq0 = e0;
-            s_last = atomicAdd(&sy.left, 1u) == (unsigned) A - 1;   // every thread block is past the last barrier
+            sm.gt0 = g0;
+            sm.eq0 = e0;
+            sm.last = atomicAdd(&sy.left, 1u) == (unsigned) k.A - 1;   // every thread block is past the last barrier
         }
         __syncthreads();
-        if (s_last) {   // the state back to zero for the next call
+        if (sm.last) {   // the state back to zero for the next call
             for (int i = t; i < 4 * 256; i += MT_T) (&sy.hist[0][0])[i] = 0;
             if (t == 0) {
                 sy.arrived = 0;
@@ -805,37 +803,43 @@ __global__ void __launch_bounds__(MT_T) block_topk_multi_kernel(const float* __r
             }
         }
     } else if (t == 0) {
-        s_gt0 = 0;
-        s_eq0 = 0;
+        sm.gt0 = 0;
+        sm.eq0 = 0;
     }
     __syncthreads();
-    // ---- the cells: a row of MT_T blocks at a time, positions in block order
-    int g_run = s_gt0, e_run = s_eq0;
+}
+
+/// The chunk's cells out, a row of MT_T blocks at a time, positions in block order: those above thr and the first
+/// `budget` of the query's at it
+template <int C>
+__device__ __forceinline__ void mt_emit(const MtChunk& k, uint32_t thr, int budget, MtShared& sm, int32_t* out) {
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    int g_run = sm.gt0, e_run = sm.eq0;
     const unsigned lt = (1u << lane) - 1u;
-    for (int i = 0; i < nrows; ++i) {
-        const int64_t b = b0 + (int64_t) i * MT_T + t;
-        const bool in = b < e1;
-        uint32_t k = 0;
+    for (int i = 0; i < k.nrows; ++i) {
+        const int64_t b = k.block(i);
+        const bool in = b < k.e1;
+        uint32_t v = 0;
 #pragma unroll
         for (int r = 0; r < MT_ROWS; ++r)
-            if (r == i) k = key[r];
-        if (i >= MT_ROWS && in) k = canonical_order_key(sc[b]);
-        const bool g = in && k > thr, e = in && k == thr;
+            if (r == i) v = k.key[r];
+        if (i >= MT_ROWS && in) v = canonical_order_key(k.sc[b]);
+        const bool g = in && v > thr, e = in && v == thr;
         const unsigned mg = __ballot_sync(kFullMask, g), me = __ballot_sync(kFullMask, e);
         if (lane == 0) {
-            s_g[warp] = C * __popc(mg);
-            s_e[warp] = C * __popc(me);
+            sm.g[warp] = C * __popc(mg);
+            sm.e[warp] = C * __popc(me);
         }
         __syncthreads();
         int gb = g_run, eb = e_run, rg = 0, re = 0;
 #pragma unroll
         for (int w = 0; w < MT_W; ++w) {
             if (w < warp) {
-                gb += s_g[w];
-                eb += s_e[w];
+                gb += sm.g[w];
+                eb += sm.e[w];
             }
-            rg += s_g[w];
-            re += s_e[w];
+            rg += sm.g[w];
+            re += sm.e[w];
         }
         __syncthreads();
         if (g || e) {
@@ -848,11 +852,45 @@ __global__ void __launch_bounds__(MT_T) block_topk_multi_kernel(const float* __r
         g_run += rg;
         e_run += re;
     }
-    if (t == 0 && tail_w > 0) {   // the tail block comes last
+    if (t == 0 && k.tail_w > 0) {   // the tail block comes last
         const int pos = g_run + (e_run < budget ? e_run : budget);
-        const int take = tkey > thr ? tail_w : (tkey == thr ? fit(budget - e_run, tail_w) : 0);
-        for (int j = 0; j < take; ++j) out[pos + j] = (int32_t) (n_bid * C + j);
+        const int take = k.tkey > thr ? k.tail_w : (k.tkey == thr ? fit(budget - e_run, k.tail_w) : 0);
+        for (int j = 0; j < take; ++j) out[pos + j] = (int32_t) (k.n_bid * C + j);
     }
+}
+
+template <int C>
+__global__ void __launch_bounds__(MT_T) block_topk_multi_kernel(const float* __restrict__ scores,
+                                                                const int32_t* __restrict__ steps, int64_t max_blocks,
+                                                                int64_t cap, int32_t* __restrict__ ids) {
+    __shared__ MtShared sm;
+    const int q = blockIdx.y, t = threadIdx.x;
+    const int32_t* st = steps + (int64_t) q * kStepCount;
+    MtChunk k;
+    k.c = blockIdx.x;
+    const int64_t n_kv = st[kStepNKv];
+    k.n_bid = st[kStepNBid], k.width = st[kStepWidth];
+    int32_t* out = ids + (int64_t) q * cap;
+    if (n_kv <= k.width) {   // everything is selected: the identity, ascending
+        for (int64_t j = (int64_t) k.c * MT_T + t; j < n_kv; j += (int64_t) gridDim.x * MT_T) out[j] = (int32_t) j;
+        return;
+    }
+    const int64_t nb = k.n_bid + 1;   // with the tail block
+    k.A = (int) min((int64_t) gridDim.x, (nb + MT_CHUNK - 1) / MT_CHUNK);
+    if (k.c >= k.A) return;
+    const int64_t b1 = nb * (k.c + 1) / k.A;
+    k.b0 = nb * k.c / k.A, k.e1 = b1 < k.n_bid ? b1 : k.n_bid;
+    k.tail_w = k.c == k.A - 1 ? (int) (n_kv - k.n_bid * C) : 0;   // block n_bid's cells
+    k.nrows = (int) ((k.e1 - k.b0 + MT_T - 1) / MT_T);
+    k.sc = scores + (int64_t) q * max_blocks;
+#pragma unroll
+    for (int i = 0; i < MT_ROWS; ++i) k.key[i] = k.block(i) < k.e1 ? canonical_order_key(k.sc[k.block(i)]) : 0u;
+    k.tkey = k.tail_w > 0 ? canonical_order_key(k.sc[k.n_bid]) : 0u;
+    int above;
+    const uint32_t thr = mt_threshold<C>(k, g_topk_sync[q], sm, above);
+    mt_count<C>(k, thr, sm);
+    mt_place(k, thr, g_topk_sync[q], sm);
+    mt_emit<C>(k, thr, (int) (k.width - above), sm, out);   // (cells equal to thr that fit, lowest index first)
 }
 
 }   // namespace
