@@ -26,6 +26,7 @@
 #include "lamina/platform/memory.hpp"
 #include "lamina/platform/text.hpp"
 #include "lamina/platform/units.hpp"
+#include "lamina/program/engine.hpp"
 #include "lamina/program/gpu_cards.hpp"
 #include "log.hpp"
 #include "process.hpp"
@@ -1674,7 +1675,25 @@ core::FileCheckOptions config_check_options(const json& c) {
     o.ple_gguf = config_path(c, o.ple_gguf);
     return o;
 }
+/// engine_takes of `c`'s arguments, their paths starting where the engine's do (config_base)
+bool engine_takes_args(const json& c) {
+    std::error_code ec;
+    const fs::path here = fs::current_path(ec);
+    fs::current_path(config_base(c), ec);
+    const bool ok = engine_takes(engine_args(c));
+    fs::current_path(here, ec);
+    return ok;
+}
 }   // namespace
+
+bool engine_takes(const std::vector<std::string>& args) {
+    std::vector<std::string> line{"lamina-engine", "--serve"};
+    line.insert(line.end(), args.begin(), args.end());
+    std::vector<char*> argv;
+    for (std::string& w : line) argv.push_back(w.data());
+    argv.push_back(nullptr);
+    return program::check_args((int) line.size(), argv.data()) == 0;
+}
 
 ModelCheck check_model(const json& c, const std::vector<GpuInfo>& gpus) {
     ModelCheck out;
@@ -1713,9 +1732,12 @@ ModelCheck check_model(const json& c, const std::vector<GpuInfo>& gpus) {
     }
     const std::vector<std::string> pa = engine_args(probe);
     const bool drafts = EngineArgs(pa).value("--drafts-per-step").value_or("") != "0";   // (else not read)
-    if (const std::string drafter = drafter_arg(pa); drafts && !drafter.empty())
-        if (const std::string e = core::drafter_file_problem(m.path, config_path(c, drafter)); !e.empty())
-            out.stops.push_back("its drafter: " + e);
+    const std::string drafter = drafter_arg(pa);
+    if (const std::string e =
+            drafts && !drafter.empty() ? core::drafter_file_problem(m.path, config_path(c, drafter)) : std::string();
+        !e.empty())
+        out.stops.push_back("its drafter: " + e);
+    else if (!engine_takes_args(probe)) out.stops.push_back("its engine does not take one of its options (above)");
     report_model(c, gpus, m, out.stops);
     return out;
 }

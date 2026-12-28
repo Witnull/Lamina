@@ -189,12 +189,9 @@ std::string items(const json& d) {
 /// the command line's engine options as the engine's own parser reads them, for the family of the config's model:
 /// false when it refuses one (said, the engine's line above it)
 bool engine_options_ok(const json& cfg, const std::vector<EngineOption>& opts) {
-    std::vector<std::string> line{"lamina-engine", "--serve", "--native", model_file(cfg)};
-    for (const EngineOption& o : opts) line.insert(line.end(), o.begin(), o.end());
-    std::vector<char*> argv;
-    for (std::string& w : line) argv.push_back(w.data());
-    argv.push_back(nullptr);
-    if (lamina::program::check_args((int) line.size(), argv.data()) == 0) return true;
+    std::vector<std::string> args{"--native", model_file(cfg)};
+    for (const EngineOption& o : opts) args.insert(args.end(), o.begin(), o.end());
+    if (engine_takes(args)) return true;
     log_err("the engine of this model does not take an option of the command line (above)");
     return false;
 }

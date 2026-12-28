@@ -152,14 +152,17 @@ bool check_report(const json* cfg, const std::vector<GpuInfo>& gpus, const std::
 
 /// Why no model would start on this PC; `show`: its lines said too (its CPU, RAM and GPUs)
 std::vector<std::string> check_pc(const std::vector<GpuInfo>& gpus, bool show = true);
+/// Whether the engine that runs the model of `args` (--native among them) takes them all: its parser says on stderr
+/// which it does not
+bool engine_takes(const std::vector<std::string>& args);
 /// What lamina check finds of a config's model
 struct ModelCheck {
     std::string refused;              ///< why the engine refuses the model's file ("" where it reads it)
     std::vector<std::string> stops;   ///< why it would not start here as the config runs it (`refused` among them)
 };
 /// lamina check's summary of a config's model (said): the file and whether the engine's load reads it
-/// (core::model_file_problem, with the config's engine options), where it runs, what it takes of this PC, its drafter
-/// and its pictures
+/// (core::model_file_problem, with the config's engine options) and takes its options, where it runs, what it takes of
+/// this PC, its drafter and its pictures
 ModelCheck check_model(const json& cfg, const std::vector<GpuInfo>& gpus);
 /// check_model's summary past the file's checks: where the start puts the model, what it takes of the cards and the
 /// RAM, its drafts and its pictures (said), and why it would not start (in `stops`). `ram_free`: the RAM available
