@@ -136,6 +136,13 @@ RamSplit split_bytes(const lamina::GgufModel& gm, const Model& m, const Placemen
     return b;
 }
 
+/// Give back the CUDA contexts the plan's queries opened on the cards after the first `n`, which hold none of the
+/// model; the first card current after
+void leave_cards(const std::vector<int>& devs, size_t n) {
+    for (size_t i = n; i < devs.size(); ++i) lamina::core::gpu_reset_unused(devs[i]);
+    CK(cudaSetDevice(devs[0]));
+}
+
 /// The layer split (m.stages.dev, m.stages.end) by `where`: its layer counts, else the fewest of its GPUs that hold the
 /// model at where.ctx's cells (kPlanCells where it names none), each its share by its speed or its room (start_ends).
 /// Where they do not hold the 26B-A4B so, some of each layer's experts stay in RAM (RamSplit::fill_ram), room kept for
@@ -156,7 +163,10 @@ bool plan_stages(const lamina::GgufModel& gm, Model& m, const Placement& where, 
     m.chunk = where.chunk;
     m.layers.resize((size_t) nl);
     for (Layer& y : m.layers) y.ex.on_card = (int) g.n_expert;
-    if (one_card(g) || (devs.size() == 1 && !g.moe())) return true;
+    if (one_card(g) || (devs.size() == 1 && !g.moe())) {
+        leave_cards(devs, 1);
+        return true;
+    }
     std::vector<int> fixed;   // --layer-split's stages
     if (counted) {
         fixed = counted_stages(where.split, devs.size(), nl, last_card_from(g, draft_bytes > 0), err);
@@ -182,8 +192,7 @@ bool plan_stages(const lamina::GgufModel& gm, Model& m, const Placement& where, 
     if (ends.empty()) ends = {nl};   // (one GPU: the context what it holds)
     m.stages.dev.assign(devs.begin(), devs.begin() + (std::ptrdiff_t) ends.size());
     m.stages.end = ends;
-    for (size_t i = ends.size(); i < devs.size(); ++i) lamina::core::gpu_reset_unused(devs[i]);   // (the plan's query)
-    CK(cudaSetDevice(devs[0]));
+    leave_cards(devs, ends.size());
     return true;
 }
 
