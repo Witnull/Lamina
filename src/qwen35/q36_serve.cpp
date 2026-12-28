@@ -557,129 +557,150 @@ struct Serve {
         return true;
     }
 
+    /// The cache's checkpoints of a prompt, taken as its read passes them: at its marks, and in a long prompt at a
+    /// chunk's end once --prompt-cache-every cells came since the last (not where a mark follows within a chunk, nor
+    /// inside a picture).  A mark inside a chunk is the state after the rows before it, which the chunk writes as it
+    /// passes (Engine::Chunk: the first into the engine's image, copied to a buffer of the cache's once the chunk is
+    /// done, the later ones layer by layer through its ring), on a stream of its own: the turn's read stays one chunk,
+    /// however many marks it holds, and nothing waits for the copies.  Where the cache has no buffer to give, the chunk
+    /// ends at the mark and the state is copied as it leaves it, as a long prompt's are (the optional one,
+    /// checkpoint_marks, is dropped instead).
+    struct ReadCheckpoints {
+        Serve& s;
+        const std::vector<int32_t>& ids;
+        const std::vector<ImageCells::Picture>& pictures;
+        int64_t every;   // cells between a long prompt's
+        std::vector<int64_t> marks;
+        int64_t optional = 0;   // the mark that may be dropped (0: none)
+        int64_t noted, saved;   // the cache has the tokens up to `noted`; the last checkpoint's cell
+        // those inside the chunks: the cache's once their chunk is queued with their copies, each one a copy of which
+        // could not be queued left out (its buffer goes back with prepare()'s)
+        std::vector<std::pair<int64_t, void*>> inside;
+
+        ReadCheckpoints(Serve& serve, Request& r)
+            : s(serve), ids(r.rq.ids), pictures(r.ir.pictures),
+              every(std::max<int64_t>(1, s.copt.every / s.E.tmax) * s.E.tmax), noted((int64_t) r.reuse),
+              saved((int64_t) r.reuse) {
+            if (s.cache)
+                marks = checkpoint_marks(s.E.m->chat, s.copt.tail_role, s.last_prompt, ids, (int64_t) r.reuse, pictures,
+                                         s.ckpt_cut, optional);
+        }
+
+        /// The tokens up to `upto` read
+        void note(int64_t upto) {
+            if (!s.cache || upto <= noted) return;
+            s.cache->set(noted, ids.data() + noted, upto - noted);
+            noted = upto;
+        }
+        /// The marks inside the chunk c, which starts at c0 (one at its end is chunk_end's): the first into the
+        /// engine's image, the later ones through its ring, into pinned buffers alone.  The chunk ends at one no
+        /// buffer is there for
+        void plan(Engine::Chunk& c, int64_t c0) {
+            for (auto mark = std::upper_bound(marks.begin(), marks.end(), c0);
+                 mark != marks.end() && *mark < c0 + c.T;) {
+                bool pinned = true;
+                void* const h = buffer(c, pinned);
+                if (h == nullptr && *mark != optional) {
+                    c.T = (int) (*mark - c0);
+                    return;
+                }
+                if (h == nullptr) {
+                    mark = marks.erase(mark);
+                    optional = 0;
+                    continue;
+                }
+                inside.emplace_back(*mark, h);   // (its buffer fills as the chunk runs)
+                saved = *mark;
+                if (c.snap == 0) {
+                    c.snap = (int) (*mark - c0);
+                    c.host = static_cast<uint8_t*>(h);
+                    c.pinned = pinned;
+                } else {
+                    c.marks.push_back({(int) (*mark - c0), static_cast<uint8_t*>(h)});
+                }
+                ++mark;
+            }
+        }
+        /// A chunk that ends at `here` is queued; `more`: another follows
+        void chunk_end(int64_t here, bool more) {
+            if (!s.cache) return;
+            settle(here);
+            if (more && due(here)) save(here);
+        }
+        /// The checkpoints inside the chunks up to `upto` to the cache
+        void settle(int64_t upto) {
+            while (!inside.empty() && inside.front().first <= upto) {
+                const auto [at, h] = inside.front();
+                inside.erase(inside.begin());
+                if (s.E.mark_lost(h)) continue;
+                note(at);
+                s.cache->checkpoint(at, h);
+            }
+        }
+
+    private:
+        /// The buffer of the chunk's next mark; null: none, or a test's switch
+        void* buffer(const Engine::Chunk& c, bool& pinned) {
+            if (s.ckpt_cut) return nullptr;
+            if (c.snap == 0) return s.checkpoint_buffer(pinned);
+            if (s.ckpt_via || c.marks.size() == (size_t) Engine::kMaxMarks) return nullptr;
+            return s.cache->prepare_more();
+        }
+        bool due(int64_t here) const {
+            const auto next = std::lower_bound(marks.begin(), marks.end(), here);
+            if (next != marks.end() && *next == here) return true;
+            const int64_t ahead = (next != marks.end() ? *next : (int64_t) ids.size()) - here;
+            return here - saved >= every && ahead >= s.E.tmax &&
+                   std::none_of(pictures.begin(), pictures.end(),
+                                [&](const ImageCells::Picture& k) { return k.cell < here && here < k.cell + k.n; });
+        }
+        /// A checkpoint of the state the queued chunk leaves
+        void save(int64_t here) {
+            note(here);
+            saved = here;
+            bool pinned = true;
+            void* const h = s.checkpoint_buffer(pinned);
+            if (h == nullptr) s.cache->checkpoint(here);
+            else if (s.E.snap_state(static_cast<uint8_t*>(h), pinned)) s.cache->checkpoint(here, h);
+        }
+    };
+
     /// The prompt's tokens past the start through the engine, the cache's checkpoints on the way and at its end:
     /// false, DONE sent, where a STOP ended it
     bool read(Request& r) {
         const std::vector<int32_t>& ids = r.rq.ids;
-        Engine::Sess& ss = E.sess[(size_t) r.session];
         const auto t0 = Clock::now();
-        r.fresh = (int64_t) (ids.size() - r.reuse);
+        const int64_t from = (int64_t) r.reuse;
+        r.fresh = (int64_t) ids.size() - from;
         bool cancelled = false;
-        // The cache's checkpoints are taken as the read passes them: at its marks, and in a long prompt at a chunk's
-        // end once --prompt-cache-every cells came since the last (not where a mark follows within a chunk, nor inside
-        // a picture).  A mark inside a chunk is the state after the rows before it, which the chunk writes as it
-        // passes (Engine::Chunk: the first into the engine's image, copied to a buffer of the cache's once the chunk is
-        // done, the later ones layer by layer through its ring), on a stream of its own: the turn's read stays one
-        // chunk, however many marks it holds, and nothing waits for the copies.  Where the cache has no buffer to give,
-        // the chunk ends at the mark and the state is copied as it leaves it, as a long prompt's are (the optional
-        // one, checkpoint_marks, is dropped instead).
-        std::vector<int64_t> marks;
-        int64_t optional = 0;
-        if (cache)
-            marks = checkpoint_marks(E.m->chat, copt.tail_role, last_prompt, ids, (int64_t) r.reuse, r.ir.pictures,
-                                     ckpt_cut, optional);
-        const int64_t every = std::max<int64_t>(1, copt.every / E.tmax) * E.tmax;
-        int64_t noted = (int64_t) r.reuse, saved = (int64_t) r.reuse;   // the cache has the tokens up to `noted`
-        auto note = [&](int64_t upto) {
-            if (!cache || upto <= noted) return;
-            cache->set(noted, ids.data() + noted, upto - noted);
-            noted = upto;
-        };
-        auto checkpoint = [&](int64_t here) {   // of the state the queued chunk leaves
-            note(here);
-            saved = here;
-            bool pinned = true;
-            void* const h = checkpoint_buffer(pinned);
-            if (h == nullptr) cache->checkpoint(here);
-            else if (E.snap_state(static_cast<uint8_t*>(h), pinned)) cache->checkpoint(here, h);
-        };
+        ReadCheckpoints checkpoints(*this, r);
         share.start();
         auto chunk_from = Clock::now();
-        // the checkpoints inside the chunks: the cache's once their chunk is queued with their copies, each one a copy
-        // of which could not be queued left out (its buffer goes back with prepare()'s)
-        std::vector<std::pair<int64_t, void*>> inside;
-        auto settle_inside = [&](int64_t upto) {
-            while (!inside.empty() && inside.front().first <= upto) {
-                const auto [at, h] = inside.front();
-                inside.erase(inside.begin());
-                if (E.mark_lost(h)) continue;
-                note(at);
-                cache->checkpoint(at, h);
-            }
-        };
-        const std::function<Engine::Chunk(int64_t, int)> plan = [&](int64_t i, int most) -> Engine::Chunk {
-            const int64_t c0 = (int64_t) r.reuse + i;
+        const std::function<Engine::Chunk(int64_t, int)> plan = [&](int64_t i, int most) {
             Engine::Chunk c;
             c.T = slots.decoding() ? share.rows(most) : most;
-            // the marks inside it (one at its end is the callback's): the first into the engine's image, the later
-            // ones through its ring, into pinned buffers alone
-            for (auto mark = std::upper_bound(marks.begin(), marks.end(), c0);
-                 mark != marks.end() && *mark < c0 + c.T;) {
-                bool pinned = true;
-                void* const h = ckpt_cut                                                   ? nullptr
-                                : c.snap == 0                                              ? checkpoint_buffer(pinned)
-                                : ckpt_via || c.marks.size() == (size_t) Engine::kMaxMarks ? nullptr
-                                                                                           : cache->prepare_more();
-                if (h != nullptr) {
-                    inside.emplace_back(*mark, h);   // (its buffer fills as the chunk runs)
-                    saved = *mark;
-                    if (c.snap == 0) {
-                        c.snap = (int) (*mark - c0);
-                        c.host = static_cast<uint8_t*>(h);
-                        c.pinned = pinned;
-                    } else {
-                        c.marks.push_back({(int) (*mark - c0), static_cast<uint8_t*>(h)});
-                    }
-                    ++mark;
-                } else if (*mark == optional) {
-                    mark = marks.erase(mark);
-                    optional = 0;
-                } else {
-                    c.T = (int) (*mark - c0);
-                    break;
-                }
-            }
+            checkpoints.plan(c, from + i);
             return c;
         };
+        const auto chunk_done = [&](int64_t done) {
+            const bool more = done < r.fresh;
+            checkpoints.chunk_end(from + done, more);
+            lamina::program::print_progress(done, r.fresh, ms_since(t0));
+            // the slots decoding go on between a read's chunks (the last chunk's logits must stay for the first token)
+            if (slots.decoding() && more) {
+                share.beside(ms_since(chunk_from), [this] { return slot_turn(); });
+                end_passes();
+                E.select(r.session);
+            }
+            chunk_from = Clock::now();
+            cancelled = more && in->stop.load();
+            return !cancelled;
+        };
         // (a prompt whose end the cache held: nothing to read, the engine's output there is back with its state)
-        const int64_t got =
-            r.fresh == 0 ? 0
-                         : E.process(
-                               ids.data() + r.reuse, r.fresh,
-                               [&](int64_t done) -> bool {
-                                   if (cache) settle_inside((int64_t) r.reuse + done);
-                                   if (cache && done < r.fresh) {
-                                       const int64_t here = (int64_t) r.reuse + done;
-                                       const auto next = std::lower_bound(marks.begin(), marks.end(), here);
-                                       bool take = next != marks.end() && *next == here;
-                                       if (!take && here - saved >= every &&
-                                           (next != marks.end() ? *next : (int64_t) ids.size()) - here >= E.tmax) {
-                                           take = true;
-                                           for (const ImageCells::Picture& k : r.ir.pictures)
-                                               take = take && !(k.cell < here && here < k.cell + k.n);
-                                       }
-                                       if (take) checkpoint(here);
-                                   }
-                                   lamina::program::print_progress(done, r.fresh, ms_since(t0));
-                                   // the slots decoding go on between a read's chunks (the last chunk's logits
-                                   // must stay for the first token)
-                                   if (slots.decoding() && done < r.fresh) {
-                                       share.beside(ms_since(chunk_from), [this] { return slot_turn(); });
-                                       end_passes();
-                                       E.select(r.session);
-                                   }
-                                   chunk_from = Clock::now();
-                                   if (in->stop.load() && done < r.fresh) {
-                                       cancelled = true;
-                                       return false;
-                                   }
-                                   return true;
-                               },
-                               &plan);
+        const int64_t got = r.fresh == 0 ? 0 : E.process(ids.data() + from, r.fresh, chunk_done, &plan);
         E.images_read();
-        if (cache) settle_inside((int64_t) r.reuse + got);
-        inside.clear();
-        note((int64_t) r.reuse + got);
+        checkpoints.settle(from + got);
+        checkpoints.note(from + got);
         if (cache && cache->whole_prompt && r.fresh > 1 && got == r.fresh && !cancelled) {
             // the prompt's end: its state and the logits the read left, before the first decode step moves them (not
             // after a read of one token - a stopped answer going on, as the server hands a request to a slot and
@@ -689,18 +710,7 @@ struct Serve {
             if (h != nullptr && E.snap_state(static_cast<uint8_t*>(h), pinned, true))
                 cache->checkpoint((int64_t) ids.size(), h, true);
         }
-        ss.live.insert(ss.live.end(), ids.begin() + (long) r.reuse, ids.begin() + (long) r.reuse + (long) got);
-        ss.imgs.clear();
-        bool cut = false;
-        for (const ImageCells::Picture& k : r.ir.pictures) {
-            if (k.cell + k.n <= (int64_t) ss.live.size()) ss.imgs.push_back(k);
-            else if (k.cell < (int64_t) ss.live.size()) cut = true;
-        }
-        if (cancelled && cut) {   // stopped inside a picture: the state cannot be continued, the next read starts over
-            ss.live.clear();
-            ss.imgs.clear();
-            if (cache) cache->set(0, static_cast<const int32_t*>(nullptr), 0);
-        }
+        hold(r, from + got);
         r.prompt_ms = r.begin_ms + ms_since(t0);
         if (cancelled) {
             if (cache) {
@@ -715,6 +725,26 @@ struct Serve {
         }
         r.noted = (int64_t) ids.size();
         return true;
+    }
+
+    /// The request's session holds its prompt's first `upto` tokens and their pictures
+    void hold(const Request& r, int64_t upto) {
+        Engine::Sess& ss = E.sess[(size_t) r.session];
+        const std::vector<int32_t>& ids = r.rq.ids;
+        ss.live.insert(ss.live.end(), ids.begin() + (std::ptrdiff_t) r.reuse, ids.begin() + (std::ptrdiff_t) upto);
+        ss.imgs.clear();
+        for (const ImageCells::Picture& k : r.ir.pictures) {
+            if (k.cell >= upto) continue;
+            if (k.cell + k.n <= upto) {
+                ss.imgs.push_back(k);
+                continue;
+            }
+            // stopped inside a picture: the state cannot be continued, the next read starts over
+            ss.live.clear();
+            ss.imgs.clear();
+            if (cache) cache->set(0, static_cast<const int32_t*>(nullptr), 0);
+            return;
+        }
     }
 
     /// The answer's start: score='s line and the first token
