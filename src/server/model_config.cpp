@@ -230,96 +230,134 @@ std::string_view host_tensor(ModelFamily f) {
     return {};
 }
 
+/// A model's facts from its shards, the first one first; `finish` once every shard is read
+class FactsReader {
+public:
+    explicit FactsReader(ModelFacts& m) : m_(m) {}
+    void header(const GgufFile& f);
+    void tensors(const GgufFile& f);
+    void finish();
+
+private:
+    void block_tensor(size_t l, const TensorInfo& t, bool expert);
+    void qwen35_facts(const GgufFile& f);
+    void inkling_layers();
+    void drop_unread_layers();
+    void hy4_held_experts();
+
+    ModelFacts& m_;
+    ModelFamily family_{};
+    std::optional<inkling2::Geometry> ink_;   // Inkling 2's
+    std::vector<core::ExpertTensors> experts_;
+    int64_t trunk_layers_ = -1;                                         // NemoChonk's: the later ones its MTP block's
+    std::map<size_t, std::map<std::string, TensorInfo>> hy4_experts_;   // a layer's three, by the name's end
+};
+
+void FactsReader::header(const GgufFile& f) {
+    if (const MetaValue* n = f.get("split.count"); n != nullptr && n->is_int() && n->u > 1) m_.split_count = n->u;
+    m_.arch = meta_string(f, "general.architecture");
+    m_.name = meta_string(f, "general.name");
+    m_.quantized_by = meta_string(f, "general.quantized_by");
+    m_.n_embd = meta_int(f, m_.arch + ".embedding_length");
+    m_.mtp_layers = meta_int(f, m_.arch + ".nextn_predict_layers");
+    m_.context = meta_int(f, m_.arch + ".context_length");
+    const GgufRole role = gguf_role(m_.path);
+    m_.no_model = !role.kind.empty();
+    m_.unsupported = m_.no_model ? role_refusal(role) : check_architecture(f);
+    family_ = model_family_from_arch(m_.arch);
+    if (family_ == ModelFamily::Gemma4) gemma4_facts(f, m_);
+    else if (family_ == ModelFamily::NemoChonk) nemochonk_facts(f, m_, trunk_layers_);
+    else if (family_ == ModelFamily::Qwen35 || family_ == ModelFamily::Qwen35Moe) qwen35_facts(f);
+    else if (family_ == ModelFamily::Inkling2)
+        if (inkling2::Geometry g; inkling2::read_geometry(f, g).empty()) ink_ = g;
+}
+
+/// Qwen3.6's and Qwen3.8-27B's: a cell's K and V, of the attention layers and the MTP block
+void FactsReader::qwen35_facts(const GgufFile& f) {
+    core::ModelGeometry g;
+    std::string why;
+    if (!core::geometry_from_gguf(f, g, why) || g.qsa_interval <= 0) return;
+    int64_t attn = g.n_mtp_layers > 0 ? 1 : 0;
+    for (int64_t l = 0; l < g.n_layers; ++l) attn += core::is_qsa_layer(g, l) ? 1 : 0;
+    m_.cell_bytes_fp16 = (uint64_t) (attn * g.n_head_kv * g.head_dim * 2 * 2);
+}
+
+void FactsReader::tensors(const GgufFile& f) {
+    constexpr int64_t kMostLayers = 4096;   // (a name's number above it is no layer's)
+    m_.bytes += f.file_size();
+    const std::string_view host = host_tensor(family_);   // (in any shard)
+    for (const TensorInfo& t : f.tensors()) {
+        if (!host.empty() && t.name == host) m_.host_bytes = tensor_payload_bytes(t);
+        const bool expert = expert_tensor(t.name);
+        if (expert) m_.expert_bytes += tensor_payload_bytes(t);
+        m_.bf16_experts = m_.bf16_experts || (expert && t.type == GgmlType::BF16);
+        if (const int64_t l = block_layer(t.name); l >= 0 && l < kMostLayers) block_tensor((size_t) l, t, expert);
+    }
+}
+
+void FactsReader::block_tensor(size_t l, const TensorInfo& t, bool expert) {
+    if (m_.layer_bytes.size() <= l) m_.layer_bytes.resize(l + 1);
+    if (m_.layer_expert_bytes.size() <= l) m_.layer_expert_bytes.resize(l + 1);
+    m_.layer_bytes[l] += tensor_payload_bytes(t);
+    if (!expert) return;
+    m_.layer_expert_bytes[l] += tensor_payload_bytes(t);
+    if (family_ == ModelFamily::HyV4Flash) hy4_experts_[l].emplace(t.name.substr(t.name.rfind(".ffn_") + 1), t);
+    if (experts_.size() <= l) experts_.resize(l + 1);
+    experts_[l].add(t);
+}
+
+/// Inkling 2's layers: the full-attention applications each makes a token, and the loop
+void FactsReader::inkling_layers() {
+    if (!ink_ || (size_t) ink_->n_layers != m_.layer_bytes.size()) return;
+    const inkling2::Geometry& g = *ink_;
+    for (int64_t l = 0; l < g.n_layers; ++l) m_.layer_full.push_back(!g.full(l) ? 0 : g.looped(l) ? (int) g.n_pass : 1);
+    m_.cell_pair_bytes = (uint64_t) g.kv_width() * 4;   // K and V, a half a value
+    if (g.n_pass > 1) {
+        m_.loop_first = (int) g.loop_start;
+        m_.loop_last = (int) g.loop_end - 1;
+    }
+}
+
+/// The layers after the trunk's, which NemoChonk's engine does not read
+void FactsReader::drop_unread_layers() {
+    if (trunk_layers_ < 0 || m_.layer_bytes.size() <= (size_t) trunk_layers_) return;
+    for (size_t l = (size_t) trunk_layers_; l < m_.layer_bytes.size(); ++l) m_.unread_bytes += m_.layer_bytes[l];
+    m_.layer_bytes.resize((size_t) trunk_layers_);
+    m_.layer_expert_bytes.resize((size_t) trunk_layers_);
+}
+
+void FactsReader::hy4_held_experts() {
+    for (const auto& [l, t] : hy4_experts_) {
+        const auto gate = t.find("ffn_gate_exps.weight"), up = t.find("ffn_up_exps.weight"),
+                   down = t.find("ffn_down_exps.weight");
+        m_.layer_held_experts.resize(l + 1);
+        if (gate != t.end() && up != t.end() && down != t.end())   // (else the file check refuses the model)
+            m_.layer_held_experts[l] = hy4::held_expert_bytes(gate->second, up->second, down->second);
+    }
+}
+
+void FactsReader::finish() {
+    inkling_layers();
+    drop_unread_layers();
+    for (const core::ExpertTensors& e : experts_) m_.layer_expert_pad.push_back(e.pad(m_.n_expert));
+    hy4_held_experts();
+    if (m_.layer_full.empty() && m_.layer_cell_bytes.size() != m_.layer_bytes.size()) m_.layer_bytes.clear();
+}
+
 }   // namespace
 
 ModelFacts read_model(const std::string& path, bool table_apart) {
     ModelFacts m;
-    std::optional<inkling2::Geometry> ink;   // (Inkling 2's, read from the first shard)
-    std::vector<core::ExpertTensors> experts;
-    int64_t trunk_layers = -1;   // (NemoChonk's: the layers after them its MTP block's)
-    std::map<size_t, std::map<std::string, TensorInfo>> hy4_experts;   // a layer's three, by the name's end
     for (const std::string& s : gguf_split_paths(path, table_apart))
         m.shards.push_back(absolute_path(s));   // a missing shard throws
     m.path = m.shards.front();
+    FactsReader facts(m);
     for (const std::string& s : m.shards) {
         const GgufFile f(s);
-        if (s == m.path) {
-            if (const MetaValue* n = f.get("split.count"); n != nullptr && n->is_int() && n->u > 1)
-                m.split_count = n->u;
-            m.arch = meta_string(f, "general.architecture");
-            m.name = meta_string(f, "general.name");
-            m.quantized_by = meta_string(f, "general.quantized_by");
-            m.n_embd = meta_int(f, m.arch + ".embedding_length");
-            m.mtp_layers = meta_int(f, m.arch + ".nextn_predict_layers");
-            m.context = meta_int(f, m.arch + ".context_length");
-            const GgufRole role = gguf_role(s);
-            m.no_model = !role.kind.empty();
-            m.unsupported = m.no_model ? role_refusal(role) : check_architecture(f);
-        }
-        m.bytes += f.file_size();
-        const std::string_view host = host_tensor(model_family_from_arch(m.arch));   // (in any shard)
-        for (const TensorInfo& t : f.tensors()) {
-            if (!host.empty() && t.name == host) m.host_bytes = tensor_payload_bytes(t);
-            const bool exps = expert_tensor(t.name);
-            if (exps) m.expert_bytes += tensor_payload_bytes(t);
-            m.bf16_experts = m.bf16_experts || (exps && t.type == GgmlType::BF16);
-            if (const int64_t found = block_layer(t.name); found >= 0) {
-                const size_t l = (size_t) found;
-                if (l < 4096) {
-                    if (m.layer_bytes.size() <= l) m.layer_bytes.resize(l + 1);
-                    if (m.layer_expert_bytes.size() <= l) m.layer_expert_bytes.resize(l + 1);
-                    m.layer_bytes[l] += tensor_payload_bytes(t);
-                    if (!exps) continue;
-                    m.layer_expert_bytes[l] += tensor_payload_bytes(t);
-                    if (model_family_from_arch(m.arch) == ModelFamily::HyV4Flash)
-                        hy4_experts[l].emplace(t.name.substr(t.name.rfind(".ffn_") + 1), t);
-                    if (experts.size() <= l) experts.resize(l + 1);
-                    experts[l].add(t);
-                }
-            }
-        }
-        if (s == m.path && model_family_from_arch(m.arch) == ModelFamily::Gemma4) gemma4_facts(f, m);
-        if (s == m.path && model_family_from_arch(m.arch) == ModelFamily::NemoChonk)
-            nemochonk_facts(f, m, trunk_layers);
-        if (s == m.path && model_family_from_arch(m.arch) == ModelFamily::Inkling2) {
-            inkling2::Geometry g;
-            if (inkling2::read_geometry(f, g).empty()) ink = g;
-        }
-        if (const ModelFamily fam = model_family_from_arch(m.arch);
-            s == m.path && (fam == ModelFamily::Qwen35 || fam == ModelFamily::Qwen35Moe)) {
-            core::ModelGeometry g;
-            std::string why;
-            if (core::geometry_from_gguf(f, g, why) && g.qsa_interval > 0) {
-                int64_t attn = g.n_mtp_layers > 0 ? 1 : 0;
-                for (int64_t l = 0; l < g.n_layers; ++l) attn += core::is_qsa_layer(g, l) ? 1 : 0;
-                m.cell_bytes_fp16 = (uint64_t) (attn * g.n_head_kv * g.head_dim * 2 * 2);
-            }
-        }
+        if (s == m.path) facts.header(f);
+        facts.tensors(f);
     }
-    if (ink && (size_t) ink->n_layers == m.layer_bytes.size()) {
-        const inkling2::Geometry& g = *ink;
-        for (int64_t l = 0; l < g.n_layers; ++l)
-            m.layer_full.push_back(!g.full(l) ? 0 : l >= g.loop_start && l < g.loop_end ? (int) g.n_pass : 1);
-        m.cell_pair_bytes = (uint64_t) g.kv_width() * 4;   // K and V, a half a value
-        if (g.n_pass > 1) {
-            m.loop_first = (int) g.loop_start;
-            m.loop_last = (int) g.loop_end - 1;
-        }
-    }
-    if (trunk_layers >= 0 && m.layer_bytes.size() > (size_t) trunk_layers) {
-        for (size_t l = (size_t) trunk_layers; l < m.layer_bytes.size(); ++l) m.unread_bytes += m.layer_bytes[l];
-        m.layer_bytes.resize((size_t) trunk_layers);
-        m.layer_expert_bytes.resize((size_t) trunk_layers);
-    }
-    for (const core::ExpertTensors& e : experts) m.layer_expert_pad.push_back(e.pad(m.n_expert));
-    for (const auto& [l, t] : hy4_experts) {
-        const auto gate = t.find("ffn_gate_exps.weight"), up = t.find("ffn_up_exps.weight"),
-                   down = t.find("ffn_down_exps.weight");
-        m.layer_held_experts.resize(l + 1);
-        if (gate != t.end() && up != t.end() && down != t.end())   // (else the file check refuses the model)
-            m.layer_held_experts[l] = hy4::held_expert_bytes(gate->second, up->second, down->second);
-    }
-    if (m.layer_full.empty() && m.layer_cell_bytes.size() != m.layer_bytes.size()) m.layer_bytes.clear();
+    facts.finish();
     return m;
 }
 
