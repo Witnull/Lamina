@@ -694,7 +694,7 @@ template <int T, typename dst_t> __device__ void dq_tq(const void* vx, int64_t i
 template <typename dst_t> __device__ void dq_bf16(const void* vx, int64_t ibs, dst_t* yy, int tid) {
     const uint16_t* x = (const uint16_t*) vx + ibs * QK_K + 8 * tid;
     dst_t* y = yy + 8 * tid;
-    for (int j = 0; j < 8; ++j) y[j] = cvt<dst_t>(bf16_float(x[j]));
+    for (int j = 0; j < 8; ++j) y[j] = cvt<dst_t>(f32_from_bf16(x[j]));
 }
 // MXFP4: 8 blocks of 32 a superblock; thread tid 4 bytes of block tid % 8 (their low nibbles the block's first 16
 // values, the high ones its last 16)
@@ -853,7 +853,7 @@ void iq_embed_rows(int t, const void* table, size_t row_bytes, int64_t n_rows, c
 constexpr int kBf16Threads = 256;
 __global__ void bf16_floats_kernel(const uint16_t* __restrict__ w, float* __restrict__ out) {
     const int64_t i = (int64_t) blockIdx.x * kBf16Threads + threadIdx.x;
-    out[i] = bf16_float(w[i]);
+    out[i] = f32_from_bf16(w[i]);
 }
 
 void iq_dequant_f32(int t, const void* src, int64_t n, float* dst, void* stream) {

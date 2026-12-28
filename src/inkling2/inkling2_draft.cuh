@@ -13,6 +13,7 @@
 
 #include "inkling2_kernels.cuh"
 #include "lamina/core/draft_pass.hpp"
+#include "lamina/kernels/bf16_bits.hpp"
 #include "lamina/kernels/sampler.hpp"
 
 namespace ik {
@@ -170,7 +171,7 @@ __global__ void __launch_bounds__(kMarkovRank) head_step_kernel(StepIn a) {
     const int r = threadIdx.x;
     __shared__ __align__(16) float in[2 * kMarkovRank];
     in[r] = a.s[r];
-    in[a.R + r] = __uint_as_float((unsigned) a.w1[(size_t) *a.prev * a.R + r] << 16);
+    in[a.R + r] = lamina::kernels::f32_from_bf16(a.w1[(size_t) *a.prev * a.R + r]);
     __syncthreads();
     float j[3];
 #pragma unroll

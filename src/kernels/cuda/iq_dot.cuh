@@ -16,6 +16,7 @@
 #include "ggml-common-tq.h"
 #include "ggml-common.h"
 #include "lamina/artifact/ggml_type.hpp"
+#include "lamina/kernels/bf16_bits.hpp"
 #include "lamina/kernels/fp4_bits.cuh"
 #include "lamina/kernels/warp.cuh"
 #include "tq_lane.cuh"
@@ -1146,14 +1147,13 @@ __device__ __forceinline__ float vec_dot_mxfp4_q8_1(const void* __restrict__ vbq
 // ---------------------------------------------------------------- BF16
 // A weight as its file's bfloat16 (the top 16 bits of the float) against q8_1: one call 8 values of a 32-value "block"
 // (iqs 0, 2, 4, 6: the q8_1 block's ints).
-__device__ __forceinline__ float bf16_float(uint16_t b) { return __uint_as_float((uint32_t) b << 16); }
 __device__ __forceinline__ float vec_dot_bf16_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
                                                    const int& kbx, const int& iqs) {
     const uint16_t* w = (const uint16_t*) vbq + (size_t) kbx * 32 + 4 * iqs;
     const int8_t* q = bq8_1->qs + 4 * iqs;
     float sum = 0.0f;
 #pragma unroll
-    for (int i = 0; i < 8; ++i) sum += bf16_float(w[i]) * (float) q[i];
+    for (int i = 0; i < 8; ++i) sum += f32_from_bf16(w[i]) * (float) q[i];
     return sum * __low2float(bq8_1->ds);
 }
 
@@ -1189,7 +1189,7 @@ template <> struct Split<GgmlType::BF16> : SplitNoGrid {   // (the codes as floa
         const uint16_t* b = (const uint16_t*) vbq + (size_t) kbx * 32 + 4 * iqs;
         W w;
 #pragma unroll
-        for (int i = 0; i < 8; ++i) w.v[i] = bf16_float(b[i]);
+        for (int i = 0; i < 8; ++i) w.v[i] = f32_from_bf16(b[i]);
         return w;
     }
     __device__ static A fetch(const block_q8_1* __restrict__ bq8_1, int iqs) {
