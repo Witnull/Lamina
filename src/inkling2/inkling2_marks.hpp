@@ -28,4 +28,17 @@ struct MessageTokens {
 std::vector<int64_t> checkpoint_marks(const MessageTokens& mt, std::vector<int32_t>& prev_prompt,
                                       const std::vector<int32_t>& ids, int64_t reuse, int64_t& optional);
 
+/// A checkpoint taken inside a chunk: after the part's first `d` tokens, into the pinned buffer `host`
+struct PartMark {
+    int64_t d = 0;
+    uint8_t* host = nullptr;
+};
+/// ... as the chunk has it: the state after its first `row` rows
+struct ChunkMark {
+    int row = 0;
+    uint8_t* host = nullptr;
+};
+/// Those of `in` after the part's first a tokens and up to its b-th, as the rows of a chunk that starts there
+std::vector<ChunkMark> marks_in(const std::vector<PartMark>& in, int64_t a, int64_t b);
+
 }   // namespace lamina::inkling2

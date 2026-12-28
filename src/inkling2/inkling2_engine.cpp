@@ -85,13 +85,6 @@ bool Engine::mark_lost(const void* host) {
     return true;
 }
 
-std::vector<Rows::Mark> Engine::marks_in(const std::vector<PartMark>& in, int64_t a, int64_t b) {
-    std::vector<Rows::Mark> out;
-    for (const PartMark& k : in)
-        if (k.d > a && k.d <= b) out.push_back({(int) (k.d - a), k.host});
-    return out;
-}
-
 std::array<Engine::StatePiece, 2> Engine::state_pieces(int part) const {
     const size_t ring = 2 * (size_t) ring_cap * cell_bytes, conv = conv_floats * 4, cb = conv_bytes();   // (a visit's)
     // where the parts begin: the split's card's visits' rings and states in the middle

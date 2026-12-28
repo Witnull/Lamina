@@ -208,11 +208,7 @@ struct Rows {
     int n_part = 0;       // stretches `part` holds a row and head
     // the checkpoints inside the chunk (rows ascending, kMaxMarks at most): the state after its first `row` rows into
     // the pinned buffer `host` (Engine::state_bytes(): each visit writes its part as the chunk passes the row)
-    struct Mark {
-        int row = 0;
-        uint8_t* host = nullptr;
-    };
-    std::vector<Mark> marks;
+    std::vector<ChunkMark> marks;
     int head_rows() const { return batch ? 1 : cap; }
 };
 
@@ -835,12 +831,6 @@ struct Engine : CardState, Session, lamina::core::Sessions<Engine, Session, Card
     /// inside its chunk, into `host` (a pinned buffer of state_bytes()), 0 at a chunk's end there (the read's chunk, or
     /// decode forward, ends at it: `settles` says so), -1 not at all.
     using MarkTake = std::function<int(int64_t d, uint8_t*& host)>;
-    struct PartMark {   // a checkpoint taken inside a chunk: after the part's first d tokens, into `host`
-        int64_t d = 0;
-        uint8_t* host = nullptr;
-    };
-    /// Those of `in` after the part's first a tokens and up to its b-th, as the rows of a chunk that starts there
-    static std::vector<Rows::Mark> marks_in(const std::vector<PartMark>& in, int64_t a, int64_t b);
     bool logits_held = false;   // the state came from a prompt's end: its logits are the decode rows' row 0
     size_t conv_bytes() const { return visits.size() * conv_floats * 4; }
     /// A visit's convolution inputs of a decode forward's rows (win_raw: conv_commit takes the states from them)

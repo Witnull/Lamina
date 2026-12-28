@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -187,7 +188,29 @@ std::string list(const std::vector<int64_t>& v) {
 
 }   // namespace
 
+/// A part's checkpoints over the chunks that read it: each in the one chunk that ends at it or has it inside, none at a
+/// chunk's row 0
+bool chunk_marks() {
+    uint8_t hosts[5] = {};
+    const std::vector<lamina::inkling2::PartMark> part = {
+        {1, hosts}, {512, hosts + 1}, {513, hosts + 2}, {1000, hosts + 3}, {1024, hosts + 4}};
+    std::vector<std::pair<int64_t, uint8_t*>> seen;
+    for (int64_t at = 0; at < 1024; at += 512)
+        for (const lamina::inkling2::ChunkMark& m : lamina::inkling2::marks_in(part, at, at + 512)) {
+            if (m.row < 1 || m.row > 512) return false;
+            seen.emplace_back(at + m.row, m.host);
+        }
+    if (seen.size() != part.size() || !lamina::inkling2::marks_in(part, 1024, 1536).empty()) return false;
+    for (size_t i = 0; i < part.size(); ++i)
+        if (seen[i] != std::pair(part[i].d, part[i].host)) return false;
+    return true;
+}
+
 int main(int argc, char** argv) {
+    if (!chunk_marks()) {
+        std::printf("a part's checkpoints over its chunks: FAIL\n");
+        return 1;
+    }
     const int64_t sequences = argc > 1 ? std::atoll(argv[1]) : 3000;
     rng.seed(argc > 2 ? std::strtoull(argv[2], nullptr, 10) : 7);
     lamina::inkling2::MessageTokens mt;

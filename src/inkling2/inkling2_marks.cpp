@@ -16,4 +16,11 @@ std::vector<int64_t> checkpoint_marks(const MessageTokens& mt, std::vector<int32
     return lamina::core::read_marks(g, prev_prompt, ids, reuse, optional);
 }
 
+std::vector<ChunkMark> marks_in(const std::vector<PartMark>& in, int64_t a, int64_t b) {
+    std::vector<ChunkMark> out;
+    for (const PartMark& k : in)
+        if (k.d > a && k.d <= b) out.push_back({(int) (k.d - a), k.host});
+    return out;
+}
+
 }   // namespace lamina::inkling2
