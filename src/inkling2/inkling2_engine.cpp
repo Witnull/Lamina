@@ -1165,86 +1165,58 @@ int64_t Engine::size_context(int64_t max_ctx, bool grow_cells) {
     return fits;
 }
 
-void Engine::make_lots() {
-    // A lot's ranges: the whole context where no cell card takes the older cells; else a window the layers' cards'
-    // cells have room to move in - twice what the cards hold - that follows the sequence (window_for).  The
-    // context's addresses a lot would not fit an RTX 3090's process at 1,048,576 tokens.
-    lot_span = cards.empty() ? ctx : std::min<int64_t>(ctx, (2 * near_cap + 4 * unit + unit - 1) / unit * unit);
-    if (const char* e = std::getenv("LAMINA_INK_LOT_SPAN"); e != nullptr && !cards.empty())   // (a test's: the
-                                                                                              // window's moves)
-        lot_span = std::min<int64_t>(ctx, std::max<int64_t>(4 * unit, std::atoll(e) / unit * unit));
-    for (Visit& V : visits) {
+bool Engine::lot_reserve(int l) {
+    const uint64_t bytes = (uint64_t) ctx * cell_bytes;
+    bool ok = true;
+    for (size_t vi = 0; ok && vi < visits.size(); ++vi) {
+        Visit& V = visits[vi];
         if (V.cells.ring) continue;
-        const OnDevice dv(on_sat((int) (&V - visits.data())) ? sat->dev : -1);
+        const OnDevice dv(home_dev(vi));
+        V.k_lot[l] = std::make_unique<lamina::core::VmmRange>();
+        V.v_lot[l] = std::make_unique<lamina::core::VmmRange>();
+        ok = V.k_lot[l]->reserve(bytes) && V.v_lot[l]->reserve(bytes);
+    }
+    if (ok) return true;
+    for (Visit& V : visits) {
+        V.k_lot[l].reset();
+        V.v_lot[l].reset();
+    }
+    return false;
+}
+
+void Engine::make_lots() {
+    if (grow && !lot_reserve(0)) {
+        std::fprintf(stderr, "lamina: the cells' address range could not be reserved\n");
+        throw Fatal{1};
+    }
+    for (size_t vi = 0; vi < visits.size(); ++vi) {
+        Visit& V = visits[vi];
+        if (V.cells.ring) continue;
+        const OnDevice dv(home_dev(vi));
         V.cells.cap = ctx;
-        const uint64_t bytes = (uint64_t) ctx * cell_bytes;
         if (grow) {
-            V.k_lot[0] = std::make_unique<CellRange>();
-            V.v_lot[0] = std::make_unique<CellRange>();
-            if (!V.k_lot[0]->vm.reserve((uint64_t) lot_span * cell_bytes) ||
-                !V.v_lot[0]->vm.reserve((uint64_t) lot_span * cell_bytes)) {
-                std::fprintf(stderr, "lamina: the cells' address range could not be reserved\n");
-                throw Fatal{1};
-            }
             V.k_vm = V.k_lot[0].get();
             V.v_vm = V.v_lot[0].get();
-            V.cells.k = V.k_vm->ptr();
-            V.cells.v = V.v_vm->ptr();
+            V.cells.k = V.k_vm->base();
+            V.cells.v = V.v_vm->base();
         } else {
-            V.cells.k = dalloc<uint8_t>(bytes);
-            V.cells.v = dalloc<uint8_t>(bytes);
+            V.cells.k = dalloc<uint8_t>((uint64_t) ctx * cell_bytes);
+            V.cells.v = dalloc<uint8_t>((uint64_t) ctx * cell_bytes);
         }
     }
-    // The lots after the first (the other sessions', or one session's conversations parked on the cards): addresses
-    // alone, of which a card has a bound - an RTX 3090 under Windows reports its free VRAM less by what a process
-    // reserves past ~130 GiB with its pinned host memory.  A lot stays where each card's free VRAM is what it was with
-    // kLotSpare of addresses to spare (the pinned buffers made later: checkpoints).
-    lots = 1;
+    // The lots after the first (the other sessions', or one session's conversations parked on the cards) are addresses
+    // alone, as many as the process may reserve.
     int lots_most = n_sessions();
     if (grow && cache_on && park_here && !m->in_ram) {   // (LAMINA_INK_LOTS: a test's - 1: no conversation stays on the
                                                          // cards; 2: one beside the live)
         const char* const e = std::getenv("LAMINA_INK_LOTS");
         lots_most = e != nullptr ? std::clamp(std::atoi(e), 1, kParkLots) : kParkLots;
     }
-    for (int l = 1; l < lots_most; ++l) {
-        auto free_on = [&](bool there) {
-            const OnDevice dv(there ? sat->dev : -1);
-            size_t fr = 0, tot = 0;
-            CK(lamina::core::device_mem_info(&fr, &tot));
-            return fr;
-        };
-        const size_t f0 = free_on(false), f1 = sat ? free_on(true) : 0;
-        bool ok = true;
-        for (Visit& V : visits) {
-            if (V.cells.ring) continue;
-            const OnDevice dv(on_sat((int) (&V - visits.data())) ? sat->dev : -1);
-            V.k_lot[l] = std::make_unique<CellRange>();
-            V.v_lot[l] = std::make_unique<CellRange>();
-            ok = ok && V.k_lot[l]->vm.reserve((uint64_t) lot_span * cell_bytes) &&
-                 V.v_lot[l]->vm.reserve((uint64_t) lot_span * cell_bytes);
-        }
-        for (int there = 0; ok && there < (sat ? 2 : 1); ++there) {
-            const OnDevice dv(there ? sat->dev : -1);
-            lamina::core::VmmRange spare_addr;
-            size_t fr_now = 0, tot_now = 0;
-            ok = spare_addr.reserve(kLotSpare) && lamina::core::device_mem_info(&fr_now, &tot_now) == cudaSuccess &&
-                 fr_now + (64ull << 20) >= (there ? f1 : f0);
-        }
-        if (!ok) {
-            for (Visit& V : visits) {
-                if (V.cells.ring) continue;
-                const OnDevice dv(on_sat((int) (&V - visits.data())) ? sat->dev : -1);
-                V.k_lot[l].reset();
-                V.v_lot[l].reset();
-            }
-            break;
-        }
-        lots = l + 1;
-    }
+    for (lots = 1; lots < lots_most && lot_reserve(lots); ++lots) {}
     if (stage_log) std::fprintf(stderr, "lamina: parked: %d lots of the cells' addresses\n", lots);
     if (lots < n_sessions()) {
         std::fprintf(stderr,
-                     "lamina: %d sessions, not %d: this GPU's addresses hold the cells of no more at %lld tokens "
+                     "lamina: %d sessions, not %d: this process's addresses hold the cells of no more at %lld tokens "
                      "(--max-context)\n",
                      lots, n_sessions(), (long long) ctx);
         limit_sessions(lots);
@@ -1343,7 +1315,6 @@ bool Engine::ensure(int64_t n) {
             if (least == INT64_MAX || pos() - lo - unit < least + unit || !evict()) break;
         }
     if (evict_held) return false;
-    if (!window_for(lo, target)) return false;
     CK(cudaStreamSynchronize(st));
     if (!map_chunks(chunk_of(lo), chunks_to(target))) return false;
     mapped = target;

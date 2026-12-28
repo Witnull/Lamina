@@ -204,79 +204,9 @@ void Engine::lot_use(int l) {
         if (!V.k_lot[0]) continue;
         V.k_vm = V.k_lot[l].get();
         V.v_vm = V.v_lot[l].get();
-        V.cells.k = V.k_vm->ptr();
-        V.cells.v = V.v_vm->ptr();
+        V.cells.k = V.k_vm->base();
+        V.cells.v = V.v_vm->base();
     }
-}
-
-void Engine::drop_lot(int l) {
-    for (auto it = graphs.begin(); it != graphs.end();) {
-        if (it->first.lot != l) {
-            ++it;
-            continue;
-        }
-        graph_drop(it->second);
-        it = graphs.erase(it);
-    }
-    for (auto it = seg_graphs.begin(); it != seg_graphs.end();) {
-        if (it->first.lot != l) {
-            ++it;
-            continue;
-        }
-        segs_drop(it->second);
-        it = seg_graphs.erase(it);
-    }
-}
-
-void Engine::window_to(int64_t b) {
-    homes_sync();
-    for (size_t vi = 0; vi < visits.size(); ++vi) {
-        Visit& V = visits[vi];
-        if (!V.k_vm) continue;
-        const OnDevice dv(home_dev(vi));
-        for (CellRange* r : {V.k_vm, V.v_vm}) {
-            std::vector<std::pair<int64_t, lamina::core::VmmChunk>> held;   // (its place, its memory)
-            for (int64_t i = r->base; i < r->chunks(); ++i)
-                if (r->mapped(i)) held.push_back({i, r->unmap(i)});
-            r->base = b;
-            for (size_t j = 0; j < held.size();) {                         // (a run of neighbours a call:
-                                                                           // its access is set once)
-                if (held[j].first < b || held[j].first >= r->chunks()) {   // (no cell of the window's: no one's)
-                    lamina::core::vmm_chunk_free(held[j++].second);
-                    continue;
-                }
-                size_t e = j + 1;
-                while (e < held.size() && held[e].first == held[e - 1].first + 1 && held[e].first < r->chunks()) ++e;
-                size_t at = j;
-                if (!r->map_range(held[j].first, held[e - 1].first + 1, [&] { return held[at++].second; })) {
-                    std::fprintf(stderr, "lamina: the cells' memory did not move with their window\n");
-                    throw Fatal{1};
-                }
-                j = e;
-            }
-        }
-        V.cells.k = V.k_vm->ptr();
-        V.cells.v = V.v_vm->ptr();
-    }
-    drop_lot(lot);
-    places_put();
-    if (stage_log)
-        std::fprintf(stderr, "lamina: parked: lot %d's window from cell %lld\n", lot, (long long) cells_in(b));
-}
-
-bool Engine::window_for(int64_t a, int64_t b) {
-    const CellRange* r = nullptr;
-    for (const Visit& V : visits)
-        if (V.k_vm) r = V.k_vm;
-    if (r == nullptr || a >= b) return true;
-    const int64_t ca = chunk_of(a), cb = chunks_to(b);
-    if (ca >= r->base && cb <= r->chunks()) return true;
-    if (cb - ca > r->span()) return false;
-    const int64_t first = std::max<int64_t>(0, a - lot_span / 4) / unit * unit;
-    int64_t to = std::min(chunk_of(first), ca);
-    if (cb > to + r->span()) to = cb - r->span();
-    window_to(to);
-    return true;
 }
 
 uint64_t Engine::lot_mapped(int l, bool there) const {
@@ -292,8 +222,8 @@ void Engine::lot_release(int l, int64_t a) {
         Visit& V = visits[vi];
         if (!V.k_lot[0]) continue;
         const OnDevice dv(home_dev(vi));
-        CellRange &k = *V.k_lot[l], &v = *V.v_lot[l];
-        for (int64_t i = std::max(c0, k.base); i < k.chunks(); ++i) {
+        lamina::core::VmmRange &k = *V.k_lot[l], &v = *V.v_lot[l];
+        for (int64_t i = c0; i < k.chunks(); ++i) {
             if (!k.mapped(i)) continue;
             lamina::core::vmm_chunk_free(k.unmap(i));
             lamina::core::vmm_chunk_free(v.unmap(i));
@@ -316,7 +246,7 @@ int64_t Engine::holes(int64_t c0, int64_t c1, bool there) const {
     for (size_t vi = 0; vi < visits.size(); ++vi) {
         if (!visits[vi].k_vm || on_sat((int) vi) != there) continue;
         int64_t n = 0;
-        for (int64_t i = c0; i < c1; ++i) n += !visits[vi].k_vm->mapped(i);   // (past the window: none either)
+        for (int64_t i = c0; i < c1; ++i) n += !visits[vi].k_vm->mapped(i);
         return n;
     }
     return 0;
@@ -478,7 +408,6 @@ void Engine::units_to_copy(const std::vector<int>& units, int l, int64_t a, int6
 
 bool Engine::units_home(int64_t cells) {
     const int64_t lo_was = lo, back = std::min(cells, lo_was);
-    if (!window_for(0, cells)) return false;
     lo = 0;
     if (!cells_map(0, back)) {
         lo = lo_was;
@@ -614,7 +543,6 @@ void Engine::parked_drop(const uint8_t* host) {
 
 bool Engine::cells_map(int64_t a, int64_t b) {
     if (a >= b) return true;
-    if (!window_for(std::min(a, lo), b)) return false;
     const int64_t c0 = chunk_of(a), c1 = chunks_to(b);
     for (;;) {
         const ChunkRoom r = room_for(c0, c1);

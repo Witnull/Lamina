@@ -344,15 +344,14 @@ struct Engine : CardState, Session, lamina::core::Sessions<Engine, Session, Card
 
     // a visit: one application of a layer
     static constexpr int kLots = lamina::core::kMostSessions;   // the lots a full visit's arrays have at most
-    static constexpr int kParkLots = 4;                 // one session's: the live sequence's, three parked ones'
-    static constexpr uint64_t kLotSpare = 6ull << 30;   // addresses a card keeps to spare beside its lots
+    static constexpr int kParkLots = 4;   // one session's: the live sequence's, three parked ones'
     struct Visit {
         int layer = 0, pass = 0;
         int ring_at = -1;        // a window visit's ring among all of them (its place in `rings` and a checkpoint)
         float* conv = nullptr;   // [C - 1] rows of: K's projection | V's | the attention's output | the MoE's
         ik::Cells cells{};
-        CellRange *k_vm = nullptr, *v_vm = nullptr;   // a full visit's K and V: the live lot's
-        std::unique_ptr<CellRange> k_lot[kLots], v_lot[kLots];
+        lamina::core::VmmRange *k_vm = nullptr, *v_vm = nullptr;   // a full visit's K and V: the live lot's
+        std::unique_ptr<lamina::core::VmmRange> k_lot[kLots], v_lot[kLots];
     };
     std::vector<Visit> visits;
     size_t conv_floats = 0;   // a visit's
@@ -371,7 +370,7 @@ struct Engine : CardState, Session, lamina::core::Sessions<Engine, Session, Card
     ik::PlaceRef context_of(const Rows& R, int p, int l) const {
         return {contexts + l, R.session_d(p), (int) sp_ring.size()};
     }
-    /// The selected session's addresses into those tables: after they are made, or move (window_to)
+    /// The selected session's addresses into those tables, once they are made
     void places_put();
     /// f(p, first row, rows) for each session with rows in a decode forward of T (p: its place, 0 the selected one's)
     template <class F> void each_part(int T, F f) const {
@@ -869,8 +868,6 @@ struct Engine : CardState, Session, lamina::core::Sessions<Engine, Session, Card
     // a start has it copied from its lot to the live one, on the cards.  The cell cards hold a lot's units in ranges
     // of that lot too, so a sequence parked with cells there leaves them with its account of them (its first cell on
     // the layers' cards, each unit's card) and has them back as they are.
-    // A lot's ranges are a window of the context where cell cards take the older cells (CellRange: the whole
-    // context's addresses a lot do not fit an RTX 3090's process at 1,048,576 tokens), which follows the sequence.
     // Who gives way where the layers' cards' VRAM is short (ensure): a lot no conversation is in; the newest cells of
     // the parked conversations that are not one of two in turns (stale: to the cache's buffer in RAM a unit at a
     // time, the one parked the longest first); the live sequence's own oldest cells, to the cell cards; and where
@@ -892,7 +889,6 @@ struct Engine : CardState, Session, lamina::core::Sessions<Engine, Session, Card
     };
     std::vector<Parked> parked;
     int lots = 1, lot = 0;                // the lots the arrays have, and the live sequence's
-    int64_t lot_span = 0;                 // the positions a lot's ranges have addresses for
     uint64_t park_stamp = 0, req_n = 0;   // (req_n: the requests so far, the server's count)
     bool lot_quick[kLots] = {};           // the conversation in a lot came back quickly the last time
     const uint8_t* taking = nullptr;      // the buffer of the conversation that leaves
@@ -935,7 +931,7 @@ struct Engine : CardState, Session, lamina::core::Sessions<Engine, Session, Card
     /// A full visit's K (`side` 0) or V in lot l: where cell 0 lies
     uint8_t* array_of(const Visit& V, int l, int side) const {
         if (l == lot) return side ? V.cells.v : V.cells.k;
-        return (side ? V.v_lot[l] : V.k_lot[l])->ptr();
+        return (side ? V.v_lot[l] : V.k_lot[l])->base();
     }
     /// The first `cells` cells of `r`'s conversation into the live lot, which has the memory: from its lot on the
     /// cards, from the cell cards' units, from its buffer `host` what had given way
@@ -961,14 +957,6 @@ struct Engine : CardState, Session, lamina::core::Sessions<Engine, Session, Card
     /// The live sequence writes lot l from here: the arrays the kernels read and the memory calls map, and on the
     /// cell cards the ranges of that lot's units
     void lot_use(int l);
-    /// Lot `l`'s graphs and segments dropped: the cells they read moved
-    void drop_lot(int l);
-    /// The live lot's window starts at chunk `b` from here: its memory keeps its place in the context (moved in the
-    /// ranges), the kernels' pointers follow, and the graphs captured on the old ones are gone
-    void window_to(int64_t b);
-    /// The live lot's window holds the cells [a, b): where it does not, it moves to start a quarter of its span before
-    /// `a`.  False: they are more than a window.
-    bool window_for(int64_t a, int64_t b);
     /// The VRAM lot l has mapped on this card
     uint64_t lot_mapped(int l, bool there) const;
     uint64_t lot_mapped(int l) const { return lot_mapped(l, false) + (sat ? lot_mapped(l, true) : 0); }
@@ -1191,8 +1179,9 @@ struct Engine : CardState, Session, lamina::core::Sessions<Engine, Session, Card
     /// they are mapped as they grow (`grow_cells`).  Returns the tokens whose cells the layers' cards hold (near_cap)
     int64_t size_context(int64_t max_ctx, bool grow_cells);
 
-    /// The full visits' cells: a lot's ranges (the whole context, or a window that follows the sequence where cell
-    /// cards take the older cells) and the lots after the first (the conversations parked on the cards)
+    /// Lot l's addresses, a range of the whole context for each full visit's K and V on its card.  False: none reserved
+    bool lot_reserve(int l);
+    /// The full visits' cells: the live sequence's lot, then those of the other sessions or the parked conversations
     void make_lots();
 
     /// The cell cards' locks and buffers: the pinned rows a decode forward's scans take and give back, a chunk's on

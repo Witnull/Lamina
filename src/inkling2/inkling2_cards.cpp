@@ -218,7 +218,7 @@ bool Engine::cards_rewind(int64_t pos) {
     const int64_t top = std::min(lo, (pos + unit - 1) / unit * unit);
     lo = u0 * unit;
     mapped = lo;
-    if (!window_for(lo, std::max(top, kept)) || !cells_map(lo, top)) {
+    if (!cells_map(lo, top)) {
         std::fprintf(stderr, "lamina: no VRAM for the cells a restored state brings back from the cards: the "
                              "conversation is read again\n");
         lot_release(lot, lo);

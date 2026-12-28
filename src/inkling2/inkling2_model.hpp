@@ -29,25 +29,6 @@ namespace K = lamina::kernels;
 namespace C = lamina::kernels::cpu;
 using ik::kMaxT;
 
-/// A full visit's K or V in one lot: the addresses of a window of the context's positions (the whole context where no
-/// other card takes the older cells) and the memory mapped into it, in chunks named by their place in the whole
-/// context.  The kernels index a cell by its position from `ptr`: the window's first address less what lies before
-/// the window.
-struct CellRange {
-    lamina::core::VmmRange vm;
-    int64_t base = 0;   // the context's chunks before the window
-    uint8_t* ptr() const { return vm.base() - (size_t) base * (size_t) lamina::core::vmm_granularity(); }
-    int64_t span() const { return vm.chunks(); }
-    int64_t chunks() const { return base + vm.chunks(); }   // the chunk past the window's last
-    bool mapped(int64_t i) const { return vm.mapped(i - base); }
-    int64_t mapped_count() const { return vm.mapped_count(); }
-    /// (the chunks are the window's: false where they are not, nothing mapped)
-    template <class Take> bool map_range(int64_t lo, int64_t hi, Take take) {
-        return lo >= base && hi <= chunks() && vm.map_range(lo - base, hi - base, take);
-    }
-    lamina::core::VmmChunk unmap(int64_t i) { return i >= base && i < chunks() ? vm.unmap(i - base) : 0; }
-};
-
 constexpr int64_t kGrow = 4096;            // cells a full visit's storage grows by
 constexpr int64_t kContextFloor = 32768;   // a context not set is what fits, not under this
 constexpr int kRingSub = ik::kTcCells;     // a window visit's ring: a multiple of an attention tile's cells
