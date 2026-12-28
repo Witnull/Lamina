@@ -381,11 +381,11 @@ namespace {
 struct McpRound {
     const std::set<std::string>& mcp_names;
     const Sink& sink;
-    std::string text, reasoning;
-    std::vector<std::shared_ptr<ToolCall>> calls;   ///< of the MCP servers' tools
-    int client_calls = 0;                           ///< of the client's tools
-    bool gone = false;                              ///< the client left
-    json done;
+    std::string text = {}, reasoning = {};
+    std::vector<std::shared_ptr<ToolCall>> calls = {};   ///< of the MCP servers' tools
+    int client_calls = 0;                                ///< of the client's tools
+    bool gone = false;                                   ///< the client left
+    json done = {};
 
     bool send(SinkKind kind, const json& x, const Event* ev) {
         gone = !sink(kind, x, ev);

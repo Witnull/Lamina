@@ -494,10 +494,10 @@ private:
         std::string path, kind, arch;   // the file (a split model's first shard), what it is, its architecture
         size_t shards = 0;
         uint64_t bytes = 0;
-        std::string reads = "-";        // "yes", "no": the engine, the drafter's path or the image encoder reads it
-        std::string here = "-";         // a model's: "can start", "would not start"
-        std::vector<std::string> why;   // said with --verbose
-        std::string local;              // its copy here; "": none
+        std::string reads = "-";   // "yes", "no": the engine, the drafter's path or the image encoder reads it
+        std::string here = "-";    // a model's: "can start", "would not start"
+        std::vector<std::string> why = {};   // said with --verbose
+        std::string local = {};              // its copy here; "": none
     };
     struct ReadModel {
         std::string arch, local, path;
