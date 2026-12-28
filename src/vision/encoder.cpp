@@ -2,11 +2,22 @@
 #include "backends.hpp"
 #include "lamina/platform/utf8_path.hpp"
 #include "lamina/program/serve_protocol.hpp"
+#include "lamina/vision/projector.hpp"
 
 #include <cstdint>
 #include <cstdio>
+#include <exception>
 
 namespace lamina::vision {
+
+bool Encoder::encode(const Rgb& picture, Rows& out, std::string& err) {
+    try {
+        return encode_planes(projector_planes(picture, projector()), out, err);
+    } catch (const std::exception& e) {
+        err = e.what();
+        return false;
+    }
+}
 
 bool write_rows(std::FILE* f, const Rows& rows) {
     const int32_t header[] = {program::proto::kRowsRecord, rows.n, rows.nx, rows.ny, rows.n_embd};

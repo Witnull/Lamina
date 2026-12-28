@@ -235,6 +235,17 @@ struct Vision::Inputs {
 };
 #endif
 
+struct Vision::ReadPicture {
+    std::string key;
+    Medium held;   // (its `cached` and `pin`)
+#if LAMINA_VISION
+    vision::Planes planes;
+    size_t bytes() const { return planes.px.size() * sizeof(float); }
+#else
+    size_t bytes() const { return 0; }
+#endif
+};
+
 Vision::Vision(const json& cfg, bool lazy) : cfg_(cfg) {
     media_path_ = jstr(cfg, "media_path");
     local_files_ = jget(cfg, "media_local_files") != false;
@@ -1103,6 +1114,17 @@ void Vision::read_video(VideoJob& job, Cancel* cancel) {
 }
 
 std::vector<EncodedMedium> Vision::encode_all(const std::vector<Medium>& media, Cancel* cancel) {
+    constexpr size_t kReadMax = (size_t) 256 << 20;   // the pictures' planes in RAM before the first is encoded
+    std::vector<std::optional<ReadPicture>> read(media.size());
+    std::vector<std::string> keys;
+    size_t bytes = 0;
+    for (size_t i = 0; i < media.size() && bytes < kReadMax; ++i) {
+        if (cancel != nullptr && cancel->is_set()) throw ClientGone();
+        if (media[i].video != nullptr || media[i].cached) continue;
+        read[i] = read_picture(media[i].source, media[i].is_bytes, keys);
+        keys.push_back(read[i]->key);
+        bytes += read[i]->bytes();
+    }
     // a borrowing encoder's lease holds for all of the request's new pictures and videos
     struct Hold {
         Vision& v;
@@ -1116,7 +1138,8 @@ std::vector<EncodedMedium> Vision::encode_all(const std::vector<Medium>& media, 
         }
     } hold(*this);
     std::vector<EncodedMedium> out;
-    for (const Medium& m : media) {
+    for (size_t i = 0; i < media.size(); ++i) {
+        const Medium& m = media[i];
         if (cancel != nullptr && cancel->is_set()) throw ClientGone();
         std::vector<std::string> keep;
         for (const EncodedMedium& e : out) keep.push_back(e.file);
@@ -1129,7 +1152,8 @@ std::vector<EncodedMedium> Vision::encode_all(const std::vector<Medium>& media, 
             out.push_back({file, {n}, {fs::path(u8_path(file)).stem().string().substr(0, 16)}});
             continue;
         }
-        const auto [file, n] = encode(m.source, m.is_bytes, keep);
+        const auto [file, n] = encode(read[i] ? *read[i] : read_picture(m.source, m.is_bytes), keep);
+        read[i].reset();
         out.push_back({file, {n}, {fs::path(u8_path(file)).stem().string().substr(0, 16)}});
     }
     return out;
@@ -1329,29 +1353,44 @@ bool Vision::in_use(const std::string& file) {
     return in_use_.count(file) > 0;
 }
 
-std::pair<std::string, int64_t> Vision::encode(const std::string& source, bool is_bytes,
-                                               const std::vector<std::string>& keep) {
-    const auto cached = [&](const std::string& key) -> std::optional<std::pair<std::string, int64_t>> {
-        const std::lock_guard<std::mutex> lk(cache_mu_);
-        const Picture* hit = touched(cache_, [&](const Picture& p) { return p.key == key; });
-        return hit != nullptr ? std::optional(hit->enc) : std::nullopt;
-    };
+Vision::ReadPicture Vision::read_picture(const std::string& source, bool is_bytes,
+                                         const std::vector<std::string>& read) {
+    ReadPicture p;
     // an upload's id is its bytes' hash: its file is not read (nor needed) while its rows are cached
     if (const auto id = after_prefix(source, kMediaScheme); id && !is_bytes) {
         {
             const std::lock_guard<std::mutex> lk(media_mu_);
             media_file(std::string(*id));   // (the upload, where it is kept, made the most recently used)
         }
-        if (const auto hit = cached(std::string(*id))) return *hit;
+        if (held_picture(std::string(*id), p.held)) return p;
     }
     std::string loaded;
     const std::string& bytes = is_bytes ? source : (loaded = load(readable(source, "an image")));
-    const std::string key = sha256_hex(bytes).substr(0, 32);
-    if (const auto hit = cached(key)) return *hit;
+    p.key = sha256_hex(bytes).substr(0, 32);
+    if (held_picture(p.key, p.held) || std::find(read.begin(), read.end(), p.key) != read.end()) return p;
 #if LAMINA_VISION
-    const vision::Rgb picture = decode_picture(bytes, inputs()->ff, temp_files());
+    const auto in = inputs();
+    const vision::Rgb picture = decode_picture(bytes, in->ff, temp_files());
+    try {
+        p.planes = vision::projector_planes(picture, in->proj);
+    } catch (const std::exception& e) {
+        throw std::invalid_argument(std::string("the image could not be read: ") + e.what());
+    }
+#endif
+    return p;
+}
+
+std::pair<std::string, int64_t> Vision::encode(const std::string& source, bool is_bytes,
+                                               const std::vector<std::string>& keep) {
+    return encode(read_picture(source, is_bytes), keep);
+}
+
+std::pair<std::string, int64_t> Vision::encode(const ReadPicture& picture, const std::vector<std::string>& keep) {
+    if (picture.held.cached) return *picture.held.cached;
+#if LAMINA_VISION
+    const std::string& key = picture.key;
     const std::lock_guard<std::mutex> lk(mu_);
-    if (const auto hit = cached(key)) return *hit;   // (encoded for another request meanwhile)
+    if (Medium m; held_picture(key, m)) return *m.cached;   // (encoded meanwhile, for this request or another)
     const fs::path out = u8_path(dir) / (key + ".sve");
     vision::Rows rows;
     std::string err;
@@ -1363,7 +1402,8 @@ std::pair<std::string, int64_t> Vision::encode(const std::string& source, bool i
     } lease_end_{*this};
     auto* encoder = (vision::Encoder*) encoder_now(err);
     if (encoder == nullptr) throw std::invalid_argument("the image could not be read: " + err);
-    if (!encoder->encode(picture, rows, err)) throw std::invalid_argument("the image could not be read: " + err);
+    if (!encoder->encode_planes(picture.planes, rows, err))
+        throw std::invalid_argument("the image could not be read: " + err);
     if (lend_ && loaded_ != nullptr) ++loaded_->pictures;
     Unfinished file{out};
     if (!vision::write_rows(u8_str(out), rows))

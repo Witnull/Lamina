@@ -157,8 +157,9 @@ public:
     /// its frames decoded and resized (bicubic, a thread each of half the CPU's), outside the turn; nothing for a
     /// video the cache holds
     void read_video(VideoJob& job, Cancel* cancel);
-    /// the pictures and videos of one request in prompt order (a picture: encode()): the files of its earlier ones
-    /// are never evicted for a later one; a request whose client left encodes no more (ClientGone)
+    /// the pictures and videos of one request in prompt order (a picture: encode()), its new pictures read before an
+    /// engine lends the encoder its VRAM, as far as a limit on their RAM goes: the files of its earlier ones are never
+    /// evicted for a later one; a request whose client left encodes no more (ClientGone)
     std::vector<EncodedMedium> encode_all(const std::vector<Medium>& media, Cancel* cancel);
     /// (its embeddings file, its image tokens); `source`: what load() reads, or the picture's bytes (`is_bytes`);
     /// `keep`: files the caller still needs.  An upload's reference is looked up by its id (its bytes' hash) before its
@@ -203,6 +204,13 @@ private:
     bool cached_video(VideoJob& job, const std::string& key);
     /// the video `file`'s probe (probe_video), kept by its key (kProbesMax)
     VideoInfo probed(const VideoFile& file, Cancel* cancel);
+    /// a picture read, ready for the encoder: its key, and its cached rows or its planes
+    struct ReadPicture;
+    /// `source` as encode() takes it, read, decoded and sized without the encoder; no planes for one whose key is in
+    /// `read` (the request's pictures before it: encoded by the time this one is)
+    ReadPicture read_picture(const std::string& source, bool is_bytes, const std::vector<std::string>& read = {});
+    /// ... and encoded, where the cache has no rows of it
+    std::pair<std::string, int64_t> encode(const ReadPicture& picture, const std::vector<std::string>& keep);
     /// the cached rows of the picture `key` in `m`, held until the request is done with them and made the most
     /// recently used; false for none
     bool held_picture(const std::string& key, Medium& m);

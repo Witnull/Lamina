@@ -1,6 +1,7 @@
 // The server's image encoder (src/server/vision.hpp) over a small projector made here, on the CPU: what requests are
 // planned by is known before the encoder is loaded and after it is unloaded, and answered while it encodes; a client
-// that leaves ends its video's encoding between two groups, and no half written file stays.
+// that leaves ends its video's encoding between two groups, and no half written file stays; a request's pictures are
+// all read before the first is encoded.
 #include "check.hpp"
 #include "engine.hpp"
 #include "process.hpp"
@@ -79,6 +80,30 @@ Medium video(const std::string& key, int groups) {
     return m;
 }
 
+/// a square picture of one grey as a BMP file's bytes, a request's Medium
+Medium picture(uint8_t grey, int side) {
+    const auto le = [](uint32_t v, int bytes) {
+        std::string s;
+        for (int i = 0; i < bytes; ++i) s += (char) (v >> (8 * i) & 0xff);
+        return s;
+    };
+    constexpr uint32_t kHeaders = 14 + 40;
+    const uint32_t row = ((uint32_t) side * 3 + 3) / 4 * 4, pixels = row * (uint32_t) side;
+    Medium m;
+    m.source = "BM" + le(kHeaders + pixels, 4) + le(0, 4) + le(kHeaders, 4) + le(40, 4) + le((uint32_t) side, 4) +
+               le((uint32_t) side, 4) + le(1, 2) + le(24, 2) + le(0, 4) + le(pixels, 4) + std::string(16, '\0') +
+               std::string(pixels, (char) grey);
+    m.is_bytes = true;
+    return m;
+}
+
+/// the rows' files in `dir`
+int rows_files(const std::string& dir) {
+    int n = 0;
+    for (const auto& e : fs::directory_iterator(u8_path(dir))) n += e.path().extension() == ".sve";
+    return n;
+}
+
 bool says(const std::string& why, const char* part) { return why.find(part) != std::string::npos; }
 
 }   // namespace
@@ -129,6 +154,27 @@ int main() {
         CHECK(a.size() == 1 && a[0].rows == std::vector<int64_t>(3, 64) && a[0].keys.size() == 3);
         CHECK(fs::file_size(u8_path(a[0].file)) == 3 * (5 * 4 + 64 * 32 * 4));
         CHECK(v.encode_all({video("whole", 3)}, nullptr)[0].file == a[0].file);
+
+        // a request's pictures are read first: one that cannot be ends it with none encoded
+        const int before = rows_files(v.dir);
+        Medium broken;
+        broken.source = "BM, no picture";
+        broken.is_bytes = true;
+        std::string refused;
+        try {
+            v.encode_all({picture(40, 64), broken}, nullptr);
+        } catch (const std::invalid_argument& e) {
+            refused = e.what();
+        }
+        CHECK(!refused.empty() && rows_files(v.dir) == before);
+        // each once, in order, beside one encoded for an earlier request
+        const std::string alone = v.encode(picture(80, 128).source, true).first;
+        const std::vector<EncodedMedium> all =
+            v.encode_all({picture(40, 64), picture(80, 128), picture(40, 64), picture(120, 96)}, nullptr);
+        CHECK(all.size() == 4 && all[0].file == all[2].file && all[1].file == alone && all[3].file != all[0].file);
+        CHECK(rows_files(v.dir) == before + 3);
+        CHECK(all[0].rows == std::vector<int64_t>{9} && all[1].rows == std::vector<int64_t>{16});   // (8 tokens at
+                                                                                                    // least)
 
         v.unload();
         CHECK(!v.alive() && says(v.video_refusal(), "is not a file"));

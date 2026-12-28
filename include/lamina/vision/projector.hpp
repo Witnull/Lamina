@@ -61,10 +61,9 @@ struct ProjectorParams {
     int d_head() const { return n_embd_head > 0 ? n_embd_head : n_head > 0 ? n_embd / n_head : 0; }   // (0: no heads)
 };
 
-/// A picture's planes as projector `p` takes them (its size rule, filter and padding: image.hpp) and their size tw x
-/// th; std::runtime_error where the picture's size cannot be brought to its grid, or the grid passes its position
-/// tables (Gemma 4's)
-std::vector<float> projector_planes(const Rgb& picture, const ProjectorParams& p, int& tw, int& th);
+/// A picture as projector `p` takes it (its size rule, filter and padding: image.hpp); std::runtime_error for an empty
+/// picture, one whose size cannot be brought to its grid, or a grid that passes its position tables (Gemma 4's)
+Planes projector_planes(const Rgb& picture, const ProjectorParams& p);
 
 /// A video's first frame of a group as projector `p` takes it (Encoder::encode_frames): its planes (planes()), as it
 /// is.  std::runtime_error for a projector that takes no video, a frame that is not of whole merged patches, a second

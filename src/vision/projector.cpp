@@ -403,20 +403,23 @@ std::vector<float> hy4_position_table(const std::vector<float>& src, int64_t n_e
     return dst;
 }
 
-std::vector<float> projector_planes(const Rgb& picture, const ProjectorParams& p, int& tw, int& th) {
-    if (p.pad_to_align) return planes_padded(picture, p.size, p.filter, p.mean, p.std, tw, th);
-    if (p.pixtral()) {
-        longest_edge_size(picture.w, picture.h, p.longest_edge, p.size, tw, th);
-        if (tw <= 0 || th <= 0)
-            throw std::runtime_error("the picture's size cannot be brought to the projector's grid");
-        return planes_cubic(picture, tw, th, p.mean, p.std);
+Planes projector_planes(const Rgb& picture, const ProjectorParams& p) {
+    if (picture.w <= 0 || picture.h <= 0 || picture.px.size() != (size_t) picture.w * (size_t) picture.h * 3)
+        throw std::runtime_error("an empty picture");
+    Planes out;
+    if (p.pad_to_align) {
+        out.px = planes_padded(picture, p.size, p.filter, p.mean, p.std, out.w, out.h);
+        return out;
     }
-    target_size(picture.w, picture.h, p.size, tw, th);
-    if (tw <= 0 || th <= 0 || tw % p.size.align != 0 || th % p.size.align != 0)
+    if (p.pixtral()) longest_edge_size(picture.w, picture.h, p.longest_edge, p.size, out.w, out.h);
+    else target_size(picture.w, picture.h, p.size, out.w, out.h);
+    if (out.w <= 0 || out.h <= 0 || out.w % p.size.align != 0 || out.h % p.size.align != 0)
         throw std::runtime_error("the picture's size cannot be brought to the projector's grid");
-    if (p.gemma4() && std::max(tw, th) / p.patch_size > p.n_side)
+    if (p.gemma4() && std::max(out.w, out.h) / p.patch_size > p.n_side)
         throw std::runtime_error("the picture's grid passes the position tables");
-    return planes(fit(picture, tw, th, p.filter, p.letterbox, p.pad), p.mean, p.std);
+    out.px = p.pixtral() ? planes_cubic(picture, out.w, out.h, p.mean, p.std)
+                         : planes(fit(picture, out.w, out.h, p.filter, p.letterbox, p.pad), p.mean, p.std);
+    return out;
 }
 
 std::vector<float> frame_planes(const ProjectorParams& p, const Rgb& first, const Rgb* second) {

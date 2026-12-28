@@ -77,6 +77,8 @@ struct Rows {
     std::vector<float> data;
 };
 
+struct ProjectorParams;   // projector.hpp
+
 class Encoder {
 public:
     virtual ~Encoder() = default;
@@ -84,9 +86,13 @@ public:
     virtual int n_embd() const = 0;
     /// a GPU's encoder: its weights and buffers there, in bytes (the CPU's: 0)
     virtual uint64_t gpu_bytes() const { return 0; }
-    /// The picture sized, normalized and encoded.  False with `err`.  One call at a time; a GPU's encoder runs with its
-    /// device current, the calling thread's current device again after it.
-    virtual bool encode(const Rgb& picture, Rows& out, std::string& err) = 0;
+    /// the projector's header: how it takes a picture (projector_planes)
+    virtual const ProjectorParams& projector() const = 0;
+    /// A picture as projector_planes() gives it, encoded.  False with `err`.  One call at a time; a GPU's encoder runs
+    /// with its device current, the calling thread's current device again after it.
+    virtual bool encode_planes(const Planes& picture, Rows& out, std::string& err) = 0;
+    /// The picture sized, normalized and encoded.  False with `err`.
+    bool encode(const Rgb& picture, Rows& out, std::string& err);
     /// A video's group of frames (video.hpp's plan), each already at the plan's size (whole merged patches), normalized
     /// and encoded as it is: Qwen's two frames, the first through the first patch kernel and `second` through the
     /// other (null: the first again, a still picture's way); Hy4's one frame (`second` null), as a picture of that

@@ -702,17 +702,14 @@ public:
     std::chrono::steady_clock::time_point mem_at_{};
 
     int n_embd() const override { return proj_.projection_dim; }
+    const ProjectorParams& projector() const override { return proj_; }
     uint64_t gpu_bytes() const override { return arena_bytes_ + work_bytes_; }
 
-    bool encode(const Rgb& picture, Rows& out, std::string& err) override {
+    bool encode_planes(const Planes& picture, Rows& out, std::string& err) override {
         try {
             const lamina::core::OnDevice on(dev_);
             ck(on.ok ? cudaSuccess : cudaGetLastError(), "cudaSetDevice");
-            if (picture.w <= 0 || picture.h <= 0 || picture.px.size() != (size_t) picture.w * (size_t) picture.h * 3)
-                throw std::runtime_error("an empty picture");
-            int tw = 0, th = 0;
-            const std::vector<float> pixels = projector_planes(picture, proj_, tw, th);
-            run(pixels, nullptr, tw, th, out);
+            run(picture.px, nullptr, picture.w, picture.h, out);
             mem("a picture");
             return true;
         } catch (const std::exception& e) {

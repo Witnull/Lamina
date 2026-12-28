@@ -740,14 +740,11 @@ public:
     }
 
     int n_embd() const override { return m_.projection_dim; }
+    const ProjectorParams& projector() const override { return m_; }
 
-    bool encode(const Rgb& picture, Rows& out, std::string& err) override {
+    bool encode_planes(const Planes& picture, Rows& out, std::string& err) override {
         try {
-            if (picture.w <= 0 || picture.h <= 0 || picture.px.size() != (size_t) picture.w * (size_t) picture.h * 3)
-                throw std::runtime_error("an empty picture");
-            int tw = 0, th = 0;
-            const std::vector<float> pixels = projector_planes(picture, m_, tw, th);
-            run(pixels, tw, th, 1, out);
+            run(picture.px, picture.w, picture.h, 1, out);
             return true;
         } catch (const std::exception& e) {
             err = e.what();

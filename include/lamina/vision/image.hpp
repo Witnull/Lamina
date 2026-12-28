@@ -23,6 +23,12 @@ struct Rgb {
     std::vector<uint8_t> px;
 };
 
+/// A picture as an encoder takes it, sized and normalized: a plane a channel (R, G, B), each w x h rows top to bottom.
+struct Planes {
+    int w = 0, h = 0;
+    std::vector<float> px;
+};
+
 /// `n` RGBA pixels as RGB on white: each channel (c a + 255 (255 - a)) / 255, rounded, as transformers'
 /// convert_to_rgb (Pillow's alpha_composite) and vLLM's and qwen-vl-utils' paste onto white give it, byte for byte;
 /// opaque pixels as they are.  `rgb` may be `rgba` itself (written front to back).
