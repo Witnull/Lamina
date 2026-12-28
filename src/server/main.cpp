@@ -1502,6 +1502,78 @@ bool read_chat_template(const json& cfg, Tokenizer& tok) {
     return true;
 }
 
+/// The settled run started - the model's tokenizer, the service's settings, the engine - and served until it is
+/// stopped, or benched.  What the settings have wrong stops it before the engine loads
+int start_and_serve(RunConfig& rc, const json& file_cfg, const CommandLine& cl, std::vector<GpuInfo>& gpus,
+                    const std::string& lend_no, bool mock, const bench::Options& bench_opts) {
+    json& cfg = rc.cfg;
+    json bench_cfg;   // bench: the config as the report shows it
+    RemovedAtEnd bench_scratch;
+    if (cl.bench) {
+        bench_cfg = cfg;
+        if (!bench_server(cfg, cl, bench_scratch)) return 2;
+    }
+    const ServerOptions so = server_options(cfg, cl);
+    // the model's file: its tokenizer and chat template (and, for the engine, its weights)
+    const std::string gguf = mock ? config_path(cfg, jstr(cfg, "tokenizer")) : model_file(cfg);
+    if (gguf.empty()) usage_error("the config's args name no model file (--native <gguf>)");
+    std::unique_ptr<Tokenizer> tok;
+    try {
+        tok = Tokenizer::from_gguf(gguf);
+    } catch (const std::exception& e) {
+        log_err(std::string("the model's tokenizer could not be read from ") + gguf + ": " + e.what());
+        return 1;
+    }
+    if (!mock) {   // Flash-Next's draft layer and Inkling 2's drafter,
+                   // found beside the model or warned about in this window
+        if (const std::string w = resolve_draft_layer(cfg, tok->architecture); !w.empty()) say(w);
+        if (const std::string w = resolve_drafter(cfg, tok->architecture); !w.empty()) say(w);
+    }
+    std::shared_ptr<McpHub> hub;
+    try {
+        // before the minutes of loading: a bad entry stops here
+        hub = hub_from_config(cfg, config_path(cfg, jstr(cfg, "mcp_config")));
+    } catch (const std::invalid_argument& e) {
+        log_err(e.what());
+        return 1;
+    }
+    refuse_offline(cfg, hub != nullptr);
+    if (!read_chat_template(cfg, *tok)) return 1;
+    const std::string model_name = default_model_name(cfg, family_key(tok->architecture, tok->embedding_length));
+    ServiceSetup setup;
+    try {
+        setup = service_setup(cfg, so, *tok, mock, model_name);
+    } catch (const ConfigError& e) {
+        log_err(std::string("config ") + e.what());
+        return 1;
+    } catch (const std::invalid_argument& e) {
+        log_err(std::string("config ") + e.what());
+        return 1;
+    }
+    Started st;
+    try {
+        st = start_engine(cfg, file_cfg, so, *tok, gpus, lend_no, mock, cl.bench);
+    } catch (const ConfigError& e) {
+        log_err(std::string("config ") + e.what());
+        return 1;
+    } catch (const std::exception& e) {
+        log_err(e.what());
+        return 1;
+    }
+    const auto tpl = std::make_shared<ChatTemplate>(tok->chat_template, tok->form);
+    Service svc(st.engine, *tok, tpl, model_name, st.vision, st.sampling_defaults,
+                jget(cfg, "fit_max_tokens") != false);
+    configure_service(svc, std::move(setup), cfg, *tok, st);
+    settings_view(svc, cfg, rc.preset_base, cl);
+    if (hub != nullptr) {
+        svc.mcp = hub;
+        log_line("starting " + std::to_string(hub->servers.size()) + " MCP server" +
+                 (hub->servers.size() != 1 ? "s" : "") + " for the web app's chat: " + server_names(*hub));
+        hub->start();
+    }
+    return serve(svc, cfg, so, cl, st, hub, bench_cfg, bench_opts);
+}
+
 int run(int argc, char** argv) {
     no_throttle_self();   // a minimized console window must not slow the engine down
     if (const std::optional<int> early = answer_early(argc, argv)) return *early;
@@ -1585,71 +1657,7 @@ int run(int argc, char** argv) {
                    ? 0
                    : 1;
     }
-    json bench_cfg;   // bench: the config as the report shows it
-    RemovedAtEnd bench_scratch;
-    if (cl.bench) {
-        bench_cfg = cfg;
-        if (!bench_server(cfg, cl, bench_scratch)) return 2;
-    }
-    const ServerOptions so = server_options(cfg, cl);
-    // the model's file: its tokenizer and chat template (and, for the engine, its weights)
-    const std::string gguf = mock ? config_path(cfg, jstr(cfg, "tokenizer")) : model_file(cfg);
-    if (gguf.empty()) usage_error("the config's args name no model file (--native <gguf>)");
-    std::unique_ptr<Tokenizer> tok;
-    try {
-        tok = Tokenizer::from_gguf(gguf);
-    } catch (const std::exception& e) {
-        log_err(std::string("the model's tokenizer could not be read from ") + gguf + ": " + e.what());
-        return 1;
-    }
-    if (!mock) {   // Flash-Next's draft layer and Inkling 2's drafter,
-                   // found beside the model or warned about in this window
-        if (const std::string w = resolve_draft_layer(cfg, tok->architecture); !w.empty()) say(w);
-        if (const std::string w = resolve_drafter(cfg, tok->architecture); !w.empty()) say(w);
-    }
-    std::shared_ptr<McpHub> hub;
-    try {
-        // before the minutes of loading: a bad entry stops here
-        hub = hub_from_config(cfg, config_path(cfg, jstr(cfg, "mcp_config")));
-    } catch (const std::invalid_argument& e) {
-        log_err(e.what());
-        return 1;
-    }
-    refuse_offline(cfg, hub != nullptr);
-    if (!read_chat_template(cfg, *tok)) return 1;
-    const std::string model_name = default_model_name(cfg, family_key(tok->architecture, tok->embedding_length));
-    ServiceSetup setup;
-    try {
-        setup = service_setup(cfg, so, *tok, mock, model_name);
-    } catch (const ConfigError& e) {
-        log_err(std::string("config ") + e.what());
-        return 1;
-    } catch (const std::invalid_argument& e) {
-        log_err(std::string("config ") + e.what());
-        return 1;
-    }
-    Started st;
-    try {
-        st = start_engine(cfg, file_cfg, so, *tok, gpus, lend_no, mock, cl.bench);
-    } catch (const ConfigError& e) {
-        log_err(std::string("config ") + e.what());
-        return 1;
-    } catch (const std::exception& e) {
-        log_err(e.what());
-        return 1;
-    }
-    const auto tpl = std::make_shared<ChatTemplate>(tok->chat_template, tok->form);
-    Service svc(st.engine, *tok, tpl, model_name, st.vision, st.sampling_defaults,
-                jget(cfg, "fit_max_tokens") != false);
-    configure_service(svc, std::move(setup), cfg, *tok, st);
-    settings_view(svc, cfg, rc.preset_base, cl);
-    if (hub != nullptr) {
-        svc.mcp = hub;
-        log_line("starting " + std::to_string(hub->servers.size()) + " MCP server" +
-                 (hub->servers.size() != 1 ? "s" : "") + " for the web app's chat: " + server_names(*hub));
-        hub->start();
-    }
-    return serve(svc, cfg, so, cl, st, hub, bench_cfg, bench_opts);
+    return start_and_serve(rc, file_cfg, cl, gpus, lend_no, mock, bench_opts);
 }
 
 }   // namespace
