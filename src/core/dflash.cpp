@@ -43,6 +43,7 @@ using lamina::kernels::kDFlashRank;
 using lamina::kernels::kDFlashTopK;
 
 constexpr const char* kWhat = "dflash: ";
+constexpr const char* kMaskToken = "tokenizer.ggml.mask_token_id";
 constexpr uint64_t kAlign = 256;   // each weight's offset in the drafter's buffer
 
 std::string key(const char* k) { return std::string("dflash.") + k; }
@@ -60,82 +61,103 @@ constexpr const char* kRefusedKeys[] = {
 }   // namespace
 
 // ---------------------------------------------------------------------------------------------------- the file
+/// The file's numbers that are only checked: the drafter runs one value of each
+struct DFlashChecked {
+    int64_t head_k = 0, head_v = 0, n_rot = 0, rank = 0, top_k = 0;
+    double base = 0;
+};
+
+namespace {
+
+/// "" or what the file has that this drafter leaves out
+std::string feature_problem(const GgufFile& f, int64_t n_rot) {
+    for (const char* k : kRefusedKeys)
+        if (f.get(key(k)) != nullptr) return "has " + key(k) + ", which this engine's drafter leaves out";
+    std::vector<uint64_t> pattern, sections;
+    if (f.numbers(key("attention.sliding_window_pattern"), &pattern) &&
+        std::find(pattern.begin(), pattern.end(), 0) != pattern.end())
+        return "has layers of full attention (" + key("attention.sliding_window_pattern") + ")";
+    if (f.numbers(key("rope.dimension_sections"), &sections) &&
+        (sections.empty() || (int64_t) sections[0] != n_rot / 2 ||
+         std::any_of(sections.begin() + 1, sections.end(), [](uint64_t s) { return s != 0; })))
+        return "rotates in M-RoPE's sections (" + key("rope.dimension_sections") + "), not by the text position alone";
+    return {};
+}
+
+/// "" or what of the file's attention, features, activation and mask token this drafter does not run
+std::string mode_problem(const GgufFile& f, int64_t n_vocab) {
+    const MetaValue* causal = f.get(key("attention.causal"));
+    if (causal == nullptr || causal->u == 0)
+        return "attends both ways in its block (" + key("attention.causal") + " not true)";
+    if (const MetaValue* source = f.get(key("target.feature_source")); source != nullptr && source->s != "attn_mix")
+        return "reads the trunk's " + source->s + " rows (attn_mix, the attention's input, run)";
+    if (const MetaValue* act = f.get(key("hidden_act")); act != nullptr && act->s != "silu")
+        return "has an FFN of " + act->s + " (silu run)";
+    const MetaValue* mask = f.get(kMaskToken);
+    if (mask == nullptr || !mask->is_int() || (int64_t) mask->u >= n_vocab)
+        return std::string("has no mask token of the model's vocabulary (") + kMaskToken + ")";
+    return {};
+}
+
+}   // namespace
+
+/// "" or which of the file's sizes this drafter or the trunk does not take
+std::string DFlashDrafter::size_problem(const DFlashChecked& c, const ModelGeometry& g, int64_t n_layers) const {
+    using std::to_string;
+    if (N_ != g.n_embd) return "is for a trunk of width " + to_string(N_) + ", the model's is " + to_string(g.n_embd);
+    if (n_layers < 1 || n_layers > lamina::kernels::kDFlashMaxLayers)
+        return "has " + to_string(n_layers) + " layers (1 to " + to_string(lamina::kernels::kDFlashMaxLayers) + " run)";
+    if (c.head_k != kDFlashHeadDim || c.head_v != kDFlashHeadDim || c.n_rot != kDFlashHeadDim)
+        return "has heads of " + to_string(c.head_k) + " rotated over " + to_string(c.n_rot) + " (" +
+               to_string(kDFlashHeadDim) + " run)";
+    if (NKV_ < 1 || NH_ % NKV_ != 0)
+        return "has " + to_string(NH_) + " query heads over " + to_string(NKV_) + " K/V heads";
+    if (c.rank != kDFlashRank || c.top_k != kDFlashTopK)
+        return "has a selector of rank " + to_string(c.rank) + " over " + to_string(c.top_k) + " candidates (" +
+               to_string(kDFlashRank) + " over " + to_string(kDFlashTopK) + " run)";
+    if (block_ < 2 || taps_k_ < 1 || group_ < 1 || N_ % group_ != 0)
+        return "has a block of " + to_string(block_) + " or convolutions of " + to_string(taps_k_) +
+               " taps in groups of " + to_string(group_);
+    if (window_ < 1 || window_ >= kRing)
+        return "has an attention window of " + to_string(window_) + " (1 to " + to_string(kRing - 1) + " run)";
+    return {};
+}
+
 /// The file's numbers, held against what this drafter runs and the trunk; "" or what is wrong with the file.  n_layers:
 /// its layers
 std::string DFlashDrafter::read_numbers(const GgufFile& f, const ModelGeometry& g, int64_t& n_layers) {
-    std::string why;
-    auto num = [&](const char* k, bool need = true, double dflt = 0.0) {
-        const MetaValue* v = f.get(key(k));
-        if (v == nullptr || !v->is_num()) {
-            if (need && why.empty()) why = "has no " + key(k);
-            return dflt;
-        }
-        return v->num();
-    };
-    n_layers = (int64_t) num("block_count");
-    N_ = (int64_t) num("embedding_length");
-    FF_ = (int64_t) num("feed_forward_length");
-    NH_ = (int64_t) num("attention.head_count");
-    NKV_ = (int64_t) num("attention.head_count_kv");
-    const int64_t hk = (int64_t) num("attention.key_length"), hv = (int64_t) num("attention.value_length");
-    const int64_t n_rot = (int64_t) num("rope.dimension_count");
-    const double base = num("rope.freq_base");
-    eps_ = (float) num("attention.layer_norm_rms_epsilon");
-    block_ = (int64_t) num("block_size");
-    taps_k_ = (int64_t) num("conv_kernel_size");
-    group_ = (int64_t) num("conv_group_size");
-    const int64_t rank = (int64_t) num("selector_rank"), top_k = (int64_t) num("selector_top_k");
-    logit_scale_ = (float) num("logit_scale", false, 1.0);
-    window_ = (int64_t) num("attention.sliding_window");
-    const MetaValue* mask = f.get("tokenizer.ggml.mask_token_id");
-    std::vector<uint64_t> tl, pattern, sections;
-    if (why.empty() && (!f.numbers(key("target_layers"), &tl) || tl.empty())) why = "has no " + key("target_layers");
-    const MetaValue* causal = f.get(key("attention.causal"));
-    const MetaValue* source = f.get(key("target.feature_source"));
-    const MetaValue* act = f.get(key("hidden_act"));
-    for (const char* k : kRefusedKeys)
-        if (why.empty() && f.get(key(k)) != nullptr) why = "has " + key(k) + ", which this engine's drafter leaves out";
-    if (why.empty() && f.numbers(key("attention.sliding_window_pattern"), &pattern) &&
-        std::find(pattern.begin(), pattern.end(), 0) != pattern.end())
-        why = "has layers of full attention (" + key("attention.sliding_window_pattern") + ")";
-    if (why.empty() && f.numbers(key("rope.dimension_sections"), &sections) &&
-        (sections.empty() || (int64_t) sections[0] != n_rot / 2 ||
-         std::any_of(sections.begin() + 1, sections.end(), [](uint64_t s) { return s != 0; })))
-        why = "rotates in M-RoPE's sections (" + key("rope.dimension_sections") + "), not by the text position alone";
-    if (!why.empty()) return why;
-    if (N_ != g.n_embd)
-        why = "is for a trunk of width " + std::to_string(N_) + ", the model's is " + std::to_string(g.n_embd);
-    else if (n_layers < 1 || n_layers > lamina::kernels::kDFlashMaxLayers)
-        why = "has " + std::to_string(n_layers) + " layers (1 to " + std::to_string(lamina::kernels::kDFlashMaxLayers) +
-              " run)";
-    else if (hk != kDFlashHeadDim || hv != kDFlashHeadDim || n_rot != kDFlashHeadDim)
-        why = "has heads of " + std::to_string(hk) + " rotated over " + std::to_string(n_rot) + " (" +
-              std::to_string(kDFlashHeadDim) + " run)";
-    else if (NKV_ < 1 || NH_ % NKV_ != 0)
-        why = "has " + std::to_string(NH_) + " query heads over " + std::to_string(NKV_) + " K/V heads";
-    else if (rank != kDFlashRank || top_k != kDFlashTopK)
-        why = "has a selector of rank " + std::to_string(rank) + " over " + std::to_string(top_k) + " candidates (" +
-              std::to_string(kDFlashRank) + " over " + std::to_string(kDFlashTopK) + " run)";
-    else if (block_ < 2 || taps_k_ < 1 || group_ < 1 || N_ % group_ != 0)
-        why = "has a block of " + std::to_string(block_) + " or convolutions of " + std::to_string(taps_k_) +
-              " taps in groups of " + std::to_string(group_);
-    else if (window_ < 1 || window_ >= kRing)
-        why = "has an attention window of " + std::to_string(window_) + " (1 to " + std::to_string(kRing - 1) + " run)";
-    else if (causal == nullptr || causal->u == 0)
-        why = "attends both ways in its block (" + key("attention.causal") + " not true)";
-    else if (source != nullptr && source->s != "attn_mix")
-        why = "reads the trunk's " + source->s + " rows (attn_mix, the attention's input, run)";
-    else if (act != nullptr && act->s != "silu") why = "has an FFN of " + act->s + " (silu run)";
-    else if (mask == nullptr || !mask->is_int() || (int64_t) mask->u >= g.n_vocab)
-        why = "has no mask token of the model's vocabulary (tokenizer.ggml.mask_token_id)";
-    else if (!(base > 0.0) || !(eps_ > 0.0f)) why = "has no rope base or norm epsilon";
+    MetaNumbers M{f, key(""), {}};
+    DFlashChecked c;
+    M.i64("block_count", n_layers);
+    M.i64("embedding_length", N_);
+    M.i64("feed_forward_length", FF_);
+    M.i64("attention.head_count", NH_);
+    M.i64("attention.head_count_kv", NKV_);
+    M.i64("attention.key_length", c.head_k);
+    M.i64("attention.value_length", c.head_v);
+    M.i64("rope.dimension_count", c.n_rot);
+    M.real("rope.freq_base", c.base);
+    M.real("attention.layer_norm_rms_epsilon", eps_);
+    M.i64("block_size", block_);
+    M.i64("conv_kernel_size", taps_k_);
+    M.i64("conv_group_size", group_);
+    M.i64("selector_rank", c.rank);
+    M.i64("selector_top_k", c.top_k);
+    M.real("logit_scale", logit_scale_, false);
+    M.i64("attention.sliding_window", window_);
+    if (!M.err.empty()) return "is incomplete: " + M.err;
+    std::vector<uint64_t> tl;
+    if (!f.numbers(key("target_layers"), &tl) || tl.empty()) return "has no " + key("target_layers");
+    if (std::string e = feature_problem(f, c.n_rot); !e.empty()) return e;
+    if (std::string e = size_problem(c, g, n_layers); !e.empty()) return e;
+    if (std::string e = mode_problem(f, g.n_vocab); !e.empty()) return e;
+    if (!(c.base > 0.0) || !(eps_ > 0.0f)) return "has no rope base or norm epsilon";
     for (const uint64_t l : tl)
-        if (why.empty() && (int64_t) l >= g.n_layers)
-            why = "reads the trunk's layer " + std::to_string(l) + ", past its " + std::to_string(g.n_layers);
-    if (!why.empty()) return why;
-    mask_ = (int32_t) mask->u;
+        if ((int64_t) l >= g.n_layers)
+            return "reads the trunk's layer " + std::to_string(l) + ", past its " + std::to_string(g.n_layers);
+    mask_ = (int32_t) f.get(kMaskToken)->u;
     n_vocab_ = g.n_vocab;
-    theta_scale_ = std::pow((float) base, -2.0f / (float) n_rot);   // ggml's rope: powf(freq_base, -2 / n_dims)
+    theta_scale_ = std::pow((float) c.base, -2.0f / (float) c.n_rot);   // ggml's rope: powf(freq_base, -2 / n_dims)
     taps_.assign(tl.begin(), tl.end());
     return {};
 }
