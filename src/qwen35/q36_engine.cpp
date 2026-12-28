@@ -6,6 +6,7 @@
 #include "lamina/core/state_copy.hpp"
 #include "lamina/core/weight_loan.hpp"
 #include "lamina/kernels/expert_exchange.hpp"
+#include "lamina/platform/env.hpp"
 #include "lamina/program/picture_rows.hpp"
 
 namespace lamina::qwen35 {
@@ -1197,10 +1198,6 @@ void Engine::host_logits(std::vector<float>& out) {
 
 namespace {
 
-constexpr size_t kLeftFree = (size_t) 256 << 20;    // the least of the card's VRAM the experts leave
-constexpr size_t kTightFree = (size_t) 512 << 20;   // ... and what they leave where their budget would take more
-constexpr size_t kMtpRoom = (size_t) 64 << 20;      // the stage of the MTP block's experts beside the main layers
-
 /// `held` of L's experts are its card's (take_card), the others filled into pinned RAM, mapped for the card
 bool pin_rest(Model& m, Layer& L, int held, std::string& err) {
     lamina::core::ExpertStore& x = L.ex;
@@ -1259,96 +1256,64 @@ bool ram_takes(size_t bytes, const std::string& what, bool serve, std::string& e
 bool place_experts(Model& m, Engine& E, const ExpertOptions& o, std::string& err) {
     if (!m.moe) return true;   // a dense FFN: no experts to place
     const auto t0 = Clock::now();
-    const int ne = (int) m.g.n_expert;
-    std::vector<Layer*> all;   // the stage's layers (and the MTP block on the last)
-    for (size_t l = E.l0; l < E.l1; ++l) all.push_back(&m.layers[l]);
-    if (m.has_mtp && E.lst == &E) all.push_back(&m.mtp);
-    const auto whole = [&](const Layer& L) { return L.ex.stride * (size_t) ne + kWeightPad; };
-    size_t total = 0;
-    for (const Layer* L : all) total += whole(*L);
-    size_t fr = 0, tot = 0;
-    CK(lamina::core::device_mem_info(&fr, &tot));
-    const size_t reserve = vram_reserve(E.dev);
-    size_t budget = o.vram_gib >= 0 ? (size_t) (o.vram_gib * kGiB) : (fr > reserve ? fr - reserve : 0);
-    // the MAIN layers' experts fit, the MTP block's not all (UD-Q6_K_XL on 32 GB): the main layers all in VRAM - the
-    // text is the all-in-VRAM text - and the MTP block's experts divided (its drafts only).  When that needs it: the
-    // reserve at 256 MiB instead of 768, the desktop's share kept (said in the log; --expert-vram sets the budget
-    // instead).  LAMINA_Q36_NO_MTP_CPU=1: every layer divided.
-    size_t main_bytes = 0;
-    for (size_t l = E.l0; l < E.l1; ++l) main_bytes += whole(m.layers[l]);
-    bool mtp_only = false;
-    if (o.slots <= 0 && o.vram_gib < 0 && m.has_mtp && total > budget &&
-        std::getenv("LAMINA_Q36_NO_MTP_CPU") == nullptr) {
-        const size_t small_reserve = least_reserve(E.dev);
-        const size_t room = fr > small_reserve ? fr - small_reserve : 0;
-        if (main_bytes + kMtpRoom <= budget) {
-            mtp_only = true;
-        } else if (main_bytes + kMtpRoom <= room) {
-            budget = room;
-            mtp_only = true;
-            std::fprintf(stderr,
-                         "lamina: the experts nearly fit: the VRAM reserve at %zu MiB (instead of %zu) so that "
-                         "every main layer's experts fit; a driver or another program needing more VRAM later can "
-                         "make it fail - --expert-vram GiB sets the experts' budget instead\n",
-                         small_reserve >> 20, reserve >> 20);
-        }
+    Layer* const mtp = m.has_mtp && E.lst == &E ? &m.mtp : nullptr;   // (the last stage's)
+    std::vector<Layer*> all;
+    ExpertRoom r;
+    for (size_t l = E.l0; l < E.l1; ++l) {
+        all.push_back(&m.layers[l]);
+        r.main.push_back(m.layers[l].ex.stride);
     }
-    const bool fits = o.slots <= 0 && total <= budget && total + kLeftFree <= fr;
-    E.main_in_vram = fits || mtp_only;
-    // the layers whose experts are divided, the same number of each in VRAM
-    std::vector<Layer*> divided;
-    if (mtp_only) divided = {&m.mtp};
-    else if (!fits) divided = all;
-    int held = ne;
-    if (!divided.empty()) {
-        // (what a loan asked of this card keeps free never changes that every expert fits)
-        const size_t loan = o.vram_gib >= 0 || mtp_only ? 0 : (size_t) lamina::core::loan_keep(E.dev);
-        size_t room = budget > loan ? budget - loan : 0;
-        if (room + kLeftFree > fr) room = fr > kTightFree ? fr - kTightFree : 0;
-        size_t per = 0, widest = 0;
-        for (const Layer* L : divided) {
-            per += L->ex.stride;
-            widest = std::max(widest, L->ex.stride);
-        }
-        const size_t fixed = (mtp_only ? main_bytes : 0) + divided.size() * kWeightPad;
-        const auto bytes = [&](int n) {   // ... with n of each divided layer's
-            return fixed + (size_t) n * per + (size_t) lamina::core::stage_bytes(n < ne ? widest : 0);
-        };
-        if (o.slots > 0) held = std::min(ne, o.slots);
-        else
-            while (held > 0 && bytes(held) > room) --held;
-        if (bytes(held) > fr) {
-            err = "not enough VRAM left for the experts (" + std::to_string(bytes(held) >> 20) + " MiB needed, " +
-                  std::to_string(fr >> 20) +
-                  " MiB free after the weights, the context and the sessions): use "
-                  "fewer slots (\"parallel\" / --batch), a shorter --max-context" +
-                  (o.slots > 0 || o.vram_gib >= 0 ? " or a smaller --expert-slots / --expert-vram" : "");
-            return false;
-        }
-        if (!ram_takes((size_t) (ne - held) * per + divided.size() * kWeightPad,
-                       mtp_only ? "the MTP block's routed experts outside VRAM" : "the routed experts outside VRAM",
-                       o.serve, err))
-            return false;
+    if (mtp != nullptr) {
+        all.push_back(mtp);
+        r.mtp = mtp->ex.stride;
     }
+    r.n = (int) m.g.n_expert;
+    size_t card_vram = 0;
+    CK(lamina::core::device_mem_info(&r.free, &card_vram));
+    r.reserve = vram_reserve(E.dev);
+    r.least_reserve = least_reserve(E.dev);
+    r.loan = (size_t) lamina::core::loan_keep(E.dev);
+    r.expert_vram = o.vram_gib;
+    r.expert_slots = o.slots;
+    r.main_first = m.has_mtp && !lamina::platform::switch_set("LAMINA_Q36_NO_MTP_CPU");
+    const ExpertPlan plan = plan_experts(r);
+    if (plan.less_reserve)
+        std::fprintf(stderr,
+                     "lamina: the experts nearly fit: the VRAM reserve at %zu MiB (instead of %zu) so that "
+                     "every main layer's experts fit; a driver or another program needing more VRAM later can "
+                     "make it fail - --expert-vram GiB sets the experts' budget instead\n",
+                     r.least_reserve >> 20, r.reserve >> 20);
+    if (plan.vram > r.free) {
+        err = "not enough VRAM left for the experts (" + std::to_string(plan.vram >> 20) + " MiB needed, " +
+              std::to_string(r.free >> 20) +
+              " MiB free after the weights, the context and the sessions): use "
+              "fewer slots (\"parallel\" / --batch), a shorter --max-context" +
+              (o.slots > 0 || o.vram_gib >= 0 ? " or a smaller --expert-slots / --expert-vram" : "");
+        return false;
+    }
+    E.main_in_vram = plan.main == r.n;
+    if (plan.ram > 0 &&
+        !ram_takes(plan.ram,
+                   E.main_in_vram ? "the MTP block's routed experts outside VRAM" : "the routed experts outside VRAM",
+                   o.serve, err))
+        return false;
     std::vector<lamina::core::Upload> jobs;
     // every layer's RAM before any of their VRAM: pinned on a card nearly full, it leaves Windows refusing the CUDA
     // calls that follow, out of memory
-    for (Layer* L : all) {
-        const bool part = std::find(divided.begin(), divided.end(), L) != divided.end();
-        if (!pin_rest(m, *L, part ? held : ne, err)) return false;
-    }
+    for (Layer* L : all)
+        if (!pin_rest(m, *L, L == mtp ? plan.mtp : plan.main, err)) return false;
     for (Layer* L : all) take_card(m, *L, jobs);
     if (!lamina::core::upload_parallel(jobs, "the routed experts' upload", err)) return false;
     size_t in_vram = 0;
     for (const Layer* L : all) in_vram += (size_t) L->ex.on_card * L->ex.stride;
     std::fprintf(stderr, "lamina: %s in VRAM (%.2f GiB) in %.1f s\n",
-                 fits       ? "every routed expert"
-                 : mtp_only ? "every main layer's routed experts"
-                            : "a part of each layer's routed experts",
+                 plan.ram == 0    ? "every routed expert"
+                 : E.main_in_vram ? "every main layer's routed experts"
+                                  : "a part of each layer's routed experts",
                  (double) in_vram / kGiB, ms_since(t0) / 1000.0);
     for (size_t l = E.l0; l < E.l1; ++l)
         if (m.layers[l].ex.split()) E.ram.add((int) l, 0, m.layers[l].ex, m.layers[l].L);
-    if (E.lst == &E && m.has_mtp && m.mtp.ex.split()) E.ram.add((int) m.layers.size(), 0, m.mtp.ex, m.mtp.L, true);
+    if (mtp != nullptr && mtp->ex.split()) E.ram.add((int) m.layers.size(), 0, mtp->ex, mtp->L, true);
     lamina::core::RamOptions ram = o.ram;
     ram.stream = ram.stream && !E.bf16_experts;   // (experts_bf16 reads the bounds on the host)
     E.ram.start(ram, {E.dev}, {E.st}, (int) m.g.n_embd, (int) m.top_k, Engine::kVerify);

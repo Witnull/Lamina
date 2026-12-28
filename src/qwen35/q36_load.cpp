@@ -2,6 +2,7 @@
 // plan, the dense tensors on their stage's GPU, the routed experts mapped; the LoRA adapters read and placed on their
 // products' GPUs.
 #include "q36_model.hpp"
+#include "q36_plan.hpp"
 
 #include "lamina/artifact/block_name.hpp"
 #include "lamina/artifact/dequant.hpp"
@@ -10,7 +11,6 @@
 #include "lamina/core/device_memory.hpp"
 #include "lamina/core/family_layout.hpp"
 #include "lamina/core/gpu_select.hpp"
-#include "lamina/core/layer_split.hpp"
 #include "lamina/core/model_check.hpp"
 #include "lamina/core/run_owned.hpp"
 #include "lamina/core/weight_loan.hpp"
@@ -26,6 +26,7 @@
 #include <cstring>
 #include <exception>
 #include <map>
+#include <numeric>
 
 namespace lamina::qwen35 {
 
@@ -86,32 +87,91 @@ uint64_t buffer_bytes_per_row(const Model& m) {
     return bytes;
 }
 
+/// The context the file was trained at, for --max-context auto (kCtxDefault where it names none)
+int trained_context(const lamina::GgufFile& f) {
+    constexpr double kMost = 1 << 30;
+    const lamina::MetaValue* v = f.get(lamina::architecture(f) + ".context_length");
+    return v != nullptr && v->is_num() && v->num() >= kCtxStep ? (int) std::min(v->num(), kMost) : kCtxDefault;
+}
+
+/// What the layer split divides.  `lora`: the adapters' bytes per block (the MTP block at n_layers), the head's at
+/// n_layers + 1
+StageBytes stage_bytes(const Model& m, const lamina::GgufModel& gm, const std::vector<uint64_t>& lora, int sessions) {
+    const auto& g = m.g;
+    const size_t nl = (size_t) g.n_layers;
+    const bool mtp = g.n_mtp_layers > 0;
+    StageBytes b;
+    b.layer.assign(nl, 0);
+    b.kv.assign(nl, 0);
+    for (size_t si = 0; si < gm.size(); ++si)
+        for (const lamina::TensorInfo& t : gm.shard(si).tensors()) {
+            const uint64_t bytes = lamina::tensor_payload_bytes(t);
+            const int64_t l = lamina::block_layer(t.name);
+            if (l >= 0 && (size_t) l < nl) b.layer[(size_t) l] += bytes;
+            else if (l < 0 && t.name == "token_embd.weight") b.embd += bytes;
+            else if (l <= (int64_t) nl) b.last += bytes;
+        }
+    for (size_t l = 0; l < lora.size() && l <= nl + 1; ++l) (l < nl ? b.layer[l] : b.last) += lora[l];
+    // (a session's state is in kBesideRows, the others' beside their layers)
+    const uint64_t kv_cell = (uint64_t) sessions * (uint64_t) g.n_head_kv * m.kv_row() * 2;
+    const uint64_t states = (uint64_t) (sessions - 1) * m.recurrence_floats() * 4;
+    for (size_t l = 0; l < nl; ++l) {
+        if (lamina::core::is_qsa_layer(g, (int64_t) l)) b.kv[l] = kv_cell;
+        else b.layer[l] += states;
+    }
+    if (mtp) {
+        b.last_kv = kv_cell;
+        b.embd_copy = b.embd;
+    }
+    return b;
+}
+
+/// What the layers and the fixed parts may take of each GPU at `rows`-token chunks; `tight`: beside its least reserve
+std::vector<uint64_t> stage_rooms(const Model& m, const std::vector<int>& devs, const std::vector<uint64_t>& free,
+                                  int rows, bool tight) {
+    std::vector<uint64_t> room(devs.size());
+    for (size_t i = 0; i < devs.size(); ++i) {
+        const uint64_t keep = kBesideRows + (uint64_t) rows * buffer_bytes_per_row(m) +
+                              (tight ? least_reserve(devs[i]) : vram_reserve(devs[i])) +
+                              lamina::core::loan_keep(devs[i]);
+        room[i] = free[i] > keep ? free[i] - keep : 0;
+    }
+    return room;
+}
+
+std::vector<uint64_t> free_vram(const std::vector<int>& devs) {
+    std::vector<uint64_t> free;
+    for (const int d : devs) {
+        size_t fr = 0, total = 0;
+        CK(cudaSetDevice(d));
+        CK(lamina::core::device_mem_info(&fr, &total));
+        free.push_back(fr);
+    }
+    CK(cudaSetDevice(devs[0]));
+    return free;
+}
+
 /// The layer split: one stage on the current GPU without --second-gpu; with `split`, its layer counts; else the fewest
-/// of `devs`, in order, that hold the model: the layers in order, each stage taking what its GPU holds (its free VRAM
-/// less the engine's buffers at a `chunk`-token prompt chunk and its reserve: a layer's tensors, the attention layers'
-/// K / V at `ctx` cells; the first stage's the embedding, the last's the head and the MTP block with an embedding of
-/// its own) but a layer for each later stage, and the last the rest.  On those GPUs the layers are then shared by the
-/// GPUs' speeds, as far as each holds them (lamina/core/layer_split.hpp's timed_stages). A model with experts that no
+/// of `devs`, in order, that hold the model (stages_at: a layer's tensors, the attention layers' K / V at `ctx` cells;
+/// the first stage's the embedding, the last's the head and the MTP block with an embedding of its own) in their free
+/// VRAM less the engine's buffers at a `chunk`-token prompt chunk and their reserves.  A model with experts that no
 /// split holds runs on the first GPU alone (some of them in RAM). `ctx_auto` (--max-context auto): `ctx` becomes the
 /// file's trained context where the GPUs hold it, else the longest they do in steps of kCtxStep, one GPU's too (with
 /// experts in RAM: at most kCtxDefault; --layer-split: the trained one). `chunk` 0 (auto): the largest of the split's
-/// chunks that leaves the context its room, left 0 on one GPU. `lora`: the adapters' bytes per block (the MTP block at
-/// n_layers), the head's at n_layers + 1.  `sessions`: each has its K / V and states.
+/// chunks that leaves the context its room, left 0 on one GPU. `lora`: stage_bytes'.  `sessions`: each has its K / V
+/// and states.
 bool plan_stages(Model& m, const lamina::GgufModel& gm, const std::vector<int>& devs, const std::vector<int>& split,
                  int& ctx, bool ctx_auto, int& chunk, const std::vector<uint64_t>& lora, int sessions,
                  std::string& err) {
-    const auto& g = m.g;
-    const size_t nl = (size_t) g.n_layers;
-    m.stage_dev = devs;
-    m.stage_end.clear();
-    int trained = kCtxDefault;
-    if (ctx_auto) {
-        const lamina::MetaValue* v = gm.meta().get(lamina::architecture(gm.meta()) + ".context_length");
-        if (v != nullptr && v->is_num() && v->num() >= kCtxStep) trained = (int) std::min(v->num(), 1073741824.0);
-        ctx = trained;
-    }
+    const int nl = (int) m.g.n_layers;
+    const auto place = [&](const std::vector<int>& ends) {   // on the first of the GPUs
+        m.stage_dev.assign(devs.begin(), devs.begin() + (std::ptrdiff_t) ends.size());
+        m.stage_end.assign(ends.begin(), ends.end());
+    };
+    if (ctx_auto) ctx = trained_context(gm.meta());
+    const int trained = ctx;
     if (devs.size() == 1 && !ctx_auto) {
-        m.stage_end.push_back(nl);
+        place({nl});
         return true;
     }
     const bool chunk_auto = chunk == 0;
@@ -120,178 +180,66 @@ bool plan_stages(Model& m, const lamina::GgufModel& gm, const std::vector<int>& 
     if (chunk_auto && !m.moe && devs.size() > 1) chunks.insert(chunks.end(), {kSplitChunk * 3 / 4, kSplitChunk / 2});
     if (devs.size() > 1 && !split.empty()) {
         chunk = chunks.front();
-        if (split.size() != devs.size()) {
-            err = "--layer-split takes a layer count for every GPU (" + std::to_string(devs.size()) + ")";
-            return false;
-        }
-        size_t end = 0;
-        for (const int c : split) {
-            if (c < 1) {
-                err = "--layer-split: every GPU takes at least one layer";
-                return false;
-            }
-            end += (size_t) c;
-            m.stage_end.push_back(end);
-        }
-        if (end != nl) {
-            err = "--layer-split: the counts add up to " + std::to_string(end) + " layers, the model has " +
-                  std::to_string(nl);
-            return false;
-        }
-        return true;
+        const std::vector<int> ends = lamina::core::counted_stages(split, devs.size(), nl, nl - 1, err);
+        place(ends);
+        return !ends.empty();
     }
-    // per layer without its K / V (the MTP block at nl), and the K / V a cell of the attention layers and the MTP
-    // block; the rest: the embedding, the head
-    std::vector<uint64_t> cost(nl + 1, 0), kv(nl + 1, 0);
-    uint64_t embd = 0, tail = 0;
-    for (size_t si = 0; si < gm.size(); ++si)
-        for (const lamina::TensorInfo& t : gm.shard(si).tensors()) {
-            const uint64_t b = lamina::tensor_payload_bytes(t);
-            if (const int64_t l = lamina::block_layer(t.name); l >= 0) {
-                if ((size_t) l <= nl) cost[(size_t) l] += b;
-            } else if (t.name == "token_embd.weight") {
-                embd += b;
-            } else {
-                tail += b;
-            }
-        }
-    // (a session's state is in kBesideRows, the others' beside their layers)
-    const uint64_t kv_cell = (uint64_t) sessions * (uint64_t) g.n_head_kv * m.kv_row() * 2;
-    const uint64_t states = (uint64_t) (sessions - 1) * m.recurrence_floats() * 4;
-    for (size_t l = 0; l <= nl; ++l)
-        if (l == nl ? g.n_mtp_layers > 0 : lamina::core::is_qsa_layer(g, (int64_t) l)) kv[l] = kv_cell;
-        else if (l < nl) cost[l] += states;
-    for (size_t l = 0; l < lora.size() && l <= nl + 1; ++l) (l <= nl ? cost[l] : tail) += lora[l];
-    tail += cost[nl];
-    const uint64_t embd_copy = g.n_mtp_layers > 0 ? embd : 0;   // the MTP block's, on the last of several GPUs
-    std::vector<uint64_t> free_on(devs.size()), room(devs.size());
-    for (size_t i = 0; i < devs.size(); ++i) {
-        size_t fr = 0, tot = 0;
-        CK(cudaSetDevice(devs[i]));
-        CK(lamina::core::device_mem_info(&fr, &tot));
-        free_on[i] = fr;
-    }
-    CK(cudaSetDevice(devs[0]));
-    // what the layers and the fixed parts may take of each GPU at `rows`-token chunks; `tight`: beside its least
-    // reserve
-    const auto set_room = [&](int rows, bool tight) {
-        for (size_t i = 0; i < devs.size(); ++i) {
-            const uint64_t keep = kBesideRows + (uint64_t) rows * buffer_bytes_per_row(m) +
-                                  (tight ? least_reserve(devs[i]) : vram_reserve(devs[i])) +
-                                  lamina::core::loan_keep(devs[i]);
-            room[i] = free_on[i] > keep ? free_on[i] - keep : 0;
-        }
-    };
-    const auto take = [&](size_t n, const std::vector<size_t>& ends) {
-        m.stage_dev.assign(devs.begin(), devs.begin() + (std::ptrdiff_t) n);
-        m.stage_end = ends;
-        // the GPUs left out: the context the query made goes
-        for (size_t i = n; i < devs.size(); ++i) lamina::core::gpu_reset_unused(devs[i]);
-        CK(cudaSetDevice(devs[0]));
-    };
+    const StageBytes bytes = stage_bytes(m, gm, lora, sessions);
+    const std::vector<uint64_t> free = free_vram(devs);
     std::vector<double> speed;
     for (const int d : devs) speed.push_back(lamina::core::gpu_speed(d));
-    // the first n GPUs' stages by their speeds at `c` cells, each within its `room`; none for one GPU, for speeds
-    // unknown, or where they do not hold the layers so
-    const auto by_speed = [&](size_t n, int64_t c) {
-        std::vector<double> s(speed.begin(), speed.begin() + (std::ptrdiff_t) n);
-        if (n < 2 || !lamina::core::speeds_known(s)) return std::vector<size_t>{};
-        std::vector<uint64_t> layer(cost.begin(), cost.begin() + (std::ptrdiff_t) nl);
-        for (size_t l = 0; l < nl; ++l) layer[l] += kv[l] * (uint64_t) c;
-        std::vector<uint64_t> r(room.begin(), room.begin() + (std::ptrdiff_t) n);
-        r[0] = r[0] > embd ? r[0] - embd : 0;
-        const std::vector<int> ends =
-            lamina::core::timed_stages(layer, r, s, tail + embd_copy + kv[nl] * (uint64_t) c, (int) nl - 1);
-        return std::vector<size_t>(ends.begin(), ends.end());
-    };
-    // the split at `c` cells: the fewest GPUs that hold the model, each
-    // stage's end; false where none do (said in err)
-    const auto split_at = [&](int64_t c, size_t& n_out, std::vector<size_t>& ends_out) {
-        const auto at = [&](size_t l) { return cost[l] + kv[l] * (uint64_t) c; };
-        for (size_t n = 1; n <= devs.size(); ++n) {
-            const uint64_t last_fixed = tail + (n > 1 ? embd_copy : 0) + kv[nl] * (uint64_t) c;
-            std::vector<size_t> ends;
-            size_t l = 0;
-            for (size_t i = 0; i < n; ++i) {
-                const uint64_t fixed = (i == 0 ? embd : 0) + (i + 1 == n ? last_fixed : 0);
-                const uint64_t r = room[i] > fixed ? room[i] - fixed : 0;
-                const size_t first = l;
-                if (i + 1 == n) {
-                    uint64_t need = 0;
-                    for (; l < nl; ++l) need += at(l);
-                    if (need > r) {
-                        err = "the GPUs do not hold the model at a context of " + std::to_string(c) +
-                              ", the last needing " + std::to_string(need >> 20) + " MiB of its " +
-                              std::to_string(r >> 20) + " MiB of room";
-                        break;
-                    }
-                } else {
-                    for (uint64_t used = 0; l + (n - 1 - i) < nl && used + at(l) <= r; ++l) used += at(l);
-                    if (l == first) {   // (more GPUs do not help)
-                        err = "GPU " + std::to_string(devs[i]) + " holds no layer";
-                        return false;
-                    }
-                }
-                ends.push_back(l);
-            }
-            if (ends.size() < n) continue;
-            if (const std::vector<size_t> timed = by_speed(n, c); !timed.empty()) ends = timed;
-            n_out = n;
-            ends_out = std::move(ends);
-            return true;
+    std::vector<int> ends;
+    const auto fit_chunk = [&](bool tight) {   // the first of the chunks at which the GPUs hold the context
+        for (size_t i = 0; i < chunks.size() && ends.empty(); ++i) {
+            ends = stages_at(bytes, stage_rooms(m, devs, free, chunks[i], tight), speed, ctx);
+            if (!ends.empty()) chunk = chunks[i];
         }
-        return false;
     };
-    size_t n = 0;
-    std::vector<size_t> ends;
-    bool found = false;
+    fit_chunk(false);
     // an explicit context may cut a dense model's reserves to their least (an MoE's experts are placed beside them)
-    for (const bool tight : {false, true}) {
-        if (tight && (ctx_auto || m.moe)) break;
-        for (size_t i = 0; i < chunks.size() && !found; ++i) {
-            set_room(chunks[i], tight);
-            found = split_at(ctx, n, ends);
-            if (found) chunk = chunks[i];
-        }
-    }
-    if (!found && ctx_auto) {   // the longest context the GPUs hold, in whole steps
-        int best = 0;
-        for (int lo = 1, hi = trained / kCtxStep; lo <= hi;) {
-            const int mid = lo + (hi - lo) / 2;
-            size_t n2 = 0;
-            std::vector<size_t> e2;
-            if (split_at((int64_t) mid * kCtxStep, n2, e2)) {
-                best = mid;
-                lo = mid + 1;
-            } else hi = mid - 1;
-        }
-        if (best > 0) {
-            ctx = best * kCtxStep;
+    if (!ctx_auto && !m.moe) fit_chunk(true);
+    if (ends.empty() && ctx_auto) {   // the longest context the GPUs hold, in whole steps
+        const std::vector<uint64_t> room = stage_rooms(m, devs, free, chunks.back(), false);
+        const auto fits = [&](int64_t cells) { return !stages_at(bytes, room, speed, cells).empty(); };
+        if (const int64_t most = lamina::core::most_cells(kCtxStep, trained, fits); most > 0) {
+            ctx = (int) most;
             chunk = chunks.back();
-            found = split_at(ctx, n, ends);
+            ends = stages_at(bytes, room, speed, ctx);
             std::fprintf(stderr,
                          "lamina: the context is %d cells, what the GPUs hold (the trained %d do not fit); "
                          "--max-context sets one\n",
                          ctx, trained);
         }
     }
-    if (found) {
-        take(n, ends);
-        if (n == 1 && chunk_auto) chunk = 0;
-        if (n == 1) std::fprintf(stderr, "lamina: GPU %d holds the model: no layer split\n", devs[0]);
-        return true;
+    const bool held = !ends.empty();
+    std::string why;
+    if (!held) {
+        const std::vector<uint64_t> room = stage_rooms(m, devs, free, chunks.back(), !ctx_auto && !m.moe);
+        const int cells = ctx_auto ? kCtxStep : ctx;
+        why = "the model at a context of " + std::to_string(cells) + " takes " +
+              std::to_string(bytes.total(cells, devs.size()) >> 20) + " MiB, the GPUs have room for " +
+              std::to_string(std::accumulate(room.begin(), room.end(), (uint64_t) 0) >> 20) + " MiB in whole layers";
     }
-    if (m.moe) {   // the split needs every expert in VRAM; one GPU runs the rest of them on the CPU
+    if (!held && !m.moe) {
+        err = why + (ctx_auto ? "; another GPU, or a smaller quant of the model"
+                              : "; a shorter --max-context, --layer-split or another GPU");
+        return false;
+    }
+    // (a split needs every expert in VRAM; one GPU runs the rest of them on the CPU)
+    place(held ? ends : std::vector<int>{nl});
+    // the GPUs left out: the context the query made goes
+    for (size_t i = m.stage_dev.size(); i < devs.size(); ++i) lamina::core::gpu_reset_unused(devs[i]);
+    CK(cudaSetDevice(devs[0]));
+    if (held && ends.size() == 1) {
+        if (chunk_auto) chunk = 0;
+        std::fprintf(stderr, "lamina: GPU %d holds the model: no layer split\n", devs[0]);
+    } else if (!held) {
         if (ctx_auto) ctx = std::min(trained, kCtxDefault);
-        take(1, {nl});
         std::fprintf(stderr, "lamina: no layer split, %s: GPU %d runs alone, the CPU computing the experts it lacks\n",
-                     err.c_str(), devs[0]);
+                     why.c_str(), devs[0]);
         if (ctx_auto) std::fprintf(stderr, "lamina: the context is %d cells\n", ctx);
-        return true;
     }
-    err += ctx_auto ? "; another GPU, or a smaller quant of the model"
-                    : "; a shorter --max-context, --layer-split or another GPU";
-    return false;
+    return true;
 }
 
 // ------------------------------------------------------------------------------------------------ LoRA adapters
