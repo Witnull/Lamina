@@ -363,6 +363,42 @@ private:
     Node class_escape(std::u32string esc);
     SeqP parse_sub(bool verbose, int nested);
     SeqP parse_seq(bool verbose, int nested, bool first);
+    /// the next character, or the end of the pattern, where `msg` is what is wrong
+    std::u32string need(const char* msg, size_t offset = 0) {
+        const std::optional<std::u32string> t = get();
+        if (!t) fail(msg, offset);
+        return *t;
+    }
+    bool skip_verbose(const std::u32string& th);
+    Node set_item(const std::u32string& th) {
+        return th[0] == '\\' ? class_escape(th) : node(Op::Literal, (uint32_t) th[0]);
+    }
+    Node parse_set();
+    std::optional<std::pair<uint32_t, uint32_t>> repeat_bounds(char32_t c, size_t here);
+    void parse_repeat(char32_t c, std::vector<Node>& items);
+
+    /// What a group's opening says of it
+    struct GroupHead {
+        bool capture = true, atomic = false;
+        std::optional<std::u32string> name;
+        int add = 0, del = 0;   ///< its flags, turned on and off
+    };
+    /// Where a group stands: its '(' in the pattern, the flags and the depth around it
+    struct GroupPlace {
+        size_t start;
+        bool& verbose;
+        int nested;
+        bool leading;   ///< nothing before it: global flags may stand here
+    };
+    int64_t group_named(const std::u32string& name);
+    bool parse_named(GroupHead& head, std::vector<Node>& items);
+    void skip_comment(size_t start);
+    Node look_around(std::u32string ch, const GroupPlace& at);
+    int64_t condition_group();
+    Node conditional(const GroupPlace& at);
+    bool parse_extension(GroupHead& head, const GroupPlace& at, std::vector<Node>& items);
+    int open_group(const std::optional<std::u32string>& name);
+    void parse_group(const GroupPlace& at, std::vector<Node>& items);
     std::optional<std::pair<int, int>> parse_flags(std::u32string ch);
 
     struct Depth {   ///< a level of _parse
@@ -564,6 +600,239 @@ uint32_t repeat_bound(const std::u32string& digits) {
 
 bool verbose_space(char32_t c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f'; }
 
+/// In a verbose pattern: whether `th` is white space, or starts a comment, now read to its end
+bool Parser::skip_verbose(const std::u32string& th) {
+    if (th.size() == 1 && verbose_space(th[0])) return true;
+    if (th != U"#") return false;
+    for (;;) {
+        const std::optional<std::u32string> t = get();
+        if (!t || *t == U"\n") return true;
+    }
+}
+
+/// A character set after its '['
+Node Parser::parse_set() {
+    const size_t here = tell() - 1;
+    const auto next = [&] { return need("unterminated character set", tell() - here); };
+    std::vector<Node> set;
+    const bool negate = match('^');
+    for (;;) {
+        const std::u32string low = next();
+        if (low == U"]" && !set.empty()) break;
+        const Node from = set_item(low);
+        const bool dash = match('-');
+        const std::u32string high = dash ? next() : std::u32string();
+        if (dash && high != U"]") {
+            const Node to = set_item(high);
+            if (from.op != Op::Literal || to.op != Op::Literal || to.a < from.a)
+                fail("bad character range " + utf8_of(low) + "-" + utf8_of(high), low.size() + 1 + high.size());
+            set.push_back(node(Op::Range, from.a, to.a));
+            continue;
+        }
+        set.push_back(from.op == Op::In ? from.set[0] : from);
+        if (dash) {   // (a '-' before the end is itself)
+            set.push_back(node(Op::Literal, '-'));
+            break;
+        }
+    }
+    const bool one = std::all_of(   // after _uniq: one literal
+        set.begin(), set.end(), [&](const Node& n) { return n.op == Op::Literal && n.a == set[0].a; });
+    if (one) return node(negate ? Op::NotLiteral : Op::Literal, set[0].a);
+    Node in = node(Op::In);
+    if (negate) in.set.push_back(node(Op::Negate));
+    in.set.insert(in.set.end(), set.begin(), set.end());
+    return in;
+}
+
+/// The bounds of the repeat that `c` starts, {m,n} read to its end; none: a '{' that is itself
+std::optional<std::pair<uint32_t, uint32_t>> Parser::repeat_bounds(char32_t c, size_t here) {
+    if (c == '?') return std::make_pair(0u, 1u);
+    if (c == '+') return std::make_pair(1u, kMaxRepeat);
+    if (c == '*') return std::make_pair(0u, kMaxRepeat);
+    if (next_is('}')) return std::nullopt;
+    std::u32string lo, hi;
+    while (next_in(is_digit32)) lo += *get();
+    if (match(',')) {
+        while (next_in(is_digit32)) hi += *get();
+    } else {
+        hi = lo;
+    }
+    if (!match('}')) {
+        seek(here);
+        return std::nullopt;
+    }
+    const uint32_t mn = lo.empty() ? 0 : repeat_bound(lo), mx = hi.empty() ? kMaxRepeat : repeat_bound(hi);
+    if (mx < mn) fail("min repeat greater than max repeat", tell() - here);
+    return std::make_pair(mn, mx);
+}
+
+/// The repeat that `c` starts, of the last of `items`
+void Parser::parse_repeat(char32_t c, std::vector<Node>& items) {
+    const size_t here = tell();
+    const auto bounds = repeat_bounds(c, here);
+    if (!bounds) {
+        items.push_back(node(Op::Literal, '{'));
+        return;
+    }
+    if (items.empty() || items.back().op == Op::At) fail("nothing to repeat", tell() - here + 1);
+    const Op last = items.back().op;
+    if (last == Op::MaxRepeat || last == Op::MinRepeat || last == Op::PossRepeat)
+        fail("multiple repeat", tell() - here + 1);
+    Node item = std::move(items.back());
+    Node rep = node(Op::MaxRepeat, bounds->first, bounds->second);
+    if (item.op == Op::Subpattern && item.a == 0 && !item.add && !item.del) {
+        rep.sub = item.sub;
+    } else {
+        rep.sub = std::make_shared<Seq>();
+        rep.sub->items.push_back(std::move(item));
+    }
+    if (match('?')) rep.op = Op::MinRepeat;
+    else if (match('+')) rep.op = Op::PossRepeat;
+    items.back() = std::move(rep);
+}
+
+/// The group a reference names
+int64_t Parser::group_named(const std::u32string& name) {
+    checkgroupname(name, 1);
+    const auto it = state.groupdict.find(name);
+    if (it == state.groupdict.end()) fail("unknown group name " + py_repr_str(utf8_of(name)), name.size() + 1);
+    return it->second;
+}
+
+/// "(?P": a group's name (true), or a reference to one, read whole into `items`
+bool Parser::parse_named(GroupHead& head, std::vector<Node>& items) {
+    if (match('<')) {
+        head.name = getuntil('>', "group name");
+        checkgroupname(*head.name, 1);
+        return true;
+    }
+    if (!match('=')) {
+        const std::u32string ch = need("unexpected end of pattern");
+        fail("unknown extension ?P" + utf8_of(ch), ch.size() + 2);
+    }
+    const std::u32string ref = getuntil(')', "group name");
+    const int64_t group = group_named(ref);
+    if (!state.checkgroup(group)) fail("cannot refer to an open group", ref.size() + 1);
+    checklookbehind(group);
+    items.push_back(node(Op::GroupRef, (uint32_t) group));
+    return false;
+}
+
+void Parser::skip_comment(size_t start) {
+    for (;;) {
+        if (!next_) fail("missing ), unterminated comment", tell() - start);
+        if (*get() == U")") return;
+    }
+}
+
+/// "(?=", "(?!", "(?<=" and "(?<!", after its first character `ch`
+Node Parser::look_around(std::u32string ch, const GroupPlace& at) {
+    const bool behind = ch == U"<";
+    std::optional<int> saved;
+    if (behind) {
+        ch = need("unexpected end of pattern");
+        if (ch != U"=" && ch != U"!") fail("unknown extension ?<" + utf8_of(ch), ch.size() + 2);
+        saved = state.lookbehind;
+        if (!saved) state.lookbehind = state.groups();
+    }
+    SeqP p = parse_sub(at.verbose, at.nested + 1);
+    if (behind && !saved) state.lookbehind.reset();
+    if (!match(')')) fail("missing ), unterminated subpattern", tell() - at.start);
+    Node as = node(ch == U"=" ? Op::Assert : Op::AssertNot, behind ? 1 : 0);
+    as.sub = p;
+    return as;
+}
+
+/// The group of a conditional's "(name)" or "(number)"
+int64_t Parser::condition_group() {
+    const std::u32string name = getuntil(')', "group name");
+    if (!std::all_of(name.begin(), name.end(), is_digit32)) return group_named(name);
+    std::string digits = utf8_of(name);
+    digits.erase(0, std::min(digits.find_first_not_of('0'), digits.size() - 1));
+    const int64_t group = digits.size() > 18 ? INT64_MAX : std::stoll(digits);
+    if (!group) fail("bad group number", name.size() + 1);
+    if (group >= kMaxGroups) fail("invalid group reference " + digits, name.size() + 1);
+    const bool seen = std::any_of(state.grouprefpos.begin(), state.grouprefpos.end(),
+                                  [&](const auto& g) { return g.first == group; });
+    if (!seen) state.grouprefpos.push_back({group, tell() - name.size() - 1});
+    return group;
+}
+
+/// "(?(group)yes|no)"
+Node Parser::conditional(const GroupPlace& at) {
+    const int64_t group = condition_group();
+    checklookbehind(group);
+    Node ge = node(Op::GroupRefExists, (uint32_t) group);
+    ge.sub = parse_seq(at.verbose, at.nested + 1, false);
+    if (match('|')) {
+        ge.no = parse_seq(at.verbose, at.nested + 1, false);
+        if (next_is('|')) fail("conditional backref with more than two branches");
+    }
+    if (!match(')')) fail("missing ), unterminated subpattern", tell() - at.start);
+    return ge;
+}
+
+/// What follows "(?": true before a group's body, which `head` describes; false where it was read whole, its node (if
+/// it has one) in `items`
+bool Parser::parse_extension(GroupHead& head, const GroupPlace& at, std::vector<Node>& items) {
+    const std::u32string ch = need("unexpected end of pattern");
+    if (ch == U"P") return parse_named(head, items);
+    if (ch == U"#") {
+        skip_comment(at.start);
+        return false;
+    }
+    if (ch == U"=" || ch == U"!" || ch == U"<") {
+        items.push_back(look_around(ch, at));
+        return false;
+    }
+    if (ch == U"(") {
+        items.push_back(conditional(at));
+        return false;
+    }
+    head.capture = false;
+    head.atomic = ch == U">";
+    if (head.atomic || ch == U":") return true;
+    if (!flag_of(ch) && ch != U"-") fail("unknown extension ?" + utf8_of(ch), ch.size() + 1);
+    const std::optional<std::pair<int, int>> flags = parse_flags(ch);
+    if (!flags) {   // global flags
+        if (!at.leading) fail("global flags not at the start of the expression", tell() - at.start);
+        at.verbose = (state.flags & kVerbose) != 0;
+        return false;
+    }
+    head.add = flags->first;
+    head.del = flags->second;
+    return true;
+}
+
+/// A new capturing group: its number
+int Parser::open_group(const std::optional<std::u32string>& name) {
+    const int group = state.groups();
+    state.widths.push_back(std::nullopt);
+    if (!name) return group;
+    const auto it = state.groupdict.find(*name);
+    if (it != state.groupdict.end())
+        fail("redefinition of group name " + py_repr_str(utf8_of(*name)) + " as group " + std::to_string(group) +
+                 "; was group " + std::to_string(it->second),
+             name->size() + 1);
+    state.groupdict[*name] = group;
+    return group;
+}
+
+/// A group after its '('
+void Parser::parse_group(const GroupPlace& at, std::vector<Node>& items) {
+    GroupHead head;
+    if (match('?') && !parse_extension(head, at, items)) return;
+    const int group = head.capture ? open_group(head.name) : 0;
+    SeqP p = parse_sub((at.verbose || (head.add & kVerbose)) && !(head.del & kVerbose), at.nested + 1);
+    if (!match(')')) fail("missing ), unterminated subpattern", tell() - at.start);
+    if (group) state.widths[(size_t) group] = width(*p, state);
+    Node sp = node(head.atomic ? Op::Atomic : Op::Subpattern, (uint32_t) group);
+    sp.add = head.add;
+    sp.del = head.del;
+    sp.sub = p;
+    items.push_back(std::move(sp));
+}
+
 SeqP Parser::parse_seq(bool verbose, int nested, bool first) {
     const Depth frame(*this);
     auto seq = std::make_shared<Seq>();
@@ -571,243 +840,20 @@ SeqP Parser::parse_seq(bool verbose, int nested, bool first) {
     while (next_ && !next_is('|') && !next_is(')')) {
         const std::u32string th = *next_;
         advance();
-        if (verbose) {
-            if (th.size() == 1 && verbose_space(th[0])) continue;
-            if (th == U"#") {
-                for (;;) {
-                    const std::optional<std::u32string> t = get();
-                    if (!t || *t == U"\n") break;
-                }
-                continue;
-            }
-        }
-        if (th[0] == '\\') {
-            items.push_back(escape(th));
-            continue;
-        }
+        if (verbose && skip_verbose(th)) continue;
         const char32_t c = th[0];
-        if (std::u32string_view(U".\\[{()*+?^$|").find(c) == std::u32string_view::npos) {
-            items.push_back(node(Op::Literal, (uint32_t) c));
-        } else if (c == '[') {
-            const size_t here = tell() - 1;
-            std::vector<Node> set;
-            const bool negate = match('^');
-            for (;;) {
-                const std::optional<std::u32string> t = get();
-                if (!t) fail("unterminated character set", tell() - here);
-                const std::u32string th1 = *t;
-                if (th1 == U"]" && !set.empty()) break;
-                Node code1 = th1[0] == '\\' ? class_escape(th1) : node(Op::Literal, (uint32_t) th1[0]);
-                if (match('-')) {
-                    const std::optional<std::u32string> t2 = get();
-                    if (!t2) fail("unterminated character set", tell() - here);
-                    const std::u32string that = *t2;
-                    if (that == U"]") {
-                        if (code1.op == Op::In) code1 = code1.set[0];
-                        set.push_back(code1);
-                        set.push_back(node(Op::Literal, '-'));
-                        break;
-                    }
-                    const Node code2 = that[0] == '\\' ? class_escape(that) : node(Op::Literal, (uint32_t) that[0]);
-                    const std::string msg = "bad character range " + utf8_of(th1) + "-" + utf8_of(that);
-                    if (code1.op != Op::Literal || code2.op != Op::Literal || code2.a < code1.a)
-                        fail(msg, th1.size() + 1 + that.size());
-                    set.push_back(node(Op::Range, code1.a, code2.a));
-                } else {
-                    if (code1.op == Op::In) code1 = code1.set[0];
-                    set.push_back(code1);
-                }
-            }
-            bool one = !set.empty() && set[0].op == Op::Literal;   // after _uniq: one literal
-            for (const Node& n : set) one = one && n.op == Op::Literal && n.a == set[0].a;
-            if (one) {
-                items.push_back(node(negate ? Op::NotLiteral : Op::Literal, set[0].a));
-            } else {
-                Node in = node(Op::In);
-                if (negate) in.set.push_back(node(Op::Negate));
-                in.set.insert(in.set.end(), set.begin(), set.end());
-                items.push_back(std::move(in));
-            }
-        } else if (c == '*' || c == '+' || c == '?' || c == '{') {
-            const size_t here = tell();
-            uint32_t mn = 0, mx = kMaxRepeat;
-            if (c == '?') {
-                mx = 1;
-            } else if (c == '+') {
-                mn = 1;
-            } else if (c == '{') {
-                if (next_is('}')) {
-                    items.push_back(node(Op::Literal, '{'));
-                    continue;
-                }
-                std::u32string lo, hi;
-                while (next_in(is_digit32)) lo += *get();
-                if (match(',')) {
-                    while (next_in(is_digit32)) hi += *get();
-                } else {
-                    hi = lo;
-                }
-                if (!match('}')) {
-                    items.push_back(node(Op::Literal, '{'));
-                    seek(here);
-                    continue;
-                }
-                if (!lo.empty()) mn = repeat_bound(lo);
-                if (!hi.empty()) {
-                    mx = repeat_bound(hi);
-                    if (mx < mn) fail("min repeat greater than max repeat", tell() - here);
-                }
-            }
-            if (items.empty() || items.back().op == Op::At) fail("nothing to repeat", tell() - here + th.size());
-            const Op last = items.back().op;
-            if (last == Op::MaxRepeat || last == Op::MinRepeat || last == Op::PossRepeat)
-                fail("multiple repeat", tell() - here + th.size());
-            Node item = std::move(items.back());
-            SeqP body;
-            if (item.op == Op::Subpattern && item.a == 0 && !item.add && !item.del) {
-                body = item.sub;
-            } else {
-                body = std::make_shared<Seq>();
-                body->items.push_back(std::move(item));
-            }
-            Node rep = node(Op::MaxRepeat, mn, mx);
-            rep.sub = body;
-            if (match('?')) rep.op = Op::MinRepeat;
-            else if (match('+')) rep.op = Op::PossRepeat;
-            items.back() = std::move(rep);
-        } else if (c == '.') {
-            items.push_back(node(Op::Any));
-        } else if (c == '(') {
-            const size_t start = tell() - 1;
-            bool capture = true, atomic = false;
-            std::optional<std::u32string> name;
-            int add = 0, del = 0;
-            if (match('?')) {
-                const std::optional<std::u32string> t = get();
-                if (!t) fail("unexpected end of pattern");
-                std::u32string ch = *t;
-                if (ch == U"P") {
-                    if (match('<')) {
-                        name = getuntil('>', "group name");
-                        checkgroupname(*name, 1);
-                    } else if (match('=')) {
-                        const std::u32string ref = getuntil(')', "group name");
-                        checkgroupname(ref, 1);
-                        const auto it = state.groupdict.find(ref);
-                        if (it == state.groupdict.end())
-                            fail("unknown group name " + py_repr_str(utf8_of(ref)), ref.size() + 1);
-                        if (!state.checkgroup(it->second)) fail("cannot refer to an open group", ref.size() + 1);
-                        checklookbehind(it->second);
-                        items.push_back(node(Op::GroupRef, (uint32_t) it->second));
-                        continue;
-                    } else {
-                        const std::optional<std::u32string> t2 = get();
-                        if (!t2) fail("unexpected end of pattern");
-                        fail("unknown extension ?P" + utf8_of(*t2), t2->size() + 2);
-                    }
-                } else if (ch == U":") {
-                    capture = false;
-                } else if (ch == U"#") {
-                    for (;;) {
-                        if (!next_) fail("missing ), unterminated comment", tell() - start);
-                        if (*get() == U")") break;
-                    }
-                    continue;
-                } else if (ch == U"=" || ch == U"!" || ch == U"<") {
-                    bool behind = false;
-                    std::optional<int> saved;
-                    if (ch == U"<") {
-                        const std::optional<std::u32string> t2 = get();
-                        if (!t2) fail("unexpected end of pattern");
-                        ch = *t2;
-                        if (ch != U"=" && ch != U"!") fail("unknown extension ?<" + utf8_of(ch), ch.size() + 2);
-                        behind = true;
-                        saved = state.lookbehind;
-                        if (!saved) state.lookbehind = state.groups();
-                    }
-                    SeqP p = parse_sub(verbose, nested + 1);
-                    if (behind && !saved) state.lookbehind.reset();
-                    if (!match(')')) fail("missing ), unterminated subpattern", tell() - start);
-                    Node as = node(ch == U"=" ? Op::Assert : Op::AssertNot, behind ? 1 : 0);
-                    as.sub = p;
-                    items.push_back(std::move(as));
-                    continue;
-                } else if (ch == U"(") {
-                    const std::u32string condname = getuntil(')', "group name");
-                    int64_t condgroup = 0;
-                    if (!std::all_of(condname.begin(), condname.end(), is_digit32)) {
-                        checkgroupname(condname, 1);
-                        const auto it = state.groupdict.find(condname);
-                        if (it == state.groupdict.end())
-                            fail("unknown group name " + py_repr_str(utf8_of(condname)), condname.size() + 1);
-                        condgroup = it->second;
-                    } else {
-                        std::string digits = utf8_of(condname);
-                        digits.erase(0, std::min(digits.find_first_not_of('0'), digits.size() - 1));
-                        condgroup = digits.size() > 18 ? INT64_MAX : std::stoll(digits);
-                        if (!condgroup) fail("bad group number", condname.size() + 1);
-                        if (condgroup >= kMaxGroups) fail("invalid group reference " + digits, condname.size() + 1);
-                        const bool seen = std::any_of(state.grouprefpos.begin(), state.grouprefpos.end(),
-                                                      [&](const auto& g) { return g.first == condgroup; });
-                        if (!seen) state.grouprefpos.push_back({condgroup, tell() - condname.size() - 1});
-                    }
-                    checklookbehind(condgroup);
-                    SeqP yes = parse_seq(verbose, nested + 1, false);
-                    SeqP no;
-                    if (match('|')) {
-                        no = parse_seq(verbose, nested + 1, false);
-                        if (next_is('|')) fail("conditional backref with more than two branches");
-                    }
-                    if (!match(')')) fail("missing ), unterminated subpattern", tell() - start);
-                    Node ge = node(Op::GroupRefExists, (uint32_t) condgroup);
-                    ge.sub = yes;
-                    ge.no = no;
-                    items.push_back(std::move(ge));
-                    continue;
-                } else if (ch == U">") {
-                    capture = false;
-                    atomic = true;
-                } else if (flag_of(ch) || ch == U"-") {
-                    const std::optional<std::pair<int, int>> flags = parse_flags(ch);
-                    if (!flags) {   // global flags
-                        if (!first || !items.empty())
-                            fail("global flags not at the start of the expression", tell() - start);
-                        verbose = (state.flags & kVerbose) != 0;
-                        continue;
-                    }
-                    add = flags->first;
-                    del = flags->second;
-                    capture = false;
-                } else {
-                    fail("unknown extension ?" + utf8_of(ch), ch.size() + 1);
-                }
-            }
-            int group = 0;
-            if (capture) {
-                group = state.groups();
-                state.widths.push_back(std::nullopt);
-                if (name) {
-                    const auto it = state.groupdict.find(*name);
-                    if (it != state.groupdict.end())
-                        fail("redefinition of group name " + py_repr_str(utf8_of(*name)) + " as group " +
-                                 std::to_string(group) + "; was group " + std::to_string(it->second),
-                             name->size() + 1);
-                    state.groupdict[*name] = group;
-                }
-            }
-            const bool sub_verbose = (verbose || (add & kVerbose)) && !(del & kVerbose);
-            SeqP p = parse_sub(sub_verbose, nested + 1);
-            if (!match(')')) fail("missing ), unterminated subpattern", tell() - start);
-            if (group) state.widths[(size_t) group] = width(*p, state);
-            Node sp = node(atomic ? Op::Atomic : Op::Subpattern, (uint32_t) group);
-            sp.add = add;
-            sp.del = del;
-            sp.sub = p;
-            items.push_back(std::move(sp));
-        } else if (c == '^') {
-            items.push_back(node(Op::At, AtBeginning));
-        } else if (c == '$') {
-            items.push_back(node(Op::At, AtEnd));
+        switch (c) {
+            case '\\': items.push_back(escape(th)); break;
+            case '[': items.push_back(parse_set()); break;
+            case '*':
+            case '+':
+            case '?':
+            case '{': parse_repeat(c, items); break;
+            case '.': items.push_back(node(Op::Any)); break;
+            case '(': parse_group({tell() - 1, verbose, nested, first && items.empty()}, items); break;
+            case '^': items.push_back(node(Op::At, AtBeginning)); break;
+            case '$': items.push_back(node(Op::At, AtEnd)); break;
+            default: items.push_back(node(Op::Literal, (uint32_t) c));
         }
     }
     return seq;
@@ -1223,6 +1269,17 @@ private:
         return ok;
     }
     bool backtrack(size_t base, uint32_t& pc, int64_t& sp);
+    // the instructions of more than a line, at pc and sp, which they move on: false where the text does not match
+    bool repeat_one(uint32_t& pc, int64_t& sp);
+    void until(uint32_t& pc, int64_t sp);
+    bool possessive(uint32_t& pc, int64_t& sp);
+    bool look(uint32_t& pc, int64_t sp);
+    bool group_ref(uint32_t& pc, int64_t& sp);
+    /// a group's marks, its start and end; none where it has not matched
+    std::optional<std::pair<int64_t, int64_t>> group(size_t g) const {
+        const int64_t a = marks_[2 * g], b = marks_[2 * g + 1];
+        return a < 0 || b < 0 || b < a ? std::nullopt : std::optional(std::pair(a, b));
+    }
     bool unit(const Inst& u, uint32_t ch) const {
         switch (u.op) {
             case I::Char: return fold(ch, u.mode) == u.x;
@@ -1322,147 +1379,136 @@ bool Machine::backtrack(size_t base, uint32_t& pc, int64_t& sp) {
     return false;
 }
 
+/// A repeat of one character's test
+bool Machine::repeat_one(uint32_t& pc, int64_t& sp) {
+    const Inst& in = p_.code[pc];
+    const Inst& u = p_.code[in.x];
+    const bool lazy = in.mode == 1;
+    const int64_t mn = in.min, mx = lazy ? mn : in.max == kMaxRepeat ? INT64_MAX : (int64_t) in.max;
+    if (mn > n_ - sp) return false;
+    int64_t c = 0;
+    while (c < mx && sp + c < n_ && unit(u, ch(sp + c))) ++c;
+    if (c < mn) return false;
+    if (lazy) stack_.push_back({in.y, kLazy, sp, undo_.size(), c, pc});
+    else if (in.mode == 0 && c > mn) stack_.push_back({in.y, kGreedy, sp, undo_.size(), c - 1, pc});
+    spend(c);
+    sp += c;
+    pc = in.y;
+    return true;
+}
+
+/// The end of a repeat's iteration: another one, or what follows
+void Machine::until(uint32_t& pc, int64_t sp) {
+    const Inst& in = p_.code[pc];
+    const int64_t count = count_[in.x] + 1;
+    if (count < (int64_t) in.min) {
+        set(count_[in.x], count);
+        pc = in.y;
+        return;
+    }
+    const bool more = (in.max == kMaxRepeat || count < (int64_t) in.max) && sp != last_[in.x];
+    if (more && in.mode == 1) {   // greedy: another iteration first, then the tail
+        stack_.push_back({pc + 1, kAlt, sp, undo_.size(), 0, 0});
+        set(count_[in.x], count);
+        set(last_[in.x], sp);
+        pc = in.y;
+        return;
+    }
+    if (more) stack_.push_back({0, kUntilLazy, sp, undo_.size(), count, pc});
+    ++pc;
+}
+
+/// A possessive repeat: each iteration atomic, as many as match
+bool Machine::possessive(uint32_t& pc, int64_t& sp) {
+    const Inst& in = p_.code[pc];
+    int64_t count = 0, e = 0;
+    for (; count < (int64_t) in.min; ++count) {
+        if (!sub(in.x, sp, e)) return false;
+        sp = e;
+    }
+    for (int64_t last = -1; (in.max == kMaxRepeat || count < (int64_t) in.max) && sp != last; ++count) {
+        last = sp;
+        if (!sub(in.x, sp, e)) break;
+        sp = e;
+    }
+    pc = in.y;
+    return true;
+}
+
+/// A look ahead or behind
+bool Machine::look(uint32_t& pc, int64_t sp) {
+    const Inst& in = p_.code[pc];
+    const int64_t from = sp - (int64_t) in.back;
+    const size_t u = undo_.size();
+    int64_t e = 0;
+    const bool found = from >= 0 && sub(in.x, from, e), negative = in.mode != 0;
+    if (found && negative) undo_to(u);
+    if (found == negative) return false;
+    pc = in.y;
+    return true;
+}
+
+/// The text a group matched, again
+bool Machine::group_ref(uint32_t& pc, int64_t& sp) {
+    const Inst& in = p_.code[pc];
+    const auto g = group(in.x);
+    if (!g) return false;
+    const int64_t n = g->second - g->first;
+    if (sp + n > n_) return false;
+    for (int64_t k = 0; k < n; ++k)
+        if (fold(ch(sp + k), in.mode) != fold(ch(g->first + k), in.mode)) return false;
+    sp += n;
+    ++pc;
+    return true;
+}
+
 bool Machine::run(uint32_t pc, int64_t sp, int64_t& end) {
     const size_t base = stack_.size();
     for (;;) {
         step();
         const Inst& in = p_.code[pc];
+        bool ok = true;
         switch (in.op) {
             case I::Char:
             case I::NotChar:
             case I::Set:
             case I::Any:
             case I::AnyAll:
-                if (sp < n_ && unit(in, ch(sp))) {
-                    ++sp;
-                    ++pc;
-                    continue;
-                }
+                ok = sp < n_ && unit(in, ch(sp));
+                ++sp;   // (a failed test's pc and sp: backtrack's)
+                ++pc;
                 break;
             case I::At:
-                if (at(in.x, sp)) {
-                    ++pc;
-                    continue;
-                }
+                ok = at(in.x, sp);
+                ++pc;
                 break;
             case I::Split:
                 stack_.push_back({in.y, kAlt, sp, undo_.size(), 0, 0});
                 pc = in.x;
-                continue;
-            case I::Jmp: pc = in.x; continue;
+                break;
+            case I::Jmp: pc = in.x; break;
             case I::Mark:
                 set(marks_[in.x], sp);
                 ++pc;
-                continue;
-            case I::Rep1: {
-                const Inst& u = p_.code[in.x];
-                const int64_t mn = in.min, mx = in.max == kMaxRepeat ? INT64_MAX : (int64_t) in.max;
-                if (mn > n_ - sp) break;
-                int64_t c = 0;
-                if (in.mode == 1) {
-                    while (c < mn && unit(u, ch(sp + c))) ++c;
-                    if (c < mn) break;
-                    stack_.push_back({in.y, kLazy, sp, undo_.size(), c, pc});
-                } else {
-                    while (c < mx && sp + c < n_ && unit(u, ch(sp + c))) ++c;
-                    if (c < mn) break;
-                    if (in.mode == 0 && c > mn) stack_.push_back({in.y, kGreedy, sp, undo_.size(), c - 1, pc});
-                }
-                spend(c);
-                sp += c;
-                pc = in.y;
-                continue;
-            }
+                break;
+            case I::Rep1: ok = repeat_one(pc, sp); break;
             case I::RepInit:
                 set(count_[in.x], -1);
                 set(last_[in.x], -1);
                 pc = in.y;
-                continue;
-            case I::Until: {
-                const int64_t count = count_[in.x] + 1;
-                if (count < (int64_t) in.min) {
-                    set(count_[in.x], count);
-                    pc = in.y;
-                    continue;
-                }
-                const bool more = (in.max == kMaxRepeat || count < (int64_t) in.max) && sp != last_[in.x];
-                if (in.mode == 1) {   // greedy: another iteration first, then the tail
-                    if (more) {
-                        stack_.push_back({pc + 1, kAlt, sp, undo_.size(), 0, 0});
-                        set(count_[in.x], count);
-                        set(last_[in.x], sp);
-                        pc = in.y;
-                        continue;
-                    }
-                } else if (more) {
-                    stack_.push_back({0, kUntilLazy, sp, undo_.size(), count, pc});
-                }
-                ++pc;
-                continue;
-            }
-            case I::Poss: {   // each iteration atomic, as many as match
-                int64_t count = 0, e = 0;
-                bool failed = false;
-                while (count < (int64_t) in.min) {
-                    if (!sub(in.x, sp, e)) {
-                        failed = true;
-                        break;
-                    }
-                    sp = e;
-                    ++count;
-                }
-                if (failed) break;
-                int64_t last = -1;
-                while ((in.max == kMaxRepeat || count < (int64_t) in.max) && sp != last) {
-                    last = sp;
-                    if (!sub(in.x, sp, e)) break;
-                    sp = e;
-                    ++count;
-                }
+                break;
+            case I::Until: until(pc, sp); break;
+            case I::Poss: ok = possessive(pc, sp); break;
+            case I::Atomic:
+                ok = sub(in.x, sp, sp);
                 pc = in.y;
-                continue;
-            }
-            case I::Atomic: {
-                int64_t e = 0;
-                if (!sub(in.x, sp, e)) break;
-                sp = e;
-                pc = in.y;
-                continue;
-            }
-            case I::Assert: {
-                int64_t e = 0;
-                const bool room = sp >= (int64_t) in.back;
-                if (in.mode == 0) {
-                    if (!room || !sub(in.x, sp - (int64_t) in.back, e)) break;
-                } else if (room) {
-                    const size_t u = undo_.size();
-                    if (sub(in.x, sp - (int64_t) in.back, e)) {
-                        undo_to(u);
-                        break;
-                    }
-                }
-                pc = in.y;
-                continue;
-            }
-            case I::GroupRef: {
-                const int64_t a = marks_[2 * (size_t) in.x], b = marks_[2 * (size_t) in.x + 1];
-                if (a < 0 || b < 0 || b < a || sp + (b - a) > n_) break;
-                bool same = true;
-                for (int64_t k = 0; same && k < b - a; ++k)
-                    same = fold(ch(sp + k), in.mode) == fold(ch(a + k), in.mode);
-                if (!same) break;
-                sp += b - a;
-                ++pc;
-                continue;
-            }
-            case I::GroupExists: {
-                const int64_t a = marks_[2 * (size_t) in.x], b = marks_[2 * (size_t) in.x + 1];
-                pc = a < 0 || b < 0 || b < a ? in.y : pc + 1;
-                continue;
-            }
+                break;
+            case I::Assert: ok = look(pc, sp); break;
+            case I::GroupRef: ok = group_ref(pc, sp); break;
+            case I::GroupExists: pc = group(in.x) ? pc + 1 : in.y; break;
             case I::Match: end = sp; return true;
         }
-        if (!backtrack(base, pc, sp)) return false;
+        if (!ok && !backtrack(base, pc, sp)) return false;
     }
 }
 
