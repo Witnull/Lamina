@@ -1308,9 +1308,9 @@ void ModelReport::split_bytes(SplitPlan& p) const {
         if (const GpuInfo* g = gpu_by_index(gpus, i)) p.cards.push_back(g);
     const size_t nl = m.layer_bytes.size();
     if (m.one_card || m.layer_cell_bytes.size() != nl) p.cards.resize(1);   // (or its layers unread)
-    core::RamSplit& b = p.split;
-    b.room.clear();
-    b.speed.clear();
+    core::RamSplit b = core::RamSplit::of(nl, m.n_expert);
+    b.last_from = p.split.last_from;
+    b.last_cell = p.split.last_cell;
     for (const GpuInfo* g : p.cards) b.speed.push_back(g->speed);
     for (size_t i = 0; i < p.cards.size(); ++i) {
         const double left =
@@ -1321,23 +1321,16 @@ void ModelReport::split_bytes(SplitPlan& p) const {
     b.buffers = [cell = p.card_cell](int64_t cells) { return cell * (uint64_t) cells; };
     p.on_card = (double) (m.bytes - m.host_bytes - m.unread_bytes);
     b.last = (uint64_t) (p.on_card + p.draft_bytes);
-    b.weights = m.layer_bytes;
-    b.per_cell.assign(nl, 0);
+    const auto at = [](const std::vector<uint64_t>& v, size_t l) { return l < v.size() ? v[l] : 0; };   // (dense: none)
     for (size_t l = 0; l < nl; ++l) {
         b.last -= m.layer_bytes[l];
-        b.weights[l] += m.layer_state_bytes[l];
+        b.weights[l] = m.layer_bytes[l] + m.layer_state_bytes[l];
         b.per_cell[l] = layer_cell(l);
+        const uint64_t pad = at(m.layer_expert_pad, l);
+        b.add_experts(l, at(m.layer_expert_bytes, l), pad);
+        p.on_card += (double) pad;
     }
-    b.experts = m.layer_expert_bytes;
-    b.experts.resize(nl);   // (a dense model's: none)
-    for (size_t l = 0; l < std::min(nl, m.layer_expert_pad.size()); ++l) {
-        p.on_card += (double) m.layer_expert_pad[l];
-        b.weights[l] += m.layer_expert_pad[l];
-        b.experts[l] += m.layer_expert_pad[l];
-    }
-    b.held.clear();
-    b.placed.clear();
-    b.n_expert = std::max<int64_t>(1, m.n_expert);
+    p.split = std::move(b);
 }
 
 void ModelReport::split_counts(SplitPlan& p) const {   // --layer-split's stages, or why the start refuses them
