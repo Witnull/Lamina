@@ -14,6 +14,7 @@
 #include "lamina/kernels/fast_math.cuh"
 #include "lamina/kernels/iq_kernels.hpp"
 #include "lamina/kernels/per_device.cuh"
+#include "lamina/kernels/route.cuh"
 #include "lamina/kernels/session_ref.cuh"
 #include "lamina/kernels/verify_kernels.hpp"
 #include "lamina/kernels/warp.cuh"
@@ -303,7 +304,7 @@ void Engine::experts_rows(const Layer& L, int li, int r0, int T) {
         grouped(ram.stage(li, grp_ptr, n_groups));
     }
     if (split && ram.cpu()) ram.merge(li, ids, erows, T);
-    g4k::k_combine<<<T, kRowThreads, 0, st>>>(erows, ewts, nullptr, Kp, moe + at, N);
+    K::k_moe_sum<<<dim3(grid1(N), T), kThreads, 0, st>>>(erows, ewts, moe + at, Kp, N);
 }
 
 Engine::Sorted Engine::route_sorted(const Layer& L, int li, int T, bool to_host) {
@@ -372,7 +373,7 @@ void Engine::experts_mmq(const Layer& L, int li, int T) {
         ram.run_chunk(li, h2, ent_tok, erows, [&](const uint8_t* w, int first, int n) {
             pr.mctx->run_part(gu, w, first, n, down, rrel, geglu, st);
         });
-    g4k::k_combine<<<T, kRowThreads, 0, st>>>(erows, ewts, rinv, Kp, moe, N);
+    K::k_moe_sum<<<dim3(grid1(N), T), kThreads, 0, st>>>(erows, ewts, moe, Kp, N, rinv);
 }
 
 void Engine::experts_gemm(const Layer& L, int li, int T) {
@@ -394,7 +395,7 @@ void Engine::experts_gemm(const Layer& L, int li, int T) {
     };
     if (ram.split(li)) ram.run_chunk(li, h2, ent_tok, erows, part);
     else part(L.ex.card, 0, E);
-    g4k::k_combine<<<T, kRowThreads, 0, st>>>(erows, ewts, rinv, Kp, moe, N);
+    K::k_moe_sum<<<dim3(grid1(N), T), kThreads, 0, st>>>(erows, ewts, moe, Kp, N, rinv);
 }
 
 void Engine::ffn(const Layer& L, int li, int T) {

@@ -422,21 +422,6 @@ __global__ void k_geglu_rows(const float* gu, float* out, int64_t rows, int nf) 
     out[i] = gu[r * 2 * nf + nf + j] * gelu_tanh(gu[r * 2 * nf + j]);
 }
 
-/// out[t] = the sum over k of entry t K + k's row times wts[t K + k], in pick order: the entry's row of `rows` (map:
-/// map[entry], the prompt's rows sorted by expert): one block a row
-__global__ void k_combine(const float* rows, const float* wts, const int32_t* map, int K, float* out, int n) {
-    const int t = (int) blockIdx.x;
-    auto row = [&](int k) {
-        const int e = t * K + k;
-        return rows + (size_t) (map ? map[e] : e) * n;
-    };
-    for (int i = threadIdx.x; i < n; i += blockDim.x) {
-        float s = row(0)[i] * wts[(size_t) t * K];
-        for (int k = 1; k < K; ++k) s += row(k)[i] * wts[(size_t) t * K + k];
-        out[(size_t) t * n + i] = s;
-    }
-}
-
 /// x = cap * tanh(x / cap) over n values (the head's soft cap; ggml's scale, tanh, scale)
 __global__ void k_softcap(float* x, int64_t n, float inv_cap, float cap) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
