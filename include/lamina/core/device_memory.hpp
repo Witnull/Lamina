@@ -29,8 +29,11 @@ inline uint64_t vram_cap_bytes() {
 /// memory - cudaDevAttrIntegrated, under Linux: the DGX Spark (GB10), Jetson - cudaMemGetInfo counts only MemFree, not
 /// the page cache, which with a model read from its GGUF is mostly that file's clean pages and gives way to a device
 /// allocation (NVIDIA's DGX Spark Porting Guide, 5.5): there free is uma_free's, MemAvailable less 6 GiB for the OS
-/// and the engine's host side (LAMINA_UMA_HEADROOM_GIB).  Elsewhere both are cudaMemGetInfo's.  LAMINA_VRAM_CAP_MIB
-/// (tests): every card as one of that many MiB, its free memory less what it lacks.
+/// and the engine's host side (LAMINA_UMA_HEADROOM_GIB).  Under Windows it is what the OS's budget leaves the process
+/// (platform::read_vram) where that is more: CUDA reports up to 16 GiB less on an RTX 3090 once the process has more
+/// than ~110 GiB of addresses, pinned host memory and every GPU's counted, though the card gives all of it.  Elsewhere
+/// both are cudaMemGetInfo's.  LAMINA_VRAM_CAP_MIB (tests): every card as one of that many MiB, its free memory less
+/// what it lacks.
 cudaError_t device_mem_info(size_t* free_b, size_t* total_b);
 
 }   // namespace lamina::core

@@ -28,7 +28,11 @@ inline constexpr double kVramSlowWriteMs = 50.0;
 /// How long a settled reading then waits for the budget to show what moved the memory out, and how often it reads
 inline constexpr int kVramSettleMs = 1000, kVramSettleStepMs = 10;
 
-/// DXGI's report of one CUDA device (QueryVideoMemoryInfo, ~0.4 us a reading)
+/// DXGI's report of CUDA device `device` now (QueryVideoMemoryInfo, ~0.4 us a reading; its adapter, by its LUID, is
+/// found once a process); false: there is none (Linux, a TCC card)
+bool read_vram(int device, VramReading& r);
+
+/// read_vram of one card, settled after a while without work there
 class VramBudget {
 public:
     VramBudget() = default;
@@ -36,10 +40,10 @@ public:
     VramBudget(const VramBudget&) = delete;
     VramBudget& operator=(const VramBudget&) = delete;
 
-    /// The report of CUDA device `device` (its adapter, by its LUID), and a word of VRAM there for read_settled (the
-    /// device current); false where there is none
+    /// The report of CUDA device `device`, and a word of VRAM there for read_settled (the device current); false where
+    /// there is none
     bool open(int device);
-    bool is_open() const { return adapter_ != nullptr; }
+    bool is_open() const { return word_ != nullptr; }
     /// The budget and the use now; false: no report
     bool read(VramReading& r) const;
     /// After a while without work on the card (between requests): its word written (the device current), and when
@@ -47,9 +51,9 @@ public:
     bool read_settled(VramReading& r) const;
 
 private:
-    void* adapter_ = nullptr;   // IDXGIAdapter3
-    void* word_ = nullptr;      // 4 bytes of VRAM on the card
-    void* stream_ = nullptr;    // cudaStream_t: the word's writes wait for nothing else
+    int device_ = -1;
+    void* word_ = nullptr;     // 4 bytes of VRAM on the card
+    void* stream_ = nullptr;   // cudaStream_t: the word's writes wait for nothing else
 };
 
 /// What to do about a reading: give `give` bytes of VRAM back, or take `take` bytes back of those given

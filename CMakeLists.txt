@@ -610,6 +610,8 @@ if(LAMINA_ENABLE_CUDA)
   lamina_kernel_test(expert_cache_test tests/core/expert_cache_test.cpp SKIPS LIBS lamina_engine)
   # a virtual memory range on its own card whichever card is current at its map (two GPUs)
   lamina_kernel_test(vmm_test tests/core/vmm_test.cpp SKIPS LIBS lamina_core)
+  # the free VRAM the engine sizes by, whatever addresses the process has
+  lamina_kernel_test(device_memory_test tests/core/device_memory_test.cpp SKIPS LIBS lamina_core)
 
   # The QSA block scores and top-k against the kernels they replaced, kept in the test: bitwise (synthetic data).
   lamina_kernel_test(qsa_select_parity tests/kernels/qsa_select_parity.cu)
