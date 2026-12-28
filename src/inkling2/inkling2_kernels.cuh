@@ -2108,12 +2108,7 @@ __global__ void __launch_bounds__(128) tc_merge_kernel(TcMergeIn a) {
     a.out[at] = gated(acc / sum, a.gate[at]);
 }
 
-// ---------------------------------------------------------------------------------------------- BF16 in a chunk
-/// n BF16 values as floats (iq_dequant_f32's values: its blocks of 32 threads take longer on the RTX 50s)
-__global__ void bf16_floats_kernel(const uint16_t* __restrict__ w, float* __restrict__ out, long long n) {
-    const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) out[i] = __uint_as_float((unsigned) w[i] << 16);
-}
+// ---------------------------------------------------------------------------------------------- rows by index
 /// Rows gathered or scattered by index: dst[r] = src[idx[r]] (`scatter` 0) or dst[idx[r]] = src[r]; n values a row
 __global__ void rows_index_kernel(const float* __restrict__ src, const int32_t* __restrict__ idx,
                                   float* __restrict__ dst, int rows, int n, int scatter) {

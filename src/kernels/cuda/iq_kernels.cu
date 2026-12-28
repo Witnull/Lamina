@@ -848,12 +848,23 @@ void iq_embed_rows(int t, const void* table, size_t row_bytes, int64_t n_rows, c
     check("iq_embed_rows");
 }
 
+// BF16 values as floats, a thread a value: a superblock a block of 32 threads (dequant_flat_kernel) keeps the RTX 50
+// cards' threads waiting for their loads
+constexpr int kBf16Threads = 256;
+__global__ void bf16_floats_kernel(const uint16_t* __restrict__ w, float* __restrict__ out) {
+    const int64_t i = (int64_t) blockIdx.x * kBf16Threads + threadIdx.x;
+    out[i] = bf16_float(w[i]);
+}
+
 void iq_dequant_f32(int t, const void* src, int64_t n, float* dst, void* stream) {
     if (n < 0 || n % 256 != 0 || !is_iq(t)) {
         refuse("iq_dequant_f32: bad arguments");
     }
     if (n == 0) return;
-    dequant_flat_kernel<float><<<(unsigned) (n / 256), 32, 0, (cudaStream_t) stream>>>(t, src, dst);
+    if (t == GgmlType::BF16)
+        bf16_floats_kernel<<<(unsigned) (n / kBf16Threads), kBf16Threads, 0, (cudaStream_t) stream>>>(
+            (const uint16_t*) src, dst);
+    else dequant_flat_kernel<float><<<(unsigned) (n / 256), 32, 0, (cudaStream_t) stream>>>(t, src, dst);
     check("iq_dequant_f32");
 }
 

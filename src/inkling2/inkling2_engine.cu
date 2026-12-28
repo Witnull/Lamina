@@ -173,9 +173,7 @@ void Engine::norm(const ik::NormIn& a, int T, bool rows) {
 
 void Engine::mmb(Rows& R, const Mat& W, int input, const float* xf, float* y, int T) {
     if (W.type == GgmlType::BF16) {   // BF16: its floats, then a GEMM
-        const long long n = (long long) W.n_out * W.n_in;
-        ik::bf16_floats_kernel<<<(unsigned) ((n + (ik::kTB - 1)) / ik::kTB), ik::kTB, 0, st>>>((const uint16_t*) W.d,
-                                                                                               R.wf, n);
+        lamina::kernels::iq_dequant_f32(W.type, W.d, (int64_t) W.n_out * W.n_in, R.wf, st);
         gemm(R, R.wf, W.n_out, W.n_in, xf, T, y);
         return;
     }
@@ -529,9 +527,7 @@ void Engine::bf16_product(const ChunkExperts& x, size_t off, int w_rows, int w_c
     for (int i = 0; i < x.n_gpu; ++i) {
         const int b0 = R.bounds_h[i], n = R.bounds_h[i + 1] - b0;
         if (n == 0) continue;
-        const long long cnt = (long long) w_rows * w_cols;
-        ik::bf16_floats_kernel<<<(unsigned) ((cnt + (ik::kTB - 1)) / ik::kTB), ik::kTB, 0, st>>>(
-            (const uint16_t*) (x.blob_at(i) + off), R.wf, cnt);
+        lamina::kernels::iq_dequant_f32(GgmlType::BF16, x.blob_at(i) + off, (int64_t) w_rows * w_cols, R.wf, st);
         gemm(R, R.wf, w_rows, w_cols, in + (size_t) b0 * w_cols, n, y + (size_t) b0 * w_rows);
     }
 }
@@ -1555,9 +1551,7 @@ void Engine::spark_inject(Rows& R, int T) {
             int have = -1;
             for (const auto& [W, out] : {std::pair<const Mat*, float*>{&y.wk_ctx, R.f_kc}, {&y.wv_ctx, R.f_vc}}) {
                 if (W->type == GgmlType::BF16) {
-                    const long long cnt = (long long) W->n_out * W->n_in;
-                    ik::bf16_floats_kernel<<<(unsigned) ((cnt + (ik::kTB - 1)) / ik::kTB), ik::kTB, 0, st>>>(
-                        (const uint16_t*) W->d, sp_wf, cnt);
+                    lamina::kernels::iq_dequant_f32(W->type, W->d, (int64_t) W->n_out * W->n_in, sp_wf, st);
                     gemm(R, sp_wf, W->n_out, W->n_in, cx, T, out);
                     continue;
                 }
