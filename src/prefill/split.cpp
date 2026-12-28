@@ -12,6 +12,7 @@
 #include "lamina/core/native_head.hpp"
 #include "lamina/core/peer_link.hpp"
 #include "lamina/core/poll_wait.hpp"
+#include "lamina/platform/env.hpp"
 #include "lamina/prefill/experts.hpp"
 
 #include <algorithm>
@@ -172,6 +173,14 @@ struct PromptSplit::Impl::St final : public SplitOut {
     std::vector<std::pair<int64_t, void*>> chunk_marks;
 
     const core::QsaState& main_qsa(size_t i) const { return im->ss->qsa_states[qsa_main[i]]; }
+    /// It makes the draft layer's prompt K/V
+    bool drafts() const { return last && im->mtp != nullptr; }
+
+    // PromptSplit::init's steps
+    bool list_weights(std::string& e);
+    bool find_states(std::string& e);
+    bool make_streams(std::string& e);
+    void set_up(const Stage& s, St* next);
 
     /// After its thread has ended: its streams' work done and its prompt path ended with its GPU current, the main
     /// GPU's copy stream's work done, before its owners give back what they read; the current device stays.
@@ -619,6 +628,130 @@ struct PromptSplit::Impl::St final : public SplitOut {
     }
 };
 
+/// The weights of its layers and (the last stage) of the draft layer's prompt K/V, their places in its GPU's block and
+/// where they are copied from
+bool PromptSplit::Impl::St::list_weights(std::string& e) {
+    const auto place = [&](const void* from, uint64_t bytes) {   // -> its offset
+        const uint64_t off = wbytes;
+        wbytes += up(bytes);
+        if (bytes > 0) wsrc.push_back({from, off, bytes});
+        return off;
+    };
+    for (const auto& [name, ref] : im->wt->all()) {
+        const int64_t l = lamina::block_layer(name);
+        if (l < 0 || l < at || l >= end) continue;
+        Tensor x;
+        x.name = name;
+        x.ref = ref;
+        x.bytes[0] = ref.data != nullptr ? ref.bytes : 0;
+        if (ref.native_data != nullptr)   // NativeDense's allocation, its zeroed tail too
+            x.bytes[1] = core::native_dense_bytes((uint32_t) ref.native_type, ref.ne0, ref.ne1) + kWeightPad;
+        if (ref.hc_codes != nullptr) x.bytes[2] = (uint64_t) (ref.ne0 * ref.ne1);
+        if (ref.hc_scales != nullptr) x.bytes[3] = (uint64_t) (ref.ne0 * ref.ne1 / 32) * 2;
+        const void* from[4] = {ref.data, ref.native_data, ref.hc_codes, ref.hc_scales};
+        for (int k = 0; k < 4; ++k) x.off[k] = place(from[k], x.bytes[k]);
+        tensors.push_back(std::move(x));
+    }
+    if (!drafts()) return true;
+    int q = 0;
+    bool sized = true;
+    const core::MtpPromptKv kv = im->mtp->prompt_kv();
+    core::MtpPromptKv::each_weight(kv, [&](const void* w) {
+        dkv_bytes[q] = w != nullptr ? im->mtp->tensor_bytes(w) : 0;
+        sized = sized && dkv_bytes[q] > 0;
+        dkv_off[q] = place(w, dkv_bytes[q]);
+        ++q;
+    });
+    if (!sized) e = "a draft layer weight has no size";
+    return sized;
+}
+
+/// Where its layers' states are among the session's
+bool PromptSplit::Impl::St::find_states(std::string& e) {
+    for (int64_t l = 0, qi = 0, gi = 0; l < im->geo->n_layers; ++l) {
+        if (core::is_qsa_layer(*im->geo, l)) {
+            if (l >= at && l < end) qsa_main.push_back(qi);
+            ++qi;
+        } else {
+            if (l < at) gdn_first = gi + 1;
+            else if (l < end) ++gdn_count;
+            ++gi;
+        }
+    }
+    if (!qsa_main.empty()) return true;
+    // (its prompt path sizes its selection buffers by its first attention layer's state)
+    e = "layers " + std::to_string(at) + "-" + std::to_string(end - 1) + " hold no attention layer: a stage needs one";
+    return false;
+}
+
+/// Its streams, events and pinned buffers: the main GPU's copy stream for its copies, then its GPU's side
+bool PromptSplit::Impl::St::make_streams(std::string& e) {
+    if (!back.create(cudaStreamNonBlocking) || !ev_m.create(cudaEventDisableTiming)) {
+        e = "the main GPU's copy stream";
+        return false;
+    }
+    const core::OnDevice scope(dev);
+    if (!scope.ok) {
+        e = core::device_refused(dev);
+        return false;
+    }
+    const core::ModelGeometry& g = *im->geo;
+    const lamina::kernels::QsaShapes& q = im->shapes;
+    int least = 0, greatest = 0;
+    cudaDeviceGetStreamPriorityRange(&least, &greatest);
+    bool ok = s2.create(cudaStreamNonBlocking, least) && cp2.create(cudaStreamNonBlocking) &&
+              ev_free.create(cudaEventDisableTiming) && ev_a.create(cudaEventDisableTiming) &&
+              core::create_events(ev_in, (size_t) ((im->max_chunk + SUB - 1) / SUB), cudaEventDisableTiming);
+    // a chunk's cells of every K/V state here and the pooled keys of their blocks, through one staging buffer
+    constexpr uint64_t kLeastStage = 64ull << 20, kBesideCells = 4ull << 20;
+    uint64_t per_cell = (uint64_t) qsa_main.size() * (core::qsa_kv_cell_bytes(g, core::qsa_kv_format()) +
+                                                      (uint64_t) q.idx_dim * 4 / (uint64_t) q.idx_block);
+    if (drafts()) per_cell += core::qsa_kv_cell_bytes(g, core::qsa_draft_kv_format());
+    stage_bytes =
+        std::max<uint64_t>(kLeastStage, up((uint64_t) (im->max_chunk + 4 * q.page_size) * per_cell + kBesideCells));
+    // with peer access the copies are direct, and the staging buffer is not made (LAMINA_P2P_SPLIT=0, an A/B: through
+    // it as without peer access)
+    static const bool split_peer = lamina::platform::switch_on("LAMINA_P2P_SPLIT");
+    peer = split_peer && core::PeerLinks::get().maker(im->main, dev) >= 0;
+    if (peer) ok = ok && cpx.create(cudaStreamNonBlocking);
+    // its residual from the stage before's rows by peer copies where that stage's GPU and this one have peer access,
+    // and no pinned buffer (LAMINA_P2P_RESIDUAL=0, an A/B: through it, as without peer access)
+    static const bool residual_peer = lamina::platform::switch_on("LAMINA_P2P_RESIDUAL");
+    pull = residual_peer && core::PeerLinks::get().maker(before != nullptr ? before->dev : im->main, dev) >= 0;
+    ok = ok && (pull || host_R.alloc((size_t) (im->max_chunk * g.hc * g.n_embd) * 4, cudaHostAllocPortable)) &&
+         (peer || stage.alloc((size_t) stage_bytes, cudaHostAllocPortable));
+    if (!ok) e = "a stage's streams, events or pinned buffers";
+    return ok;
+}
+
+/// Its session state and its prompt path's settings; `next`: the stage it hands its chunks to (null: the last)
+void PromptSplit::Impl::St::set_up(const Stage& s, St* next) {
+    const core::SessionState& session = *im->ss;
+    // the QSA states sized as the main session's until `begin` makes the copies
+    qsa2.assign(qsa_main.size(), core::QsaState{});
+    for (core::QsaState& q : qsa2) q.max_cells = session.qsa_states[0].max_cells;
+    ss2.qsa_states = qsa2.data();
+    ss2.k = session.k;
+    ss2.max_cells = session.max_cells;
+    p.set_layers(at, last ? -1 : end, next);
+    p.set_transfer(s.transfer);
+    if (s.offload == nullptr) {
+        p.set_incremental(true);
+        // its GPU's queue of this stage's work kept short, in the prompt path's sections: under WDDM another
+        // stage's shares queued after a long queue wait for all of it (1, 2 and 4 sections measured alike); off
+        // WDDM they start at once, and 8 sections (about a sub-chunk's) read 131K-token prompts 0.9-1.5% faster
+        // than 2, 16-32K ones alike, where none at all read 16K ones 1.0-3.7% slower
+        p.set_pacing(core::gpu_wddm(dev) ? 2 : 8);
+    }
+    if (last)
+        p.on_progress = [this](double done) {
+            if (im->self->on_progress) im->self->on_progress(run_p0, run_T, done);
+        };
+    p.draft = drafts() ? im->mtp : nullptr;
+    p.draft_kv = drafts() ? &dkv2 : nullptr;
+    if (!im->order.empty()) p.set_order(im->order);
+}
+
 PromptSplit::PromptSplit() : impl_(new Impl) { impl_->self = this; }
 
 PromptSplit::~PromptSplit() {
@@ -669,7 +802,6 @@ bool PromptSplit::init(Prefill& first, const core::WeightTable& wt, const core::
     m.main = main_device;
     m.max_chunk = max_chunk;
     m.shapes = lamina::kernels::qsa_shapes(g);
-    const int64_t D = g.hc * g.n_embd;
     for (size_t i = 0; i < stages.size(); ++i) {
         m.st.push_back(std::make_unique<Impl::St>());
         Impl::St& t = *m.st.back();
@@ -682,139 +814,18 @@ bool PromptSplit::init(Prefill& first, const core::WeightTable& wt, const core::
     }
     for (size_t i = 0; i < stages.size(); ++i) {
         Impl::St& t = *m.st[i];
-        const bool drafts = t.last && mtp != nullptr;
-        // ---- the tensors of its layers, and (the last stage) the draft layer's prompt-K/V weights
-        for (const auto& [name, ref] : wt.all()) {
-            const int64_t l = lamina::block_layer(name);
-            if (l < 0 || l < t.at || l >= t.end) continue;
-            Tensor x;
-            x.name = name;
-            x.ref = ref;
-            x.bytes[0] = ref.data != nullptr ? ref.bytes : 0;
-            if (ref.native_data != nullptr)   // NativeDense's allocation, its zeroed tail too
-                x.bytes[1] = core::native_dense_bytes((uint32_t) ref.native_type, ref.ne0, ref.ne1) + kWeightPad;
-            if (ref.hc_codes != nullptr) x.bytes[2] = (uint64_t) (ref.ne0 * ref.ne1);
-            if (ref.hc_scales != nullptr) x.bytes[3] = (uint64_t) (ref.ne0 * ref.ne1 / 32) * 2;
-            for (int k = 0; k < 4; ++k) {
-                x.off[k] = t.wbytes;
-                t.wbytes += up(x.bytes[k]);
-            }
-            t.tensors.push_back(std::move(x));
-        }
-        const void* dkv_src[core::kMtpPromptKvWeights] = {};
-        if (drafts) {
-            const core::MtpPromptKv k = mtp->prompt_kv();
-            int n = 0;
-            core::MtpPromptKv::each_weight(k, [&](const void* w) { dkv_src[n++] = w; });
-            for (int q = 0; q < core::kMtpPromptKvWeights; ++q) {
-                t.dkv_bytes[q] = dkv_src[q] != nullptr ? mtp->tensor_bytes(dkv_src[q]) : 0;
-                if (t.dkv_bytes[q] == 0) {
-                    err = "--prompt-split: a draft layer weight has no size";
-                    return false;
-                }
-                t.dkv_off[q] = t.wbytes;
-                t.wbytes += up(t.dkv_bytes[q]);
-            }
-        }
+        std::string e;
+        const bool ok = t.list_weights(e) && t.find_states(e) && t.make_streams(e);
         weight_bytes += t.wbytes;
-        for (const Tensor& x : t.tensors) {
-            const void* d[4] = {x.ref.data, x.ref.native_data, x.ref.hc_codes, x.ref.hc_scales};
-            for (int k = 0; k < 4; ++k)
-                if (x.bytes[k] > 0) t.wsrc.push_back({d[k], x.off[k], x.bytes[k]});
+        if (ok) {
+            const core::OnDevice scope(t.dev);
+            t.set_up(stages[i], t.last ? nullptr : m.st[i + 1].get());
+            if (t.p.init(t.wt2, first.embed(), g, t.ss2, src, stages[i].cache, stages[i].res, max_chunk, t.s2,
+                         stages[i].offload, e))
+                continue;
         }
-        for (int q = 0; q < core::kMtpPromptKvWeights && drafts; ++q)
-            t.wsrc.push_back({dkv_src[q], t.dkv_off[q], t.dkv_bytes[q]});
-        // ---- the layers' state indices
-        for (int64_t l = 0, qi = 0, gi = 0; l < g.n_layers; ++l) {
-            if (core::is_qsa_layer(g, l)) {
-                if (l >= t.at && l < t.end) t.qsa_main.push_back(qi);
-                ++qi;
-            } else {
-                if (l < t.at) t.gdn_first = gi + 1;
-                else if (l < t.end) ++t.gdn_count;
-                ++gi;
-            }
-        }
-        if (t.qsa_main.empty()) {   // (its prompt path sizes its selection buffers
-                                    // by its first attention layer's state)
-            err = "--prompt-split: layers " + std::to_string(t.at) + "-" + std::to_string(t.end - 1) +
-                  " hold no attention layer: a stage needs one";
-            return false;
-        }
-        // ---- the main GPU's copy stream for its copies, then its GPU's side
-        if (!t.back.create(cudaStreamNonBlocking) || !t.ev_m.create(cudaEventDisableTiming)) {
-            err = "--prompt-split: the main GPU's copy stream";
-            return false;
-        }
-        const core::OnDevice scope(t.dev);
-        if (!scope.ok) {
-            err = "--prompt-split: " + core::device_refused(t.dev);
-            return false;
-        }
-        int least = 0, greatest = 0;
-        cudaDeviceGetStreamPriorityRange(&least, &greatest);
-        bool ok = t.s2.create(cudaStreamNonBlocking, least) && t.cp2.create(cudaStreamNonBlocking) &&
-                  t.ev_free.create(cudaEventDisableTiming) && t.ev_a.create(cudaEventDisableTiming) &&
-                  core::create_events(t.ev_in, (size_t) ((max_chunk + SUB - 1) / SUB), cudaEventDisableTiming);
-        // a chunk's cells of every K/V state here and the pooled keys of their blocks, through one staging buffer
-        {
-            uint64_t per_cell =
-                (uint64_t) t.qsa_main.size() * (core::qsa_kv_cell_bytes(g, core::qsa_kv_format()) +
-                                                (uint64_t) m.shapes.idx_dim * 4 / (uint64_t) m.shapes.idx_block);
-            if (drafts) per_cell += core::qsa_kv_cell_bytes(g, core::qsa_draft_kv_format());
-            t.stage_bytes = std::max<uint64_t>(
-                64ull << 20, up((uint64_t) (max_chunk + 4 * m.shapes.page_size) * per_cell + (4ull << 20)));
-        }
-        // with peer access the copies are direct, and the staging buffer is not made (LAMINA_P2P_SPLIT=0, an A/B:
-        // through it as without peer access)
-        static const bool split_peer = [] {
-            const char* v = std::getenv("LAMINA_P2P_SPLIT");
-            return v == nullptr || std::atoi(v) != 0;
-        }();
-        t.peer = split_peer && core::PeerLinks::get().maker(main_device, t.dev) >= 0;
-        if (t.peer) ok = ok && t.cpx.create(cudaStreamNonBlocking);
-        // its residual from the stage before's rows by peer copies where that stage's GPU and this one have peer
-        // access, and no pinned buffer (LAMINA_P2P_RESIDUAL=0, an A/B: through it, as without peer access)
-        static const bool residual_peer = [] {
-            const char* v = std::getenv("LAMINA_P2P_RESIDUAL");
-            return v == nullptr || std::atoi(v) != 0;
-        }();
-        const int from = i == 0 ? main_device : stages[i - 1].device;
-        t.pull = residual_peer && core::PeerLinks::get().maker(from, t.dev) >= 0;
-        ok = ok && (t.pull || t.host_R.alloc((size_t) max_chunk * (size_t) D * 4, cudaHostAllocPortable)) &&
-             (t.peer || t.stage.alloc((size_t) t.stage_bytes, cudaHostAllocPortable));
-        if (!ok) {
-            err = "--prompt-split: a stage's streams, events or pinned buffers";
-            return false;
-        }
-        // its session state: the QSA states sized as the main session's until `begin` makes the copies
-        t.qsa2.assign(t.qsa_main.size(), core::QsaState{});
-        for (core::QsaState& q : t.qsa2) q.max_cells = ss.qsa_states[0].max_cells;
-        t.ss2.qsa_states = t.qsa2.data();
-        t.ss2.k = ss.k;
-        t.ss2.max_cells = ss.max_cells;
-        t.p.set_layers(t.at, t.last ? -1 : t.end, t.last ? nullptr : m.st[i + 1].get());
-        t.p.set_transfer(stages[i].transfer);
-        if (stages[i].offload == nullptr) {
-            t.p.set_incremental(true);
-            // its GPU's queue of this stage's work kept short, in the prompt path's sections: under WDDM another
-            // stage's shares queued after a long queue wait for all of it (1, 2 and 4 sections measured alike); off
-            // WDDM they start at once, and 8 sections (about a sub-chunk's) read 131K-token prompts 0.9-1.5% faster
-            // than 2, 16-32K ones alike, where none at all read 16K ones 1.0-3.7% slower
-            t.p.set_pacing(core::gpu_wddm(t.dev) ? 2 : 8);
-        }
-        if (t.last)
-            t.p.on_progress = [this, tp = &t](double done) {
-                if (on_progress) on_progress(tp->run_p0, tp->run_T, done);
-            };
-        t.p.draft = drafts ? mtp : nullptr;
-        t.p.draft_kv = drafts ? &t.dkv2 : nullptr;
-        if (!m.order.empty()) t.p.set_order(m.order);
-        if (!t.p.init(t.wt2, first.embed(), g, t.ss2, src, stages[i].cache, stages[i].res, max_chunk, t.s2,
-                      stages[i].offload, err)) {
-            err = "--prompt-split: " + err;
-            return false;
-        }
+        err = "--prompt-split: " + e;
+        return false;
     }
     for (auto& sp : m.st) {
         Impl::St* t = sp.get();
