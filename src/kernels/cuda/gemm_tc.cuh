@@ -168,6 +168,67 @@ __device__ __forceinline__ void tc_store_f16(const float (&acc)[MT][2 * NT][4], 
         }
 }
 
+/// A block's granules (16 bytes: eight values of a row), NG a thread, every slab the same rows: BM of x, then BN of w.
+/// Where each starts in x or w at the block's first k, its place in a buffer, and (the bits returned) whether its row
+/// is inside x or w: a row past them is zeros in every buffer, never copied
+template <int BM, int BN, int NTH, int BK, int ST, int NG>
+__device__ __forceinline__ unsigned tc_granules(const uint16_t* x, const uint16_t* w, uint16_t* smem, long long ldx,
+                                                int T, int N, int K, int kb, int t0, int n0,
+                                                const uint16_t* (&gsrc)[NG], unsigned (&gdst)[NG]) {
+    constexpr int GK = BK / 8, kBuf = (BM + BN) * BK, kGran = (BM + BN) * GK;
+    const int tid = threadIdx.x, q = tid % GK;
+    unsigned gmask = 0;
+#pragma unroll
+    for (int j = 0; j < NG; ++j) {
+        const int i = tid + j * NTH, r = min(i, kGran - 1) / GK;
+        const bool isx = r < BM;
+        const int row = isx ? t0 + r : n0 + r - BM;
+        const bool in = i < kGran && row < (isx ? T : N);
+        gsrc[j] = in ? (isx ? x + (long long) row * ldx : w + (long long) row * K) + kb + q * 8 : w;
+        gdst[j] = (unsigned) (r * BK + (q ^ tc_swz<BK>(r)) * 8);
+        gmask |= in ? 1u << j : 0u;
+    }
+    if (t0 + BM <= T && n0 + BN <= N) return gmask;
+#pragma unroll
+    for (int p = 0; p < ST; ++p)
+#pragma unroll
+        for (int j = 0; j < NG; ++j)
+            if (tid + j * NTH < kGran && !((gmask >> j) & 1))
+                *reinterpret_cast<uint4*>(smem + p * kBuf + gdst[j]) = make_uint4(0, 0, 0, 0);
+    return gmask;
+}
+
+/// The copies of a slab into a buffer.  The last slab may end inside a thread's granule or before it: fewer bytes, and
+/// for none a place inside the row to copy nothing from.
+struct TcGroup {
+    long long koff;
+    unsigned bytes;
+    int buf;
+    bool live;
+};
+/// Slab st of nk's (the last one's values: rem, 0 for a whole one) for a thread's granules at place q of their rows
+template <int BK> __device__ __forceinline__ TcGroup tc_group(int st, int buf, int nk, int rem, int q) {
+    TcGroup g;
+    const int left = rem != 0 && st == nk - 1 ? rem - q * 8 : 8;
+    g.bytes = left >= 8 ? 16u : left > 0 ? 2u * (unsigned) left : 0u;
+    g.koff = (long long) st * BK;
+    if (g.bytes == 0) g.koff = st > 0 ? g.koff - BK : -(long long) (q * 8);
+    g.buf = buf;
+    g.live = st < nk;
+    return g;
+}
+
+/// The sums out: a lane holds rows lane / 4 and lane / 4 + 8 of each 16, two columns of each 8 (tl, nl: its first);
+/// `inside`: the block's rows all lie in the product
+template <int MT, int NT>
+__device__ __forceinline__ void tc_store(const float (&acc)[MT][2 * NT][4], void* yv, long long ldy, int T, int N,
+                                         int tl, int nl, float alpha, float beta, int flags, bool inside) {
+    const bool half = (flags & kYHalf) != 0, pair = (flags & kYPair) != 0;
+    if (inside && !half && pair && alpha == 1.0f && beta == 0.0f) tc_store_pairs<MT, NT>(acc, (float*) yv, ldy, tl, nl);
+    else if (!half) tc_store_f32<MT, NT>(acc, (float*) yv, ldy, T, N, tl, nl, alpha, beta, pair);
+    else tc_store_f16<MT, NT>(acc, (__half*) yv, ldy, T, N, tl, nl, alpha, beta, pair);
+}
+
 /// A block's product: rows t0 .. t0 + BM of x against rows n0 .. n0 + BN of w over k in [kb, ke), into y.
 ///
 /// A tensor unit takes one product of its warp at a time and whatever the warp issues between two products keeps it
@@ -195,49 +256,15 @@ __device__ __forceinline__ void tc_block(const uint16_t* __restrict__ x, const u
     extern __shared__ __align__(16) uint16_t smem[];
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, wm = warp / WN, wn = warp % WN;
     const int nk = (ke - kb + BK - 1) / BK, rem = (ke - kb) % BK, q = tid % GK;
-    // a thread's granules (16 bytes: eight values of a row), every slab the same rows: where each starts in x or w at
-    // the block's first k, its place in a buffer, and whether its row is inside x or w
     const uint16_t* gsrc[NG];
-    unsigned gdst[NG], gmask = 0;
-#pragma unroll
-    for (int j = 0; j < NG; ++j) {
-        const int i = tid + j * NTH, r = min(i, kGran - 1) / GK;
-        const bool isx = r < BM;
-        const int row = isx ? t0 + r : n0 + r - BM;
-        const bool in = i < kGran && row < (isx ? T : N);
-        gsrc[j] = in ? (isx ? x + (long long) row * ldx : w + (long long) row * K) + kb + q * 8 : w;
-        gdst[j] = (unsigned) (r * BK + (q ^ tc_swz<BK>(r)) * 8);
-        gmask |= in ? 1u << j : 0u;
-    }
-    const bool inside = t0 + BM <= T && n0 + BN <= N;
-    if (!inside) {   // rows past x or w: zeros in every buffer, never copied
-#pragma unroll
-        for (int p = 0; p < ST; ++p)
-#pragma unroll
-            for (int j = 0; j < NG; ++j)
-                if (tid + j * NTH < kGran && !((gmask >> j) & 1))
-                    *reinterpret_cast<uint4*>(smem + p * kBuf + gdst[j]) = make_uint4(0, 0, 0, 0);
-    }
-    // A group: the copies of slab st.  Its last slab may end inside a thread's granule or before it: fewer bytes, and
-    // for none a place inside the row to copy nothing from.
-    struct Group {
-        long long koff;
-        unsigned bytes;
-        int buf;
-        bool live;
-    };
+    unsigned gdst[NG];
+    const unsigned gmask = tc_granules<BM, BN, NTH, BK, ST, NG>(x, w, smem, ldx, T, N, K, kb, t0, n0, gsrc, gdst);
     auto group = [&](int st, int buf) {
-        Group g;
-        const int left = rem != 0 && st == nk - 1 ? rem - q * 8 : 8;
-        g.bytes = left >= 8 ? 16u : left > 0 ? 2u * (unsigned) left : 0u;
-        g.koff = (long long) st * BK;
-        if (g.bytes == 0) g.koff = st > 0 ? g.koff - BK : -(long long) (q * 8);
-        g.buf = buf;
-        g.live = st < nk;
+        TcGroup g = tc_group<BK>(st, buf, nk, rem, q);
         if constexpr (DBG == 2 || DBG == 3 || DBG == 4) g.live = g.live && st < ST - 1;
         return g;
     };
-    auto copy = [&](int j, const Group& g) {
+    auto copy = [&](int j, const TcGroup& g) {
         if (!(g.live && ((gmask >> j) & 1))) return;
         uint16_t* const dst = smem + g.buf * kBuf + gdst[j];
         const uint16_t* const src = gsrc[j] + g.koff;
@@ -276,12 +303,12 @@ __device__ __forceinline__ void tc_block(const uint16_t* __restrict__ x, const u
     // the first ST - 1 slabs, a group each, and the first part of the next one's
 #pragma unroll
     for (int p = 0; p < ST - 1; ++p) {
-        const Group g = group(p, p);
+        const TcGroup g = group(p, p);
 #pragma unroll
         for (int j = 0; j < NG; ++j) copy(j, g);
         if constexpr (!PL) cp_commit();
     }
-    Group ga = group(ST - 1, ST - 1);
+    TcGroup ga = group(ST - 1, ST - 1);
 #pragma unroll
     for (int j = 0; j < CL; ++j) copy(j, ga);
     if constexpr (!PL) cp_wait<ST - 2>();
@@ -293,7 +320,7 @@ __device__ __forceinline__ void tc_block(const uint16_t* __restrict__ x, const u
         const int bn = b == ST - 1 ? 0 : b + 1;
         const uint16_t* const buf = smem + b * kBuf;
         const uint16_t* const bufn = smem + bn * kBuf;
-        Group gb = ga;
+        TcGroup gb = ga;
 #pragma unroll
         for (int ks = 0; ks < KS; ++ks) {
             const int cur = ks & 1, nxt = cur ^ 1;
@@ -339,12 +366,8 @@ __device__ __forceinline__ void tc_block(const uint16_t* __restrict__ x, const u
         if (tid == 0) *((float*) yv + blockIdx.x) = sum;
         return;
     }
-    // ---- the sums out: a lane holds rows lane / 4 and lane / 4 + 8 of each 16, two columns of each 8
-    const bool half = (flags & kYHalf) != 0, pair = (flags & kYPair) != 0;
-    const int tl = t0 + wm * 16 * MT + (lane >> 2), nl = n0 + wn * 16 * NT + (lane & 3) * 2;
-    if (inside && !half && pair && alpha == 1.0f && beta == 0.0f) tc_store_pairs<MT, NT>(acc, (float*) yv, ldy, tl, nl);
-    else if (!half) tc_store_f32<MT, NT>(acc, (float*) yv, ldy, T, N, tl, nl, alpha, beta, pair);
-    else tc_store_f16<MT, NT>(acc, (__half*) yv, ldy, T, N, tl, nl, alpha, beta, pair);
+    tc_store<MT, NT>(acc, yv, ldy, T, N, t0 + wm * 16 * MT + (lane >> 2), n0 + wn * 16 * NT + (lane & 3) * 2, alpha,
+                     beta, flags, t0 + BM <= T && n0 + BN <= N);
 }
 
 template <bool BF, int MT, int NT, int WM, int WN, int BK, int ST, bool PL = false, int DBG = 0>
