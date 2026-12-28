@@ -140,7 +140,7 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
     }
 }
 
-// ======================================= THE NATIVE EMBEDDING =======================================
+// ======================================= the native embedding =======================================
 
 std::string NativeEmbed::problem(const lamina::GgufModel& model, int64_t n_embd, int64_t n_vocab) {
     const lamina::TensorInfo* t = model.find("token_embd.weight");

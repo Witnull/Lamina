@@ -19,9 +19,8 @@
 #include <vector>
 
 namespace lamina::core {
-/// `gdn_buffers_bytes` carves a GDN layer's state for ONE layer and `GdnBuffers::state`/`conv_state` point INTO that
-/// carve, so a session with 36 GDN layers has to give each one its own - they cannot share, because the recurrence
-/// is the whole point.
+/// `gdn_buffers_bytes` carves a GDN layer's state for one layer and `GdnBuffers::state`/`conv_state` point into that
+/// carve: a session gives each GDN layer its own, since the recurrence is the layer's.
 namespace {
 uint64_t gdn_recurrence_floats(const ModelGeometry& g) {
     return (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
@@ -68,7 +67,7 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     uint64_t per = 0;
     carve_session(b, g, max_cells, s, per);
 
-    // the 12 QSA states are separate allocations carved from one arena, because `QsaState` is a struct of
+    // the QSA states are separate allocations carved from one arena, because `QsaState` is a struct of
     // pointers and `qsa_state_init` writes them - a contiguous array would need the arena to be laid out the
     // same way, which is a coupling with nothing to gain.
     s.qsa_states = new QsaState[(size_t) g.n_qsa_layers()];
@@ -77,8 +76,7 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     // a layer whose elastic range could not be had is half-built: the session fails here
     for (int64_t i = 0; i < g.n_qsa_layers(); ++i)
         if (qsa_state_init(g, max_cells, qp + (uint64_t) i * per, s.qsa_states[i]) == 0) return 0;
-    // (the PLE history, row-fastest, is sequence state zeroed by `session_zero`: it survives every token, which is the
-    // whole point of a conv history)
+    // (the PLE history, row-fastest, is sequence state zeroed by `session_zero`)
     return b.used;
 }
 
@@ -94,11 +92,8 @@ void session_zero(SessionState& s, const ModelGeometry& g, void* stream) {
     cudaMemsetAsync(s.gdn_state, 0, (size_t) g.n_gdn_layers() * gdn_state_floats(g) * 4, cs);
     // and every QSA layer's cache and indexer
     for (int64_t i = 0; i < g.n_qsa_layers(); ++i) qsa_state_zero(s.qsa_states[i], g, stream);
-    // **AND THE PLE'S CONV HISTORY AND TOKEN WINDOW.**  A sequence that started with a warm history would
-    // convolve over rows belonging to a different sequence - the conv reads NG_HIST previous NORMALIZED rows,
-    // so a stale one is a real contribution and not a zero.  The token window resets to `NG_HIST`-many nulls
-    // for the same reason: `ngram_rows` treats a missing predecessor as the EOS cut, which is what a sequence
-    // boundary IS.
+    // and the PLE's conv history and token window, else a sequence would convolve over another one's rows; a missing
+    // predecessor cuts the n-gram as an EOS does (`ngram_rows`)
     cudaMemsetAsync(s.ple_hist, 0, (size_t) ple_hist_bytes(g), cs);
     s.ple_prev[0] = -1;
     s.ple_prev[1] = -1;

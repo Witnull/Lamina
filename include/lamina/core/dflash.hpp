@@ -30,10 +30,15 @@
 #include <string>
 #include <vector>
 
+namespace lamina {
+class GgufFile;
+}
+
 namespace lamina::core {
 
 class NativeEmbed;
 class NativeHead;
+struct DFlashWant;
 
 /// What the batched prompt path writes for the drafter (lamina/prefill/prefill.hpp): the attention inputs of the
 /// trunk's `layers` at positions [first, first + cap), FP16, position p's at rows + ((p - first) * n + k) * n_embd for
@@ -107,6 +112,8 @@ private:
     };
     /// load's steps: the file's numbers and tensors, the weights into VRAM, the buffers
     bool read_file(const std::string& path, const ModelGeometry& g, std::string& err);
+    std::string read_numbers(const GgufFile& f, const ModelGeometry& g, int64_t& n_layers);
+    std::vector<DFlashWant> tensors_read(int64_t n_layers) const;
     bool make_buffers(int max_t, std::string& err);
     /// T rows of feat_ into the ring at args.inject (the fc, its norm, each layer's K and V)
     void record_inject(int T, cudaStream_t cs);

@@ -23,8 +23,18 @@
 #include <exception>
 #include <map>
 #include <memory>
+#include <set>
 
 namespace lamina::core {
+
+/// What a tensor of the file must be: its name, its shape (GGUF order) and the kind of its type
+struct DFlashWant {
+    enum class Kind { F32, Proj, Table };
+    std::string name;
+    std::vector<uint64_t> shape;
+    Kind kind;
+};
+
 namespace {
 
 using Clock = std::chrono::steady_clock;
@@ -37,13 +47,8 @@ constexpr uint64_t kAlign = 256;   // each weight's offset in the drafter's buff
 
 std::string key(const char* k) { return std::string("dflash.") + k; }
 
-/// What a tensor of the file must be: its name, its shape (GGUF order) and the kind of its type
-enum class Kind { F32, Proj, Table };
-struct Want {
-    std::string name;
-    std::vector<uint64_t> shape;
-    Kind kind;
-};
+using Want = DFlashWant;
+using Kind = DFlashWant::Kind;
 
 /// The metadata a DFlash2 drafter of another kind carries, which this one leaves out: each changes the arithmetic
 constexpr const char* kRefusedKeys[] = {
@@ -55,29 +60,19 @@ constexpr const char* kRefusedKeys[] = {
 }   // namespace
 
 // ---------------------------------------------------------------------------------------------------- the file
-bool DFlashDrafter::read_file(const std::string& path, const ModelGeometry& g, std::string& err) {
-    std::unique_ptr<GgufFile> f;
-    try {
-        f = std::make_unique<GgufFile>(path);
-    } catch (const std::exception& e) {
-        err = kWhat + path + ": " + e.what();
-        return false;
-    }
-    const MetaValue* arch = f->get("general.architecture");
-    if (arch == nullptr || arch->s != "dflash" || f->find("selector_hidden.weight") == nullptr) {
-        err = kWhat + path + " is not a DFlash2 drafter (architecture dflash with a selector)";
-        return false;
-    }
+/// The file's numbers, held against what this drafter runs and the trunk; "" or what is wrong with the file.  n_layers:
+/// its layers
+std::string DFlashDrafter::read_numbers(const GgufFile& f, const ModelGeometry& g, int64_t& n_layers) {
     std::string why;
     auto num = [&](const char* k, bool need = true, double dflt = 0.0) {
-        const MetaValue* v = f->get(key(k));
+        const MetaValue* v = f.get(key(k));
         if (v == nullptr || !v->is_num()) {
             if (need && why.empty()) why = "has no " + key(k);
             return dflt;
         }
         return v->num();
     };
-    const int64_t L = (int64_t) num("block_count");
+    n_layers = (int64_t) num("block_count");
     N_ = (int64_t) num("embedding_length");
     FF_ = (int64_t) num("feed_forward_length");
     NH_ = (int64_t) num("attention.head_count");
@@ -92,76 +87,73 @@ bool DFlashDrafter::read_file(const std::string& path, const ModelGeometry& g, s
     const int64_t rank = (int64_t) num("selector_rank"), top_k = (int64_t) num("selector_top_k");
     logit_scale_ = (float) num("logit_scale", false, 1.0);
     window_ = (int64_t) num("attention.sliding_window");
-    const MetaValue* mask = f->get("tokenizer.ggml.mask_token_id");
+    const MetaValue* mask = f.get("tokenizer.ggml.mask_token_id");
     std::vector<uint64_t> tl, pattern, sections;
-    if (why.empty() && (!f->numbers(key("target_layers"), &tl) || tl.empty())) why = "has no " + key("target_layers");
-    const MetaValue* causal = f->get(key("attention.causal"));
-    const MetaValue* source = f->get(key("target.feature_source"));
-    const MetaValue* act = f->get(key("hidden_act"));
+    if (why.empty() && (!f.numbers(key("target_layers"), &tl) || tl.empty())) why = "has no " + key("target_layers");
+    const MetaValue* causal = f.get(key("attention.causal"));
+    const MetaValue* source = f.get(key("target.feature_source"));
+    const MetaValue* act = f.get(key("hidden_act"));
     for (const char* k : kRefusedKeys)
-        if (why.empty() && f->get(key(k)) != nullptr)
-            why = "has " + key(k) + ", which this engine's drafter leaves out";
-    if (why.empty() && f->numbers(key("attention.sliding_window_pattern"), &pattern) &&
+        if (why.empty() && f.get(key(k)) != nullptr) why = "has " + key(k) + ", which this engine's drafter leaves out";
+    if (why.empty() && f.numbers(key("attention.sliding_window_pattern"), &pattern) &&
         std::find(pattern.begin(), pattern.end(), 0) != pattern.end())
         why = "has layers of full attention (" + key("attention.sliding_window_pattern") + ")";
-    if (why.empty() && f->numbers(key("rope.dimension_sections"), &sections) &&
+    if (why.empty() && f.numbers(key("rope.dimension_sections"), &sections) &&
         (sections.empty() || (int64_t) sections[0] != n_rot / 2 ||
          std::any_of(sections.begin() + 1, sections.end(), [](uint64_t s) { return s != 0; })))
         why = "rotates in M-RoPE's sections (" + key("rope.dimension_sections") + "), not by the text position alone";
-    if (why.empty()) {
-        if (N_ != g.n_embd)
-            why = "is for a trunk of width " + std::to_string(N_) + ", the model's is " + std::to_string(g.n_embd);
-        else if (L < 1 || L > lamina::kernels::kDFlashMaxLayers)
-            why = "has " + std::to_string(L) + " layers (1 to " + std::to_string(lamina::kernels::kDFlashMaxLayers) +
-                  " run)";
-        else if (hk != kDFlashHeadDim || hv != kDFlashHeadDim || n_rot != kDFlashHeadDim)
-            why = "has heads of " + std::to_string(hk) + " rotated over " + std::to_string(n_rot) + " (" +
-                  std::to_string(kDFlashHeadDim) + " run)";
-        else if (NKV_ < 1 || NH_ % NKV_ != 0)
-            why = "has " + std::to_string(NH_) + " query heads over " + std::to_string(NKV_) + " K/V heads";
-        else if (rank != kDFlashRank || top_k != kDFlashTopK)
-            why = "has a selector of rank " + std::to_string(rank) + " over " + std::to_string(top_k) +
-                  " candidates (" + std::to_string(kDFlashRank) + " over " + std::to_string(kDFlashTopK) + " run)";
-        else if (block_ < 2 || taps_k_ < 1 || group_ < 1 || N_ % group_ != 0)
-            why = "has a block of " + std::to_string(block_) + " or convolutions of " + std::to_string(taps_k_) +
-                  " taps in groups of " + std::to_string(group_);
-        else if (window_ < 1 || window_ >= kRing)
-            why = "has an attention window of " + std::to_string(window_) + " (1 to " + std::to_string(kRing - 1) +
-                  " run)";
-        else if (causal == nullptr || causal->u == 0)
-            why = "attends both ways in its block (" + key("attention.causal") + " not true)";
-        else if (source != nullptr && source->s != "attn_mix")
-            why = "reads the trunk's " + source->s + " rows (attn_mix, the attention's input, run)";
-        else if (act != nullptr && act->s != "silu") why = "has an FFN of " + act->s + " (silu run)";
-        else if (mask == nullptr || !mask->is_int() || (int64_t) mask->u >= g.n_vocab)
-            why = "has no mask token of the model's vocabulary (tokenizer.ggml.mask_token_id)";
-        else if (!(base > 0.0) || !(eps_ > 0.0f)) why = "has no rope base or norm epsilon";
-    }
+    if (!why.empty()) return why;
+    if (N_ != g.n_embd)
+        why = "is for a trunk of width " + std::to_string(N_) + ", the model's is " + std::to_string(g.n_embd);
+    else if (n_layers < 1 || n_layers > lamina::kernels::kDFlashMaxLayers)
+        why = "has " + std::to_string(n_layers) + " layers (1 to " + std::to_string(lamina::kernels::kDFlashMaxLayers) +
+              " run)";
+    else if (hk != kDFlashHeadDim || hv != kDFlashHeadDim || n_rot != kDFlashHeadDim)
+        why = "has heads of " + std::to_string(hk) + " rotated over " + std::to_string(n_rot) + " (" +
+              std::to_string(kDFlashHeadDim) + " run)";
+    else if (NKV_ < 1 || NH_ % NKV_ != 0)
+        why = "has " + std::to_string(NH_) + " query heads over " + std::to_string(NKV_) + " K/V heads";
+    else if (rank != kDFlashRank || top_k != kDFlashTopK)
+        why = "has a selector of rank " + std::to_string(rank) + " over " + std::to_string(top_k) + " candidates (" +
+              std::to_string(kDFlashRank) + " over " + std::to_string(kDFlashTopK) + " run)";
+    else if (block_ < 2 || taps_k_ < 1 || group_ < 1 || N_ % group_ != 0)
+        why = "has a block of " + std::to_string(block_) + " or convolutions of " + std::to_string(taps_k_) +
+              " taps in groups of " + std::to_string(group_);
+    else if (window_ < 1 || window_ >= kRing)
+        why = "has an attention window of " + std::to_string(window_) + " (1 to " + std::to_string(kRing - 1) + " run)";
+    else if (causal == nullptr || causal->u == 0)
+        why = "attends both ways in its block (" + key("attention.causal") + " not true)";
+    else if (source != nullptr && source->s != "attn_mix")
+        why = "reads the trunk's " + source->s + " rows (attn_mix, the attention's input, run)";
+    else if (act != nullptr && act->s != "silu") why = "has an FFN of " + act->s + " (silu run)";
+    else if (mask == nullptr || !mask->is_int() || (int64_t) mask->u >= g.n_vocab)
+        why = "has no mask token of the model's vocabulary (tokenizer.ggml.mask_token_id)";
+    else if (!(base > 0.0) || !(eps_ > 0.0f)) why = "has no rope base or norm epsilon";
     for (const uint64_t l : tl)
         if (why.empty() && (int64_t) l >= g.n_layers)
             why = "reads the trunk's layer " + std::to_string(l) + ", past its " + std::to_string(g.n_layers);
-    if (!why.empty()) {
-        err = kWhat + path + " " + why;
-        return false;
-    }
+    if (!why.empty()) return why;
     mask_ = (int32_t) mask->u;
     n_vocab_ = g.n_vocab;
     theta_scale_ = std::pow((float) base, -2.0f / (float) n_rot);   // ggml's rope: powf(freq_base, -2 / n_dims)
     taps_.assign(tl.begin(), tl.end());
+    return {};
+}
+
+/// The tensors this drafter reads, each of its shape
+std::vector<DFlashWant> DFlashDrafter::tensors_read(int64_t n_layers) const {
     const uint64_t n = (uint64_t) N_, ff = (uint64_t) FF_, qw = (uint64_t) (NH_ * kDFlashHeadDim),
                    kvw = (uint64_t) (NKV_ * kDFlashHeadDim), dyn = (uint64_t) (2 * taps_k_ * (N_ / group_)),
                    k = (uint64_t) taps_k_;
-
-    // ---- the tensors: every one this drafter reads, of its shape; one it does not read refuses the file
     std::vector<Want> want = {
         {"fc.weight", {n * taps_.size(), n}, Kind::Proj},
         {"enc.output_norm.weight", {n}, Kind::F32},
         {"output_norm.weight", {n}, Kind::F32},
         {"selector_hidden.weight", {n, (uint64_t) kDFlashRank}, Kind::Proj},
-        {"selector_predecessor.weight", {(uint64_t) kDFlashRank, (uint64_t) g.n_vocab}, Kind::Table},
-        {"selector_successor.weight", {(uint64_t) kDFlashRank, (uint64_t) g.n_vocab}, Kind::Table},
+        {"selector_predecessor.weight", {(uint64_t) kDFlashRank, (uint64_t) n_vocab_}, Kind::Table},
+        {"selector_successor.weight", {(uint64_t) kDFlashRank, (uint64_t) n_vocab_}, Kind::Table},
     };
-    for (int64_t l = 0; l < L; ++l) {
+    for (int64_t l = 0; l < n_layers; ++l) {
         const std::string b = block_prefix(l);
         for (const Want& w : std::vector<Want>{{b + "attn_norm.weight", {n}, Kind::F32},
                                                {b + "attn_conv_proj.weight", {n, dyn}, Kind::Proj},
@@ -180,18 +172,19 @@ bool DFlashDrafter::read_file(const std::string& path, const ModelGeometry& g, s
                                                {b + "ffn_down.weight", {ff, n}, Kind::Proj}})
             want.push_back(w);
     }
-    std::map<std::string, const Want*> by_name;
-    for (const Want& w : want) by_name[w.name] = &w;
-    for (const TensorInfo& t : f->tensors())
-        if (by_name.find(t.name) == by_name.end()) {
-            err = kWhat + path + " has " + t.name + ", which this engine's DFlash2 drafter does not read";
-            return false;
-        }
-    // their places in one buffer
-    std::map<std::string, uint64_t> at;
-    uint64_t total = 0;
+    return want;
+}
+
+/// The places of the `want`ed tensors in one buffer of `total` bytes, in `at`; "" or what is wrong with the file: one
+/// that is missing or of another form, or one this drafter does not read
+static std::string place_tensors(const GgufFile& f, const std::vector<Want>& want, std::map<std::string, uint64_t>& at,
+                                 uint64_t& total) {
+    std::set<std::string> read;
+    for (const Want& w : want) read.insert(w.name);
+    for (const TensorInfo& t : f.tensors())
+        if (read.count(t.name) == 0) return "has " + t.name + ", which this engine's DFlash2 drafter does not read";
     for (const Want& w : want) {
-        const TensorInfo* t = f->find(w.name);
+        const TensorInfo* t = f.find(w.name);
         std::string bad;
         if (t == nullptr) bad = "has no " + w.name;
         else if (t->shape != w.shape) bad = "has " + w.name + " of another shape";
@@ -200,17 +193,40 @@ bool DFlashDrafter::read_file(const std::string& path, const ModelGeometry& g, s
             bad = "has " + w.name + " of " + t->type_name() + ", a type the projections do not read";
         else if (w.kind == Kind::Table && !lamina::kernels::dflash_walk_supported((int) t->type))
             bad = "has " + w.name + " of " + t->type_name() + ", a type the selector does not read";
-        else if (!f->in_bounds(*t) || tensor_payload_bytes(*t) == 0) bad = "has " + w.name + " past its end";
-        if (!bad.empty()) {
-            err = kWhat + path + " " + bad;
-            return false;
-        }
+        else if (!f.in_bounds(*t) || tensor_payload_bytes(*t) == 0) bad = "has " + w.name + " past its end";
+        if (!bad.empty()) return bad;
         at[w.name] = total;
         total += (tensor_payload_bytes(*t) + kAlign - 1) / kAlign * kAlign;
     }
-    const TensorInfo* pred = f->find("selector_predecessor.weight");
-    if (f->find("selector_successor.weight")->type != pred->type) {
-        err = kWhat + path + "'s selector tables are of two types";
+    if (f.find("selector_successor.weight")->type != f.find("selector_predecessor.weight")->type)
+        return "has selector tables of two types";
+    return {};
+}
+
+bool DFlashDrafter::read_file(const std::string& path, const ModelGeometry& g, std::string& err) {
+    std::unique_ptr<GgufFile> f;
+    try {
+        f = std::make_unique<GgufFile>(path);
+    } catch (const std::exception& e) {
+        err = kWhat + path + ": " + e.what();
+        return false;
+    }
+    const MetaValue* arch = f->get("general.architecture");
+    if (arch == nullptr || arch->s != "dflash" || f->find("selector_hidden.weight") == nullptr) {
+        err = kWhat + path + " is not a DFlash2 drafter (architecture dflash with a selector)";
+        return false;
+    }
+    int64_t L = 0;
+    std::vector<Want> want;
+    std::map<std::string, uint64_t> at;
+    uint64_t total = 0;
+    std::string why = read_numbers(*f, g, L);
+    if (why.empty()) {
+        want = tensors_read(L);
+        why = place_tensors(*f, want, at, total);
+    }
+    if (!why.empty()) {
+        err = kWhat + path + " " + why;
         return false;
     }
     if (!weights_.alloc(total)) {
@@ -234,7 +250,7 @@ bool DFlashDrafter::read_file(const std::string& path, const ModelGeometry& g, s
     sel_hidden_ = proj("selector_hidden.weight");
     enc_norm_ = f32("enc.output_norm.weight");
     out_norm_ = f32("output_norm.weight");
-    table_type_ = (int) pred->type;
+    table_type_ = (int) f->find("selector_predecessor.weight")->type;
     pred_ = weights_.as<uint8_t>() + at["selector_predecessor.weight"];
     succ_ = weights_.as<uint8_t>() + at["selector_successor.weight"];
     layers_.assign((size_t) L, Layer{});

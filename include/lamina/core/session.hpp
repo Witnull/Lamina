@@ -23,19 +23,12 @@ struct SessionState {
 
     int64_t k = 10;   ///< experts per token
 
-    // ================================ THE PLE, AND IT IS SEQUENCE STATE ================================
+    // ================================ the PLE, and it is sequence state ================================
     //
-    // **THE PLE IS A LAYER-1 MODULE, AND AN ENGINE THAT DOES NOT RUN IT RUNS A DIFFERENT MODEL.**
-    // Every part of it was already built and parity-tested - the hash against a reference transcription
-    // with the artifact's own constants, the IQ4_NL row read against numpy over the original GGUF, and the block
-    // against ggml's own graph - and none of it was ever called from the model path.  These fields are what
-    // was missing on the state side.
-    //
-    // `ple_prev` is the last two tokens OLDEST FIRST with `-1` where there is none, which is exactly
-    // `ngram_rows`' `prev` argument.  **They are advanced by the DRIVER, once per token**, because the hash is a
-    // function of the sequence and not of a layer.
+    // The last two tokens, oldest first, -1 where there is none (`ngram_rows`' `prev`).  The driver advances them once
+    // a token: the hash is a function of the sequence, not of a layer.
     int32_t ple_prev[2] = {-1, -1};
-    /// `NG_HIST` rows of `hc_dim` NORMALIZED history, **ROW-FASTEST**: `ple_hist[row + NG_HIST*channel]`.
+    /// `NG_HIST` rows of `hc_dim` normalized history, row-fastest: `ple_hist[row + NG_HIST*channel]`.
     /// That is `ggml_reshape_3d(state, d_conv-1, conv_channels, n_seqs)`, not a layout choice - the transposed
     /// reading fails ggml's own assert.
     float* ple_hist = nullptr;

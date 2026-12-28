@@ -26,7 +26,7 @@ class NativeEmbed;
 /// and V of rotated rows (q4_0) or INT8 K with 4-bit V (k8v4; kv_q4.hpp).
 enum class KvFormat : int { F16 = 0, Int8 = 1, Q4 = 2, K8V4 = 3 };
 
-/// THE PERSISTENT STATE OF ONE QSA LAYER FOR ONE SEQUENCE: the KV cache and the indexer's pooled keys.  None of it is
+/// The persistent state of one QSA layer for one sequence: the KV cache and the indexer's pooled keys.  None of it is
 /// scratch - it survives every token.  `max_cells` is the sequence capacity the arena was sized for.
 struct QsaState {
     KvFormat kv = KvFormat::F16;
@@ -107,7 +107,7 @@ std::vector<KvArray> qsa_kv_arrays(const QsaState& st, const ModelGeometry& g);
 /// A cell's bytes in the K/V pools of format `kv` (every array, every KV head).
 uint64_t qsa_kv_cell_bytes(const ModelGeometry& g, KvFormat kv);
 
-/// THE ELASTIC K/V (--kv-grow; vmm.hpp; after Niko1221/Strata).  A state's K/V pools and its indexer's pooled
+/// The elastic K/V (--kv-grow; vmm.hpp; after Niko1221/Strata).  A state's K/V pools and its indexer's pooled
 /// keys get addresses for every cell of the context but physical memory only for the first `init_cells`;
 /// `qsa_kv_elastic_grow` maps more as the context grows (from chunks the expert cache gives up) and
 /// `qsa_kv_elastic_shrink` hands them back.  The addresses never move, so the captured graphs stay valid.  Set before
@@ -134,14 +134,14 @@ void qsa_kv_elastic_release();
 /// Tests: the `n`-th chunk the elastic K/V clears from now on fails, as a failed cudaMemset would (0: none).
 void qsa_kv_elastic_fail_clear(int64_t n);
 
-// ================================ THE TWO ENDS OF A TOKEN ================================
+// ================================ the two ends of a token ================================
 
 /// The embeddings of `n` token ids in DEVICE memory (checked by the caller) into out_dev [n, n_embd], one launch of
 /// the run's table (`token_embd.weight` in its GGUF form: a row per token, not a GEMV).
 bool embed_rows(const NativeEmbed& embed, const int32_t* tokens_dev, int64_t n, float* out_dev, void* stream,
                 std::string& err);
 
-// ================================ THE PLE (LAYER 1'S PER-LAYER EMBEDDING) ================================
+// ================================ the PLE (layer 1's per-layer embedding) ================================
 //
 //
 // Layer 1's per-layer embedding.  Its table (`per_layer_token_embd.weight`, 28.8 GB of IQ4_NL in the configs' files)

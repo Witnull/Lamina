@@ -478,7 +478,7 @@ uint64_t qsa_state_prompt_init(const ModelGeometry& g, int64_t max_cells, int64_
     return write_page_table(st.page_table, kv_pages(max_cells, s), first_page, stream) ? b.used : 0;
 }
 
-// ================================ THE TWO ENDS OF A TOKEN ================================
+// ================================ the two ends of a token ================================
 bool embed_rows(const NativeEmbed& embed, const int32_t* tokens_dev, int64_t n, float* out_dev, void* stream,
                 std::string& err) {
     if (n <= 0) return true;
