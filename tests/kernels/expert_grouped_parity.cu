@@ -5,11 +5,12 @@
 // shape) against the plain ones, bitwise, on random codes.
 //
 //     expert_grouped_parity [--bench] [<gate/up type>/<down type> ...]      (ggml's type numbers: those pairs alone, at
-//                                                                            every shape of whole blocks)
+//                                                                            every shape of whole blocks; 40/40: the
+//                                                                            interleaved NVFP4 case)
 //
 // --bench times native_expert_grouped inside CUDA graphs (a kernel launched outside one pays WDDM's ~30-40 us), each
-// call after an L2 flush, on the model files' format pairs, with routings shaped like the verify windows' (tokens share
-// about a quarter of their experts).
+// call after an L2 flush and other kernels' code, on the model files' format pairs, with routings shaped like the
+// verify windows' (tokens share about a quarter of their experts).
 #include "hadamard_rows.cuh"
 #include "iq_dot.cuh"
 #include "lamina/kernels/activation.cuh"
@@ -74,6 +75,7 @@ const std::vector<Shape> kShapes = {
     {"Hy4-flash", 1536, 1536, 16, {{11, 11}, {12, 12}, {12, 14}}},
     {"Gemma 4 26B-A4B", 2816, 704, 8, {{2, 2}, {12, 7}, {13, 8}}},
 };
+constexpr size_t kInklingShape = 2;                          // Inkling 2 Mini's place in kShapes
 constexpr int64_t kMaxH = 2816, kMaxFF = 1536, kMaxK = 16;   // the widest shape's: the buffers' sizes
 int64_t H = 0, FF = 0, K = 0;                                // the shape under test: n_embd, n_ff, experts a token
 void use_shape(const Shape& s) {
@@ -502,7 +504,7 @@ void run(bool reference, const lamina::kernels::NativeExpertLayout& L, const Dev
                                       s);
     else
         lamina::kernels::native_expert_grouped(L, d.ptr, d.start, d.n, d.dst, d.tok, cap, cap, d.xq,
-                                               (L.n_embd / 32) * 36, d.scratch_new, d.out_new, s);
+                                               (L.n_embd / 32) * 36, d.scratch_new, d.out_new, s, cap == K);
 }
 
 // reads a buffer larger than the L2, so that a call finds its experts in VRAM as the windows do
@@ -517,6 +519,25 @@ __global__ void flush_kernel(const float4* __restrict__ p, long long n, float* s
     }
     if (s == 1.2345f) *sink = s;
 }
+// a hundred kilobytes of code run through, as the dozens of other kernels between two of an engine's launches: a call
+// fetches its own again
+template <int K, int... I> __device__ __forceinline__ float straight_line(float x, std::integer_sequence<int, I...>) {
+    ((x = __fmaf_rn(x, 1.0f + K * 1e-3f + I * 1e-6f, (float) (I ^ K))), ...);
+    return x;
+}
+template <int K> __global__ void other_code_kernel(float* sink) {
+    float x = (float) threadIdx.x;
+    using Steps = std::make_integer_sequence<int, 1500>;
+    x = straight_line<K + 3>(straight_line<K + 2>(straight_line<K + 1>(straight_line<K>(x, Steps{}), Steps{}), Steps{}),
+                             Steps{});
+    if (x == 1.2345f) *sink = x;
+}
+/// The caches as a call finds them in the engine: neither its experts in them nor its code
+void flush_caches(cudaStream_t s) {
+    flush_kernel<<<512, 256, 0, s>>>((const float4*) g_flush, FLUSH_BYTES / 16, g_flush);
+    other_code_kernel<0><<<512, 32, 0, s>>>(g_flush);
+    other_code_kernel<10><<<512, 32, 0, s>>>(g_flush);
+}
 
 // microseconds per call (or per flush: `call` false), inside a graph of `reps` calls each after a flush
 double time_graph1(bool call, const lamina::kernels::NativeExpertLayout& L, const Dev& d, int64_t cap, cudaStream_t s) {
@@ -525,7 +546,7 @@ double time_graph1(bool call, const lamina::kernels::NativeExpertLayout& L, cons
     cudaGraphExec_t exec = nullptr;
     check(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "capture");
     for (int i = 0; i < reps; ++i) {
-        flush_kernel<<<512, 256, 0, s>>>((const float4*) g_flush, FLUSH_BYTES / 16, g_flush);
+        flush_caches(s);
         if (call) run(false, L, d, cap, s);
     }
     check(cudaStreamEndCapture(s, &graph), "capture");
@@ -552,24 +573,36 @@ double time_graph(const lamina::kernels::NativeExpertLayout& L, const Dev& d, in
     return time_graph1(true, L, d, cap, s) - flush;
 }
 
-// NVFP4 at Inkling 2 Mini's shape (n_embd 2304, n_ff 1152, its activation, a blob's two scales): the kernels for
-// interleaved activations (x_il) against native_gus_kernel<40> / native_down_kernel<40>, on experts of random codes
-// and sub-block scales, over plans of 1-8 tokens.  The plans that differ.
-int nvfp4_il_parity(cudaStream_t s) {
-    using lamina::kernels::NativeExpertLayout;
-    constexpr int64_t N = 2304, F = 1152;
-    NativeExpertLayout L = lamina::kernels::native_expert_layout(40, 40, N, F);
+/// A format pair's microseconds a call at 1 to 8 tokens
+void bench_line(const char* gu, const char* dn, const lamina::kernels::NativeExpertLayout& L, const uint8_t* arena,
+                size_t stride, std::mt19937& rng, const Dev& d, cudaStream_t s) {
+    std::printf("%-8s/%-7s", gu, dn);
+    for (int n_tok : {1, 2, 4, 8}) {
+        const Plan p = make_plan(rng, n_tok, 0.92, arena, stride);
+        upload(p, d);
+        const double us = time_graph(L, d, n_tok * K, s);
+        std::printf("  T%d %2zu experts %6.1f us (%4.0f GB/s)", n_tok, p.ptr.size(), us,
+                    (double) (p.ptr.size() * L.bytes) / us * 1e-3);
+    }
+    std::printf("\n");
+}
+
+/// Inkling 2 Mini's NVFP4 experts (its activation, a blob's two scales) of random codes and sub-block scales
+struct Nvfp4Experts {
+    lamina::kernels::NativeExpertLayout L;   // against plain activations
+    size_t stride = 0;
+    uint8_t* arena = nullptr;
+};
+Nvfp4Experts nvfp4_experts() {
+    Nvfp4Experts x;
+    lamina::kernels::NativeExpertLayout& L = x.L;
+    L = lamina::kernels::native_expert_layout(lamina::GgmlType::NVFP4, lamina::GgmlType::NVFP4,
+                                              kShapes[kInklingShape].h, kShapes[kInklingShape].ff);
     L.act = lamina::kernels::ExpertAct::inkling;
     L.act_beta = 4.0f;
     L.act_lbeta = 3.0f;
     L.scale_off = (L.bytes + 7) / 8 * 8;
-    NativeExpertLayout Li = L;
-    Li.x_il = true;
-    if (!lamina::kernels::native_expert_il(Li)) {
-        std::printf("NVFP4 interleaved: no kernels for Inkling 2 Mini's shape\n");
-        return 1;
-    }
-    const size_t stride = (L.scale_off + 8 + 255) & ~(size_t) 255;
+    const size_t stride = x.stride = (L.scale_off + 8 + 255) & ~(size_t) 255;
     std::mt19937_64 rng(40);
     std::vector<uint8_t> blobs((size_t) SLOTS * stride);
     for (size_t i = 0; i + 8 <= blobs.size(); i += 8) {
@@ -586,9 +619,31 @@ int nvfp4_il_parity(cudaStream_t s) {
         const float two[2] = {0.02f + 0.001f * (float) e, 0.03f};
         std::memcpy(b + L.scale_off, two, 8);
     }
-    uint8_t* arena = nullptr;
-    check(cudaMalloc(&arena, blobs.size()), "arena");
-    check(cudaMemcpy(arena, blobs.data(), blobs.size(), cudaMemcpyHostToDevice), "arena upload");
+    check(cudaMalloc(&x.arena, blobs.size()), "arena");
+    check(cudaMemcpy(x.arena, blobs.data(), blobs.size(), cudaMemcpyHostToDevice), "arena upload");
+    return x;
+}
+
+/// --bench of the kernels for interleaved activations (whose values are `d`'s plain ones: the time is the same)
+void nvfp4_il_bench(std::mt19937& rng, const Dev& d, cudaStream_t s) {
+    use_shape(kShapes[kInklingShape]);
+    Nvfp4Experts x = nvfp4_experts();
+    x.L.x_il = true;
+    bench_line("nvfp4 il", "nvfp4", x.L, x.arena, x.stride, rng, d, s);
+    cudaFree(x.arena);
+}
+
+// NVFP4 at Inkling 2 Mini's shape: the kernels for interleaved activations (x_il) against native_gus_kernel<40> /
+// native_down_kernel<40>, over plans of 1-8 tokens.  The plans that differ.
+int nvfp4_il_parity(cudaStream_t s) {
+    const auto [L, stride, arena] = nvfp4_experts();
+    const int64_t N = L.n_embd, F = L.n_ff;
+    lamina::kernels::NativeExpertLayout Li = L;
+    Li.x_il = true;
+    if (!lamina::kernels::native_expert_il(Li)) {
+        std::printf("NVFP4 interleaved: no kernels for Inkling 2 Mini's shape\n");
+        return 1;
+    }
     const int64_t cap = MAXT * K, xb = N / 32;
     Dev d, di;
     for (Dev* v : {&d, &di}) {
@@ -633,7 +688,7 @@ int nvfp4_il_parity(cudaStream_t s) {
             lamina::kernels::native_expert_grouped(L, d.ptr, d.start, d.n, d.dst, d.tok, n, n, d.xq, xb * 36,
                                                    d.scratch_new, d.out_new, s);
             lamina::kernels::native_expert_grouped(Li, d.ptr, d.start, d.n, d.dst, d.tok, n, n, di.xq, xb * 36,
-                                                   di.scratch_new, di.out_new, s);
+                                                   di.scratch_new, di.out_new, s, n_tok == 1);
             check(cudaStreamSynchronize(s), "run");
             std::vector<uint32_t> a((size_t) cap * N), b((size_t) cap * N);
             check(cudaMemcpy(a.data(), d.out_new, a.size() * 4, cudaMemcpyDeviceToHost), "down");
@@ -693,6 +748,8 @@ int main(int argc, char** argv) {
     }
     int bad = 0;
     std::mt19937 rng(11);
+    const std::pair<int, int> nvfp4{lamina::GgmlType::NVFP4, lamina::GgmlType::NVFP4};
+    const bool with_nvfp4 = only.empty() || std::find(only.begin(), only.end(), nvfp4) != only.end();
     for (const Shape& shape : kShapes) {
         use_shape(shape);
         std::printf("== %s: n_embd %lld, n_ff %lld, %lld experts a token\n", shape.of, (long long) H, (long long) FF,
@@ -718,8 +775,9 @@ int main(int argc, char** argv) {
             for (size_t i = 0; i < std::size(gus); ++i) pairs.emplace_back(gus[i], downs[i % std::size(downs)]);
         if (!only.empty()) {
             pairs = only;
-            std::erase_if(pairs, [](const std::pair<int, int>& q) {
-                return H % lamina::kernels::fmt_qk(q.first) != 0 || FF % lamina::kernels::fmt_qk(q.second) != 0;
+            std::erase_if(pairs, [&](const std::pair<int, int>& q) {
+                return q == nvfp4 || H % lamina::kernels::fmt_qk(q.first) != 0 ||
+                       FF % lamina::kernels::fmt_qk(q.second) != 0;
             });
         }
         for (const auto& [gu, dn] : pairs) {
@@ -753,21 +811,14 @@ int main(int argc, char** argv) {
                             diff ? "MISMATCH" : "bitwise equal");
                 bad += diff;
             } else {
-                std::printf("%-8s/%-7s", names, type_name(dn));
-                for (int n_tok : {1, 2, 4, 8}) {
-                    const Plan p = make_plan(rng, n_tok, 0.92, arena, stride);
-                    upload(p, d);
-                    const double us = time_graph(L, d, n_tok * K, s);
-                    std::printf("  T%d %2zu experts %6.1f us (%4.0f GB/s)", n_tok, p.ptr.size(), us,
-                                (double) (p.ptr.size() * L.bytes) / us * 1e-3);
-                }
-                std::printf("\n");
+                bench_line(names, type_name(dn), L, arena, stride, rng, d, s);
             }
             cudaFree(arena);
         }
     }
-    use_shape(kShapes[0]);   // the NVFP4 case's plans: 10 experts a token
-    if (!bench && only.empty()) bad += nvfp4_il_parity(s);
+    if (with_nvfp4 && bench) nvfp4_il_bench(rng, d, s);
+    use_shape(kShapes[0]);   // the NVFP4 parity's plans: 10 experts a token
+    if (with_nvfp4 && !bench) bad += nvfp4_il_parity(s);
     if (!bench) std::printf("expert_grouped_parity: %s\n", bad ? "FAIL" : "PASS");
     return bad ? 1 : 0;
 }

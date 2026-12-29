@@ -140,11 +140,12 @@ void hadamard_rows_f16(uint16_t* x, int64_t rows, int64_t width, const float* si
 /// of `out` (n_embd floats).  The hidden activation between GU and DOWN is quantized in `L.d_act`.  Counts are
 /// read on the device.  The input and scratch pointers are byte-addressed because Q8_K and Q8_0 have different
 /// block sizes from q8_1. `x_stride` is the byte distance between token rows: q8_1 and F32 rows are read unpadded
-/// (n_embd / 32 blocks or n_embd floats, another stride refused), Q8_K rows `x_stride` apart.
+/// (n_embd / 32 blocks or n_embd floats, another stride refused), Q8_K rows `x_stride` apart.  `one_entry`: the caller
+/// gives every group one entry, as a single token's experts are; interleaved activations have faster kernels for it.
 void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
                            const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                            int64_t cap_entries, const void* x_q8_1, int64_t x_stride, void* scratch, float* out,
-                           void* stream);
+                           void* stream, bool one_entry = false);
 /// Entries [grp_start[0], grp_start[*n_groups]): entry e's row ent_dst[e] of `rows` (n_embd floats each,
 /// n_embd % 4 == 0) to the same row of `*out`, at most `max_rows` rows, in 16-byte stores: rows bound for mapped host
 /// memory cross PCIe in full transactions (the grouped kernels' one-float stores there cost ~0.2 ms a layer).  Then,

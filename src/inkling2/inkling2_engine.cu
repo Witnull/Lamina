@@ -1305,7 +1305,7 @@ void Engine::visit_moe(Pass& s) {
         run("f: experts", [&] {
             const void* const x = L.gl.gu_act == GgmlType::F32 ? (const void*) R.nrm : R.img;
             K::native_expert_grouped(L.gl, R.grp_ptr, R.grp_start, R.n_groups, R.ent_dst, R.ent_tok, n_ent, n_ent, x,
-                                     K::native_expert_x_bytes(L.gl.gu_act, N), R.scratch, R.rows, st);
+                                     K::native_expert_x_bytes(L.gl.gu_act, N), R.scratch, R.rows, st, T == 1);
         });
         if (moe_cuts) {
             moe_cut(v, T);

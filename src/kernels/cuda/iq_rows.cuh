@@ -9,6 +9,29 @@
 namespace lamina::kernels {
 namespace {
 
+/// A G-lane group's sums, acc[j] those of the warp's lanes t + G j, folded in warp_sum's order: its xor 16 .. G steps
+/// in registers, the rest by shuffles within the group
+template <int G, int J, int R, int NE>
+__device__ __forceinline__ void fold_lanes(float (&acc)[J][R][NE], float (&out)[R][NE]) {
+#pragma unroll
+    for (int h = J / 2; h >= 1; h /= 2)
+#pragma unroll
+        for (int j = 0; j < h; ++j)
+#pragma unroll
+            for (int r = 0; r < R; ++r)
+#pragma unroll
+                for (int c = 0; c < NE; ++c) acc[j][r][c] = __fadd_rn(acc[j][r][c], acc[j + h][r][c]);
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int c = 0; c < NE; ++c) {
+            float v = acc[0][r][c];
+#pragma unroll
+            for (int o = G / 2; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+            out[r][c] = v;
+        }
+}
+
 // Rows of `calls` calls, G lanes a row, every value llama.cpp's to the bit, whose warp takes one row: its lane l sums
 // calls l, l + 32, ... in order and warp_sum folds the lanes.  Lane t of a G-lane group stands for that warp's lanes
 // t + G j, keeps each one's sum and folds them in warp_sum's order (its xor 16 .. G steps in registers, the rest by
@@ -54,23 +77,43 @@ __device__ __forceinline__ void rows_sub(const uint8_t* const (&w)[R], const blo
 #pragma unroll
             for (int k0 = G * j; k0 < calls; k0 += 32) call(j, k0);
         }
+    fold_lanes<G>(acc, out);
+}
+
+/// rows_sub's values for one activation row, the calls in a loop: a lane's sums stand in a ring that each call turns.
+/// The other kernels of a one-token step push a launch's code out of the caches: code this short is fetched again
+/// sooner than the unrolled calls', whose loads overlap.
+template <class S, class F, int G, int NS, int R>
+__device__ __forceinline__ void rows_looped(const uint8_t* const (&w)[R], const block_q8_1* x, int t,
+                                            float (&out)[R][1]) {
+    static_assert(NS % G == 0 && G % F::ipb == 0, "whole groups of calls, whole blocks a group");
+    constexpr int J = 32 / G, kCalls = NS / G;
+    float ring[J][R];
 #pragma unroll
-    for (int h = J / 2; h >= 1; h /= 2)
+    for (int j = 0; j < J; ++j)
 #pragma unroll
-        for (int j = 0; j < h; ++j)
+        for (int r = 0; r < R; ++r) ring[j][r] = 0.0f;
+    const int iqs = F::step * (t % F::ipb);
+#pragma unroll 1
+    for (int i = 0; i < kCalls; ++i) {
+        const int kbx = i * (G / F::ipb) + t / F::ipb;
+        const typename S::A a = S::fetch(x + kbx * (F::qk / 32), iqs);
+        float sum[R];
 #pragma unroll
-            for (int r = 0; r < R; ++r)
+        for (int r = 0; r < R; ++r) sum[r] = ring[0][r] + S::apply(S::load(w[r], kbx, iqs, nullptr), a);
 #pragma unroll
-                for (int c = 0; c < NE; ++c) acc[j][r][c] = __fadd_rn(acc[j][r][c], acc[j + h][r][c]);
+        for (int j = 0; j + 1 < J; ++j)
 #pragma unroll
-    for (int r = 0; r < R; ++r)
+            for (int r = 0; r < R; ++r) ring[j][r] = ring[j + 1][r];
 #pragma unroll
-        for (int c = 0; c < NE; ++c) {
-            float v = acc[0][r][c];
+        for (int r = 0; r < R; ++r) ring[J - 1][r] = sum[r];
+    }
+    float acc[J][R][1];
 #pragma unroll
-            for (int o = G / 2; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
-            out[r][c] = v;
-        }
+    for (int j = 0; j < J; ++j)   // (kCalls turns put sum j at j - kCalls)
+#pragma unroll
+        for (int r = 0; r < R; ++r) acc[j][r][0] = ring[((j - kCalls) % J + J) % J][r];
+    fold_lanes<G>(acc, out);
 }
 
 /// The codebook in shared memory (its scattered lookups 5-15% faster there), or null for a format without one
