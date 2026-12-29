@@ -501,6 +501,8 @@ if(LAMINA_ENABLE_CUDA)
   lamina_test(sessions_test tests/core/sessions_test.cpp CPU INCLUDES include)
 
   lamina_test(control_vector_test tests/core/control_vector_test.cpp CPU LIBS lamina_engine)
+  # a DFlash2 drafter's file: which of the trunk's rows it reads
+  lamina_test(dflash_file_test tests/core/dflash_file_test.cpp CPU LIBS lamina_engine)
   # Hy4-flash's file check: the widths its kernels are built for passed, others refused (synthetic GGUFs)
   lamina_test(hy4_file_check_test tests/core/hy4_file_check_test.cpp CPU LIBS lamina_engine)
   # Hy4-flash's plan of a layer's routed entries: every entry once, each token's rows in pick order

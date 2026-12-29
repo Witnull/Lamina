@@ -58,6 +58,13 @@ constexpr const char* kRefusedKeys[] = {
     "has_markov_context",      "lilicorr.hidden_size",
 };
 
+/// The keys by which converters name the trunk's rows a drafter reads, each with its word for the attention's input. A
+/// file with neither key reads those too.
+struct FeatureKey {
+    const char *name, *run;
+};
+constexpr FeatureKey kFeatureKeys[] = {{"target.feature_source", "attn_mix"}, {"target_feature_tap", "attn_input"}};
+
 }   // namespace
 
 // ---------------------------------------------------------------------------------------------------- the file
@@ -89,8 +96,10 @@ std::string mode_problem(const GgufFile& f, int64_t n_vocab) {
     const MetaValue* causal = f.get(key("attention.causal"));
     if (causal == nullptr || causal->u == 0)
         return "attends both ways in its block (" + key("attention.causal") + " not true)";
-    if (const MetaValue* source = f.get(key("target.feature_source")); source != nullptr && source->s != "attn_mix")
-        return "reads the trunk's " + source->s + " rows (attn_mix, the attention's input, run)";
+    for (const auto& [name, run] : kFeatureKeys)
+        if (const MetaValue* rows = f.get(key(name)); rows != nullptr && rows->s != run)
+            return "reads the trunk's " + rows->s + " rows (" + key(name) + "; " + run +
+                   ", the attention's input, run)";
     if (const MetaValue* act = f.get(key("hidden_act")); act != nullptr && act->s != "silu")
         return "has an FFN of " + act->s + " (silu run)";
     const MetaValue* mask = f.get(kMaskToken);
