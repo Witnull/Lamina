@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Check that no code reachable on an AVX2-only CPU can contain wider-ISA instructions.
 
-Lamina compiles a few translation units for AVX-512 (expert.cpp, iq_avx512.cpp, tq_avx512.cpp) and some for AVX2 +
-AVX-VNNI (q2_avx2.cpp, iq_avx2.cpp, nvfp4_avx2.cpp, tq_avx2.cpp); the engine picks them at run time.  Two things go wrong when that is done carelessly,
-and both end in an illegal instruction on the CPU that lacks the feature:
+Lamina compiles a few translation units for AVX-512 (iq_avx512.cpp, tq_avx512.cpp) and some for AVX2 (q2_avx2.cpp and
+iq_avx2.cpp, with AVX-VNNI copies of their rows, nvfp4_avx2.cpp, tq_avx2.cpp); the engine picks them at run time.  Two
+things go wrong when that is done carelessly, and both end in an illegal instruction on the CPU that lacks the feature:
 
   * a function that every CPU runs (a probe, a "supported?" helper, a startup flag) sits in a wide-ISA file, so the
     compiler may use the wide ISA in it;
@@ -27,19 +27,20 @@ import shutil
 import subprocess
 import sys
 
-# Public functions of the wide-ISA files that are wide on purpose: every caller tests the CPU first
-# (cpu_avx512_ok / cpu_avxvnni_ok).
+# Public functions that may be wide, as the compiler can inline their kernels into them.  A function that every AVX2 CPU
+# runs whole (act_quant, q8k_quant_avx2) must not be listed.
 WIDE_PUBLIC = {
-    "act_quant", "q2_0_gguf_rows_multi", "iq512_gu_rows", "iq512_rows", "iq256_gu_rows", "iq256_rows",
-    "iq256_gu_rows_v", "iq256_rows_v", "iq4nl256_down_rows", "iq4nl256_down_rows_v", "q2_0_gguf_rows_multi_avx2",
-    "act_quant_avx2", "q8k_quant_avx2",
+    # AVX-512: every caller tests cpu_avx512_ok first
+    "iq512_gu_rows", "iq512_rows", "tq_rows_avx512",
+    # AVX-VNNI: in the branch taken where cpu_avxvnni_ok
+    "iq256_gu_rows", "iq256_gu_rows_v", "iq256_rows", "iq256_rows_v", "iq4nl256_down_rows", "iq4nl256_down_rows_v",
+    "q2_rows", "q2_rows_v",
 }
 # Compiled above the baseline and reached only behind a CPU check.  STATIC INITIALISERS in any of these run on EVERY
 # CPU at program start (nvfp4_avx2.cpp / nvfp4_avx512.cpp built a table in a constructor, the compiler used
 # AVX/FMA for it, and a Westmere / Sandy Bridge Xeon died with an illegal instruction before main, with nothing in the
 # log).  The initialisers must not exist: constexpr tables, or function-local statics read behind the CPU check.
-WIDE_OBJECTS = ("expert.cpp", "iq_avx512.cpp", "iq_avx2.cpp", "q2_avx2.cpp", "nvfp4_avx2.cpp", "tq_avx512.cpp",
-                "tq_avx2.cpp")
+WIDE_OBJECTS = ("iq_avx512.cpp", "iq_avx2.cpp", "q2_avx2.cpp", "nvfp4_avx2.cpp", "tq_avx512.cpp", "tq_avx2.cpp")
 
 # An instruction is "wide" if it is EVEX encoded (first byte 0x62 in 64-bit mode), or one of these VEX / legacy
 # extensions that an AVX2 CPU may lack.  AVX-VNNI is VEX encoded (vpdpbusd, vpdpwssd ...).
@@ -49,6 +50,11 @@ WIDE_OPERAND = re.compile(r"\bzmm|\bk[0-7]\b|[xy]mm(1[6-9]|2\d|3[01])\b|\{k[0-7]
 
 def is_wide(raw0, mnemonic, ops):
     return raw0 == 0x62 or WIDE_MNEMONIC.match(mnemonic) is not None or WIDE_OPERAND.search(ops) is not None
+
+
+def is_wide_object(obj):
+    """Is this object (`x.cpp.o` in an archive, `library:x.cpp.obj` in a linker map) one of WIDE_OBJECTS?"""
+    return re.sub(r"\.o(bj)?$", "", re.split(r"[:/\\]", obj)[-1]) in WIDE_OBJECTS
 
 
 def judge(name, obj, guarded, weak):
@@ -64,7 +70,7 @@ def judge(name, obj, guarded, weak):
     anon = ("(anonymous namespace)" in name) or ("?A0x" in name)
     if weak:
         return "weak / COMDAT symbol: the linker may pick this wide copy for every caller (ODR)"
-    if obj is not None and not any(obj.endswith(o + ".obj") or obj.endswith(o + ".o") or o in obj for o in WIDE_OBJECTS):
+    if obj is not None and not is_wide_object(obj):
         return "wide-ISA code outside the wide-ISA translation units (object %s)" % obj
     if anon or base in WIDE_PUBLIC:
         return None
@@ -117,7 +123,8 @@ def run_elf(path):
             e[0] += 1
         # a static initialiser of a wide-ISA object: any VEX / EVEX encoding is an illegal instruction on a CPU without
         # AVX (or FMA, AVX2), and the initialiser runs before main
-        if cur.startswith("_GLOBAL__sub_I_") and obj and any(obj.endswith(o + ".o") for o in WIDE_OBJECTS) and                 (int(raw[0], 16) in (0xC4, 0xC5, 0x62) or (text[0].startswith("v") and text[0] not in ("verr", "verw"))):
+        if (cur.startswith("_GLOBAL__sub_I_") and obj and is_wide_object(obj) and
+                (int(raw[0], 16) in (0xC4, 0xC5, 0x62) or (text[0].startswith("v") and text[0] not in ("verr", "verw")))):
             e = inits.setdefault((obj, cur), [0, text[0]])
             e[0] += 1
     bad = []
@@ -182,8 +189,7 @@ def run_pe(path, mapf):
     for (b, sym, obj), (n, first, guarded) in sorted(wide.items()):
         why = judge(sym, obj.split(":")[-1], guarded, False)
         # an inline function defined in a header comes out of the map as `f i`; the wide-ISA files must have none
-        in_wide_obj = any(o in obj for o in WIDE_OBJECTS)
-        if why is None and in_wide_obj and not guarded and re.search(r"std@@|\?\$", sym) and "?A0x" not in sym:
+        if why is None and is_wide_object(obj) and not guarded and re.search(r"std@@|\?\$", sym) and "?A0x" not in sym:
             why = "template / std:: instantiation inside a wide-ISA object (COMDAT: the linker may share it)"
         if why:
             bad.append((sym, n, first, why + " [rva %x, %s]" % (b, obj)))
