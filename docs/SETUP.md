@@ -469,8 +469,8 @@ peer access](#the-gpus-peer-access)). A prompt of several chunks (`--prefill`: 2
 the development PC's RTX 5070 Ti and RTX 3090, 2.8% sooner there, the same over two RTX 3090s) runs on the GPUs at
 once: the first takes the next chunk while the second runs this one. Split, every Qwen3.6 expert is in VRAM and
 none takes RAM: on the
-development PC, over the RTX 3090 and the RTX 5070 Ti (~4.7 GiB on the second), it generates 1.2-1.4x as fast and
-reads prompts 1.3-1.5x as fast as on the 3090 alone ([COMPARISON.md](COMPARISON.md#qwen36-35b-a3b)). Where no split
+development PC, over the RTX 3090 and the RTX 5070 Ti (~4.7 GiB on the second), it generates 1.2-1.5x as fast and
+reads prompts 1.2-1.4x as fast as on the 3090 alone ([COMPARISON.md](COMPARISON.md#qwen36-35b-a3b)). Where no split
 holds every expert, or on one GPU, the main GPU keeps the experts that fit in its VRAM and RAM holds the rest
 ([Experts in RAM](#experts-in-ram)): on a 24 GB GPU 231 of 256 a layer stay in VRAM at the example's 65,536 cells
 (229 beside an image encoder that borrows its VRAM), 1.8 GiB in RAM, and every one fits at 8,192 (`--context` sets another).
@@ -552,7 +552,7 @@ neither is refused with the numbers). The card has the experts used most, in the
 the start by a ranking (the one built into the programs; `--expert-profile FILE` another), they give way as a
 conversation grows and come back after it. The CPU computes the experts a token routes that the card lacks
 (`--cpu-threads N`: its pool's threads, a worker a core by default), so the speed follows their share: 2-5% of them
-on a 16 GB card with UD-IQ4_XS (an RTX 5070 Ti: 140-300 tok/s through the API, llama.cpp 21), 11-21% with 6 GiB of
+on a 16 GB card with UD-IQ4_XS (an RTX 5070 Ti: 144-291 tok/s through the API, llama.cpp 112-169), 11-21% with 6 GiB of
 experts on the card (106 tok/s in an agent's session where the whole model on an RTX 3090 gives 171). A prompt's
 chunk sends the RAM experts it routes to the card - the next layer application's while the card computes the
 current one's, as many as the card's link carries meanwhile: a prompt is read at the card's own speed on a fast
@@ -577,7 +577,7 @@ joint probability under its head stays at `--spec-min-p` (0.5). It takes 0.40 Gi
 for its context cells (made from the model's own states of every position; `--dspark-reach N`: those its layer without a
 window keeps - 131,072, 4.5 KiB each, 32,768 with experts in RAM and no more than a context set lower) and buffers, and
 is left out where the card alone holds the context and would hold under 32,768 tokens beside it. UD-IQ4_XS on an RTX
-3090: 119-123 tok/s without drafts, 152 after a short prompt, 190 thinking, 356 where the answer quotes its prompt.
+3090: 124-130 tok/s without drafts, 151 after a short prompt, 184 thinking, 363 where the answer quotes its prompt.
 
 A prompt is read in chunks of `--prefill N` rows (1,024; their buffers take ~0.8 GiB of VRAM; 0: 8 rows at a time
 through the generation's kernels), which grow to `--prefill-max N` rows (4,096: 2.3 GiB more, 14% faster at 21K
@@ -627,7 +627,7 @@ next chunk while the one after it runs this one): the 31B over two RTX 3090s rea
 the rounding of the 26B-A4B's experts in prompts; spread so, the 31B's Q8_0 over three cards decoded 14% faster than
 with each card filled in turn. Where the cards do not hold the 26B-A4B at those
 cells, each of its layers keeps part of its experts in pinned RAM ([below](#experts-in-ram)):
-on a 12 GB card's stand-in 59-67 of 128, thinking at 275 tok/s on an RTX 5070 Ti and 249 on an RTX 3090 on a PCIe 4.0 x4
+on a 12 GB card's stand-in 59-67 of 128, thinking at 250 tok/s on an RTX 5070 Ti and 223 on an RTX 3090 on a PCIe 4.0 x4
 link ([COMPARISON.md](COMPARISON.md#gemma-4)). E2B's and E4B's per-layer inputs' table (1.2 and
 1.5 GiB; Google's, in Q6_K, 1.8 and 2.2) stays in pinned RAM, a row a token read across the bus, as fast as from VRAM,
 and their layers on one card. Five layers of six attend their last 1,024 tokens and the
@@ -686,7 +686,7 @@ that do not read each other's results at once, the shared expert beside the rout
 Where the cards do not hold a file at 32,768 tokens of context (or at `--max-context`), each MoE layer keeps part of its
 experts in pinned RAM ([below](#experts-in-ram)). The MXFP4_MOE then thinks at 105 tok/s on
 two 24 GB cards and at 64 on one card of 24 or 16 GB, all with drafts; the 59 GB Q4_K_M on the three cards above,
-without drafts, at 106. With experts in RAM the model drafts one token a step
+without drafts, at 112. With experts in RAM the model drafts one token a step
 (`--drafts-per-step N` another number): a further draft's rows use further experts there.
 
 Drafts come from the model's MTP block: the model file's own (lmstudio-community's), else a head file beside the model
