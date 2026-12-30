@@ -1,6 +1,7 @@
 #include "lamina/core/native_head.hpp"
 #include "lamina/artifact/gguf_reader.hpp"
 #include "lamina/core/gguf_loader.hpp"
+#include "lamina/kernels/bf16_gemv.hpp"
 #include "lamina/kernels/iq_kernels.hpp"
 #include "lamina/kernels/native_mmvq.hpp"
 #include "lamina/kernels/verify_kernels.hpp"
@@ -19,18 +20,34 @@ namespace {
 
 constexpr int64_t kHeadRowValues = 256;   // a head row's values a multiple of it: every format's super-block
 
+/// The bytes of a head's rows in a type NativeHead::reads takes
+uint64_t head_bytes(int type, int64_t n_in, int64_t rows) {
+    return type == GgmlType::BF16 ? (uint64_t) n_in * (uint64_t) rows * sizeof(uint16_t)
+                                  : lamina::kernels::native_mmvq_weight_bytes(type, (int) n_in, (int) rows);
+}
+
 }   // namespace
+
+bool NativeHead::reads(int type) { return type == GgmlType::BF16 || lamina::kernels::native_mmvq_supported(type); }
+
+void head_product(int type, const void* weights, int64_t rows, const float* x, const void* xq, const void* xil,
+                  int64_t n_in, int T, float* logits, void* stream) {
+    using namespace lamina::kernels;
+    if (type == GgmlType::BF16)
+        bf16_gemv_fp32_mmvf_multi(x, static_cast<const uint16_t*>(weights), logits, n_in, rows, T, stream);
+    else if (T >= 2 && xil != nullptr)
+        native_mmvq_il(type, weights, xq, xil, logits, (int) n_in, (int) rows, T, stream);
+    else native_mmvq(type, weights, xq, logits, (int) n_in, (int) rows, T, stream);
+}
 
 void head_argmax(int type, const void* weights, int64_t rows, const float* x, int64_t n_in, int T, void* xq, void* xil,
                  float* logits, void* scratch, int32_t* idx, float* val, uint32_t* nonfinite, void* stream) {
     using namespace lamina::kernels;
-    if (T >= 2) {
-        native_quantize_q8_1_il(x, xq, xil, (int) n_in, T, stream);
-        native_mmvq_il(type, weights, xq, xil, logits, (int) n_in, (int) rows, T, stream);
-    } else {
-        native_quantize_q8_1(x, xq, (int) n_in, T, stream);
-        native_mmvq(type, weights, xq, logits, (int) n_in, (int) rows, T, stream);
+    if (type != GgmlType::BF16) {
+        if (T >= 2) native_quantize_q8_1_il(x, xq, xil, (int) n_in, T, stream);
+        else native_quantize_q8_1(x, xq, (int) n_in, T, stream);
     }
+    head_product(type, weights, rows, x, xq, xil, n_in, T, logits, stream);
     argmax_rows(logits, T, (int) rows, scratch, idx, stream, val, nonfinite);
 }
 
@@ -50,7 +67,7 @@ std::string NativeHead::problem(const lamina::GgufModel& model, int64_t n_in) {
     if (n_in <= 0 || n_in > INT_MAX || n_in % kHeadRowValues != 0)
         return "native head: the model's width, " + std::to_string(n_in) + ", is not a multiple of " +
                std::to_string(kHeadRowValues);
-    if (!lamina::kernels::native_mmvq_supported((int) t->type))
+    if (!reads((int) t->type))
         return std::string("native head: output.weight is ") + t->type_name() +
                ", a type the GPU head does not read (llama-quantize's --leave-output-tensor leaves it so)";
     if (t->shape.size() != 2 || t->shape[0] != (uint64_t) n_in || t->shape[1] == 0 || t->shape[1] > INT_MAX)
@@ -117,7 +134,7 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
                   std::to_string(n_out);
             return false;
         }
-        const uint64_t bytes = lamina::kernels::native_mmvq_weight_bytes((int) tensor->type, (int) n_in, (int) n_out);
+        const uint64_t bytes = head_bytes((int) tensor->type, n_in, n_out);
         DeviceBuffer weights;
         if (!weights.alloc(bytes)) {
             err = std::string("native head upload: ") + cudaGetErrorString(weights.refusal());

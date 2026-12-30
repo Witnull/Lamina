@@ -1061,7 +1061,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         const bool sub = dhead_ != nullptr;
         const int64_t nv = sub ? n_dvocab_ : n_vocab_;
         float* logits = head_logits_.as<float>();
-        native_mmvq(head_->type(), sub ? dhead_.get() : head_->weights(), xq_, logits, (int) N, (int) nv, T, cs);
+        head_product(head_->type(), sub ? dhead_.get() : head_->weights(), nv, sample_, xq_, nullptr, N, T, logits, cs);
         argmax_rows(logits, T, (int) nv, arg_scratch_, out_ids_, cs);
         row_top_prob_split(logits, T, (int) nv, out_ids_, probs_, top_scratch_, cs);
         if (sub) map_ids(out_ids_, dvocab_.as<int32_t>(), T, cs);

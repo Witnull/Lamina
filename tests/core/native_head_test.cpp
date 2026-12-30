@@ -2,15 +2,19 @@
 // blocks on the device as the file holds them, its rows and their bytes; keep_rows keeping the first rows' bytes,
 // the named rows past them behind (place() finds both) and refusing a count or a row it cannot keep; a second load, a
 // head of another shape, a width not of whole 256-value rows, a file cut short and a head of no rows refused, by load()
-// and by problem() (lamina check's).  A GPU, well under a second; no device: skipped (77).
+// and by problem() (lamina check's); a BF16 head taken whole, its logits the FP32 inputs' products and each row's the
+// same bits alone and among others.  A GPU, well under a second; no device: skipped (77).
 #include "../check.hpp"
 #include "gguf_fixture.hpp"
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/artifact/gguf_reader.hpp"
+#include "lamina/core/cuda_owners.hpp"
 #include "lamina/core/native_head.hpp"
+#include "lamina/kernels/bf16_bits.hpp"
 
 #include <cuda_runtime.h>
 
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -31,6 +35,45 @@ std::vector<uint8_t> device_bytes(const void* d, uint64_t n) {
     std::vector<uint8_t> h((size_t) n);
     if (cudaMemcpy(h.data(), d, (size_t) n, cudaMemcpyDeviceToHost) != cudaSuccess) h.clear();
     return h;
+}
+
+/// A BF16 head's logits over `kRows` inputs, against the sums in doubles; every row alone gives the same bits
+void bf16_logits() {
+    constexpr int kRows = 5, kIn = 512;
+    std::vector<uint16_t> w((size_t) kVocab * kIn);
+    std::vector<float> x((size_t) kRows * kIn), got((size_t) kRows * kVocab), alone(got.size());
+    uint32_t state = 1;
+    auto next = [&] {   // values in [-1, 1)
+        state = state * 1664525u + 1013904223u;
+        return (float) (int32_t) state / 2147483648.0f;
+    };
+    for (uint16_t& v : w) v = lamina::kernels::bf16_from_f32(next());
+    for (float& v : x) v = next();
+    lamina::core::DeviceBuffer dw, dx, dy;
+    check(dw.alloc(w.size() * 2) && dx.alloc(x.size() * 4) && dy.alloc(got.size() * 4), "the product's buffers");
+    cudaMemcpy(dw, w.data(), w.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice);
+    lamina::core::Stream stream;
+    check(stream.create(cudaStreamNonBlocking), "a stream");
+    const auto product = [&](int first, int rows, float* out) {   // (a BF16 head writes no q8_1 rows)
+        lamina::core::head_product(GgmlType::BF16, dw.get(), kVocab, dx.as<float>() + first * kIn, nullptr, nullptr,
+                                   kIn, rows, dy.as<float>(), stream);
+        cudaStreamSynchronize(stream);
+        cudaMemcpy(out, dy, (size_t) rows * kVocab * 4, cudaMemcpyDeviceToHost);
+    };
+    product(0, kRows, got.data());
+    double worst = 0;
+    for (int r = 0; r < kRows; ++r) {
+        product(r, 1, alone.data() + (size_t) r * kVocab);
+        for (size_t o = 0; o < kVocab; ++o) {
+            double sum = 0;
+            for (int i = 0; i < kIn; ++i)
+                sum += (double) lamina::kernels::f32_from_bf16(w[o * kIn + (size_t) i]) * x[(size_t) (r * kIn + i)];
+            worst = std::fmax(worst, std::fabs(sum - got[(size_t) r * kVocab + o]));
+        }
+    }
+    check(worst < 1e-4, "a BF16 head's logits: " + std::to_string(worst) + " off the sums in doubles at most");
+    check(alone == got, "each row's logits alone: the same bits");
 }
 
 }   // namespace
@@ -114,6 +157,17 @@ int main() {
     const std::string f16_why =
         lamina::core::NativeHead::problem(lamina::GgufModel::open(f16.string()), (int64_t) n_in);
     check(f16_why.find("F16") != std::string::npos, "problem(), an F16 head: " + f16_why);
+    const fs::path bf16 = dir / "bf16.gguf";
+    fixture::write(bf16, meta, {{"output.weight", {n_in, kVocab}, GgmlType::BF16, kSeed}});
+    {
+        lamina::core::NativeHead h;
+        std::string err = lamina::core::NativeHead::problem(lamina::GgufModel::open(bf16.string()), (int64_t) n_in);
+        const bool loaded = err.empty() && h.load({bf16.string()}, (int64_t) n_in, kVocab, err);
+        check(loaded && h.type() == GgmlType::BF16 && h.row_bytes() == n_in * 2 &&
+                  h.weight_bytes() == n_in * 2 * kVocab,
+              "a BF16 head: loaded" + (err.empty() ? "" : " (" + err + ")"));
+    }
+    bf16_logits();
     fs::remove_all(dir, ec);
     return finish();
 }

@@ -400,7 +400,7 @@ bool DFlashDrafter::make_buffers(int max_t, std::string& err) {
 }
 
 bool DFlashDrafter::bind(const NativeEmbed& embed, const NativeHead& head, std::string& err) {
-    if (!head.loaded() || head.rows() != n_vocab_ || !lamina::kernels::native_mmvq_supported(head.type())) {
+    if (!head.loaded() || head.rows() != n_vocab_) {
         err = std::string(kWhat) + "the drafter scores every token: it needs the model's whole head on its GPU (" +
               std::to_string(head.rows()) + " of " + std::to_string(n_vocab_) + " rows there)";
         return false;
@@ -499,7 +499,7 @@ bool DFlashDrafter::record_block(cudaStream_t cs, std::string& err) {
     // the rows after the anchor: the head, the selector's gate, the candidates and the walk
     native_gr_rms_norm_weighted_repeat(x_ + N, out_norm_, h_, (int) N, S, 1, eps_, cs);
     quantize(h_, N, S, cs);
-    mm({head_->type(), head_->weights()}, logits_, N, n_vocab_, S, cs);
+    head_product(head_->type(), head_->weights(), n_vocab_, h_, xq_, xil_, N, S, logits_, cs);
     mm(sel_hidden_, gate_, N, kDFlashRank, S, cs);
     dflash_top_k(logits_, S, (int) n_vocab_, top_scratch_, cand_, cand_v_, cs);
     dflash_walk(table_type_, pred_, succ_, gate_, cand_, cand_v_, args_, S, (int) n_vocab_, logit_scale_, io_.drafts.d,

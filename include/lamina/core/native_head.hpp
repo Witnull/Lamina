@@ -14,8 +14,8 @@ class GgufModel;
 namespace lamina::core {
 
 /// The output projection (`output.weight`): its GGUF blocks unchanged, uploaded once at the start, in any type the
-/// native MMVQ takes (IQ3_S's Q6_K, UD-Q4_K_XL's Q8_0).  The verify window's head and the draft layer's run it.
-/// `load` takes the model's shards (lamina::gguf_split_paths).
+/// native MMVQ takes (IQ3_S's Q6_K, UD-Q4_K_XL's Q8_0) or in BF16.  The verify window's head and the draft layer's run
+/// it. `load` takes the model's shards (lamina::gguf_split_paths).
 class NativeHead {
 public:
     NativeHead() = default;
@@ -23,8 +23,10 @@ public:
     NativeHead& operator=(const NativeHead&) = delete;
 
     bool load(const std::vector<std::string>& shards, int64_t n_in, int64_t n_out, std::string& err);
-    /// Why load() does not take the model's output.weight for rows of `n_in` values: absent, of a type the native
-    /// MMVQ does not take, not [n_in, rows] with 1 to INT_MAX rows of whole 256-value super-blocks, or its bytes past
+    /// Whether head_product has a kernel for a head of ggml type `type`
+    static bool reads(int type);
+    /// Why load() does not take the model's output.weight for rows of `n_in` values: absent, of a type reads() does
+    /// not take, not [n_in, rows] with 1 to INT_MAX rows of whole 256-value super-blocks, or its bytes past
     /// its file's end; empty when it does (lamina check asks it too).
     static std::string problem(const lamina::GgufModel& model, int64_t n_in);
     /// The bytes held
@@ -52,10 +54,14 @@ private:
     std::vector<int32_t> past_;   // the tokens of the rows held behind the first n_out_, ascending
 };
 
-/// The head's rows of format `type` at `weights` (`rows` of them) over T input rows `x` of n_in floats, each row's pick
-/// (`idx`, its logit in `val`, a NaN or an infinity flagged in `nonfinite`; either may be null) and its logits in
-/// `logits` (T x rows): `x` quantized to q8_1 into `xq` (and its interleaved copy `xil` for 2+ rows), the multi-column
-/// MMVQ, argmax_rows with its `scratch`.  The one head of a GPU and a split head's part alike, so every logit is the
+/// The logits (T x rows) of the head's rows of format `type` at `weights` (`rows` of them) over T input rows of n_in
+/// values: a BF16 head's from the floats `x`, another's from their q8_1 rows `xq`, for 2+ rows by the interleaved copy
+/// `xil` where it is given, the same bits.  Graph-capturable.
+void head_product(int type, const void* weights, int64_t rows, const float* x, const void* xq, const void* xil,
+                  int64_t n_in, int T, float* logits, void* stream);
+/// The rows `x` quantized for head_product where the head's type takes them so (into `xq`, for 2+ rows `xil` too), its
+/// logits, then each row's pick (`idx`, its logit in `val`, a NaN or an infinity flagged in `nonfinite`; either may be
+/// null) by argmax_rows with its `scratch`.  The one head of a GPU and a split head's part alike, so every logit is the
 /// same bits on either.  Graph-capturable.
 void head_argmax(int type, const void* weights, int64_t rows, const float* x, int64_t n_in, int T, void* xq, void* xil,
                  float* logits, void* scratch, int32_t* idx, float* val, uint32_t* nonfinite, void* stream);
