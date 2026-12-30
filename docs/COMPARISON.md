@@ -17,7 +17,7 @@ code, thinking and those after long prompts, edits quote their prompt, long prom
 |  | RTX 3090 | 3.1-4.5x | 4.9x | 3.1-3.2x |
 | Qwen3.8-Flash-Next UD-Q4_K_XL | three | 2.9-3.5x | 4.1x | 3.0-4.3x |
 |  | RTX 3090 | 3.4-4.2x | 4.9x | 2.6-2.7x |
-| Qwen4-35B-A3B UD-Q4_K_XL | three | 1.4-1.7x | 1.8x | 1.1-1.6x |
+| Qwen4-35B-A3B UD-Q4_K_XL | three | 1.4-1.6x | 1.8x | 1.1-1.6x |
 | Qwen3.6-35B-A3B UD-Q4_K_XL | two | 1.6-1.9x | 2.6x | 0.8-0.9x |
 |  | RTX 3090 | 1.5-1.7x | 2.3x | 1.2x |
 | Qwen3.8-27B UD-Q6_K_M | two | 1.4-1.7x | 1.5x | 1.0x |
@@ -206,7 +206,7 @@ expert.
 
 ## Qwen4-35B-A3B
 
-unsloth's **UD-Q4_K_XL** (24.7 GB and an 11.5 GB Engram table, the release before Dynamic v3.5), with the file's MTP block or
+unsloth's Dynamic v3.5 **UD-Q4_K_XL** (25.1 GB and an 11.5 GB Engram table), with the file's MTP block or
 RadixArk's DFlash2 drafter (Q8_0). Lamina's config holds every expert on the three GPUs. llama.cpp runs on the RTX 5070 Ti,
 named first, and one RTX 3090, which hold the model, and drafts up to 7 tokens with DFlash2. K and V are 8-bit in both.
 llama.cpp needs a DFlash2 file that names the rows it reads (`dflash.target_feature_tap`), so it was given a copy of the
@@ -215,38 +215,38 @@ drafter with that key added.
 <!-- matrix:qwen4 -->
 |  | llama.cpp | llama.cpp, MTP | llama.cpp, DFlash2 | Lamina, MTP | Lamina, DFlash2 |
 |---|---|---|---|---|---|
-| Code, 39-token prompt | 113.9 | 147.9 | 221.7 | 260.0 | 306.8 |
-| Thinking, up to 3,000 tokens | 125.5 | 146.1 | 170.5 | 230.9 | 228.8 |
-| Edit: 2.4K-token prompt / answer | 2,516 / 124.9 | 2,988 / 204.7 | 2,427 / 282.9 | 2,288 / 491.6 | 2,796 / 518.6 |
-| 16K-token prompt / answer after it | 6,431 / 123.8 | 4,673 / 171.3 | 4,794 / 158.0 | 7,133 / 253.2 | 7,090 / 247.3 |
-| 33K-token prompt / answer after it | 7,095 / 122.1 | 4,888 / 160.5 | 4,994 / 153.0 | 8,571 / 240.2 | 8,858 / 242.5 |
-| 66K-token prompt / answer after it | 7,196 / 111.2 | 4,739 / 139.1 | 4,945 / 132.4 | 10,087 / 231.5 | 10,093 / 215.1 |
-| 131K-token prompt / answer after it | 6,780 / 110.0 | 4,339 / 131.3 | 4,594 / 128.5 | 10,774 / 210.1 | 10,839 / 219.5 |
-| Follow-up turn after the 16K prompt, prompt time | 0.13 s | 0.15 s | 0.16 s | 0.06 s | 0.06 s |
-| Tokens a pass: code / thinking / edit | 1.0 / 1.0 / 1.0 | 3.1 / 2.7 / 4.0 | 4.3 / 3.4 / 5.9 | 3.0 / 2.6 / 7.6 | 3.8 / 2.4 / 7.6 |
-| Start to the API (s) | 18 | 11 | 19 | 13 | 12 |
-| VRAM in use: RTX 3090 / RTX 5070 Ti / other RTX 3090 (GiB) | 16.7 / 11.5 / 0.0 | 19.0 / 11.5 / 0.0 | 19.2 / 11.5 / 0.0 | 22.5 / 13.7 / 22.5 | 22.5 / 13.7 / 22.5 |
-| RAM taken (GB) | 32 | 34 | 33 | 24 | 24 |
+| Code, 39-token prompt | 122.1 | 153.9 | 210.1 | 266.1 | 318.9 |
+| Thinking, up to 3,000 tokens | 118.9 | 135.7 | 159.8 | 222.1 | 230.2 |
+| Edit: 2.4K-token prompt / answer | 2,958 / 122.4 | 2,934 / 196.2 | 2,846 / 270.6 | 2,218 / 468.0 | 2,796 / 499.7 |
+| 16K-token prompt / answer after it | 6,407 / 120.2 | 4,601 / 153.7 | 4,752 / 162.9 | 7,262 / 243.9 | 7,062 / 243.8 |
+| 33K-token prompt / answer after it | 6,951 / 118.5 | 4,798 / 153.4 | 4,949 / 146.5 | 8,770 / 226.2 | 8,671 / 223.1 |
+| 66K-token prompt / answer after it | 7,236 / 110.4 | 4,740 / 139.5 | 4,954 / 143.8 | 10,057 / 233.1 | 10,060 / 218.4 |
+| 131K-token prompt / answer after it | 6,783 / 106.5 | 4,340 / 126.6 | 4,565 / 132.9 | 10,776 / 214.5 | 10,832 / 207.3 |
+| Follow-up turn after the 16K prompt, prompt time | 0.14 s | 0.15 s | 0.16 s | 0.07 s | 0.07 s |
+| Tokens a pass: code / thinking / edit | 1.0 / 1.0 / 1.0 | 3.3 / 2.7 / 4.0 | 4.4 / 3.2 / 5.9 | 3.3 / 2.5 / 7.6 | 4.1 / 2.6 / 7.6 |
+| Start to the API (s) | 16 | 11 | 12 | 12 | 12 |
+| VRAM in use: RTX 3090 / RTX 5070 Ti / other RTX 3090 (GiB) | 16.8 / 11.5 / 0.0 | 19.2 / 11.5 / 0.0 | 19.3 / 11.5 / 0.0 | 22.5 / 13.8 / 22.5 | 22.5 / 13.8 / 22.5 |
+| RAM taken (GB) | 32 | 34 | 33 | 25 | 25 |
 <!-- /matrix:qwen4 -->
 
 With the faster drafter for each request in both, Lamina writes 1.4-1.8x as fast as llama.cpp. It reads the 16K to 131K prompts
-1.1-1.6x as fast as llama.cpp without drafts and 1.5-2.4x as fast as with them. The edit's short prompt is llama.cpp's by 7%. No
-drafter is ahead everywhere in Lamina: DFlash2 leads on code and the edit.
+1.1-1.6x as fast as llama.cpp without drafts and 1.5-2.4x as fast as with them. The edit's short prompt is llama.cpp's by 6%. No
+drafter is ahead everywhere in Lamina: DFlash2 leads on code, thinking and the edit, the MTP block after the longer prompts.
 
-**UD-IQ4_XS** (20.5 GB) and **UD-Q8_K_XL** (40.5 GB, a 21.8 GB table), with the MTP block. llama.cpp runs UD-Q8_K_XL on three
-GPUs.
+**UD-IQ4_XS** (20.5 GB, the release before Dynamic v3.5) and **UD-Q8_K_XL** (Dynamic v3.5, 41.7 GB and a 21.8 GB table), with
+the MTP block. llama.cpp runs UD-Q8_K_XL on three GPUs.
 
 <!-- matrix:qwen4-files -->
 |  | UD-IQ4_XS: llama.cpp | llama.cpp, drafts | Lamina | UD-Q8_K_XL: llama.cpp | llama.cpp, drafts | Lamina |
 |---|---|---|---|---|---|---|
-| Code, 39-token prompt | 121.8 | 162.3 | 289.8 | 51.4 | 98.4 | 199.9 |
-| Thinking, up to 3,000 tokens | 130.6 | 138.9 | 244.2 | 48.4 | 87.3 | 175.8 |
-| Edit: 2.4K-token prompt / answer | 2,897 / 127.9 | 2,375 / 199.0 | 3,376 / 531.4 | 1,693 / 59.2 | 1,474 / 129.2 | 3,371 / 339.9 |
-| 16K-token prompt / answer after it | 6,192 / 127.8 | 4,633 / 152.2 | 7,317 / 250.2 | 4,914 / 87.6 | 3,529 / 119.2 | 6,608 / 182.8 |
-| Follow-up turn after the 16K prompt, prompt time | 0.14 s | 0.16 s | 0.06 s | 0.21 s | 0.20 s | 0.09 s |
-| Tokens a pass: code / thinking / edit | 1.0 / 1.0 / 1.0 | 3.2 / 2.7 / 4.0 | 3.2 / 2.4 / 7.6 | 1.0 / 1.0 / 1.0 | 3.2 / 2.7 / 4.0 | 3.2 / 2.5 / 7.6 |
-| Start to the API (s) | 98 | 9 | 98 | 191 | 17 | 188 |
-| VRAM in use: RTX 3090 / RTX 5070 Ti / other RTX 3090 (GiB) | 13.6 / 10.5 / 0.0 | 16.0 / 10.5 / 0.0 | 19.6 / 13.7 / 22.5 | 14.5 / 12.2 / 16.7 | 18.0 / 12.2 / 16.7 | 22.5 / 13.8 / 22.5 |
+| Code, 39-token prompt | 121.8 | 162.3 | 289.8 | 49.8 | 90.8 | 172.4 |
+| Thinking, up to 3,000 tokens | 130.6 | 138.9 | 244.2 | 65.3 | 82.5 | 157.3 |
+| Edit: 2.4K-token prompt / answer | 2,897 / 127.9 | 2,375 / 199.0 | 3,376 / 531.4 | 1,841 / 76.4 | 1,699 / 119.8 | 3,137 / 299.8 |
+| 16K-token prompt / answer after it | 6,192 / 127.8 | 4,633 / 152.2 | 7,317 / 250.2 | 4,772 / 83.6 | 3,510 / 107.4 | 6,440 / 161.8 |
+| Follow-up turn after the 16K prompt, prompt time | 0.14 s | 0.16 s | 0.06 s | 0.20 s | 0.18 s | 0.10 s |
+| Tokens a pass: code / thinking / edit | 1.0 / 1.0 / 1.0 | 3.2 / 2.7 / 4.0 | 3.2 / 2.4 / 7.6 | 1.0 / 1.0 / 1.0 | 3.1 / 2.8 / 4.0 | 3.2 / 2.6 / 7.6 |
+| Start to the API (s) | 98 | 9 | 98 | 89 | 17 | 85 |
+| VRAM in use: RTX 3090 / RTX 5070 Ti / other RTX 3090 (GiB) | 13.6 / 10.5 / 0.0 | 16.0 / 10.5 / 0.0 | 19.6 / 13.7 / 22.5 | 15.0 / 12.3 / 16.7 | 18.5 / 12.3 / 16.7 | 22.5 / 13.8 / 22.4 |
 | RAM taken (GB) | 24 | 26 | 20 | 43 | 46 | 38 |
 <!-- /matrix:qwen4-files -->
 
@@ -608,7 +608,7 @@ with its CUDA backend at 97.7% on Flash-Next's thinking text, KL 2.6e-3.
 | Flash-Next UD-Q4_K_XL | 99.6%, 6.0e-04 | 96.1%, 6.0e-03 | - | 98.0%, 3.6e-03 |
 | Flash-Next Gyro-S\* | 99.7%, 4.6e-04 | 95.5%, 5.4e-03 | - | - |
 | Flash-Next Gyro-M\* | 100.0%, 5.1e-04 | 96.2%, 4.4e-03 | - | - |
-| Qwen4-35B-A3B UD-Q4_K_XL | 98.8%, 2.9e-03 | 98.6%, 5.9e-03 | - | 97.7%, 6.5e-03 |
+| Qwen4-35B-A3B UD-Q4_K_XL | 99.5%, 2.8e-03 | 96.8%, 9.3e-03 | - | 99.0%, 5.3e-03 |
 | Qwen3.6-35B-A3B UD-Q4_K_XL | 100.0%, 2.8e-04 | 98.8%, 1.7e-03 | 100.0%, 9.5e-07 | 99.0%, 2.9e-03 |
 | Qwen3.8-27B UD-Q6_K_M | 100.0%, 5.4e-05 | 99.5%, 6.0e-04 | 100.0%, 2.5e-06 | 99.0%, 5.0e-04 |
 | Hy4-flash Q4_K_M | 99.0%, 8.4e-04 | 98.2%, 3.0e-03 | 100.0%, 2.2e-06 | 98.5%, 7.5e-03 |
