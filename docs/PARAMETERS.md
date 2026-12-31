@@ -26,7 +26,7 @@ concise command reference, and return here for defaults and trade-offs.
 | Command | What it does |
 | --- | --- |
 | `serve` | Serve a model through the web app and OpenAI, Anthropic and Responses APIs ([USING.md](USING.md)). |
-| `check` | Show available hardware and whether a local or remote model can run, without loading it. Exit code 1 means it cannot. A URL may point to a Hugging Face repository, folder or file, or any GGUF ([SETUP.md](SETUP.md#a-model-at-a-url)). |
+| `check` | Show available hardware and whether a local or remote model can run, without loading it. Exit code 1 means it cannot. A folder lists the GGUF files in it ([SETUP.md](SETUP.md#the-models-in-a-folder)). A URL may point to a Hugging Face repository, folder or file, or any GGUF ([SETUP.md](SETUP.md#a-model-at-a-url)). |
 | `bench` | Run short, 4K, 16K and coding-agent API tests, then write a shareable report to `bench-results/`. Usually 3-10 minutes. |
 | `write-config FILE` | Save the effective preset, config-file and command-line settings. An existing file moves to `FILE.bak`; custom keys are preserved. |
 | `version` | The program's version; also `-v`, `--version`. |
@@ -37,7 +37,7 @@ concise command reference, and return here for defaults and trade-offs.
 | Option | Command | What it does |
 | --- | --- | --- |
 | `--config FILE` | `serve`, `check`, `bench`, `write-config` | Start from this config file. |
-| `--verbose` | `check` | Explain each file when a URL contains several. |
+| `--verbose` | `check` | Explain each file when a folder or URL contains several. |
 | `--url URL` | `bench` | The suite against a Lamina server that runs; nothing is loaded. |
 | `--runs N` | `bench` | Runs per test (default 3). |
 | `--clients N` | `bench` | Also test N simultaneous requests. |
@@ -52,7 +52,7 @@ concise command reference, and return here for defaults and trade-offs.
 
 | Option | Key | Default | What it does |
 | --- | --- | --- | --- |
-| `-m`, `--model GGUF` | `model` | | A GGUF model; any shard of a split model works. Without config `args`, its preset selects engine settings, GPUs and related files ([SETUP.md](SETUP.md#a-model-file)). `lamina check` also accepts URLs. |
+| `-m`, `--model GGUF` | `model` | | A GGUF model; any shard of a split model works. Without config `args`, its preset selects engine settings, GPUs and related files ([SETUP.md](SETUP.md#a-model-file)). `lamina check` also accepts folders and URLs. |
 | `--model-name NAME` | `model_name` | with `-m`: the file's name | The model's name in `/v1/models`. Any name is served. |
 | `--aliases A,B` (`--alias`) | `aliases` | | More names the model is listed under. |
 | `--lora-models JSON` | `lora_models` | | API model names mapped to LoRA adapter ids and scales: `{"NAME": [{"id": 0, "scale": 1}]}` ([USING.md](USING.md#lora-adapters)). |

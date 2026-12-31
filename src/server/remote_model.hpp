@@ -1,4 +1,4 @@
-// src/server/remote_model.hpp - lamina check -m URL: the models a URL names, judged from their files' headers.
+// src/server/remote_model.hpp - lamina check -m URL or FOLDER: the models it names, judged from their files' headers.
 //
 // A Hugging Face URL (a repository, a folder in it, a file) is listed through the Hub's API at one commit; any other
 // URL is a GGUF file itself, its split model's other shards beside it by name.  Each file's header is read (one
@@ -6,6 +6,7 @@
 // JSON; a JSON file whole) and written into a temporary folder as a sparse file of the file's size, laid out as a
 // download keeps the files.  The server's own checks then read those copies as they read a model on disk: what they
 // read of a file is its header (a tensor's data is never read for a check), so a copy answers them as the file would.
+// A folder of this PC is listed the same way, and its files are read where they are.
 #pragma once
 
 #include <atomic>
@@ -20,7 +21,7 @@
 
 namespace lamina {
 
-/// why a URL names nothing that can be read, said to the user
+/// why a URL or a folder names nothing that can be read, said to the user
 struct RemoteError : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
@@ -47,16 +48,16 @@ bool parse_hf_url(const std::string& url, HfTarget& out, const std::string& endp
 /// HF_HOME (default: XDG_CACHE_HOME's huggingface folder, ~/.cache/huggingface); "" where there is none
 std::string hf_token();
 
-/// One file of a URL's listing
+/// One file of a listing
 struct RemoteFile {
     std::string path;     ///< from the listing's base ('/' between folders): the repository's path, a direct URL's name
-    std::string url;      ///< where its bytes are
+    std::string url;      ///< where its bytes are: a folder's file by its path on this PC
     uint64_t size = 0;    ///< as the listing says (a direct URL's: once read)
     std::string sha256;   ///< as the listing says (the Hub's LFS files), else ""
     std::string id;       ///< files of one id hold the same bytes: the sha256, else the Hub's blob id, else the URL
 };
 
-/// What a URL names: the files of its scope, at one commit
+/// What a URL or a folder names: the files of its scope, a repository's at one commit
 struct RemoteListing {
     std::string url;                 ///< as given
     bool hub = false;                ///< listed through the Hub's API (else: a direct URL)
@@ -73,6 +74,9 @@ struct RemoteListing {
 /// to the Hub's host alone), else the GGUF file it names and, for a split model's shard, the other shards' URLs by
 /// name.  RemoteError where there is no such repository, revision, folder or file, or the Hub refuses them.
 RemoteListing list_remote(const std::string& url, const std::string& token, const std::string& endpoint = "");
+/// The files under the folder `dir`, linked folders followed, hidden ones (.git, .cache) left out.  RemoteError where
+/// it cannot be listed.
+RemoteListing list_folder(const std::string& dir);
 
 /// The headers of a listing's files, copied into a temporary folder that goes with it, laid out as a download keeps
 /// them: each a sparse file of the file's size holding the bytes read of its start - a GGUF's header, a safetensors
@@ -135,7 +139,7 @@ std::vector<RemoteModel> remote_models(const RemoteListing& listing);
 std::vector<std::string> files_beside(const RemoteListing& listing, const std::string& model,
                                       const std::map<std::string, std::string>& config_json);
 
-/// What the GGUF files a URL names are, their headers read: every first shard's sorted by its header (`kind`), then of
+/// What the GGUF files of a listing are, their headers read: every first shard's sorted by its header (`kind`), then of
 /// each model its other shards and the files the server reads beside it read too
 struct RemoteFound {
     RemoteModel model;
@@ -150,15 +154,21 @@ struct RemoteFound {
 };
 struct RemoteModels {
     RemoteListing listing;
-    std::unique_ptr<RemoteCopies> copies;
-    std::vector<RemoteFound> found;   ///< by path
-    double seconds = 0;               ///< the listing and the reads
+    std::unique_ptr<RemoteCopies> copies;   ///< none for a folder's: its files are read where they are
+    std::vector<RemoteFound> found;         ///< by path
+    double seconds = 0;                     ///< the listing and the reads
     /// the models among them (kind "model")
     std::vector<const RemoteFound*> models() const;
+    /// the file on this PC that `path` of the listing is read from ("": it was not read)
+    std::string local(const std::string& path) const;
+    /// why `path` could not be read ("" where it was, or it was not tried)
+    std::string error(const std::string& path) const;
 };
 /// `url`'s GGUF files, read: list_remote with the Hub's token (hf_token, HF_ENDPOINT), RemoteCopies of their headers.
 /// RemoteError where the URL names no GGUF file, or nothing of it can be read.
 RemoteModels read_remote_models(const std::string& url);
+/// The GGUF files under a folder of this PC.  RemoteError where it holds none or cannot be listed.
+RemoteModels read_folder_models(const std::string& dir);
 
 /// a line said with the copies' paths as the download's: the copies' folder as "<download>" with '/' after it, and the
 /// model line ("Model: ...") with the first shard's URL

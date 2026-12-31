@@ -1,11 +1,12 @@
-// lamina check -m URL's pieces (src/server/remote_model.hpp), no model and no GPU: Hugging Face URLs as the
-// server reads them, a GGUF header's length from its first bytes, a listing's models and the files read beside a model,
-// the GGUF files that are no model by their headers (drafters, LoRA adapters, control vectors, Engram tables ...) and
-// the checks a load makes of them, and against a Hub played here (cpp-httplib: its API's revision and paged tree,
-// resolve's redirect to a download host that serves ranges, a gated repository, a server without ranges, a direct
+// lamina check -m URL's and FOLDER's pieces (src/server/remote_model.hpp), no model and no GPU: Hugging Face URLs as
+// the server reads them, a GGUF header's length from its first bytes, a listing's models and the files read beside a
+// model, the GGUF files that are no model by their headers (drafters, LoRA adapters, control vectors, Engram tables
+// ...) and the checks a load makes of them, and against a Hub played here (cpp-httplib: its API's revision and paged
+// tree, resolve's redirect to a download host that serves ranges, a gated repository, a server without ranges, a direct
 // URL's missing shard) the listing and the headers' copies: sparse files of each file's size that the GGUF reader
 // reads as it reads the file, the token sent to the Hub's host alone, one read for files of one id, a file's data not
-// read; a split model's shard the listing holds under another name.  (CPU only.)
+// read; a split model's shard the listing holds under another name; a folder's files, read where they are.
+// (CPU only.)
 #include <httplib.h>
 
 #include "json.hpp"
@@ -716,6 +717,60 @@ void test_found(const fs::path& dir) {
     CHECK(hub.cdn_with_token == 0 && hub.hub_without_token == 0);
 }
 
+/// why a folder holds nothing to check ("": it does)
+std::string folder_refusal(const fs::path& dir) {
+    try {
+        lamina::read_folder_models(dir.string());
+    } catch (const lamina::RemoteError& e) {
+        return e.what();
+    }
+    return "";
+}
+
+/// read_folder_models: a folder's GGUF files and those of the folders in it, each read from its place
+void test_folder(const fs::path& dir) {
+    using namespace fixture;
+    const fs::path root = dir / "models";
+    for (const char* sub : {"split", "half", ".cache"}) fs::create_directories(root / sub);
+    const std::vector<Tensor> tensors = {{"token_embd.weight", {32, 4}, 0, 1}};
+    const Kv arch = str("general.architecture", "qwen35");
+    write(root / "one.gguf", {arch}, tensors);
+    write(root / "mmproj-F16.gguf", {str("general.architecture", "clip")}, tensors);
+    write(root / "split/m-00001-of-00002.gguf", {arch}, tensors);
+    write(root / "split/m-00002-of-00002.gguf", {}, tensors);
+    write(root / "half/n-00001-of-00002.gguf", {arch}, tensors);
+    write(root / ".cache/hidden.gguf", {arch}, tensors);
+    std::ofstream(root / "broken.gguf") << "no GGUF";
+    std::ofstream(root / "README.md") << "# r";
+
+    // (with a separator at its end, as a shell completes a folder's name)
+    const lamina::RemoteModels r = lamina::read_folder_models((root / "").string());
+    CHECK(r.copies == nullptr && r.found.size() == 5 && r.models().size() == 4);
+    std::map<std::string, const lamina::RemoteFound*> by;
+    for (const lamina::RemoteFound& f : r.found) by[f.model.path] = &f;
+    for (const char* path : {"one.gguf", "mmproj-F16.gguf", "split/m-00001-of-00002.gguf"}) {
+        CHECK(by.count(path) == 1 && by[path]->error.empty());
+        CHECK(fs::equivalent(r.local(path), root / path));
+    }
+    CHECK(by["mmproj-F16.gguf"]->kind == "projector");
+    const lamina::RemoteModel& split = by["split/m-00001-of-00002.gguf"]->model;
+    CHECK(split.shards.size() == 2 && split.missing.empty() &&
+          split.bytes == fs::file_size(root / split.shards[0]) + fs::file_size(root / split.shards[1]));
+    CHECK(by["half/n-00001-of-00002.gguf"]->error.find("is the download complete?") != std::string::npos);
+    CHECK(!by["broken.gguf"]->error.empty());
+    CHECK(r.local(".cache/hidden.gguf").empty());
+    // its lines name the files as they are
+    const std::string line = "Model: " + r.local("one.gguf");
+    CHECK(lamina::shown_remote(r, line) == line);
+
+    const fs::path checkpoint = dir / "checkpoint";
+    fs::create_directories(checkpoint);
+    CHECK(folder_refusal(checkpoint).find("no GGUF file there") != std::string::npos);
+    std::ofstream(checkpoint / "model.safetensors") << "x";
+    CHECK(folder_refusal(checkpoint).find("a checkpoint, which Lamina does not run") != std::string::npos);
+    CHECK(folder_refusal(dir / "nowhere").find("cannot be listed") != std::string::npos);
+}
+
 }   // namespace
 
 int main() {
@@ -744,6 +799,13 @@ int main() {
         test_found(dir);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FAIL: the repository's part threw: %s\n", e.what());
+        ++fails;
+    }
+    std::fprintf(stderr, "a folder's files\n");
+    try {
+        test_folder(dir);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "FAIL: the folder's part threw: %s\n", e.what());
         ++fails;
     }
     std::error_code ec;

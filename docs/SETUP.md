@@ -204,6 +204,12 @@ decided as its load decides it, from the files' headers: the architecture and th
 every tensor its path reads, each one's format (an expert format no kernel computes, a layer whose gate and up differ),
 the shards; the engine's start makes the same check first, in the same words.
 
+### The models in a folder
+
+`lamina check -m FOLDER` checks every GGUF file in a folder and the folders inside it (hidden ones left out). A folder
+of one model gets that model's report, one of several the table described [below](#a-model-at-a-url). `--verbose` says
+why Lamina does not read a file. The other commands take a model's file.
+
 ### A model at a URL
 
 `lamina check -m URL` says the same of a model before it is downloaded: of the files at the URL only their

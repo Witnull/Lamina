@@ -64,7 +64,7 @@ const std::vector<Param> kParams = {
     {"", "", "", K::Str, "", "The model"},
     {"--model", "-m", "model", K::Path, "GGUF",
      "a GGUF model; any shard of a split model works. Without config args, its built-in preset selects the engine "
-     "settings, GPUs and related files. lamina check also accepts a Hugging Face or GGUF URL"},
+     "settings, GPUs and related files. lamina check also accepts a folder and a Hugging Face or GGUF URL"},
     {"--model-name", "", "model_name", K::Str, "NAME", "the model's name in the API (with -m: the file's)"},
     {"--aliases", "--alias", "aliases", K::List, "A,B", "other names the model answers to"},
     {"--lora-models", "", "lora_models", K::Value, "JSON",
@@ -576,7 +576,8 @@ std::string other_help(std::string_view what, std::initializer_list<const char*>
 
 std::string command_usage(std::string_view command) {
     if (command == "serve") return "lamina serve -m MODEL.gguf | --config FILE [options] [engine options]";
-    if (command == "check") return "lamina check [-m MODEL.gguf | -m URL | --config FILE] [options] [engine options]";
+    if (command == "check")
+        return "lamina check [-m MODEL.gguf | -m FOLDER | -m URL | --config FILE] [options] [engine options]";
     if (command == "bench")
         return "lamina bench -m MODEL.gguf | --config FILE [options] [engine options] | --url URL | --compare OLD NEW";
     if (command == "write-config")
@@ -604,10 +605,11 @@ std::string command_help(std::string_view command) {
         return other_help(
             "lamina check reports the available hardware and, for a model, its requirements, placement and whether "
             "it can start. It reads metadata only and exits with 1 when the model cannot run. -m also accepts a "
-            "Hugging Face repository, folder or file URL, or any GGUF URL.",
+            "folder, a Hugging Face repository, folder or file URL, or any GGUF URL.",
             {"lamina check", "lamina check -m MODEL.gguf [options] [engine options]",
-             "lamina check --config FILE [options] [engine options]", "lamina check -m URL [options]"},
-            {{"--verbose", "explain each file when a URL contains several"}});
+             "lamina check --config FILE [options] [engine options]", "lamina check -m FOLDER [options]",
+             "lamina check -m URL [options]"},
+            {{"--verbose", "explain each file when a folder or URL contains several"}});
     if (command == "bench")
         return other_help(
             "lamina bench runs a practical API suite: short questions, 4K and 16K prompts, and a coding-agent "

@@ -6,6 +6,7 @@
 //   lamina serve --config FILE                      the model a run config names
 //   lamina serve --engine mock --tokenizer <gguf>   a scripted engine (the tests')
 //   lamina check -m MODEL.gguf                      this PC and the model, nothing loaded (model_check.hpp)
+//   lamina check -m URL | FOLDER                    the models there, by their headers (remote_model.hpp)
 //   lamina bench -m MODEL.gguf                      the model measured through this server's API (bench.hpp)
 //   lamina write-config FILE -m MODEL.gguf          the config the command line runs, written
 #include "bench.hpp"
@@ -461,8 +462,8 @@ RunSources run_sources(const std::string& model, bool from_preset, const json& g
     return s;
 }
 
-/// The files of a URL that holds several models, a row each: whether Lamina reads one, whether a model would start here
-/// once downloaded (its config built as -m builds one, with the file's and the command line's settings), and why not
+/// The files of a URL or a folder that holds several models, a row each: whether Lamina reads one, whether a model
+/// would start here (its config built as -m builds one, with the file's and the command line's settings), and why not
 class CheckTable {
 public:
     CheckTable(const RemoteModels& r, const json& file_cfg, const json& given, const CommandLine& cl,
@@ -475,7 +476,7 @@ public:
 
     /// The rows, printed with the verdict; 0 when a model can start
     int run() {
-        say(remote_read(r_));
+        if (r_.copies != nullptr) say(remote_read(r_));
         for (const RemoteFound* f : r_.models()) rows_.push_back(model_row(*f));
         models_ = rows_.size();
         // the other GGUF files beside them: drafters, projectors, adapters, control vectors, Engram tables ...
@@ -503,7 +504,7 @@ private:
     /// A row of the file's name, size and general.architecture
     Row row_of(const RemoteFound& f, const std::string& kind) const {
         Row row{f.model.path, kind, "-", f.model.shards.size(), f.model.bytes};
-        row.local = r_.copies->local(f.model.path);
+        row.local = r_.local(f.model.path);
         if (row.local.empty()) return row;
         try {
             const GgufFile g(row.local);
@@ -680,8 +681,10 @@ private:
             say("This PC would start none of them:");
             for (const std::string& s : pc_stops_) say("  - " + s);
         } else {
-            say(std::to_string(can_) + " of the " + std::to_string(models_) + " models can start once downloaded." +
-                more() + " lamina check -m <a model's URL> says more of one.");
+            const bool url = r_.copies != nullptr;
+            say(std::to_string(can_) + " of the " + std::to_string(models_) + " models can start" +
+                (url ? " once downloaded." : ".") + more() + " lamina check -m <a model's " + (url ? "URL" : "file") +
+                "> says more of one.");
         }
         return can_ > 0 ? 0 : 1;
     }
@@ -798,10 +801,42 @@ json read_file_config(CommandLine& cl) {
     return file_cfg;
 }
 
+/// What check -m found at a URL or in a folder. A table where it holds no model or several, or files beside the one
+/// model that its report does not take up (a LoRA adapter, a control vector, an Engram table ...): its exit code. One
+/// model: the settings' "model" its file
+std::optional<int> check_found(const RemoteModels& r, CommandLine& cl, json& file_cfg, json& given,
+                               std::vector<GpuInfo>& gpus) {
+    const std::vector<const RemoteFound*> found = r.models();
+    const bool others = std::any_of(r.found.begin(), r.found.end(), [](const RemoteFound& f) {
+        return f.kind != "model" && f.kind != "projector" && f.kind != "drafter";
+    });
+    if (found.size() != 1 || others) return CheckTable(r, file_cfg, given, cl, gpus).run();
+    const RemoteFound& one = *found.front();
+    const std::string local = r.local(one.model.path);
+    if (!one.error.empty() || local.empty())
+        return check_report(nullptr, gpus, one.error.empty() ? one.model.path + ": not read" : one.error) ? 0 : 1;
+    for (json* j : {&given, &cl.settings, &file_cfg})
+        if (j->contains("model")) (*j)["model"] = local;
+    return std::nullopt;
+}
+
+/// -m FOLDER, check's alone: the GGUF files in it, read where they are; the exit code, or none for one model's report
+std::optional<int> read_folder(const std::string& dir, CommandLine& cl, json& file_cfg, json& given,
+                               std::vector<GpuInfo>& gpus) {
+    if (!cl.check)
+        usage_error("-m " + dir + ": a folder: name a model's file in it (lamina check -m " + dir + " lists them)");
+    gpus = nvidia_gpus();
+    log_err("reading the GGUF files' headers in " + dir);
+    try {
+        return check_found(read_folder_models(dir), cl, file_cfg, given, gpus);
+    } catch (const RemoteError& e) {
+        return check_report(nullptr, gpus, e.what()) ? 0 : 1;
+    }
+}
+
 /// -m URL, check's alone: the model's files' headers read into copies laid out as a download keeps them (the Hub's
-/// listing at one commit, or the file the URL names). A table where the URL holds no model or several, or files beside
-/// the one model that its report does not take up (a LoRA adapter, a control vector, an Engram table ...): its exit
-/// code. One model: its lines from here with the download's paths (`lines`), the settings' "model" its copy's
+/// listing at one commit, or the file the URL names); the exit code, or none for one model's report, its lines from
+/// here with the download's paths (`lines`)
 std::optional<int> read_url_models(const std::string& url, CommandLine& cl, json& file_cfg, json& given,
                                    std::vector<GpuInfo>& gpus, std::unique_ptr<RemoteModels>& remote,
                                    std::optional<SayRedirect>& lines) {
@@ -816,20 +851,10 @@ std::optional<int> read_url_models(const std::string& url, CommandLine& cl, json
     } catch (const std::exception& e) {
         return check_report(nullptr, gpus, e.what()) ? 0 : 1;
     }
-    const std::vector<const RemoteFound*> found = remote->models();
-    const bool others = std::any_of(remote->found.begin(), remote->found.end(), [](const RemoteFound& f) {
-        return f.kind != "model" && f.kind != "projector" && f.kind != "drafter";
-    });
-    if (found.size() != 1 || others) return CheckTable(*remote, file_cfg, given, cl, gpus).run();
-    const RemoteFound& one = *found.front();
-    const std::string local = remote->copies->local(one.model.path);
-    if (!one.error.empty() || local.empty())
-        return check_report(nullptr, gpus, one.error.empty() ? one.model.path + ": not read" : one.error) ? 0 : 1;
     const RemoteModels& r = *remote;
+    if (const std::optional<int> answered = check_found(r, cl, file_cfg, given, gpus)) return answered;
     lines.emplace([&r](std::string_view text, bool err) { print_line(err ? stderr : stdout, shown_remote(r, text)); });
     say(remote_read(r) + "; below, <download> is the folder a download of it keeps its files in");
-    for (json* j : {&given, &cl.settings, &file_cfg})
-        if (j->contains("model")) (*j)["model"] = local;
     return std::nullopt;
 }
 
@@ -1611,9 +1636,13 @@ int run(int argc, char** argv) {
     std::vector<GpuInfo> gpus;   // nvidia-smi's: the preset's main GPU, check's list
     std::unique_ptr<RemoteModels> remote;
     std::optional<SayRedirect> remote_lines;
-    if (const std::string url = jstr(given, "model"); !mock && is_url(url))
-        if (const std::optional<int> answered = read_url_models(url, cl, file_cfg, given, gpus, remote, remote_lines))
-            return *answered;
+    std::optional<int> answered;   // a URL's or a folder's models
+    std::error_code ec;
+    if (const std::string named = mock ? "" : jstr(given, "model"); is_url(named))
+        answered = read_url_models(named, cl, file_cfg, given, gpus, remote, remote_lines);
+    else if (const std::string dir = config_path(file_cfg, named); std::filesystem::is_directory(u8_path(dir), ec))
+        answered = read_folder(dir, cl, file_cfg, given, gpus);
+    if (answered) return *answered;
     const std::string model = jstr(given, "model");
     if (mock) {
         if (cl.check || !cl.write_config.empty() || !cl.engine.empty())

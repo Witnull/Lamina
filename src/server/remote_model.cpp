@@ -1,4 +1,5 @@
-// src/server/remote_model.cpp - the models a URL names, judged from their files' headers (remote_model.hpp).
+// src/server/remote_model.cpp - the models a URL or a folder names, judged from their files' headers
+// (remote_model.hpp).
 #include "remote_model.hpp"
 
 #include "http_client.hpp"
@@ -403,6 +404,27 @@ RemoteListing list_remote(const std::string& url, const std::string& token, cons
     return list_direct(url);
 }
 
+RemoteListing list_folder(const std::string& dir) {
+    RemoteListing l;
+    l.url = dir;
+    const fs::path root = u8_path(dir);
+    std::error_code ec;
+    const auto opts = fs::directory_options::follow_directory_symlink | fs::directory_options::skip_permission_denied;
+    for (fs::recursive_directory_iterator it(root, opts, ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code own;
+        if (it->is_directory(own) && starts_with(u8_str(it->path().filename()), ".")) it.disable_recursion_pending();
+        if (!it->is_regular_file(own)) continue;
+        RemoteFile f;
+        f.path = u8_str(it->path().lexically_relative(root).generic_u8string());
+        f.url = f.id = u8_str(it->path());
+        f.size = (uint64_t) it->file_size(own);
+        l.files.push_back(std::move(f));
+    }
+    if (ec) throw RemoteError(dir + ": cannot be listed: " + ec.message());
+    std::sort(l.files.begin(), l.files.end(), [](const RemoteFile& a, const RemoteFile& b) { return a.path < b.path; });
+    return l;
+}
+
 RemoteCopies::RemoteCopies(const RemoteListing& listing, std::string token)
     : listing_(listing), token_(std::move(token)) {
     std::error_code ec;
@@ -697,6 +719,14 @@ std::vector<const RemoteFound*> RemoteModels::models() const {
     return out;
 }
 
+std::string RemoteModels::local(const std::string& path) const {
+    if (copies != nullptr) return copies->local(path);
+    const RemoteFile* f = listing.find(path);
+    return f != nullptr ? f->url : "";
+}
+
+std::string RemoteModels::error(const std::string& path) const { return copies != nullptr ? copies->error(path) : ""; }
+
 namespace {
 
 /// what a GGUF file is, by its header: a model, or a file a model is run with (a drafter: `found`'s what and read)
@@ -716,11 +746,11 @@ std::string gguf_kind(const std::string& local, RemoteFound& found) {
     return role.kind;
 }
 
-/// The URL's folder has no GGUF file
-[[noreturn]] void no_models(const std::string& url, const RemoteListing& l) {
+/// The listing has no GGUF file
+[[noreturn]] void no_models(const RemoteListing& l) {
     const auto safetensors = std::count_if(
         l.files.begin(), l.files.end(), [](const RemoteFile& f) { return ends_with(lower(f.path), ".safetensors"); });
-    throw RemoteError(url + ": no GGUF file there" +
+    throw RemoteError(l.url + ": no GGUF file there" +
                       (safetensors > 0 ? " (" + std::to_string(safetensors) +
                                              " safetensors files: a checkpoint, "
                                              "which Lamina does not run; its GGUF quants are in other repositories)"
@@ -728,13 +758,13 @@ std::string gguf_kind(const std::string& local, RemoteFound& found) {
 }
 
 /// What the first shard of `m` is
-RemoteFound found_file(const RemoteCopies& copies, const RemoteModel& m) {
+RemoteFound found_file(const RemoteModels& r, const RemoteModel& m) {
     RemoteFound f;
     f.model = m;
     f.kind = "model";
     if (m.missing == m.path) return f;
-    if (const std::string e = copies.error(m.path); !e.empty()) f.error = m.path + ": " + e;
-    else f.kind = gguf_kind(copies.local(m.path), f);
+    if (const std::string e = r.error(m.path); !e.empty()) f.error = m.path + ": " + e;
+    else f.kind = gguf_kind(r.local(m.path), f);
     return f;
 }
 
@@ -814,15 +844,21 @@ void fetch_rest(RemoteModels& r) {
 }
 
 /// Why a model's files are not all there, or were not read; "": they are
-std::string shards_problem(const RemoteCopies& copies, const RemoteModel& m) {
+std::string shards_problem(const RemoteModels& r, const RemoteModel& m) {
     if (!m.missing.empty()) {
         const SplitName split = gguf_split_name(name_of(m.missing));
         return "missing model shard " + m.missing + " (shard " + std::to_string(split.no) + " of " +
-               std::to_string(split.count) + "; is the upload complete?)";
+               std::to_string(split.count) + "; is the " + (r.copies != nullptr ? "upload" : "download") +
+               " complete?)";
     }
     for (const std::string& s : m.shards)
-        if (const std::string e = copies.error(s); !e.empty()) return s + ": " + e;
+        if (const std::string e = r.error(s); !e.empty()) return s + ": " + e;
     return "";
+}
+
+void check_shards(RemoteModels& r) {
+    for (RemoteFound& f : r.found)
+        if (f.kind == "model" && f.error.empty()) f.error = shards_problem(r, f.model);
 }
 
 }   // namespace
@@ -835,17 +871,26 @@ RemoteModels read_remote_models(const std::string& url) {
     r.listing = list_remote(url, token, endpoint != nullptr ? endpoint : "");
     r.copies = std::make_unique<RemoteCopies>(r.listing, r.listing.hub ? token : "");
     const std::vector<RemoteModel> sets = remote_models(r.listing);
-    if (sets.empty()) no_models(url, r.listing);
+    if (sets.empty()) no_models(r.listing);
     std::vector<std::string> firsts;
     for (const RemoteModel& m : sets)
         if (m.missing != m.path) firsts.push_back(m.path);
     r.copies->fetch(firsts);
-    for (const RemoteModel& m : sets) r.found.push_back(found_file(*r.copies, m));
+    for (const RemoteModel& m : sets) r.found.push_back(found_file(r, m));
     for (RemoteFound& f : r.found) find_renamed_shards(r, f);
     fetch_rest(r);
-    for (RemoteFound& f : r.found)
-        if (f.kind == "model" && f.error.empty()) f.error = shards_problem(*r.copies, f.model);
+    check_shards(r);
     r.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    return r;
+}
+
+RemoteModels read_folder_models(const std::string& dir) {
+    RemoteModels r;
+    r.listing = list_folder(dir);
+    const std::vector<RemoteModel> sets = remote_models(r.listing);
+    if (sets.empty()) no_models(r.listing);
+    for (const RemoteModel& m : sets) r.found.push_back(found_file(r, m));
+    check_shards(r);
     return r;
 }
 
