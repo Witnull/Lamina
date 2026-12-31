@@ -18,9 +18,10 @@ and the compilers' warnings as errors, the tests that need no GPU, and the relea
                                                  engine (tests/server)
     python .github/ci.py package [--version V]  dist/lamina-V-bin-<os>-cuda-<x.y>-<cpu>.zip (.tar.gz on Linux), flat:
                                                  the server with the CUDA runtime linked in, the script that
-                                                 downloads Flash-Next's draft layer and the licenses, NVIDIA's among
-                                                 them (cmake --install's component lamina). On Linux the server's
-                                                 libraries are checked first (GLIBC_MAX, SYSTEM_LIBS)
+                                                 downloads Flash-Next's draft layer, froggeric's chat template and
+                                                 the licenses, NVIDIA's among them (cmake --install's component
+                                                 lamina). On Linux the server's libraries are checked first
+                                                 (GLIBC_MAX, SYSTEM_LIBS)
 """
 from __future__ import annotations
 
@@ -60,9 +61,10 @@ CCACHE_ZIPS = {   # CPU: (size, SHA-256) of ccache-<version>-windows-<CPU>.zip
 # What each archive holds (cmake --install's components): checked before it is written.  The server alone: the
 # engine runs in its process (the engine alone, lamina-engine, is for tests and measurements)
 EXECUTABLES = [f"lamina{EXE}"]
-PROGRAMS = [*EXECUTABLES, "download-draft-layer.bat" if WIN else "download-draft-layer.sh", "LICENSE",
-            "LICENSE-ggml", "LICENSE-llama.cpp", "LICENSE-cpp-httplib", "LICENSE-jsonhpp", "LICENSE-libwebp",
-            "PATENTS-libwebp", "LICENSE-Outfit", "LICENSE-cuda"]
+PROGRAMS = [*EXECUTABLES, "download-draft-layer.bat" if WIN else "download-draft-layer.sh",
+            "chat-template-froggeric-v22.5.jinja", "LICENSE", "LICENSE-chat-template", "LICENSE-ggml",
+            "LICENSE-llama.cpp", "LICENSE-cpp-httplib", "LICENSE-jsonhpp", "LICENSE-libwebp", "PATENTS-libwebp",
+            "LICENSE-Outfit", "LICENSE-cuda"]
 # What the Linux programs may take from the system (docs/SETUP.md, Release binaries): glibc 2.34 at most (Ubuntu
 # 22.04, Debian 12, RHEL 9, Amazon Linux 2023), OpenSSL 3; the C++ runtime (the portable preset) and the CUDA runtime
 # are linked in, and the driver's libcuda is loaded by name at run time

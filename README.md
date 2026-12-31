@@ -74,9 +74,9 @@ How to connect clients, images, image generation, MCP tools and serving on a net
 
 The server renders prompts with the chat template in the model's file. Lamina also includes
 [froggeric's fixed template for Qwen 3.5, 3.6 and 3.8](https://huggingface.co/froggeric/Qwen-Fixed-Chat-Templates)
-(v22.5) in `data/chat-template-froggeric-v22.5.jinja`. Qwen3.8-Flash-Next was observed to hallucinate less on short prompts with this template enabled.
+(v22.5) in `data/chat-template-froggeric-v22.5.jinja`; releases after 0.5.1 have the file beside `lamina`. Qwen3.8-Flash-Next was observed to hallucinate less on short prompts with this template enabled.
 
-To enable, add this key to the model's config or use `--chat-template-file` on the command line:
+To enable, add this key with the file's path (a relative one starts from the config's folder) to the model's config or use `--chat-template-file` on the command line:
 
 ```json
 "chat_template_file": "data/chat-template-froggeric-v22.5.jinja"

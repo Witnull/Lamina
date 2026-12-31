@@ -1287,6 +1287,10 @@ if(TARGET cpp-httplib AND TARGET ggml-base)
     else()
       install(PROGRAMS download-draft-layer.sh DESTINATION . COMPONENT lamina)
     endif()
+    # the README's fixed chat template, for --chat-template-file
+    install(FILES data/chat-template-froggeric-v22.5.jinja DESTINATION . COMPONENT lamina)
+    install(FILES data/chat-template-froggeric-v22.5.LICENSE DESTINATION . RENAME LICENSE-chat-template
+            COMPONENT lamina)
     install(FILES LICENSE DESTINATION . COMPONENT lamina)
     install(FILES ${_lamina_ggml}/LICENSE DESTINATION . RENAME LICENSE-ggml COMPONENT lamina)
     install(FILES src/server/vendor/LICENSE-llama.cpp DESTINATION . COMPONENT lamina)   # its Jinja

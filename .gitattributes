@@ -8,5 +8,8 @@
 # the quant yardstick's text set: tokenized byte for byte (set.ids.json), never convert its line endings
 data/quant_quality/** -text
 
+# the chat template is shipped unmodified, with its license
+data/chat-template-* -text
+
 # the license text is shipped and checked as LF text on every checkout
 LICENSE text eol=lf

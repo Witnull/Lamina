@@ -69,8 +69,9 @@ build.bat
 The CUDA toolkit's Visual Studio integration is not needed.
 
 `cmake --install build --prefix <folder>` puts the server into a folder of its own, flat, as a release's download
-extracts: `lamina`, `download-draft-layer.bat` (`.sh` on Linux) and the licenses, NVIDIA's for the CUDA runtime
-in the server among them (the component `lamina`).
+extracts: `lamina`, `download-draft-layer.bat` (`.sh` on Linux), [froggeric's chat
+template](../README.md#a-fixed-chat-template) and the licenses, NVIDIA's for the CUDA runtime in the server among them
+(the component `lamina`).
 
 **The image encoder** is a part of `lamina` (half a megabyte of it): on the CPU a graph on ggml, on a GPU the
 engine's own kernels, so a GPU it runs on is one the engine runs on (an RTX 30 or newer). A config's `vision` section
@@ -253,15 +254,16 @@ port stops it before anything loads: the two would share the GPUs.
 
 Each [release](https://github.com/eddoursul/Lamina/releases) has the programs built for Windows and Linux, on x64 and
 arm64, one download a platform: `lamina-<version>-bin-<os>-cuda-<x.y>-<cpu>`, the server with the engine, the image
-encoder and the CUDA runtime linked in (`lamina`), with the licenses, and the script that downloads
-Flash-Next's draft layer (`download-draft-layer.bat`, `.sh` on Linux). It is flat: extract it into a folder, and
-`lamina serve -m` runs a model file from there ([above](#a-model-file)). The server is built for RTX 30, 40 and 50
-GPUs (compute capability 8.6, 8.9 and 12.x, the GB10's among them, with PTX for newer ones), any x64 CPU with AVX2
-(the AVX-512 kernels where the CPU has them) or arm64 CPU with Armv8.2's dot product and FP16 instructions, and a
-driver for CUDA 13; on Linux for glibc 2.34 and OpenSSL 3, as Ubuntu 22.04, Debian 12, RHEL 9 (and Rocky Linux,
-AlmaLinux), Amazon Linux 2023, openSUSE Leap 15.6 and newer systems have them (the C++ runtime is linked in too).
-Other GPUs (an A100's 8.0, a GH200's 9.0) and a native build for the PC's CPU need a build from the source
-([above](#building)). The arm64 builds are made and their CPU tests run on each release, not yet run with a GPU.
+encoder and the CUDA runtime linked in (`lamina`), with the licenses, the script that downloads Flash-Next's draft
+layer (`download-draft-layer.bat`, `.sh` on Linux) and [froggeric's chat template](../README.md#a-fixed-chat-template)
+(`chat-template-froggeric-v22.5.jinja`). It is flat: extract it into a folder, and `lamina serve -m` runs a model file
+from there ([above](#a-model-file)). The server is built for RTX 30, 40 and 50 GPUs (compute capability 8.6, 8.9 and
+12.x, the GB10's among them, with PTX for newer ones), any x64 CPU with AVX2 (the AVX-512 kernels where the CPU has
+them) or arm64 CPU with Armv8.2's dot product and FP16 instructions, and a driver for CUDA 13; on Linux for glibc 2.34
+and OpenSSL 3, as Ubuntu 22.04, Debian 12, RHEL 9 (and Rocky Linux, AlmaLinux), Amazon Linux 2023, openSUSE Leap 15.6
+and newer systems have them (the C++ runtime is linked in too). Other GPUs (an A100's 8.0, a GH200's 9.0) and a native
+build for the PC's CPU need a build from the source ([above](#building)). The arm64 builds are made and their CPU tests
+run on each release, not yet run with a GPU.
 
 The releases come from `v*` tags on the `release` branch, which holds the latest released state: a pushed tag runs
 `.github/workflows/release.yml`, which builds with `.github/workflows/build.yml` and publishes the release, the tag
