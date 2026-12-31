@@ -4,14 +4,14 @@ Lamina is an inference engine, meticulously optimized to run on several consumer
 
 Supported models:
 - [Qwen4-35B-A3B](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (unsloth)
-- [Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) (unsloth UD-IQ1_M through Q8_0, ISTA-DASLab's GSQ-RCO IQ3_S, Agention's Gyro-S, Gyro-M and Gyro-L)
-- [Qwen3.6-35B-A3B](https://huggingface.co/Qwen/Qwen3.6-35B-A3B) (unsloth)
-- [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) (unsloth)
+- [Qwen3.8-Flash-Next](https://huggingface.co/unsloth/Qwen3.8-Flash-Next) (unsloth, GSQ-RCO, Gyro-S/M/L)
+- [Qwen3.6-35B-A3B](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF) (unsloth)
+- [Qwen3.8-27B](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF) (unsloth)
 - [Hy4-flash](https://huggingface.co/AngelSlim/Hy4-flash-GGUF) (AngelSlim)
-- Hy4.1-flash ([AngelSlim](https://huggingface.co/AngelSlim/Hy4.1-flash-GGUF), [Xylolabs](https://huggingface.co/Xylolabs/Hy4.1-flash-GGUF)) (pending release)
+- Hy4.1-flash ([AngelSlim](https://huggingface.co/AngelSlim/Hy4.1-flash-GGUF), [Xylolabs](https://huggingface.co/Xylolabs/Hy4.1-flash-GGUF))
 - [Inkling 2 Mini](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) (unsloth)
-- Gemma 4 QAT [E2B](https://huggingface.co/unsloth/gemma-4-E2B-it-qat-GGUF), [E4B](https://huggingface.co/unsloth/gemma-4-E4B-it-qat-GGUF), [12B](https://huggingface.co/unsloth/gemma-4-12B-it-qat-GGUF), [26B-A4B](https://huggingface.co/unsloth/gemma-4-26B-A4B-it-qat-GGUF) and [31B](https://huggingface.co/unsloth/gemma-4-31B-it-qat-GGUF) (unsloth, Google) (pending release)
-- [Mistral 5 Nano Preview](https://huggingface.co/lmstudio-community/NemoChonk-Nano-95B-A7B-Preview-GGUF) (lmstudio-community's MXFP4_MOE, unsloth, [ISTA-DASLab's GSQ-RCO](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF)) (pending release)
+- Gemma 4 QAT [E2B](https://huggingface.co/unsloth/gemma-4-E2B-it-qat-GGUF), [E4B](https://huggingface.co/unsloth/gemma-4-E4B-it-qat-GGUF), [12B](https://huggingface.co/unsloth/gemma-4-12B-it-qat-GGUF), [26B-A4B](https://huggingface.co/unsloth/gemma-4-26B-A4B-it-qat-GGUF) and [31B](https://huggingface.co/unsloth/gemma-4-31B-it-qat-GGUF) (unsloth, Google)
+- [Mistral 5 Nano Preview](https://huggingface.co/lmstudio-community/NemoChonk-Nano-95B-A7B-Preview-GGUF) (MXFP4_MOE, unsloth, GSQ-RCO)
 
 Speeds against llama.cpp and Strata on one PC are in [docs/COMPARISON.md](docs/COMPARISON.md).
 
@@ -32,7 +32,7 @@ Extract the archive of a [release](https://github.com/eddoursul/Lamina/releases)
 
 ### MTP
 
-When using Qwen 3.8 Flash Next (any supported quant), download Lamina's optimized draft layer [Lamina-Qwen3.8-Flash-Next-MTP.gguf](https://huggingface.co/eddoursul/Lamina-Qwen3.8-Flash-Next-MTP/blob/main/Lamina-Qwen3.8-Flash-Next-MTP.gguf) (0.8 GB):
+When using Qwen 3.8 Flash Next, download Lamina's optimized draft layer [Lamina-Qwen3.8-Flash-Next-MTP.gguf](https://huggingface.co/eddoursul/Lamina-Qwen3.8-Flash-Next-MTP/blob/main/Lamina-Qwen3.8-Flash-Next-MTP.gguf) (0.8 GB):
 
 ```
 download-draft-layer.bat MODEL_FOLDER      (Windows)
@@ -41,10 +41,6 @@ download-draft-layer.bat MODEL_FOLDER      (Windows)
 
 Load with `--drafter <file>` or the configuration line:
 `"--drafter", "<folder>/Lamina-Qwen3.8-Flash-Next-MTP.gguf"`
-
-For Flash-Next, `--drafter` also takes unsloth's [MTP heads](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/tree/main/MTP) (`mtp-Qwen3.8-Flash-Next-*.gguf`), and the server uses one beside the model when Lamina's layer is not found. Lamina's layer is faster and takes less VRAM.
-
-Mistral 5 Nano drafts with its MTP block: lmstudio-community's MXFP4_MOE holds it; with unsloth's, ggml-org's or ISTA-DASLab's files, put the repository's `mtp-*.gguf` beside the model (or name it with `--drafter`).
 
 ### Video pi extension
 
@@ -74,21 +70,19 @@ How to connect clients, images, image generation, MCP tools and serving on a net
 
 The server renders prompts with the chat template in the model's file. Lamina also includes
 [froggeric's fixed template for Qwen 3.5, 3.6 and 3.8](https://huggingface.co/froggeric/Qwen-Fixed-Chat-Templates)
-(v22.5) in `data/chat-template-froggeric-v22.5.jinja`; releases after 0.5.1 have the file beside `lamina`. Qwen3.8-Flash-Next was observed to hallucinate less on short prompts with this template enabled.
+(v22.5) in `data/chat-template-froggeric-v22.5.jinja`. Qwen3.8-Flash-Next was observed to hallucinate less on short prompts with this template enabled.
 
 To enable, add this key with the file's path (a relative one starts from the config's folder) to the model's config or use `--chat-template-file` on the command line:
 
 ```json
-"chat_template_file": "data/chat-template-froggeric-v22.5.jinja"
+"chat_template_file": "chat-template-froggeric-v22.5.jinja"
 ```
 
 ## Documentation
 
-- [docs/SETUP.md](docs/SETUP.md): the build, a model file, the release binaries, the configs, choosing the GPUs,
-  Qwen3.6 and Qwen3.8-27B, Inkling 2 Mini, Gemma 4, Mistral 5 Nano.
+- [docs/SETUP.md](docs/SETUP.md): the build, a model file, the release binaries, the configs, choosing the GPUs.
 - [docs/USING.md](docs/USING.md): the server, its API and web app, clients, pictures, image generation, MCP tools.
-- [docs/PARAMETERS.md](docs/PARAMETERS.md): every option of the server and the engine, its default and what it
-  trades.
+- [docs/PARAMETERS.md](docs/PARAMETERS.md): every command line option.
 - [docs/HOW_IT_WORKS.md](docs/HOW_IT_WORKS.md): the engine.
 - [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md): when something goes wrong.
 - [docs/COMPARISON.md](docs/COMPARISON.md): speeds, memory and agreement with llama.cpp, against llama.cpp and
