@@ -733,7 +733,8 @@ int selftest(const std::string& dir, uint32_t rb, bool full) {
         std::string err;
         CHECK(rd.open(path, HEADER, N, 16, 4096, err, true, rb), "open: %s", err.c_str());
         const double period_ms = 20.0;
-        rd.set_keepalive(period_ms, 0.5);
+        const double window_s = 1.0;
+        rd.set_keepalive(period_ms, window_s);
         std::vector<uint32_t> rows(16);
         for (auto& r : rows) r = rng() % N;
         const auto nap = [](int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); };
@@ -774,20 +775,20 @@ int selftest(const std::string& dir, uint32_t rb, bool full) {
         const uint64_t reads0 = rd.snapshot().reads;
         const uint64_t k1 = watch("keep-alive", 300);
         CHECK(rd.snapshot().reads == reads0, "keep-alive reads were counted as row reads");
-        nap(600);   // the 0.5 s window has passed
+        nap(1100);   // the 1.0 s window has passed
         const uint64_t k2 = rd.snapshot().keepalive_reads;
         nap(300);
         const uint64_t k3 = rd.snapshot().keepalive_reads;
         CHECK(k3 == k2, "keep-alive went on after the window (%llu -> %llu)", (unsigned long long) k2,
               (unsigned long long) k3);
-        CHECK(k2 <= k1 + 20, "keep-alive: %llu reads by the end of a 0.5 s window", (unsigned long long) k2);
+        CHECK(k2 <= k1 + 45, "keep-alive: %llu reads by the end of a 1.0 s window", (unsigned long long) k2);
         check_rows(rd, rows, N, rb, "keep-alive, cached ticket");   // the row cache serves all 16: no row read
         CHECK(rd.snapshot().reads == reads0, "cached rows were read again");
         watch("keep-alive started again by a cached ticket", 300);
         std::vector<uint32_t> more(2000);
         for (auto& r : more) r = rng() % N;
         check_rows(rd, more, N, rb, "keep-alive, rows afterwards");
-        rd.set_keepalive(0, 0.5);   // off
+        rd.set_keepalive(0, window_s);   // off
         const uint64_t k4 = rd.snapshot().keepalive_reads;
         nap(200);
         CHECK(rd.snapshot().keepalive_reads <= k4 + 1, "keep-alive went on after it was turned off");
