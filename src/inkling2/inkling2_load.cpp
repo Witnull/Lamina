@@ -90,6 +90,7 @@ bool ArenaPages::make(const std::vector<uint64_t>& layer_bytes, uint64_t pin_mos
         lamina::platform::notice("madvise(MADV_DONTFORK) refused for the experts' RAM: a program started after the "
                                  "load (nvidia-smi, an MCP server) takes a copy of it");
     constexpr uint64_t kPiece = 256ull << 20;
+    bool hit_limit = false;
     for (size_t l = 0; l < layer_bytes.size();) {
         uint64_t len = 0;   // whole layers, kPiece or more
         while (l < layer_bytes.size() && (len < kPiece || layer_bytes[l] == 0)) len += layer_bytes[l++];
@@ -97,10 +98,19 @@ bool ArenaPages::make(const std::vector<uint64_t>& layer_bytes, uint64_t pin_mos
         if (pinned + len > pin_most ||
             cudaHostRegister(base + pinned, (size_t) len, cudaHostRegisterPortable) != cudaSuccess) {
             (void) cudaGetLastError();
+            hit_limit = pinned + len <= pin_most;
             break;
         }
         pieces.push_back(base + pinned);
         pinned += len;
+    }
+    if (hit_limit && !pieces.empty()) {
+        // Leave one piece (~256+ MiB) under the driver's pinned ceiling so Engine::init's cudaHostAlloc buffers fit.
+        uint8_t* const last = pieces.back();
+        pieces.pop_back();
+        (void) cudaHostUnregister(last);
+        (void) cudaGetLastError();
+        pinned = (uint64_t) (last - base);
     }
     if (pinned < n) {
         const lamina::platform::LockResult lr = lamina::platform::lock_resident(base + pinned, n - pinned);

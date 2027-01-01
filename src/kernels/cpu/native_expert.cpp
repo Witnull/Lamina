@@ -167,7 +167,7 @@ void pick_kernels(NativeFmt& f) {
 // comparison must not come from one.
 bool iq512_supported(int type) noexcept {
     return type == GgmlType::IQ2_XXS || type == GgmlType::IQ2_XS || type == GgmlType::IQ3_XXS ||
-           type == GgmlType::IQ3_S || type == GgmlType::IQ2_S;
+           type == GgmlType::IQ3_S || type == GgmlType::IQ2_S || type == GgmlType::IQ4_XS;
 }
 
 bool iq256_supported(int type) noexcept {

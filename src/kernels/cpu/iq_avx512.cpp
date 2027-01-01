@@ -138,6 +138,29 @@ template <> struct Fmt<GgmlType::IQ3_S> {   // IQ3_S: d, qs[64], qh[8], signs[32
     }
 };
 
+template <> struct Fmt<GgmlType::IQ4_XS> {   // IQ4_XS: d, scales_h, scales_l[4], qs[128] - 136 B, 8 signed sub-scales
+    static constexpr int bytes = 136;
+    static constexpr float K = 1.0f;
+    static inline void decode(const uint8_t* b, int j, __m512i& g, __mmask64& m, __m512i& sc) {
+        const __m128i m4 = _mm_set1_epi8(0x0f);
+        const __m128i b0 = _mm_loadu_si128((const __m128i*) (b + 8 + 32 * j));
+        const __m128i b1 = _mm_loadu_si128((const __m128i*) (b + 8 + 32 * j + 16));
+        const __m256i i0 = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_and_si128(b0, m4)),
+                                                   _mm_and_si128(_mm_srli_epi16(b0, 4), m4), 1);
+        const __m256i i1 = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_and_si128(b1, m4)),
+                                                   _mm_and_si128(_mm_srli_epi16(b1, 4), m4), 1);
+        const __m512i idx = _mm512_inserti64x4(_mm512_castsi256_si512(i0), i1, 1);
+        const __m512i lut = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i*) kvalues_iq4nl));
+        const __m512i q4 = _mm512_shuffle_epi8(lut, idx);
+        g = _mm512_abs_epi8(q4);
+        m = _mm512_movepi8_mask(q4);
+        const uint16_t sh = u16(b + 2);
+        const int s0 = ((b[4 + j] & 0xf) | (((sh >> (4 * j)) & 3) << 4)) - 32;
+        const int s1 = ((b[4 + j] >> 4) | (((sh >> (4 * j + 2)) & 3) << 4)) - 32;
+        sc = scales4(s0, s0, s1, s1);
+    }
+};
+
 template <int TY, int NT> inline void row_dot(const uint8_t* row, int nblocks, const block_q8_K* const* y, float* res) {
     __m512 accf[NT];
     for (int t = 0; t < NT; ++t) accf[t] = _mm512_setzero_ps();
@@ -179,6 +202,7 @@ void iq512_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, 
         case GgmlType::IQ3_XXS: gu_rows_nt<GgmlType::IQ3_XXS>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
         case GgmlType::IQ3_S: gu_rows_nt<GgmlType::IQ3_S>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
         case GgmlType::IQ2_S: gu_rows_nt<GgmlType::IQ2_S>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
+        case GgmlType::IQ4_XS: gu_rows_nt<GgmlType::IQ4_XS>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
         default: break;
     }
 }
@@ -191,6 +215,7 @@ void iq512_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void*
         case GgmlType::IQ3_XXS: dot_rows_nt<GgmlType::IQ3_XXS>(nt, w, row_bytes, n, act, out, r0, r1); break;
         case GgmlType::IQ3_S: dot_rows_nt<GgmlType::IQ3_S>(nt, w, row_bytes, n, act, out, r0, r1); break;
         case GgmlType::IQ2_S: dot_rows_nt<GgmlType::IQ2_S>(nt, w, row_bytes, n, act, out, r0, r1); break;
+        case GgmlType::IQ4_XS: dot_rows_nt<GgmlType::IQ4_XS>(nt, w, row_bytes, n, act, out, r0, r1); break;
         default: break;
     }
 }

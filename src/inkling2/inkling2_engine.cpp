@@ -457,10 +457,19 @@ bool Engine::chunk_give() {
 }
 
 void Engine::chunk_back() {
-    if (!m->in_ram || chunk_cap <= prefill) return;
-    chunk_set(prefill);
-    ahead_drop();
-    settle();
+    if (!m->in_ram) return;
+    const bool shrunk = chunk_cap > prefill;
+    if (shrunk) chunk_set(prefill);
+    if (x_chunks > 0 && x_vm != nullptr) {
+        CK(cudaStreamSynchronize(st));
+        ahead_drop();
+        spare.unmap_from(*x_vm, 0, x_chunks);
+        x_chunks = 0;
+        place();
+    } else if (shrunk) {
+        ahead_drop();
+        settle();
+    }
 }
 
 std::string Engine::batch_problem() {
